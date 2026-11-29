@@ -340,15 +340,25 @@ int check_vram_elastic_shrink_grow() {
   const uint64_t regrown_word = sp.plc_at(0u, 1u, n_expert - 1u);
   assert((regrown_word & 1ull) == 1ull);
 
-  // Byte-for-byte check of refilled evicted expert in VRAM against HostExpertPool shard 0.
+  // Byte-for-byte check of refilled evicted expert in VRAM against HostExpertPool shards.
   const uint8_t* const pool_ptr = pool.resident(1u, n_expert - 1u);
   assert(pool_ptr != nullptr);
-  const uint64_t ss = sp.pool_out_stride();
-  std::vector<uint8_t> vram_rb(ss);
-  assert(hipSetDevice(devs[0]) == hipSuccess);
-  assert(hipMemcpy(vram_rb.data(), reinterpret_cast<const void*>(regrown_word & ~1ull), ss,
-                   hipMemcpyDeviceToHost) == hipSuccess);
-  assert(std::memcmp(vram_rb.data(), pool_ptr, ss) == 0);
+  const bool multi_shard =
+      (devs.size() > 1u && sp.pool_shard_dev(1u, n_expert - 1u, 1u) !=
+                               sp.pool_shard_dev(1u, n_expert - 1u, 0u));
+  const uint64_t card_shard_bytes =
+      multi_shard ? (sp.pool_out_stride() / devs.size()) : sp.pool_out_stride();
+  assert(card_shard_bytes > 0u);
+  std::vector<uint8_t> vram_rb(card_shard_bytes);
+  for (size_t d = 0; d < devs.size(); ++d) {
+    const uint64_t w = sp.plc_at(d, 1u, n_expert - 1u);
+    if ((w & 1ull) == 0ull) continue;
+    const uint64_t pool_off = multi_shard ? (d * card_shard_bytes) : 0ull;
+    assert(hipSetDevice(devs[d]) == hipSuccess);
+    assert(hipMemcpy(vram_rb.data(), reinterpret_cast<const void*>(w & ~1ull), card_shard_bytes,
+                     hipMemcpyDeviceToHost) == hipSuccess);
+    assert(std::memcmp(vram_rb.data(), pool_ptr + pool_off, card_shard_bytes) == 0);
+  }
 
   // Multi-GPU single-device resize invariant (`device = 0`): shrinks only card 0 while peer stays resident.
   if (devs.size() >= 2) {
@@ -369,9 +379,9 @@ int check_vram_elastic_shrink_grow() {
     assert((sp.plc_at(0u, 1u, n_expert - 1u) & 1ull) == 1ull);
     const uint64_t repaired_w = sp.plc_at(0u, 1u, n_expert - 1u);
     assert(hipSetDevice(devs[0]) == hipSuccess);
-    assert(hipMemcpy(vram_rb.data(), reinterpret_cast<const void*>(repaired_w & ~1ull), ss,
-                     hipMemcpyDeviceToHost) == hipSuccess);
-    assert(std::memcmp(vram_rb.data(), pool_ptr, ss) == 0);
+    assert(hipMemcpy(vram_rb.data(), reinterpret_cast<const void*>(repaired_w & ~1ull),
+                     card_shard_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    assert(std::memcmp(vram_rb.data(), pool_ptr, card_shard_bytes) == 0);
   }
 
   for (size_t d = 0; d < devs.size(); ++d) {
@@ -499,16 +509,24 @@ int check_vram_elastic_with_mover() {
       }
     }
 
-    const uint64_t ss = sp.pool_out_stride();
-    std::vector<uint8_t> rb(ss);
+    const bool multi_shard =
+        (plan.size() > 1u && sp.pool_shard_dev(1u, 0u, 1u) != sp.pool_shard_dev(1u, 0u, 0u));
+    const uint64_t card_shard_bytes =
+        multi_shard ? (sp.pool_out_stride() / plan.size()) : sp.pool_out_stride();
+    assert(card_shard_bytes > 0u);
+    std::vector<uint8_t> rb(card_shard_bytes);
     for (uint32_t chk_e : {0u, n_expert - 2u, n_expert - 1u}) {
-      const uint64_t w = sp.plc_at(0u, 1u, chk_e);
-      assert((w & 1ull) == 1ull);
-      assert(hipSetDevice(plan[0]) == hipSuccess);
-      assert(hipMemcpy(rb.data(), reinterpret_cast<const void*>(w & ~1ull), ss,
-                       hipMemcpyDeviceToHost) == hipSuccess);
       const uint8_t* p = pool.resident(1u, chk_e);
-      assert(p != nullptr && std::memcmp(rb.data(), p, ss) == 0);
+      assert(p != nullptr);
+      for (size_t d = 0; d < plan.size(); ++d) {
+        const uint64_t w = sp.plc_at(d, 1u, chk_e);
+        if ((w & 1ull) == 0ull) continue;
+        const uint64_t pool_off = multi_shard ? (d * card_shard_bytes) : 0ull;
+        assert(hipSetDevice(plan[d]) == hipSuccess);
+        assert(hipMemcpy(rb.data(), reinterpret_cast<const void*>(w & ~1ull), card_shard_bytes,
+                         hipMemcpyDeviceToHost) == hipSuccess);
+        assert(std::memcmp(rb.data(), p + pool_off, card_shard_bytes) == 0);
+      }
     }
 
     // 3. Partial shrink after full regrow + second preload promotion proves free_slab remained valid
@@ -532,9 +550,9 @@ int check_vram_elastic_with_mover() {
     assert_unique_resident_slots(sp, 0u, n_layer, n_expert);
     const uint64_t w2 = sp.plc_at(0u, 1u, ev2);
     assert(hipSetDevice(plan[0]) == hipSuccess);
-    assert(hipMemcpy(rb.data(), reinterpret_cast<const void*>(w2 & ~1ull), ss,
+    assert(hipMemcpy(rb.data(), reinterpret_cast<const void*>(w2 & ~1ull), card_shard_bytes,
                      hipMemcpyDeviceToHost) == hipSuccess);
-    assert(std::memcmp(rb.data(), pool.resident(1u, ev2), ss) == 0);
+    assert(std::memcmp(rb.data(), pool.resident(1u, ev2), card_shard_bytes) == 0);
 
     for (size_t d = 0; d < plan.size(); ++d) {
       (void)hipSetDevice(plan[d]);
