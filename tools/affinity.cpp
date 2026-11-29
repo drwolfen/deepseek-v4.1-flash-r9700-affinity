@@ -594,7 +594,14 @@ int main(int argc, char** argv) {
       }
     }
     else if (a == "--prefill-chunk-size") {
-      prefill_chunk = (uint32_t)std::strtoul(nxt(), nullptr, 10);
+      const unsigned long req = std::strtoul(nxt(), nullptr, 10);
+      if (req > 8192ul) {
+        aff::ui::err("warning: --prefill-chunk-size %lu clamped to 8192 (64 KiB moe_plan LDS limit)\n",
+                     req);
+        prefill_chunk = 8192u;
+      } else {
+        prefill_chunk = (uint32_t)req;
+      }
       prefill_chunk_set = true;
     }
     else if (a == "--pin-numa0") {
@@ -761,7 +768,7 @@ int main(int argc, char** argv) {
         "                              summation order.\n"
         "\n"
         "Performance\n"
-        "      --prefill-chunk-size N  tokens per batched prefill chunk (default 1408, 0 = off),\n"
+        "      --prefill-chunk-size N  tokens per batched prefill chunk (auto up to 8192, max 8192, 0 = off),\n"
         "                              rounded up to a multiple of 128. Bigger amortises the\n"
         "                              routed experts further but leaves fewer of them resident.\n"
         "      --placement-strategy S  routed-expert placement: heat (default; LFU with decay,\n"
@@ -1217,22 +1224,26 @@ int main(int argc, char** argv) {
     if (prefill_chunk > 0) {
       const uint32_t orig_prefill_chunk = prefill_chunk;
       if (!prefill_chunk_set) {
-        uint32_t want = 4096u;
+        const size_t ranks = std::max<size_t>(1u, dense_gpu.ranks());
+        const std::vector<aff::VramSample> vs = aff::vram_sample();
+        uint64_t min_free = UINT64_MAX;
+        for (size_t i = 0; i < vs.size() && i < ranks; ++i) {
+          const double free_g = std::max(0.0, vs[i].total_gib - vs[i].used_gib);
+          min_free = std::min<uint64_t>(min_free, (uint64_t)(free_g * 1073741824.0));
+        }
+        uint32_t want = (min_free != UINT64_MAX && min_free >= (24ULL << 30)) ? 8192u : 4096u;
         if (const char* ce = std::getenv("AFF_PREFILL_CHUNK"); ce && *ce) {
           const unsigned long v = std::strtoul(ce, nullptr, 10);
           if (v > 0ul) {
             const uint32_t r128 = (uint32_t)((v + 127ul) & ~127ul);
-            want = std::clamp<uint32_t>(r128, 128u, 16384u);
+            if (r128 > 8192u) {
+              aff::ui::err("warning: AFF_PREFILL_CHUNK=%lu clamped to 8192 (64 KiB moe_plan LDS limit)\n",
+                           v);
+            }
+            want = std::clamp<uint32_t>(r128, 128u, 8192u);
           }
         }
         if (want > prefill_chunk) {
-          const size_t ranks = std::max<size_t>(1u, dense_gpu.ranks());
-          const std::vector<aff::VramSample> vs = aff::vram_sample();
-          uint64_t min_free = UINT64_MAX;
-          for (size_t i = 0; i < vs.size() && i < ranks; ++i) {
-            const double free_g = std::max(0.0, vs[i].total_gib - vs[i].used_gib);
-            min_free = std::min<uint64_t>(min_free, (uint64_t)(free_g * 1073741824.0));
-          }
           const uint64_t nh_r = std::max<uint64_t>(1ull, c.n_head / ranks);
           const uint64_t per_tok =
               (uint64_t)c.n_embd * ((uint64_t)c.hc_mult * 4ull + 8ull) +

@@ -106,7 +106,7 @@ struct GenResult {
 enum class Delta { Content, Reasoning };
 
 #ifndef AFF_VERSION
-#define AFF_VERSION "v5.12.1"
+#define AFF_VERSION "v5.13.0"
 #endif
 
 #ifndef AFF_GIT_SHA
