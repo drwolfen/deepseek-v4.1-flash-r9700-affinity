@@ -5461,10 +5461,43 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
       }
     }
 
+    bool fallback_built = false;
+    std::vector<uint32_t> fallback_cands;
     auto pop_evicted = [&]() -> uint32_t {
       while (!elastic_evicted_.empty()) {
         const uint32_t cand = elastic_evicted_.back();
         elastic_evicted_.pop_back();
+        if (cand >= n_total || device_of_[cand] >= 0) continue;
+        const int64_t ps = pool_->slot_of(cand / n_expert_, cand % n_expert_);
+        if (ps < 0 || !pool_->slot_base(ps)) continue;
+        return cand;
+      }
+      if (!fallback_built) {
+        fallback_built = true;
+        fallback_cands.clear();
+        for (uint32_t idx = 0; idx < (uint32_t)n_total; ++idx) {
+          if (device_of_[idx] >= 0) continue;
+          const int64_t ps = pool_->slot_of(idx / n_expert_, idx % n_expert_);
+          if (ps < 0 || !pool_->slot_base(ps)) continue;
+          fallback_cands.push_back(idx);
+        }
+        // Sort coldest first, hottest last so fallback_cands.back() pops hottest pooled victims
+        // (including experts demoted by the background mover while the slab was shrunk).
+        std::sort(fallback_cands.begin(), fallback_cands.end(), [&](uint32_t a, uint32_t b) {
+          const bool ma = is_v41_massive_expert(n_layer_, n_expert_, a);
+          const bool mb = is_v41_massive_expert(n_layer_, n_expert_, b);
+          if (ma != mb) return ma < mb;
+          if (engine_on_ && heat_.ready()) {
+            const float ha = heat_.heat(a);
+            const float hb = heat_.heat(b);
+            if (ha != hb) return ha < hb;
+          }
+          return a > b;
+        });
+      }
+      while (!fallback_cands.empty()) {
+        const uint32_t cand = fallback_cands.back();
+        fallback_cands.pop_back();
         if (cand >= n_total || device_of_[cand] >= 0) continue;
         const int64_t ps = pool_->slot_of(cand / n_expert_, cand % n_expert_);
         if (ps < 0 || !pool_->slot_base(ps)) continue;
