@@ -2,6 +2,7 @@
 #include "gpu/expert_kernel_hip.h"
 #include "gpu/batch_kernels.h"
 #include "gpu/dense_gpu.h"
+#include "gpu/vmem.h"
 #include <array>
 
 #include "gpu/digest.h"
@@ -109,7 +110,9 @@ struct StaticPlacement::Impl {
   // One big slab per card rather than 7000 small allocations: the expert stride is uniform, so a
   // slot index is arithmetic, and hipMalloc is slow enough that per-expert calls dominate load.
   std::vector<uint8_t*> slab;
+  std::vector<VirtualSpan> slab_span;
   std::vector<uint8_t*> bonus_slab;  // optional asymmetric extra resident shards per card
+  std::vector<VirtualSpan> bonus_span;
   std::vector<uint64_t> bonus_slots; // per card: slot capacity of bonus_slab[dv]
   std::vector<std::vector<uint32_t>> bonus_owner; // [card][bslot] -> global idx or UINT32_MAX
   std::vector<std::vector<uint8_t>>  bonus_busy;  // [card][bslot] -> 1 while in Move/Retire
@@ -234,6 +237,7 @@ struct StaticPlacement::Impl {
   // Per-card count of pooled experts in each layer (`dev * n_layer + layer`).
   std::vector<uint32_t> pooled_layer_cnt;
   std::vector<uint8_t> pooled_mark;
+  std::vector<uint8_t> ssd_mark;
 
   // Non-blocking async pinned readback state for periodic MoePlanStatus verification.
   MoePlanStatus* plan_h_st[8] = {};
@@ -364,9 +368,19 @@ StaticPlacement::~StaticPlacement() {
   }
   for (size_t i = 0; i < impl_->slab.size(); ++i) {
     (void)hipSetDevice(devs_[i]);
-    (void)hipFree(impl_->slab[i]);
-    if (i < impl_->bonus_slab.size() && impl_->bonus_slab[i]) (void)hipFree(impl_->bonus_slab[i]);
-    (void)hipFree(impl_->d_cb[i]);
+    if (i < impl_->slab_span.size() && impl_->slab_span[i].reserved() > 0u) {
+      impl_->slab_span[i].release();
+    } else if (impl_->slab[i]) {
+      (void)hipFree(impl_->slab[i]);
+    }
+    impl_->slab[i] = nullptr;
+    if (i < impl_->bonus_span.size() && impl_->bonus_span[i].reserved() > 0u) {
+      impl_->bonus_span[i].release();
+    } else if (i < impl_->bonus_slab.size() && impl_->bonus_slab[i]) {
+      (void)hipFree(impl_->bonus_slab[i]);
+    }
+    if (i < impl_->bonus_slab.size()) impl_->bonus_slab[i] = nullptr;
+    if (i < impl_->d_cb.size() && impl_->d_cb[i]) (void)hipFree(impl_->d_cb[i]);
   }
   for (size_t i = 0; i < plc_.size(); ++i)
     if (plc_[i]) { (void)hipSetDevice(devs_[i]); (void)hipFree(plc_[i]); }
@@ -512,92 +526,93 @@ bool StaticPlacement::plc_alloc(std::string* err) {
 //
 // `sink` decides where the DEVICE-side word goes; see the declaration. The host mirror is stored
 // directly either way: its reader is this thread.
-void StaticPlacement::publish_base(size_t idx, PlcPatch* sink) {
-  if (plc_.empty()) return;
+void StaticPlacement::publish_base_card(size_t dv, size_t idx, PlcPatch* patch_dv) {
+  if (plc_.empty() || dv >= plc_.size() || !plc_[dv]) return;
   const size_t n = (size_t)n_layer_ * n_expert_;
   const uint32_t layer = (uint32_t)(idx / n_expert_), e = (uint32_t)(idx % n_expert_);
-  for (size_t dv = 0; dv < plc_.size(); ++dv) {
-    if (!plc_[dv]) continue;
-    // The tier rides in BIT 0. A shard base is 256-aligned on both tiers — `shard_.stride` is
-    // 256-aligned per plane and the pool's slots are strided by it — so the low bits are free, and a
-    // consumer needs the tier as well as the address: it decides which stream the tile goes on, and
-    // it fixes `uniq`'s resident-before-pooled order, which fixes `start[e]` and therefore the bits.
-    // One word rather than an address table plus a tier table, so there is one thing to publish and
-    // one thing that can be stale.
-    uint64_t boff = UINT64_MAX;
-    if (impl_ && dv < impl_->bonus_slab.size() && impl_->bonus_slab[dv] &&
-        dv * n + idx < bonus_off_.size()) {
-      std::lock_guard<std::mutex> lk(impl_->bonus_mu);
-      boff = bonus_off_[dv * n + idx];
-    }
-    const uint64_t laddr = (dv * n + idx < loan_addr_.size()) ? loan_addr_[dv * n + idx] : 0ull;
-    const uint64_t paddr =
-        (impl_ && dv * n + idx < impl_->pstage_addr.size()) ? impl_->pstage_addr[dv * n + idx] : 0ull;
-    uint64_t a = 0;
-    if (device_of_[idx] >= 0 && (tp_parts_ > 1 || device_of_[idx] == (int)dv))
-      a = (uint64_t)(uintptr_t)(impl_->slab[dv] + offset_of_[idx]) | kPlcResident;
-    else if (boff != UINT64_MAX)
-      a = (uint64_t)(uintptr_t)(impl_->bonus_slab[dv] + boff) | kPlcResident;
-    else if (laddr != 0ull)
-      a = laddr | kPlcResident;
-    else if (paddr != 0ull)
-      a = paddr | kPlcResident;
-    else if (const uint8_t* p = pool_shard_dev(layer, e, dv))
-      a = (uint64_t)(uintptr_t)p;
-    if (sink) {
-      // Queued, to land on this card's compute stream where the host published it from. Overflow is
-      // a caller bug — the flush runs whenever a tick retires anything and the tick's move budget is
-      // well under the patch's capacity — so it is fatal rather than dropped: a dropped publish is a
-      // table that has silently fallen behind placement, which is the one thing this design must not
-      // be able to do.
-      PlcPatch& P = sink[dv];
-      if (P.n >= kPlcPatchMax) {
-        aff::ui::fatal("fatal: more than %u placement publishes in one tick on card %zu\n",
-                     kPlcPatchMax, dv);
-        std::abort();
-      }
-      P.idx[P.n] = (uint32_t)idx;
-      P.val[P.n] = a;
-      ++P.n;
-    } else {
-      plc_[dv][idx] = a;                   // load-time fill: nothing is in flight, nothing to order
-    }
-    plc_host_[dv * n + idx] = a;           // and the copy the host reads, from the same value
+  // The tier rides in BIT 0. A shard base is 256-aligned on both tiers — `shard_.stride` is
+  // 256-aligned per plane and the pool's slots are strided by it — so the low bits are free, and a
+  // consumer needs the tier as well as the address: it decides which stream the tile goes on, and
+  // it fixes `uniq`'s resident-before-pooled order, which fixes `start[e]` and therefore the bits.
+  // One word rather than an address table plus a tier table, so there is one thing to publish and
+  // one thing that can be stale.
+  uint64_t boff = UINT64_MAX;
+  if (impl_ && dv < impl_->bonus_slab.size() && impl_->bonus_slab[dv] &&
+      dv * n + idx < bonus_off_.size()) {
+    std::lock_guard<std::mutex> lk(impl_->bonus_mu);
+    boff = bonus_off_[dv * n + idx];
   }
+  const uint64_t laddr = (dv * n + idx < loan_addr_.size()) ? loan_addr_[dv * n + idx] : 0ull;
+  const uint64_t paddr =
+      (impl_ && dv * n + idx < impl_->pstage_addr.size()) ? impl_->pstage_addr[dv * n + idx] : 0ull;
+  uint64_t a = 0;
+  if (is_resident_on_card(dv, (uint32_t)idx))
+    a = (uint64_t)(uintptr_t)(impl_->slab[dv] + offset_of_[idx]) | kPlcResident;
+  else if (boff != UINT64_MAX)
+    a = (uint64_t)(uintptr_t)(impl_->bonus_slab[dv] + boff) | kPlcResident;
+  else if (laddr != 0ull)
+    a = laddr | kPlcResident;
+  else if (paddr != 0ull)
+    a = paddr | kPlcResident;
+  else if (const uint8_t* p = pool_shard_dev(layer, e, dv))
+    a = (uint64_t)(uintptr_t)p;
+  if (patch_dv) {
+    // Queued, to land on this card's compute stream where the host published it from. Overflow is
+    // a caller bug — the flush runs whenever a tick retires anything and the tick's move budget is
+    // well under the patch's capacity — so it is fatal rather than dropped: a dropped publish is a
+    // table that has silently fallen behind placement, which is the one thing this design must not
+    // be able to do.
+    PlcPatch& P = *patch_dv;
+    if (P.n >= kPlcPatchMax) {
+      aff::ui::fatal("fatal: more than %u placement publishes in one tick on card %zu\n",
+                   kPlcPatchMax, dv);
+      std::abort();
+    }
+    P.idx[P.n] = (uint32_t)idx;
+    P.val[P.n] = a;
+    ++P.n;
+  } else {
+    plc_[dv][idx] = a;                   // load-time fill: nothing is in flight, nothing to order
+  }
+  plc_host_[dv * n + idx] = a;           // and the copy the host reads, from the same value
+
   if (impl_ && layer < n_layer_) {
     const size_t n_cards = plc_.size();
     if (impl_->pooled_mark.size() != n_cards * n)
       impl_->pooled_mark.assign(n_cards * n, 0u);
     if (impl_->pooled_layer_cnt.size() != n_cards * n_layer_)
       impl_->pooled_layer_cnt.assign(n_cards * n_layer_, 0u);
-    for (size_t dv = 0; dv < n_cards; ++dv) {
-      const uint64_t a = plc_[dv] ? plc_host_[dv * n + idx] : 0ull;
-      const uint8_t is_pooled = (a != 0ull && (a & kPlcResident) == 0ull) ? 1u : 0u;
-      uint8_t& prev = impl_->pooled_mark[dv * n + idx];
-      if (prev != is_pooled) {
-        impl_->pooled_layer_cnt[dv * n_layer_ + layer] += is_pooled ? 1u : (uint32_t)-1;
-        prev = is_pooled;
-      }
+    const uint8_t is_pooled = (a != 0ull && (a & kPlcResident) == 0ull) ? 1u : 0u;
+    uint8_t& prev = impl_->pooled_mark[dv * n + idx];
+    if (prev != is_pooled) {
+      impl_->pooled_layer_cnt[dv * n_layer_ + layer] += is_pooled ? 1u : (uint32_t)-1;
+      prev = is_pooled;
     }
   }
   // And the layer's addressless count, maintained here because here is the only place an address
   // appears or disappears. Recomputed across the cards rather than incremented: a promote and a
   // demote both pass through this function and a delta would have to know which it was.
-  if (layer < ssd_layer_.size()) {
+  if (impl_ && layer < ssd_layer_.size()) {
     bool none = false;
-    for (size_t dv = 0; dv < plc_.size(); ++dv) none |= (plc_host_[dv * n + idx] == 0ull);
+    for (size_t c = 0; c < plc_.size(); ++c) none |= (plc_host_[c * n + idx] == 0ull);
     const uint32_t was = ssd_layer_[layer];
     // One expert, one unit, whichever cards lack it: the dispatch runs on all of them and one card
     // without an address is enough to make the layer unclaimable.
-    static thread_local std::vector<uint8_t> mark;
-    if (mark.size() != (size_t)n_layer_ * n_expert_) mark.assign((size_t)n_layer_ * n_expert_, 0u);
+    if (impl_->ssd_mark.size() != n) impl_->ssd_mark.assign(n, 0u);
     const uint8_t now = none ? 1u : 0u;
-    if (mark[idx] != now) {
+    if (impl_->ssd_mark[idx] != now) {
       ssd_layer_[layer] += now ? 1u : (uint32_t)-1;
-      mark[idx] = now;
+      impl_->ssd_mark[idx] = now;
     }
     if ((was == 0u) != (ssd_layer_[layer] == 0u))
       ssd_layers_hot_ += ssd_layer_[layer] ? 1u : (uint32_t)-1;
+  }
+}
+
+void StaticPlacement::publish_base(size_t idx, PlcPatch* sink) {
+  if (plc_.empty()) return;
+  for (size_t dv = 0; dv < plc_.size(); ++dv) {
+    publish_base_card(dv, idx, sink ? &sink[dv] : nullptr);
   }
 }
 
@@ -1147,6 +1162,15 @@ bool StaticPlacement::set_host_pool(const HostExpertPool* p) {
         if (p->slot_of(l, e) < 0) { all_in_pool = false; break; }
     pool_full_ = all_in_pool;
   }
+  if (vram_elastic_) {
+    if (pool_full_) {
+      aff::ui::err("vram-elastic: ready (segment %zu MiB, full host pool %zu*%zu covered)\n",
+                   vram_segment_bytes_ >> 20, (size_t)n_layer_, (size_t)n_expert_);
+    } else {
+      aff::ui::err("vram-elastic: disabled at runtime because host pool does not cover all %u*%u experts\n",
+                   n_layer_, n_expert_);
+    }
+  }
   init_prefill_stager();
   // Both tiers exist now, so every expert has an address. Idempotent, and the load path calls it too
   // for the case where no pool is attached at all.
@@ -1166,6 +1190,16 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
   device_of_.assign((size_t)n_layer * n_expert, -1);
   offset_of_.assign((size_t)n_layer * n_expert, 0);
   stats_.total_experts = (uint64_t)n_layer * n_expert;
+  if (!vram_elastic_configured_) {
+    if (const char* ev = std::getenv("AFF_VRAM_ELASTIC"); ev && *ev && std::strcmp(ev, "0") != 0) {
+      size_t seg_mib = 512;
+      if (const char* sm = std::getenv("AFF_VRAM_SEGMENT_MIB"); sm && *sm) {
+        const long long v = std::atoll(sm);
+        if (v > 0) seg_mib = (size_t)v;
+      }
+      set_vram_elastic(true, seg_mib);
+    }
+  }
 
   const auto t_start = std::chrono::steady_clock::now();
   // Already filled in when the caller handed over the dense path's rank plan, which is the only way
@@ -1306,6 +1340,12 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
   }
 
   std::vector<uint64_t> per_gpu(devs_.size(), 0);
+  startup_reserve_bytes_.assign(devs_.size(), 0);
+  full_slots_.assign(devs_.size(), 0);
+  active_slots_.assign(devs_.size(), 0);
+  slab_full_bytes_.assign(devs_.size(), 0);
+  bonus_full_bytes_.assign(devs_.size(), 0);
+  full_bytes_.assign(devs_.size(), 0);
   uint64_t total_slots = 0;
   for (size_t i = 0; i < devs_.size(); ++i) {
     AFF_HIP_CHECK(hipSetDevice(devs_[i]));
@@ -1325,6 +1365,7 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
     constexpr double kDriverHeadroomFrac = 0.008;
     const uint64_t keep = headroom_mib_ > 0.0 ? (uint64_t)(headroom_mib_ * 1048576.0)
                                               : (uint64_t)((double)totalb * kDriverHeadroomFrac);
+    startup_reserve_bytes_[i] = keep;
     // amdnas-fixes honest-reserve: the slab below is allocated as (per_gpu + shadow_slots_) slots + 4096, and the codebook
     // follows it — all taken AFTER this sizing, out of `keep`. On a 32 GiB card that turned the intended 262 MiB into
     // 122 MiB, which is inside the band where the runtime silently computes garbage (probe 16). Reserve them here.
@@ -1428,14 +1469,17 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
     }
   }
 
-  I.slab.resize(devs_.size());
+  I.slab.assign(devs_.size(), nullptr);
+  I.slab_span.resize(devs_.size());
   I.bonus_slab.assign(devs_.size(), nullptr);
+  I.bonus_span.resize(devs_.size());
   I.bonus_slots.assign(devs_.size(), 0);
   I.bonus_owner.assign(devs_.size(), {});
   I.bonus_busy.assign(devs_.size(), {});
   I.free_bonus.assign(devs_.size(), {});
   bonus_off_.assign(devs_.size() * order.size(), UINT64_MAX);
-  I.d_cb.resize(devs_.size());
+  I.d_cb.assign(devs_.size(), nullptr);
+  slab_alloc_bytes_.clear();
 
   static const bool bonus_slab_on = [] {
     const char* s = std::getenv("AFF_BONUS_SLAB");
@@ -1454,20 +1498,60 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
     // one. They are extra ALLOCATION, not fewer residents: `total_slots` above is untouched, so
     // turning the engine on does not cost a single expert of hit rate. What it costs is a slice of
     // the free VRAM the load banner reports, which is why that banner is printed on every run.
-    AFF_HIP_CHECK(hipMalloc(&I.slab[i], (per_gpu[i] + shadow_slots_) * slot_stride + 4096));
+    const uint64_t alloc_slots = per_gpu[i] + shadow_slots_;
+    const uint64_t slab_bytes = alloc_slots * slot_stride + 4096;
+    if (vram_elastic_) {
+      std::string verr;
+      if (!I.slab_span[i].reserve(devs_[i], slab_bytes, &verr) ||
+          !I.slab_span[i].commit_segments(slab_bytes, vram_segment_bytes_, nullptr, &verr)) {
+        if (err) *err = "vram-elastic slab alloc failed on dev " + std::to_string(devs_[i]) + ": " + verr;
+        free_batch_arenas();
+        delete impl_; impl_ = nullptr;
+        return false;
+      }
+      I.slab[i] = static_cast<uint8_t*>(I.slab_span[i].ptr());
+      const uint64_t committed_b = I.slab_span[i].committed();
+      slab_alloc_bytes_.push_back(committed_b);
+      slab_full_bytes_[i] = committed_b;
+      full_slots_[i] = alloc_slots;
+      active_slots_[i] = alloc_slots;
+    } else {
+      AFF_HIP_CHECK(hipMalloc(&I.slab[i], slab_bytes));
+      slab_alloc_bytes_.push_back(slab_bytes);   // amdnas-fixes weight-verify
+      slab_full_bytes_[i] = slab_bytes;
+      full_slots_[i] = alloc_slots;
+      active_slots_[i] = alloc_slots;
+    }
     AFF_HIP_CHECK(hipMalloc(&I.d_cb[i], cb_bytes));
-    slab_alloc_bytes_.push_back((per_gpu[i] + shadow_slots_) * slot_stride + 4096);   // amdnas-fixes weight-verify
     cb_bytes_ = cb_bytes;
     AFF_HIP_CHECK(hipMemcpy(I.d_cb[i], cb_src, cb_bytes, hipMemcpyHostToDevice));
     if (bonus_slab_on && tp_parts_ > 1 && raw_per_gpu[i] > total_slots &&
         n_resident < order.size()) {
       const uint64_t bslots =
           std::min<uint64_t>(raw_per_gpu[i] - total_slots, order.size() - n_resident);
-      if (hipMalloc(&I.bonus_slab[i], bslots * slot_stride + 4096) == hipSuccess) {
+      const uint64_t bwant = bslots * slot_stride + 4096;
+      if (vram_elastic_) {
+        std::string berr;
+        if (I.bonus_span[i].reserve(devs_[i], bwant, &berr) &&
+            I.bonus_span[i].commit_segments(bwant, vram_segment_bytes_, nullptr, &berr)) {
+          I.bonus_slab[i] = static_cast<uint8_t*>(I.bonus_span[i].ptr());
+          bonus_slots[i] = bslots;
+          I.bonus_slots[i] = bslots;
+          I.bonus_owner[i].assign(bslots, UINT32_MAX);
+          I.bonus_busy[i].assign(bslots, 0u);
+          bonus_full_bytes_[i] = I.bonus_span[i].committed();
+          aff::ui::err("bonus slab (elastic): card %zu holds %llu asymmetric extra expert shards (%.1f MiB)\n",
+                       i, (unsigned long long)bslots, (double)bslots * slot_stride / 1048576.0);
+        } else {
+          I.bonus_span[i].release();
+          I.bonus_slab[i] = nullptr;
+        }
+      } else if (hipMalloc(&I.bonus_slab[i], bwant) == hipSuccess) {
         bonus_slots[i] = bslots;
         I.bonus_slots[i] = bslots;
         I.bonus_owner[i].assign(bslots, UINT32_MAX);
         I.bonus_busy[i].assign(bslots, 0u);
+        bonus_full_bytes_[i] = bwant;
         aff::ui::err("bonus slab: card %zu holds %llu asymmetric extra expert shards (%.1f MiB)\n",
                      i, (unsigned long long)bslots, (double)bslots * slot_stride / 1048576.0);
       } else {
@@ -1475,6 +1559,7 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
         I.bonus_slab[i] = nullptr;
       }
     }
+    full_bytes_[i] = slab_full_bytes_[i] + bonus_full_bytes_[i];
   }
   {
     // The slabs exist, so a resident expert's address is now computable. Pooled ones are still 0
@@ -1503,13 +1588,16 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
     // disk-bound anyway. Doing it on the device instead would need a staging buffer
     // per reader per card, and that VRAM is already committed to the slab by this point.
     const bool tr = aff::expert_planes_are_colgroup_major();
-    std::vector<uint64_t> next_slot(devs_.size(), 0);
+    // Under vram_elastic_, place initial shadow slots at [0, shadow_slots_) so they stay below
+    // the shrink floor (min_slots = shadow_slots_ + 64) when segments are unmapped.
+    const uint64_t slot_base = vram_elastic_ ? (uint64_t)shadow_slots_ : 0ull;
+    std::vector<uint64_t> next_slot(devs_.size(), slot_base);
     std::vector<std::pair<uint32_t, std::pair<size_t, uint64_t>>> jobs;   // idx -> (dev, slot)
     jobs.reserve(n_resident);
     if (tp_parts_ > 1) {
       // Every expert to EVERY card, at the same slot on each, so `offset_of_` stays one number.
       // `dev` is meaningless here and is left at 0; the reader shards to all cards in one pass.
-      for (uint64_t k = 0; k < n_resident; ++k) jobs.push_back({order[k], {0, k}});
+      for (uint64_t k = 0; k < n_resident; ++k) jobs.push_back({order[k], {0, slot_base + k}});
     } else {
     size_t rr = 0;
     for (uint64_t k = 0; k < n_resident; ++k) {
@@ -1517,7 +1605,7 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
       // `continue` silently discarded every job whose turn landed on the full card, so the larger
       // card stopped filling the moment the smaller one did.
       size_t tries = 0;
-      while (next_slot[rr] >= per_gpu[rr] && tries < devs_.size()) {
+      while (next_slot[rr] >= per_gpu[rr] + slot_base && tries < devs_.size()) {
         rr = (rr + 1) % devs_.size(); ++tries;
       }
       if (tries == devs_.size()) break;
@@ -1717,6 +1805,26 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
                    (unsigned long long)tp2_bad.load());
     stats_.resident_experts = jobs.size();
     bonus_shards_ = bjobs.size();
+    elastic_split_protected_.assign((size_t)n_layer * n_expert, 0u);
+    elastic_evicted_.clear();
+    card_slot_owner_.assign(devs_.size(), {});
+    for (size_t d = 0; d < devs_.size(); ++d) {
+      card_slot_owner_[d].assign(full_slots_[d], UINT32_MAX);
+    }
+    for (const auto& jb : jobs) {
+      const uint32_t idx = jb.first;
+      const size_t d = jb.second.first;
+      const uint64_t slot = jb.second.second;
+      if (tp_parts_ > 1) {
+        for (size_t p = 0; p < devs_.size(); ++p) {
+          if (slot < card_slot_owner_[p].size()) card_slot_owner_[p][slot] = idx;
+        }
+      } else if (d < card_slot_owner_.size() && slot < card_slot_owner_[d].size()) {
+        card_slot_owner_[d][slot] = idx;
+      }
+    }
+    last_reserve_mib_ =
+        startup_reserve_bytes_.empty() ? 0 : (int64_t)(startup_reserve_bytes_[0] >> 20);
     // Every resident expert now has a slab address. set_host_pool calls this again once the pooled
     // ones do too; running it twice costs 11008 stores and removes an ordering dependency between
     // the two, which is the better trade.
@@ -1884,7 +1992,7 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
     }
     constexpr uint32_t kDecodeSlotCap = kSpecTok * kMoePlanMaxK;
     const bool narrow_ext = cross_alias && (nb_stride <= kSpecTok) && (taken <= kDecodeSlotCap) &&
-                            (ext_bydn_[dv] || ext_ba8_[dv]);
+                            (ext_bydn_[dv] || ext_ba8_narrow_[dv] || ext_ba8_[dv]);
     if (!narrow_ext && (loan_any_active_ || loan_eligible_)) {
       reclaim_vram_loan();
     }
@@ -1909,11 +2017,18 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
       const size_t off_bas = align256(ba8_bytes);
       const size_t ba8_need = off_bas + bas_bytes;
       if (mode_switch || need_slot_grow || !ba8_[dv]) {
-        if (cross_alias && ext_ba8_[dv] && ba8_need <= ext_ba8_bytes_[dv]) {
+        void* ba8_src = narrow_ext
+                            ? (ext_ba8_narrow_[dv] ? ext_ba8_narrow_[dv] : ext_ba8_[dv])
+                            : ext_ba8_[dv];
+        const size_t ba8_avail =
+            narrow_ext
+                ? (ext_ba8_narrow_[dv] ? ext_ba8_narrow_bytes_[dv] : ext_ba8_bytes_[dv])
+                : ext_ba8_bytes_[dv];
+        if (cross_alias && ba8_src && ba8_need <= ba8_avail) {
           if (ba8_ext_[dv]) sync_all_devs();
           else free_ba8();
-          ba8_[dv] = ext_ba8_[dv];
-          bas_[dv] = reinterpret_cast<uint8_t*>(ext_ba8_[dv]) + off_bas;
+          ba8_[dv] = ba8_src;
+          bas_[dv] = reinterpret_cast<uint8_t*>(ba8_src) + off_bas;
           ba8_ext_[dv] = true;
         } else if (ba8_ext_[dv] || !ba8_[dv] || bcap_slot_[dv] < slot_cap) {
           if (ba8_ext_[dv]) free_ba8();
@@ -2939,7 +3054,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       cands.clear();
       for (uint32_t e = 0; e < n_expert_; ++e) {
         const uint32_t nidx = next_l * n_expert_ + e;
-        if (device_of_[nidx] >= 0) continue;
+        if (is_resident_on_card(dv, nidx)) continue;
         const int64_t ps = pool_->slot_of(next_l, e);
         if (ps < 0) continue;
         bool already = false;
@@ -3140,7 +3255,10 @@ bool StaticPlacement::placement_engine_init(HostExpertPool* pool,
   for (uint32_t l = 0; l < n_layer_; ++l)
     for (uint32_t e = 0; e < n_expert_; ++e) {
       const uint32_t idx = l * n_expert_ + e;
-      if (is_v41_massive_expert(n_layer_, n_expert_, idx)) heat_.set_protected(idx, true);
+      const bool split_prot =
+          idx < elastic_split_protected_.size() && elastic_split_protected_[idx] != 0u;
+      if (is_v41_massive_expert(n_layer_, n_expert_, idx) || split_prot)
+        heat_.set_protected(idx, true);
       const bool in_pool = pool->slot_of(l, e) >= 0;
       all_in_pool &= in_pool;
       if (device_of_[idx] >= 0) { heat_.set_tier(idx, ExpertTier::Vram); ++resident_now_; }
@@ -3152,9 +3270,25 @@ bool StaticPlacement::placement_engine_init(HostExpertPool* pool,
   heat_.resident_per_layer(&resident_at_load_);
   ever_moved_.assign((size_t)n_layer_ * n_expert_, 0u);
 
-  // The shadow slots sit past the resident ones, which is exactly where init() allocated them.
+  // Under vram_elastic_, shadow slots sit at [0, shadow_slots_) so incremental shrink preserves them;
+  // check card_slot_owner_ across all cards for any free slots below min(active_slots_).
   I.free_slab.clear();
-  for (uint32_t s = 0; s < shadow_slots_; ++s) I.free_slab.push_back(resident_target_ + s);
+  if (vram_elastic_ && !active_slots_.empty()) {
+    const uint64_t lim = *std::min_element(active_slots_.begin(), active_slots_.end());
+    for (uint64_t s = 0; s < lim; ++s) {
+      bool free_all = true;
+      for (size_t dv = 0; dv < R; ++dv) {
+        if (dv < card_slot_owner_.size() && s < card_slot_owner_[dv].size() &&
+            card_slot_owner_[dv][s] != UINT32_MAX) {
+          free_all = false;
+          break;
+        }
+      }
+      if (free_all) I.free_slab.push_back(s);
+    }
+  } else {
+    for (uint32_t s = 0; s < shadow_slots_; ++s) I.free_slab.push_back(resident_target_ + s);
+  }
   I.free_pool.clear();
 
   if (I.mv.size() < R) I.mv.resize(R, nullptr);
@@ -3602,6 +3736,10 @@ void StaticPlacement::engine_retire(void* const* streams) {
         }
         device_of_[M.idx] = 0;                        // sharded: "which card" is not a question
         offset_of_[M.idx] = M.slab_slot * ss;
+        for (size_t dv = 0; dv < R; ++dv) {
+          if (dv < card_slot_owner_.size() && M.slab_slot < card_slot_owner_[dv].size())
+            card_slot_owner_[dv][M.slab_slot] = M.idx;
+        }
         loan_free_expert_on_promote(M.idx);
         {
           std::lock_guard<std::mutex> lk(I.bonus_mu);
@@ -3672,6 +3810,12 @@ void StaticPlacement::engine_retire(void* const* streams) {
         }
         if (!pool_full_) pool_mut_->bind(l, e, M.pool_slot);
         device_of_[M.idx] = -1;
+        for (size_t dv = 0; dv < R; ++dv) {
+          if (dv < card_slot_owner_.size() && M.slab_slot < card_slot_owner_[dv].size() &&
+              card_slot_owner_[dv][M.slab_slot] == M.idx) {
+            card_slot_owner_[dv][M.slab_slot] = UINT32_MAX;
+          }
+        }
         {
           std::lock_guard<std::mutex> lk(I.bonus_mu);
           bool touched = false;
@@ -3726,7 +3870,12 @@ void StaticPlacement::engine_retire(void* const* streams) {
         }
       }
     } else {
-      I.free_slab.push_back(M.slab_slot);
+      bool keep_free = true;
+      if (vram_elastic_ && !active_slots_.empty()) {
+        const uint64_t min_active = *std::min_element(active_slots_.begin(), active_slots_.end());
+        keep_free = (M.slab_slot < min_active);
+      }
+      if (keep_free) I.free_slab.push_back(M.slab_slot);
       std::lock_guard<std::mutex> lk(I.bonus_mu);
       for (size_t dv = 0; dv < R; ++dv) {
         if (M.bonus_dst[dv] >= 0) {
@@ -4283,15 +4432,17 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
     const uintptr_t a = reinterpret_cast<uintptr_t>(p);
     excl.push_back({a, a + len});
   };
-  if (dv < 8 && ext_bydn_[dv]) add_excl(ext_bydn_[dv], 8u << 20);
-  if (dv < 8 && ext_ba8_[dv])  add_excl(ext_ba8_[dv], 4u << 20);
-  if (dv < 8 && bydn_ext_[dv]) {
+  if (dv < 8 && ext_bydn_[dv] && ext_bydn_bytes_[dv] > 0u)
+    add_excl(ext_bydn_[dv], std::min<size_t>(ext_bydn_bytes_[dv], 8u << 20));
+  if (dv < 8 && ext_ba8_narrow_[dv] && ext_ba8_narrow_bytes_[dv] > 0u)
+    add_excl(ext_ba8_narrow_[dv], std::min<size_t>(ext_ba8_narrow_bytes_[dv], 4u << 20));
+  if (dv < 8 && bydn_ext_[dv] && barena_narrow_[dv]) {
     add_excl(bg_[dv], gu_guard);
     add_excl(bu_[dv], gu_guard);
     add_excl(bq8_[dv], 2u << 20);
     add_excl(bqs_[dv], 1u << 20);
   }
-  if (dv < 8 && ba8_ext_[dv]) {
+  if (dv < 8 && ba8_ext_[dv] && barena_narrow_[dv]) {
     add_excl(ba8_[dv], 4u << 20);
     add_excl(bas_[dv], 1u << 20);
   }
@@ -4381,7 +4532,7 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
       expert >= n_expert_)
     return false;
   const uint32_t idx = layer * n_expert_ + expert;
-  if (device_of_[idx] >= 0) return false;
+  if (is_resident_on_card(dv, idx)) return false;
   const size_t n_total = (size_t)n_layer_ * n_expert_;
   if (dv * n_total + idx < loan_addr_.size() && loan_addr_[dv * n_total + idx] != 0ull)
     return true;
@@ -4463,7 +4614,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
       if (ls.copying) {
         if (ls.ev_copy && hipEventQuery(ls.ev_copy) == hipSuccess) {
           ls.copying = false;
-          if (ls.owner < n_total && device_of_[ls.owner] < 0) {
+          if (ls.owner < n_total && !is_resident_on_card(dv, ls.owner)) {
             loan_addr_[dv * n_total + ls.owner] = (uint64_t)(uintptr_t)ls.ptr;
             ls.published = true;
             if (patch[dv].n == kPlcPatchMax) flush_dv();
@@ -4504,7 +4655,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
       if (ls.copying && ls.owner < n_total) copying_mask[ls.owner] = 1u;
     }
     auto is_loan_cand = [&](uint32_t idx) -> bool {
-      if (device_of_[idx] >= 0 || loan_addr_[dv * n_total + idx] != 0ull) return false;
+      if (is_resident_on_card(dv, idx) || loan_addr_[dv * n_total + idx] != 0ull) return false;
       const size_t bpos = dv * n_total + idx;
       if (bpos < bonus_limit && bonus_off_[bpos] != UINT64_MAX) return false;
       if (copying_mask[idx]) return false;
@@ -4660,6 +4811,722 @@ void StaticPlacement::mark_vram_loan_eligible(bool on) {
     return;
   }
   loan_eligible_ = true;
+}
+
+void StaticPlacement::set_vram_elastic(bool on, size_t seg_mib) {
+  vram_elastic_configured_ = true;
+  vram_elastic_ = on;
+  const size_t clamped = std::max<size_t>(64u, seg_mib ? seg_mib : 512u);
+  vram_segment_bytes_ = clamped << 20;
+}
+
+bool StaticPlacement::is_resident_on_card(size_t dv, uint32_t idx) const {
+  if (!enabled_ || idx >= device_of_.size() || dv >= devs_.size()) return false;
+  if (device_of_[idx] < 0) return false;
+  if (tp_parts_ <= 1) return device_of_[idx] == (int)dv;
+  if (!vram_elastic_ || dv >= card_slot_owner_.size() || dv >= active_slots_.size()) return true;
+  const uint64_t ss = shard_.stride;
+  if (!ss) return true;
+  const uint64_t slot = offset_of_[idx] / ss;
+  return slot < active_slots_[dv] && slot < card_slot_owner_[dv].size() &&
+         card_slot_owner_[dv][slot] == idx;
+}
+
+bool StaticPlacement::elastic_quiesce_mover(std::string* err) {
+  if (!impl_) return true;
+  Impl& I = *impl_;
+  const size_t R = devs_.size();
+
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  struct DevRestore {
+    int dev;
+    bool active;
+    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
+  } dev_restore{prev, have_prev};
+
+  if (pstage_active_) drain_prefill_stager();
+  reclaim_vram_loan();
+
+  auto sync_all = [&]() -> bool {
+    for (size_t d = 0; d < R; ++d) {
+      if (hipSetDevice(devs_[d]) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+        if (err) *err = "hipDeviceSynchronize failed on device " + std::to_string(devs_[d]);
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!sync_all()) return false;
+
+  if (engine_on_) {
+    bool any_busy = false;
+    for (const Impl::Move& M : I.moves) {
+      if (M.state != Impl::Move::State::Free) { any_busy = true; break; }
+    }
+    for (const Impl::BonusRetire& br : I.bonus_retires) {
+      if (br.active || br.pending_record) { any_busy = true; break; }
+    }
+    if (any_busy) {
+      void* cs[kMaxRanks] = {};
+      bool have_cs = (I.compute_streams.size() >= R && R > 0);
+      for (size_t d = 0; d < R && have_cs; ++d) {
+        cs[d] = (void*)I.compute_streams[d];
+        if (!cs[d]) have_cs = false;
+      }
+      if (have_cs) {
+        engine_retire(cs);
+        if (!sync_all()) return false;
+        engine_retire(cs);
+        if (!sync_all()) return false;
+      } else {
+        {
+          std::lock_guard<std::mutex> lk(I.bonus_mu);
+          for (Impl::BonusRetire& br : I.bonus_retires) {
+            if (br.active && br.dv < I.bonus_busy.size() && br.bslot < I.bonus_busy[br.dv].size()) {
+              I.bonus_busy[br.dv][br.bslot] = 0u;
+              if (br.dv < I.free_bonus.size()) I.free_bonus[br.dv].push_back(br.bslot);
+            }
+            br.active = false;
+            br.pending_record = false;
+          }
+        }
+        const uint64_t min_active =
+            active_slots_.empty() ? UINT64_MAX
+                                  : *std::min_element(active_slots_.begin(), active_slots_.end());
+        for (Impl::Move& M : I.moves) {
+          if (M.state == Impl::Move::State::Free) continue;
+          if (M.state == Impl::Move::State::Quarantine) {
+            if (M.promote) {
+              if (!pool_full_) I.free_pool.push_back(M.pool_slot);
+              std::lock_guard<std::mutex> lk(I.bonus_mu);
+              for (size_t dv = 0; dv < R; ++dv) {
+                if (M.bonus_src[dv] >= 0) {
+                  const uint64_t bs = (uint64_t)M.bonus_src[dv];
+                  if (dv < I.bonus_busy.size() && bs < I.bonus_busy[dv].size())
+                    I.bonus_busy[dv][bs] = 0u;
+                  if (dv < I.free_bonus.size()) I.free_bonus[dv].push_back(bs);
+                  M.bonus_src[dv] = -1;
+                }
+              }
+            } else {
+              if (M.slab_slot < min_active) I.free_slab.push_back(M.slab_slot);
+              std::lock_guard<std::mutex> lk(I.bonus_mu);
+              for (size_t dv = 0; dv < R; ++dv) {
+                if (M.bonus_dst[dv] >= 0) {
+                  const uint64_t bs = (uint64_t)M.bonus_dst[dv];
+                  if (dv < I.bonus_busy.size() && bs < I.bonus_busy[dv].size())
+                    I.bonus_busy[dv][bs] = 0u;
+                  M.bonus_dst[dv] = -1;
+                }
+              }
+            }
+            M.zero_d2h = false;
+            for (size_t dv = 0; dv < 8; ++dv) {
+              M.bonus_src[dv] = -1;
+              M.bonus_dst[dv] = -1;
+              M.copy_issued[dv] = false;
+            }
+            M.state = Impl::Move::State::Free;
+          } else {
+            if (err) *err = "cannot pause active background mover without compute streams";
+            return false;
+          }
+        }
+      }
+      for (const Impl::Move& M : I.moves) {
+        if (M.state != Impl::Move::State::Free) {
+          if (err) *err = "background mover did not quiesce";
+          return false;
+        }
+      }
+    }
+  }
+
+  if (I.mv.size() < R) I.mv.resize(R, nullptr);
+  for (size_t d = 0; d < R; ++d) {
+    if (!I.mv[d]) {
+      if (hipSetDevice(devs_[d]) != hipSuccess ||
+          hipStreamCreateWithFlags(&I.mv[d], hipStreamNonBlocking) != hipSuccess) {
+        if (err) *err = "failed to create transfer stream for elastic resize";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+bool StaticPlacement::elastic_publish_cards(const std::vector<std::pair<size_t, uint32_t>>& edits,
+                                            std::string* err) {
+  if (edits.empty()) return true;
+  if (plc_.empty() || !impl_) return true;
+  Impl& I = *impl_;
+  const size_t R = plc_.size();
+
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  struct DevRestore {
+    int dev;
+    bool active;
+    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
+  } dev_restore{prev, have_prev};
+
+  std::vector<std::pair<size_t, uint32_t>> uniq = edits;
+  std::sort(uniq.begin(), uniq.end());
+  uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+
+  PlcPatch patch[8];
+  bool touched[8] = {};
+  auto flush_dv = [&](size_t dv) -> bool {
+    if (dv >= R || !patch[dv].n) return true;
+    if (!plc_[dv]) { patch[dv].n = 0; return true; }
+    if (dv < I.compute_streams.size() && I.compute_streams[dv]) {
+      if (hipSetDevice(devs_[dv]) != hipSuccess) {
+        if (err) *err = "hipSetDevice failed during placement table publish";
+        return false;
+      }
+      if (!plc_publish_hip(plc_[dv], patch[dv], I.compute_streams[dv])) {
+        if (err) *err = "plc_publish_hip failed during elastic resize";
+        return false;
+      }
+      touched[dv] = true;
+    } else {
+      for (uint32_t j = 0; j < patch[dv].n; ++j)
+        plc_[dv][patch[dv].idx[j]] = patch[dv].val[j];
+    }
+    patch[dv].n = 0;
+    return true;
+  };
+
+  for (const auto& ed : uniq) {
+    const size_t dv = ed.first;
+    const uint32_t idx = ed.second;
+    if (dv >= R) continue;
+    if (dv < I.compute_streams.size() && I.compute_streams[dv]) {
+      if (patch[dv].n == kPlcPatchMax && !flush_dv(dv)) return false;
+      publish_base_card(dv, idx, &patch[dv]);
+    } else {
+      publish_base_card(dv, idx, nullptr);
+    }
+  }
+  for (size_t dv = 0; dv < R; ++dv) {
+    if (!flush_dv(dv)) return false;
+    if (touched[dv]) {
+      if (hipSetDevice(devs_[dv]) != hipSuccess ||
+          hipStreamSynchronize(I.compute_streams[dv]) != hipSuccess) {
+        if (err) *err = "hipStreamSynchronize failed after placement table publish";
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+VramElasticStatus StaticPlacement::build_vram_elastic_status_locked(int64_t reserve_mib, int device,
+                                                                    const std::string& note) const {
+  VramElasticStatus st;
+  st.enabled = enabled_ && vram_elastic_ && pool_full_;
+  st.reserve_mib = (reserve_mib >= 0) ? reserve_mib : last_reserve_mib_;
+  st.device = device;
+  st.note = note;
+  if (!enabled_ || !impl_) return st;
+
+  const size_t R = devs_.size();
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  struct DevRestore {
+    int dev;
+    bool active;
+    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
+  } dev_restore{prev, have_prev};
+
+  uint64_t cache_bytes = 0, cache_full_bytes = 0;
+  uint64_t min_usable = UINT64_MAX, sum_usable = 0;
+  uint64_t min_full = UINT64_MAX, sum_full = 0;
+  uint64_t min_free_mib = UINT64_MAX;
+  st.per_device.reserve(R);
+  for (size_t d = 0; d < R; ++d) {
+    (void)hipSetDevice(devs_[d]);
+    uint64_t freeb = 0, totalb = 0;
+    if (!hip_free_vram_checked(devs_[d], &freeb, &totalb)) {
+      size_t fb = 0, tb = 0;
+      if (hipMemGetInfo(&fb, &tb) == hipSuccess) { freeb = fb; totalb = tb; }
+    }
+    const uint64_t mapped_bytes =
+        (d < impl_->slab_span.size() && impl_->slab_span[d].reserved() > 0u
+             ? impl_->slab_span[d].committed()
+             : (d < slab_alloc_bytes_.size() ? slab_alloc_bytes_[d] : 0ull)) +
+        (d < impl_->bonus_span.size() ? impl_->bonus_span[d].committed() : 0ull);
+    const uint64_t full_b = (d < full_bytes_.size() && full_bytes_[d]) ? full_bytes_[d] : mapped_bytes;
+    const uint64_t act_s = (d < active_slots_.size()) ? active_slots_[d] : 0ull;
+    const uint64_t full_s = (d < full_slots_.size()) ? full_slots_[d] : 0ull;
+    const uint64_t usable_act =
+        (act_s > shadow_slots_) ? (act_s - shadow_slots_) : (shadow_slots_ ? 0ull : act_s);
+    const uint64_t usable_full =
+        (full_s > shadow_slots_) ? (full_s - shadow_slots_) : (shadow_slots_ ? 0ull : full_s);
+
+    VramElasticDeviceStatus ds;
+    ds.device = (int)d;
+    ds.mapped_mib = mapped_bytes >> 20;
+    ds.full_mib = full_b >> 20;
+    ds.free_mib = freeb >> 20;
+    ds.slots = usable_act;
+    ds.slots_full = usable_full;
+    st.per_device.push_back(ds);
+
+    cache_bytes += mapped_bytes;
+    cache_full_bytes += full_b;
+    min_usable = std::min(min_usable, usable_act);
+    sum_usable += usable_act;
+    min_full = std::min(min_full, usable_full);
+    sum_full += usable_full;
+    min_free_mib = std::min(min_free_mib, ds.free_mib);
+  }
+  st.expert_cache_mib = cache_bytes >> 20;
+  st.expert_cache_full_mib = cache_full_bytes >> 20;
+  st.expert_slots = (R == 0) ? 0ull : (tp_parts_ > 1 ? min_usable : sum_usable);
+  st.expert_slots_full = (R == 0) ? 0ull : (tp_parts_ > 1 ? min_full : sum_full);
+  st.vram_free_mib = (R == 0) ? 0ull : min_free_mib;
+  if (device >= 0 && (size_t)device < st.per_device.size()) {
+    st.vram_free_on_device_mib = st.per_device[(size_t)device].free_mib;
+  }
+  return st;
+}
+
+VramElasticStatus StaticPlacement::vram_elastic_status() const {
+  std::lock_guard<std::mutex> lk(elastic_mu_);
+  return build_vram_elastic_status_locked(-1, -1, "");
+}
+
+bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramElasticStatus* out,
+                                          std::string* err) {
+  std::lock_guard<std::mutex> lk(elastic_mu_);
+  if (!enabled_ || !impl_) {
+    if (err) *err = "placement not initialized";
+    return false;
+  }
+  if (!vram_elastic_) {
+    if (err) *err = "vram_elastic is disabled; restart with --vram-elastic";
+    return false;
+  }
+  if (!pool_full_ || !pool_) {
+    if (err) *err = "host expert pool does not cover all experts immutably";
+    return false;
+  }
+  const size_t R = devs_.size();
+  if (device < -1 || (device >= 0 && (size_t)device >= R)) {
+    if (err) *err = "invalid device index " + std::to_string(device);
+    return false;
+  }
+  if (reserve_mib < 0 && device >= 0) {
+    if (err) *err = "device cannot be specified when reserve_mib is null";
+    return false;
+  }
+  Impl& I = *impl_;
+  const uint64_t ss = slot_stride();
+  if (!ss || I.slab_span.size() != R) {
+    if (err) *err = "elastic slabs are not initialized";
+    return false;
+  }
+
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  struct DevRestore {
+    int dev;
+    bool active;
+    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
+  } dev_restore{prev, have_prev};
+
+  if (!elastic_quiesce_mover(err)) return false;
+
+  auto query_free = [&](size_t d) -> uint64_t {
+    (void)hipSetDevice(devs_[d]);
+    uint64_t fb = 0, tb = 0;
+    if (!hip_free_vram_checked(devs_[d], &fb, &tb)) {
+      size_t hfb = 0, htb = 0;
+      if (hipMemGetInfo(&hfb, &htb) == hipSuccess) fb = hfb;
+    }
+    return fb;
+  };
+
+  std::vector<size_t> target_devs;
+  if (device >= 0) {
+    target_devs.push_back((size_t)device);
+  } else {
+    for (size_t d = 0; d < R; ++d) target_devs.push_back(d);
+  }
+
+  std::vector<uint64_t> target_reserve(R, 0);
+  for (size_t d = 0; d < R; ++d) {
+    if (reserve_mib < 0) {
+      target_reserve[d] = (d < startup_reserve_bytes_.size()) ? startup_reserve_bytes_[d] : 0ull;
+    } else {
+      target_reserve[d] = (uint64_t)reserve_mib << 20;
+    }
+  }
+
+  const size_t n_total = (size_t)n_layer_ * n_expert_;
+  bool hit_floor = false;
+  bool any_grew = false;
+
+  auto push_evicted_sorted = [&](std::vector<std::pair<uint32_t, uint64_t>>& evs) {
+    if (evs.empty()) return;
+    // Sort coldest first, hottest last so elastic_evicted_.back() pops hottest previously-resident.
+    std::sort(evs.begin(), evs.end(), [&](const auto& a, const auto& b) {
+      const bool ma = is_v41_massive_expert(n_layer_, n_expert_, a.first);
+      const bool mb = is_v41_massive_expert(n_layer_, n_expert_, b.first);
+      if (ma != mb) return ma < mb;
+      if (engine_on_ && heat_.ready()) {
+        const float ha = heat_.heat(a.first);
+        const float hb = heat_.heat(b.first);
+        if (ha != hb) return ha < hb;
+      }
+      if (a.second != b.second) return a.second > b.second;
+      return a.first > b.first;
+    });
+    for (const auto& kv : evs) elastic_evicted_.push_back(kv.first);
+  };
+
+  // Pass 1: shrink target devices whose free VRAM falls below target_reserve.
+  for (size_t d : target_devs) {
+    uint64_t freeb = query_free(d);
+    if (freeb >= target_reserve[d]) continue;
+
+    std::vector<std::pair<size_t, uint32_t>> plc_edits;
+    if (d < I.bonus_span.size() && I.bonus_span[d].committed() > 0u) {
+      {
+        std::lock_guard<std::mutex> lk(I.bonus_mu);
+        if (d < I.bonus_owner.size()) {
+          for (size_t bs = 0; bs < I.bonus_owner[d].size(); ++bs) {
+            const uint32_t bidx = I.bonus_owner[d][bs];
+            if (bidx != UINT32_MAX) {
+              if (d * n_total + bidx < bonus_off_.size()) bonus_off_[d * n_total + bidx] = UINT64_MAX;
+              I.bonus_owner[d][bs] = UINT32_MAX;
+              plc_edits.emplace_back(d, bidx);
+            }
+            if (d < I.bonus_busy.size() && bs < I.bonus_busy[d].size()) I.bonus_busy[d][bs] = 0u;
+          }
+        }
+        if (d < I.free_bonus.size()) I.free_bonus[d].clear();
+        if (d < I.bonus_slots.size()) I.bonus_slots[d] = 0u;
+        uint64_t bcnt = 0;
+        for (const auto& owners : I.bonus_owner)
+          for (uint32_t o : owners)
+            if (o != UINT32_MAX) ++bcnt;
+        bonus_shards_ = bcnt;
+      }
+      if (!elastic_publish_cards(plc_edits, err)) return false;
+      plc_edits.clear();
+      if (!I.bonus_span[d].decommit_to(0u, err)) return false;
+      I.bonus_slab[d] = static_cast<uint8_t*>(I.bonus_span[d].ptr());
+      freeb = query_free(d);
+      if (freeb >= target_reserve[d]) continue;
+    }
+
+    const uint64_t rem_shortfall = target_reserve[d] - freeb;
+    const uint64_t min_slots =
+        std::min<uint64_t>(full_slots_[d], (uint64_t)shadow_slots_ + 64u);
+    const uint64_t min_bytes = min_slots * ss + 4096u;
+    const uint64_t cur_bytes = I.slab_span[d].committed();
+    uint64_t target_bytes = cur_bytes;
+    uint64_t freed = 0;
+    const auto& ch = I.slab_span[d].chunks();
+    for (auto it = ch.rbegin(); it != ch.rend() && freed < rem_shortfall; ++it) {
+      if (target_bytes < it->second) break;
+      const uint64_t next_b = target_bytes - it->second;
+      if (next_b < min_bytes) break;
+      target_bytes = next_b;
+      freed += it->second;
+    }
+    if (freed < rem_shortfall) hit_floor = true;
+    if (target_bytes >= cur_bytes) continue;
+
+    const uint64_t keep_slots =
+        std::max<uint64_t>(min_slots, (target_bytes >= 4096u) ? ((target_bytes - 4096u) / ss) : 0u);
+    const uint64_t new_active = std::min<uint64_t>(active_slots_[d], keep_slots);
+    const uint64_t old_act = active_slots_[d];
+    active_slots_[d] = new_active;
+
+    std::vector<std::pair<uint32_t, uint64_t>> newly_evicted;
+    for (uint64_t s = old_act; s-- > new_active;) {
+      if (s >= card_slot_owner_[d].size()) continue;
+      const uint32_t idx = card_slot_owner_[d][s];
+      if (idx == UINT32_MAX) continue;
+      card_slot_owner_[d][s] = UINT32_MAX;
+
+      bool still_any = false;
+      if (tp_parts_ > 1) {
+        for (size_t p = 0; p < R; ++p) {
+          if (p != d && s < active_slots_[p] && s < card_slot_owner_[p].size() &&
+              card_slot_owner_[p][s] == idx) {
+            still_any = true;
+            break;
+          }
+        }
+      }
+      if (still_any) {
+        if (idx < elastic_split_protected_.size()) elastic_split_protected_[idx] = 1u;
+        if (engine_on_) heat_.set_protected(idx, true);
+        plc_edits.emplace_back(d, idx);
+      } else {
+        device_of_[idx] = -1;
+        offset_of_[idx] = 0;
+        if (idx < elastic_split_protected_.size()) elastic_split_protected_[idx] = 0u;
+        if (engine_on_) {
+          heat_.set_tier(idx, ExpertTier::Pool);
+          heat_.set_protected(idx, is_v41_massive_expert(n_layer_, n_expert_, idx));
+        }
+        if (resident_now_ > 0) --resident_now_;
+        newly_evicted.emplace_back(idx, s);
+        for (size_t c = 0; c < R; ++c) plc_edits.emplace_back(c, idx);
+      }
+    }
+
+    const uint64_t min_active = *std::min_element(active_slots_.begin(), active_slots_.end());
+    I.free_slab.erase(
+        std::remove_if(I.free_slab.begin(), I.free_slab.end(),
+                       [&](uint64_t slot) { return slot >= min_active; }),
+        I.free_slab.end());
+
+    if (engine_on_ && shadow_slots_ > 0 && I.free_slab.size() < shadow_slots_) {
+      struct ShCand { uint32_t idx; uint64_t slot; float h; bool massive; };
+      std::vector<ShCand> cands;
+      for (uint64_t s = 0; s < min_active; ++s) {
+        const uint32_t idx = (s < card_slot_owner_[d].size()) ? card_slot_owner_[d][s] : UINT32_MAX;
+        if (idx == UINT32_MAX) continue;
+        bool all_own = true;
+        for (size_t c = 0; c < R; ++c) {
+          if (s >= card_slot_owner_[c].size() || card_slot_owner_[c][s] != idx) {
+            all_own = false;
+            break;
+          }
+        }
+        if (!all_own) continue;
+        if (idx < elastic_split_protected_.size() && elastic_split_protected_[idx]) continue;
+        cands.push_back({idx, s, heat_.ready() ? heat_.heat(idx) : 0.0f,
+                         is_v41_massive_expert(n_layer_, n_expert_, idx)});
+      }
+      std::sort(cands.begin(), cands.end(), [](const ShCand& a, const ShCand& b) {
+        if (a.massive != b.massive) return a.massive < b.massive;
+        if (a.h != b.h) return a.h < b.h;
+        return a.slot > b.slot;
+      });
+      const size_t need_shadow = shadow_slots_ - I.free_slab.size();
+      for (size_t ci = 0; ci < cands.size() && ci < need_shadow; ++ci) {
+        const uint32_t idx = cands[ci].idx;
+        const uint64_t s = cands[ci].slot;
+        for (size_t c = 0; c < R; ++c) {
+          if (s < card_slot_owner_[c].size()) card_slot_owner_[c][s] = UINT32_MAX;
+          plc_edits.emplace_back(c, idx);
+        }
+        device_of_[idx] = -1;
+        offset_of_[idx] = 0;
+        heat_.set_tier(idx, ExpertTier::Pool);
+        heat_.set_protected(idx, is_v41_massive_expert(n_layer_, n_expert_, idx));
+        if (resident_now_ > 0) --resident_now_;
+        newly_evicted.emplace_back(idx, s);
+        I.free_slab.push_back(s);
+      }
+    }
+
+    push_evicted_sorted(newly_evicted);
+    if (!elastic_publish_cards(plc_edits, err)) return false;
+    if (!I.slab_span[d].decommit_to(target_bytes, err)) return false;
+    slab_alloc_bytes_[d] = I.slab_span[d].committed();
+  }
+
+  // Pass 2: grow target devices that have free VRAM headroom above target_reserve.
+  for (size_t d : target_devs) {
+    const uint64_t cur_bytes = I.slab_span[d].committed();
+    const uint64_t want_full = (d < slab_full_bytes_.size()) ? slab_full_bytes_[d] : cur_bytes;
+    if (cur_bytes >= want_full) continue;
+    const uint64_t freeb = query_free(d);
+    if (freeb <= target_reserve[d]) continue;
+    const uint64_t avail = freeb - target_reserve[d];
+    const uint64_t gran = std::max<uint64_t>(1u, I.slab_span[d].granularity());
+    const uint64_t add_gran = (avail / gran) * gran;
+    if (add_gran == 0u) continue;
+    const uint64_t cand_bytes = std::min<uint64_t>(want_full, cur_bytes + add_gran);
+    const uint64_t cand_slots = std::min<uint64_t>(
+        full_slots_[d], cand_bytes >= 4096u ? ((cand_bytes - 4096u) / ss) : 0u);
+    if (cand_slots <= active_slots_[d] && cand_bytes < want_full) continue;
+
+    if (!I.slab_span[d].commit_segments(cand_bytes, vram_segment_bytes_, nullptr, err)) return false;
+    I.slab[d] = static_cast<uint8_t*>(I.slab_span[d].ptr());
+    slab_alloc_bytes_[d] = I.slab_span[d].committed();
+    const uint64_t new_active = std::min<uint64_t>(
+        full_slots_[d], slab_alloc_bytes_[d] >= 4096u ? ((slab_alloc_bytes_[d] - 4096u) / ss) : 0u);
+    if (new_active > active_slots_[d]) {
+      active_slots_[d] = new_active;
+      any_grew = true;
+    }
+  }
+
+  if (any_grew) {
+    bool copied_dev[8] = {};
+    std::vector<std::pair<size_t, uint32_t>> plc_edits;
+    const uint64_t max_active = *std::max_element(active_slots_.begin(), active_slots_.end());
+    const uint64_t min_active = *std::min_element(active_slots_.begin(), active_slots_.end());
+
+    // G1: Repair split-card slots on newly regrown cards where peer cards still hold a shard.
+    if (tp_parts_ > 1) {
+      for (uint64_t s = 0; s < max_active; ++s) {
+        uint32_t owner = UINT32_MAX;
+        for (size_t p = 0; p < R; ++p) {
+          if (s < active_slots_[p] && s < card_slot_owner_[p].size() &&
+              card_slot_owner_[p][s] != UINT32_MAX) {
+            owner = card_slot_owner_[p][s];
+            break;
+          }
+        }
+        if (owner == UINT32_MAX) continue;
+        const uint32_t l = owner / n_expert_, e = owner % n_expert_;
+        const int64_t ps = pool_->slot_of(l, e);
+        const uint8_t* src = (ps >= 0) ? pool_->slot_base(ps) : nullptr;
+        for (size_t c = 0; c < R; ++c) {
+          if (s < active_slots_[c] && s < card_slot_owner_[c].size() &&
+              card_slot_owner_[c][s] == UINT32_MAX && src) {
+            if (hipSetDevice(devs_[c]) != hipSuccess ||
+                hip_memcpy_h2d_pinchunk_async(I.slab[c] + s * ss, src + c * ss, ss, I.mv[c]) !=
+                    hipSuccess) {
+              if (err) *err = "elastic grow H2D shard repair failed";
+              return false;
+            }
+            card_slot_owner_[c][s] = owner;
+            copied_dev[c] = true;
+            plc_edits.emplace_back(c, owner);
+          }
+        }
+        bool all_own = true;
+        for (size_t c = 0; c < R; ++c) {
+          if (s >= active_slots_[c] || s >= card_slot_owner_[c].size() ||
+              card_slot_owner_[c][s] != owner) {
+            all_own = false;
+            break;
+          }
+        }
+        if (all_own && owner < elastic_split_protected_.size() && elastic_split_protected_[owner]) {
+          elastic_split_protected_[owner] = 0u;
+          if (engine_on_) heat_.set_protected(owner, is_v41_massive_expert(n_layer_, n_expert_, owner));
+        }
+      }
+    }
+
+    auto pop_evicted = [&]() -> uint32_t {
+      while (!elastic_evicted_.empty()) {
+        const uint32_t cand = elastic_evicted_.back();
+        elastic_evicted_.pop_back();
+        if (cand >= n_total || device_of_[cand] >= 0) continue;
+        const int64_t ps = pool_->slot_of(cand / n_expert_, cand % n_expert_);
+        if (ps < 0 || !pool_->slot_base(ps)) continue;
+        return cand;
+      }
+      return UINT32_MAX;
+    };
+
+    const size_t keep_shadow = engine_on_ ? shadow_slots_ : 0u;
+    if (tp_parts_ > 1) {
+      std::vector<uint8_t> in_free(min_active, 0u);
+      for (uint64_t fs : I.free_slab) {
+        if (fs < min_active) in_free[fs] = 1u;
+      }
+      std::vector<uint64_t> refill_slots;
+      while (I.free_slab.size() > keep_shadow) {
+        const uint64_t fs = I.free_slab.back();
+        I.free_slab.pop_back();
+        if (fs < min_active) { in_free[fs] = 0u; refill_slots.push_back(fs); }
+      }
+      for (uint64_t s = 0; s < min_active; ++s) {
+        bool free_all = true;
+        for (size_t c = 0; c < R; ++c) {
+          if (s >= card_slot_owner_[c].size() || card_slot_owner_[c][s] != UINT32_MAX) {
+            free_all = false;
+            break;
+          }
+        }
+        if (!free_all || in_free[s]) continue;
+        if (I.free_slab.size() < keep_shadow) {
+          I.free_slab.push_back(s);
+          in_free[s] = 1u;
+        } else {
+          refill_slots.push_back(s);
+        }
+      }
+      std::sort(refill_slots.begin(), refill_slots.end());
+      for (uint64_t s : refill_slots) {
+        const uint32_t idx = pop_evicted();
+        if (idx == UINT32_MAX) {
+          if (engine_on_ && I.free_slab.size() < keep_shadow) I.free_slab.push_back(s);
+          continue;
+        }
+        const int64_t ps = pool_->slot_of(idx / n_expert_, idx % n_expert_);
+        const uint8_t* src = pool_->slot_base(ps);
+        for (size_t c = 0; c < R; ++c) {
+          if (hipSetDevice(devs_[c]) != hipSuccess ||
+              hip_memcpy_h2d_pinchunk_async(I.slab[c] + s * ss, src + c * ss, ss, I.mv[c]) !=
+                  hipSuccess) {
+            if (err) *err = "elastic grow H2D refill failed";
+            return false;
+          }
+          card_slot_owner_[c][s] = idx;
+          copied_dev[c] = true;
+          plc_edits.emplace_back(c, idx);
+        }
+        device_of_[idx] = 0;
+        offset_of_[idx] = s * ss;
+        if (engine_on_) {
+          heat_.set_tier(idx, ExpertTier::Vram);
+          heat_.set_protected(idx, is_v41_massive_expert(n_layer_, n_expert_, idx));
+        }
+        ++resident_now_;
+      }
+    } else {
+      for (size_t c = 0; c < R; ++c) {
+        for (uint64_t s = 0; s < active_slots_[c]; ++s) {
+          if (s >= card_slot_owner_[c].size() || card_slot_owner_[c][s] != UINT32_MAX) continue;
+          const uint32_t idx = pop_evicted();
+          if (idx == UINT32_MAX) break;
+          const int64_t ps = pool_->slot_of(idx / n_expert_, idx % n_expert_);
+          const uint8_t* src = pool_->slot_base(ps);
+          if (hipSetDevice(devs_[c]) != hipSuccess ||
+              hip_memcpy_h2d_pinchunk_async(I.slab[c] + s * ss, src, ss, I.mv[c]) != hipSuccess) {
+            if (err) *err = "elastic grow H2D refill failed";
+            return false;
+          }
+          card_slot_owner_[c][s] = idx;
+          device_of_[idx] = (int)c;
+          offset_of_[idx] = s * ss;
+          copied_dev[c] = true;
+          plc_edits.emplace_back(c, idx);
+          ++resident_now_;
+        }
+      }
+    }
+
+    for (size_t c = 0; c < R; ++c) {
+      if (!copied_dev[c]) continue;
+      if (hipSetDevice(devs_[c]) != hipSuccess || hipStreamSynchronize(I.mv[c]) != hipSuccess) {
+        if (err) *err = "hipStreamSynchronize failed during elastic H2D refill";
+        return false;
+      }
+    }
+    if (!elastic_publish_cards(plc_edits, err)) return false;
+  }
+
+  resident_target_ = resident_now_;
+  stats_.resident_experts = resident_now_;
+  stats_.vram_used_gib = (double)(resident_now_ * I.stride) / 1073741824.0;
+  last_reserve_mib_ =
+      (reserve_mib >= 0) ? reserve_mib
+                         : (startup_reserve_bytes_.empty() ? 0 : (int64_t)(startup_reserve_bytes_[0] >> 20));
+  const std::string note = hit_floor ? "clamped at minimum resident floor" : "";
+  const VramElasticStatus st = build_vram_elastic_status_locked(last_reserve_mib_, device, note);
+  if (out) *out = st;
+  aff::ui::err("vram-elastic: reserve=%lld MiB dev=%d -> slots=%llu/%llu cache=%llu/%llu MiB free=%llu MiB\n",
+               (long long)st.reserve_mib, device, (unsigned long long)st.expert_slots,
+               (unsigned long long)st.expert_slots_full, (unsigned long long)st.expert_cache_mib,
+               (unsigned long long)st.expert_cache_full_mib, (unsigned long long)st.vram_free_mib);
+  return true;
 }
 
 } // namespace aff
