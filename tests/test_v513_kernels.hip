@@ -17,13 +17,19 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unordered_set>
 #include <vector>
+
+#if __has_include("test_v513_prefill_checks.h")
+#include "test_v513_prefill_checks.h"
+#endif
 
 namespace {
 
@@ -62,6 +68,66 @@ struct TempFileGuard {
     if (!path.empty()) ::unlink(path.c_str());
   }
 };
+
+void write_elastic_test_aff(const std::string& path, uint32_t n_layer, uint32_t n_expert,
+                            uint64_t hidden, uint64_t inter, std::vector<float>* prof_out) {
+  const uint64_t n_total = (uint64_t)n_layer * n_expert;
+  const aff::ExpertGeometry geom{hidden, inter, aff::AFF_Q2P875, aff::AFF_Q2P875, aff::AFF_Q2P875};
+  aff::AffMatrixDesc mg{}, mu{}, md{};
+  const uint64_t raw_stride = aff::compute_expert_layout(geom, mg, mu, md);
+  assert(raw_stride > 0u);
+
+  std::vector<uint8_t> g_data(mg.data_size), g_sc(mg.scale_size), g_rs(mg.rscale_size);
+  std::vector<uint8_t> u_data(mu.data_size), u_sc(mu.scale_size), u_rs(mu.rscale_size);
+  std::vector<uint8_t> d_data(md.data_size), d_sc(md.scale_size), d_rs(md.rscale_size);
+  auto fill_pat = [](std::vector<uint8_t>& v, uint8_t tag) {
+    for (size_t i = 0; i < v.size(); ++i) v[i] = (uint8_t)((i * 37u + tag) & 0xffu);
+  };
+  prof_out->resize(n_total);
+  for (uint64_t i = 0; i < n_total; ++i) (*prof_out)[i] = (float)(n_total - i);
+
+  aff::AffWriter wr;
+  std::string werr;
+  std::vector<aff::LayerDecl> ldecls(n_layer, aff::LayerDecl{n_expert, geom});
+  assert(wr.begin(path, R"({"test":"v513_elastic"})", ldecls, {}, &werr));
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      const uint8_t tag = (uint8_t)(l * 131u + e + 1u);
+      fill_pat(g_data, tag);
+      fill_pat(g_sc, (uint8_t)(tag + 1u));
+      fill_pat(g_rs, (uint8_t)(tag + 2u));
+      fill_pat(u_data, (uint8_t)(tag + 3u));
+      fill_pat(u_sc, (uint8_t)(tag + 4u));
+      fill_pat(u_rs, (uint8_t)(tag + 5u));
+      fill_pat(d_data, (uint8_t)(tag + 6u));
+      fill_pat(d_sc, (uint8_t)(tag + 7u));
+      fill_pat(d_rs, (uint8_t)(tag + 8u));
+      aff::ExpertData ed{
+          {g_data.data(), mg.data_size, g_sc.data(), mg.scale_size, g_rs.data(), mg.rscale_size},
+          {u_data.data(), mu.data_size, u_sc.data(), mu.scale_size, u_rs.data(), mu.rscale_size},
+          {d_data.data(), md.data_size, d_sc.data(), md.scale_size, d_rs.data(), md.rscale_size},
+      };
+      assert(wr.write_expert(l, e, ed, &werr));
+    }
+  }
+  assert(wr.write_profile(prof_out->data(), n_total, &werr));
+  assert(wr.finalize(&werr));
+}
+
+void assert_unique_resident_slots(const aff::StaticPlacement& sp, size_t dv, uint32_t n_layer,
+                                  uint32_t n_expert) {
+  std::unordered_set<uint64_t> seen;
+  uint32_t count = 0;
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      const uint64_t w = sp.plc_at(dv, l, e);
+      if ((w & 1ull) == 0ull) continue;
+      ++count;
+      assert(seen.insert(w & ~1ull).second);
+    }
+  }
+  assert(seen.size() == count);
+}
 
 uint64_t sample_free_vram_best(int dev) {
   uint64_t fb = 0, tb = 0;
@@ -181,48 +247,8 @@ int check_vram_elastic_shrink_grow() {
   const uint32_t n_layer = 2u, n_expert = 112u;
   const uint64_t n_total = (uint64_t)n_layer * n_expert;  // 224 experts
   const uint64_t hidden = 1024u, inter = 2048u;
-  const aff::ExpertGeometry geom{hidden, inter, aff::AFF_Q2P875, aff::AFF_Q2P875, aff::AFF_Q2P875};
-  aff::AffMatrixDesc mg{}, mu{}, md{};
-  const uint64_t raw_stride = aff::compute_expert_layout(geom, mg, mu, md);
-  assert(raw_stride > 0u);
-
-  std::vector<uint8_t> g_data(mg.data_size), g_sc(mg.scale_size), g_rs(mg.rscale_size);
-  std::vector<uint8_t> u_data(mu.data_size), u_sc(mu.scale_size), u_rs(mu.rscale_size);
-  std::vector<uint8_t> d_data(md.data_size), d_sc(md.scale_size), d_rs(md.rscale_size);
-  auto fill_pat = [](std::vector<uint8_t>& v, uint8_t tag) {
-    for (size_t i = 0; i < v.size(); ++i) v[i] = (uint8_t)((i * 37u + tag) & 0xffu);
-  };
-  std::vector<float> prof(n_total);
-  for (uint64_t i = 0; i < n_total; ++i) prof[i] = (float)(n_total - i);
-
-  {
-    aff::AffWriter wr;
-    std::string werr;
-    std::vector<aff::LayerDecl> ldecls(n_layer, aff::LayerDecl{n_expert, geom});
-    assert(wr.begin(tmp.path, R"({"test":"v513_elastic"})", ldecls, {}, &werr));
-    for (uint32_t l = 0; l < n_layer; ++l) {
-      for (uint32_t e = 0; e < n_expert; ++e) {
-        const uint8_t tag = (uint8_t)(l * 131u + e + 1u);
-        fill_pat(g_data, tag);
-        fill_pat(g_sc, (uint8_t)(tag + 1u));
-        fill_pat(g_rs, (uint8_t)(tag + 2u));
-        fill_pat(u_data, (uint8_t)(tag + 3u));
-        fill_pat(u_sc, (uint8_t)(tag + 4u));
-        fill_pat(u_rs, (uint8_t)(tag + 5u));
-        fill_pat(d_data, (uint8_t)(tag + 6u));
-        fill_pat(d_sc, (uint8_t)(tag + 7u));
-        fill_pat(d_rs, (uint8_t)(tag + 8u));
-        aff::ExpertData ed{
-            {g_data.data(), mg.data_size, g_sc.data(), mg.scale_size, g_rs.data(), mg.rscale_size},
-            {u_data.data(), mu.data_size, u_sc.data(), mu.scale_size, u_rs.data(), mu.rscale_size},
-            {d_data.data(), md.data_size, d_sc.data(), md.scale_size, d_rs.data(), md.rscale_size},
-        };
-        assert(wr.write_expert(l, e, ed, &werr));
-      }
-    }
-    assert(wr.write_profile(prof.data(), n_total, &werr));
-    assert(wr.finalize(&werr));
-  }
+  std::vector<float> prof;
+  write_elastic_test_aff(tmp.path, n_layer, n_expert, hidden, inter, &prof);
 
   aff::AffReader rd;
   std::string rderr;
@@ -278,6 +304,7 @@ int check_vram_elastic_shrink_grow() {
   assert(sp.vram_elastic_resize((int64_t)max_free_full_mib + 128ll, -1, &st_shrunk, &sperr));
   assert(st_shrunk.expert_slots < st_full.expert_slots);
   assert(st_shrunk.expert_cache_mib < st_full.expert_cache_mib);
+  assert(sp.stats().resident_experts == st_shrunk.expert_slots);
   for (size_t d = 0; d < devs.size(); ++d) {
     assert(st_shrunk.per_device[d].mapped_mib < st_full.per_device[d].mapped_mib);
     assert(st_shrunk.per_device[d].slots < st_full.per_device[d].slots);
@@ -294,18 +321,12 @@ int check_vram_elastic_shrink_grow() {
   std::vector<std::pair<std::string, uint64_t>> digests;
   assert(sp.digest_invariants(&digests) > 0u);
 
-  // Clamp at minimum floor (`min_slots = shadow_slots_ + 64`) when reserve exceeds total VRAM.
-  uint64_t total_vram_b = 0, free_tmp_b = 0;
-  (void)aff::hip_free_vram_checked(devs[0], &free_tmp_b, &total_vram_b);
-  if (!total_vram_b) {
-    size_t hf = 0, ht = 0;
-    (void)hipSetDevice(devs[0]);
-    (void)hipMemGetInfo(&hf, &ht);
-    total_vram_b = ht;
-  }
+  // Clamp at minimum floor (`min_slots = shadow_slots_ + 64`) and verify saturating large reserve_mib
+  // (`INT64_MAX`, >= 2^44 MiB) does not shift-overflow.
   aff::VramElasticStatus st_floor{};
-  assert(sp.vram_elastic_resize((int64_t)(total_vram_b >> 20), -1, &st_floor, &sperr));
+  assert(sp.vram_elastic_resize(INT64_MAX, -1, &st_floor, &sperr));
   assert(st_floor.expert_slots >= 64u);
+  assert(sp.stats().resident_experts == st_floor.expert_slots);
   assert(!st_floor.note.empty());
   assert(sp.digest_invariants(&digests) > 0u);
 
@@ -314,6 +335,7 @@ int check_vram_elastic_shrink_grow() {
   assert(sp.vram_elastic_resize(-1, -1, &st_regrown, &sperr));
   assert(st_regrown.expert_slots == st_full.expert_slots);
   assert(st_regrown.expert_cache_mib == st_full.expert_cache_mib);
+  assert(sp.stats().resident_experts == n_total);
   assert(sp.resident(1u, n_expert - 1u));
   const uint64_t regrown_word = sp.plc_at(0u, 1u, n_expert - 1u);
   assert((regrown_word & 1ull) == 1ull);
@@ -358,6 +380,171 @@ int check_vram_elastic_shrink_grow() {
   }
   rd.close();
   std::printf("PASS: check_vram_elastic_shrink_grow (%zu GPU(s), segments + StaticPlacement + pool refill)\n",
+              devs.size());
+  return 0;
+}
+
+int check_vram_elastic_with_mover() {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+
+  ::unsetenv("AFF_FORCE_RESIDENT");
+  ::setenv("AFF_DSPARK_PRELOAD_MAX", "4", 1);
+
+  TempFileGuard tmp;
+  tmp.path = "/tmp/aff_v513_mover_test_" + std::to_string((long)::getpid()) + ".aff";
+
+  const uint32_t n_layer = 2u, n_expert = 112u;
+  const uint64_t n_total = (uint64_t)n_layer * n_expert;  // 224 experts
+  std::vector<float> prof;
+  write_elastic_test_aff(tmp.path, n_layer, n_expert, 1024u, 2048u, &prof);
+
+  aff::AffReader rd;
+  std::string rderr;
+  assert(rd.open(tmp.path, &rderr));
+
+  aff::Codebook cb;
+  cb.pair = 2;
+  cb.v.assign(128u, 0.5f);
+
+  // Exercise both single-GPU (tp_parts_ == 1) and full-GPU (tp_parts_ == 2 when 2+ GPUs exist).
+  std::vector<std::vector<int>> rank_plans;
+  rank_plans.push_back({devs[0]});
+  if (devs.size() >= 2) rank_plans.push_back(devs);
+
+  for (const auto& plan : rank_plans) {
+    aff::StaticPlacement sp;
+    sp.set_rank_plan(plan.data(), plan.size());
+    sp.set_vram_elastic(true, 64u);
+    sp.reserve_shadow_slots(4u);
+    sp.set_driver_headroom_mib(64.0);
+    std::string err;
+    assert(sp.init(&rd, cb, /*budget_gib=*/8.0, n_layer, n_expert, /*batch_tok=*/0, /*k=*/0,
+                   &err));
+
+    std::vector<hipStream_t> comp_st(plan.size(), nullptr);
+    std::vector<void*> comp_ptrs(plan.size(), nullptr);
+    for (size_t d = 0; d < plan.size(); ++d) {
+      assert(hipSetDevice(plan[d]) == hipSuccess);
+      assert(hipStreamCreateWithFlags(&comp_st[d], hipStreamNonBlocking) == hipSuccess);
+      comp_ptrs[d] = (void*)comp_st[d];
+    }
+    sp.set_compute_streams(comp_ptrs.data(), comp_ptrs.size());
+
+    aff::HostExpertPool pool;
+    assert(pool.init(&rd, /*budget_bytes=*/(640ull << 20),
+                     [](void*, uint32_t, uint32_t) { return true; }, nullptr, n_layer, n_expert,
+                     &err, &aff::StaticPlacement::pool_tf, &sp, sp.pool_out_stride(), 0, 0));
+    assert(sp.set_host_pool(&pool));
+
+    aff::PlacementEngineConfig ecfg;
+    ecfg.strategy = aff::PlacementEngineConfig::Strategy::Heat;
+    ecfg.moves_per_tick = 4u;
+    assert(sp.placement_engine_init(&pool, ecfg, &err));
+    assert(sp.engine_running());
+    sp.seed_heat(prof.data(), n_total);
+
+    const aff::VramElasticStatus st_full = sp.vram_elastic_status();
+    assert(st_full.expert_slots == n_total);
+    assert_unique_resident_slots(sp, 0u, n_layer, n_expert);
+
+    // 1. Shrink while engine_on_ -> verify shadow slots preserved and snapshot_plane tiers match.
+    uint64_t max_free_mib = 0;
+    for (int dev : plan) max_free_mib = std::max(max_free_mib, sample_free_vram_best(dev) >> 20);
+    aff::VramElasticStatus st_shrunk{};
+    assert(sp.vram_elastic_resize((int64_t)max_free_mib + 128ll, -1, &st_shrunk, &err));
+    assert(st_shrunk.expert_slots < st_full.expert_slots);
+    assert_unique_resident_slots(sp, 0u, n_layer, n_expert);
+
+    std::vector<float> heat;
+    std::vector<uint8_t> tier;
+    std::vector<uint32_t> per_layer;
+    sp.snapshot_plane(&heat, &tier, &per_layer);
+    const uint32_t ev_e = n_expert - 1u;
+    const uint32_t ev_idx = 1u * n_expert + ev_e;
+    assert(!sp.resident(1u, ev_e));
+    assert(tier[ev_idx] == (uint8_t)aff::ExpertTier::Pool);
+    assert(sp.resident(0u, 0u));
+    assert(tier[0] == (uint8_t)aff::ExpertTier::Vram);
+
+    // Verify shadow_slots_ survived in free_slab: hint_preload promotes ev_e cleanly without
+    // colliding with any live resident expert.
+    const uint64_t preload_before = sp.engine_stats().preload_issued;
+    sp.hint_preload(1u, &ev_e, 1u, comp_ptrs.data());
+    assert(sp.engine_stats().preload_issued > preload_before);
+    for (int dev : plan) {
+      assert(hipSetDevice(dev) == hipSuccess);
+      assert(hipDeviceSynchronize() == hipSuccess);
+    }
+    aff::VramElasticStatus st_mid{};
+    assert(sp.vram_elastic_resize(st_shrunk.reserve_mib, -1, &st_mid, &err));
+    sp.snapshot_plane(&heat, &tier, &per_layer);
+    assert(sp.resident(1u, ev_e));
+    assert(tier[ev_idx] == (uint8_t)aff::ExpertTier::Vram);
+    assert_unique_resident_slots(sp, 0u, n_layer, n_expert);
+
+    // 2. Full regrow -> verify every expert returns to ExpertTier::Vram with unique slot addresses
+    //    and exact HostExpertPool bytes (catches tp_parts_ <= 1 shadow-slot collision / tier bugs).
+    aff::VramElasticStatus st_regrown{};
+    assert(sp.vram_elastic_resize(-1, -1, &st_regrown, &err));
+    assert(st_regrown.expert_slots == st_full.expert_slots);
+    assert_unique_resident_slots(sp, 0u, n_layer, n_expert);
+    sp.snapshot_plane(&heat, &tier, &per_layer);
+    for (uint32_t l = 0; l < n_layer; ++l) {
+      for (uint32_t e = 0; e < n_expert; ++e) {
+        const uint32_t idx = l * n_expert + e;
+        assert(sp.resident(l, e));
+        assert(tier[idx] == (uint8_t)aff::ExpertTier::Vram);
+        assert((sp.plc_at(0u, l, e) & 1ull) == 1ull);
+      }
+    }
+
+    const uint64_t ss = sp.pool_out_stride();
+    std::vector<uint8_t> rb(ss);
+    for (uint32_t chk_e : {0u, n_expert - 2u, n_expert - 1u}) {
+      const uint64_t w = sp.plc_at(0u, 1u, chk_e);
+      assert((w & 1ull) == 1ull);
+      assert(hipSetDevice(plan[0]) == hipSuccess);
+      assert(hipMemcpy(rb.data(), reinterpret_cast<const void*>(w & ~1ull), ss,
+                       hipMemcpyDeviceToHost) == hipSuccess);
+      const uint8_t* p = pool.resident(1u, chk_e);
+      assert(p != nullptr && std::memcmp(rb.data(), p, ss) == 0);
+    }
+
+    // 3. Partial shrink after full regrow + second preload promotion proves free_slab remained valid
+    //    and disjoint after Pass 2 refill.
+    aff::VramElasticStatus st_re2{};
+    assert(sp.vram_elastic_resize((int64_t)max_free_mib + 128ll, -1, &st_re2, &err));
+    uint32_t ev2 = UINT32_MAX;
+    for (uint32_t e = n_expert; e-- > 0;) {
+      if (!sp.resident(1u, e)) { ev2 = e; break; }
+    }
+    assert(ev2 != UINT32_MAX);
+    const uint64_t pre2 = sp.engine_stats().preload_issued;
+    sp.hint_preload(1u, &ev2, 1u, comp_ptrs.data());
+    assert(sp.engine_stats().preload_issued > pre2);
+    for (int dev : plan) {
+      assert(hipSetDevice(dev) == hipSuccess);
+      assert(hipDeviceSynchronize() == hipSuccess);
+    }
+    assert(sp.vram_elastic_resize(st_re2.reserve_mib, -1, &st_mid, &err));
+    assert(sp.resident(1u, ev2));
+    assert_unique_resident_slots(sp, 0u, n_layer, n_expert);
+    const uint64_t w2 = sp.plc_at(0u, 1u, ev2);
+    assert(hipSetDevice(plan[0]) == hipSuccess);
+    assert(hipMemcpy(rb.data(), reinterpret_cast<const void*>(w2 & ~1ull), ss,
+                     hipMemcpyDeviceToHost) == hipSuccess);
+    assert(std::memcmp(rb.data(), pool.resident(1u, ev2), ss) == 0);
+
+    for (size_t d = 0; d < plan.size(); ++d) {
+      (void)hipSetDevice(plan[d]);
+      if (comp_st[d]) (void)hipStreamDestroy(comp_st[d]);
+    }
+  }
+
+  ::unsetenv("AFF_DSPARK_PRELOAD_MAX");
+  rd.close();
+  std::printf("PASS: check_vram_elastic_with_mover (1-GPU + %zu-GPU engine_on shrink/grow + preload)\n",
               devs.size());
   return 0;
 }
@@ -606,7 +793,11 @@ int main() {
     return 1;
   }
   if (check_vram_elastic_shrink_grow() != 0) return 1;
+  if (check_vram_elastic_with_mover() != 0) return 1;
   if (check_vram_loan_expanded_isolation() != 0) return 1;
+#if __has_include("test_v513_prefill_checks.h")
+  if (!run_v513_prefill_checks()) return 1;
+#endif
   std::printf("PASS: test_v513_kernels\n");
   return 0;
 }

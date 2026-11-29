@@ -1804,6 +1804,8 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
                    (unsigned long long)std::min<size_t>(tp2_check, tp2_seen.load()),
                    (unsigned long long)tp2_bad.load());
     stats_.resident_experts = jobs.size();
+    resident_now_ = jobs.size();
+    resident_target_ = resident_now_;
     bonus_shards_ = bjobs.size();
     elastic_split_protected_.assign((size_t)n_layer * n_expert, 0u);
     elastic_evicted_.clear();
@@ -4436,6 +4438,8 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
     add_excl(ext_bydn_[dv], std::min<size_t>(ext_bydn_bytes_[dv], 8u << 20));
   if (dv < 8 && ext_ba8_narrow_[dv] && ext_ba8_narrow_bytes_[dv] > 0u)
     add_excl(ext_ba8_narrow_[dv], std::min<size_t>(ext_ba8_narrow_bytes_[dv], 4u << 20));
+  else if (dv < 8 && ext_ba8_[dv] && ext_ba8_bytes_[dv] > 0u)
+    add_excl(ext_ba8_[dv], std::min<size_t>(ext_ba8_bytes_[dv], 4u << 20));
   if (dv < 8 && bydn_ext_[dv] && barena_narrow_[dv]) {
     add_excl(bg_[dv], gu_guard);
     add_excl(bu_[dv], gu_guard);
@@ -5161,7 +5165,8 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
     if (reserve_mib < 0) {
       target_reserve[d] = (d < startup_reserve_bytes_.size()) ? startup_reserve_bytes_[d] : 0ull;
     } else {
-      target_reserve[d] = (uint64_t)reserve_mib << 20;
+      const uint64_t r64 = (uint64_t)reserve_mib;
+      target_reserve[d] = (r64 >= (1ull << 44)) ? UINT64_MAX : (r64 << 20);
     }
   }
 
@@ -5351,7 +5356,14 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
         full_slots_[d], cand_bytes >= 4096u ? ((cand_bytes - 4096u) / ss) : 0u);
     if (cand_slots <= active_slots_[d] && cand_bytes < want_full) continue;
 
-    if (!I.slab_span[d].commit_segments(cand_bytes, vram_segment_bytes_, nullptr, err)) return false;
+    if (!I.slab_span[d].commit_segments(cand_bytes, vram_segment_bytes_, nullptr, err)) {
+      I.slab[d] = static_cast<uint8_t*>(I.slab_span[d].ptr());
+      slab_alloc_bytes_[d] = I.slab_span[d].committed();
+      const uint64_t partial_active = std::min<uint64_t>(
+          full_slots_[d], slab_alloc_bytes_[d] >= 4096u ? ((slab_alloc_bytes_[d] - 4096u) / ss) : 0u);
+      if (partial_active > active_slots_[d]) active_slots_[d] = partial_active;
+      return false;
+    }
     I.slab[d] = static_cast<uint8_t*>(I.slab_span[d].ptr());
     slab_alloc_bytes_[d] = I.slab_span[d].committed();
     const uint64_t new_active = std::min<uint64_t>(
@@ -5482,10 +5494,36 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
       }
     } else {
       for (size_t c = 0; c < R; ++c) {
+        const size_t card_shadow = (c == 0) ? keep_shadow : 0u;
+        std::vector<uint8_t> in_free(active_slots_[c], 0u);
+        std::vector<uint64_t> refill_slots;
+        if (c == 0) {
+          for (uint64_t fs : I.free_slab) {
+            if (fs < active_slots_[c]) in_free[fs] = 1u;
+          }
+          while (I.free_slab.size() > card_shadow) {
+            const uint64_t fs = I.free_slab.back();
+            I.free_slab.pop_back();
+            if (fs < active_slots_[c]) { in_free[fs] = 0u; refill_slots.push_back(fs); }
+          }
+        }
         for (uint64_t s = 0; s < active_slots_[c]; ++s) {
-          if (s >= card_slot_owner_[c].size() || card_slot_owner_[c][s] != UINT32_MAX) continue;
+          if (s >= card_slot_owner_[c].size() || card_slot_owner_[c][s] != UINT32_MAX || in_free[s])
+            continue;
+          if (c == 0 && I.free_slab.size() < card_shadow) {
+            I.free_slab.push_back(s);
+            in_free[s] = 1u;
+          } else {
+            refill_slots.push_back(s);
+          }
+        }
+        std::sort(refill_slots.begin(), refill_slots.end());
+        for (uint64_t s : refill_slots) {
           const uint32_t idx = pop_evicted();
-          if (idx == UINT32_MAX) break;
+          if (idx == UINT32_MAX) {
+            if (engine_on_ && c == 0 && I.free_slab.size() < card_shadow) I.free_slab.push_back(s);
+            continue;
+          }
           const int64_t ps = pool_->slot_of(idx / n_expert_, idx % n_expert_);
           const uint8_t* src = pool_->slot_base(ps);
           if (hipSetDevice(devs_[c]) != hipSuccess ||
@@ -5498,6 +5536,10 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
           offset_of_[idx] = s * ss;
           copied_dev[c] = true;
           plc_edits.emplace_back(c, idx);
+          if (engine_on_) {
+            heat_.set_tier(idx, ExpertTier::Vram);
+            heat_.set_protected(idx, is_v41_massive_expert(n_layer_, n_expert_, idx));
+          }
           ++resident_now_;
         }
       }
