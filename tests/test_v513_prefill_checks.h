@@ -260,7 +260,9 @@ inline bool check_moe_plan_overflow_ranking(int dev) {
 
   // Case A: overflow (5 pooled misses > pref_cap=3) -> must rank descending by counts[e].
   A.pref_cap = 3u;
-  if (hipMemset(d_pref_src, 0, max_pref_cap * sizeof(uint8_t*)) != hipSuccess ||
+  if (hipMemset(d_status, 0, sizeof(aff::MoePlanStatus)) != hipSuccess ||
+      hipMemset(d_counts, 0, 8u * sizeof(uint32_t)) != hipSuccess ||
+      hipMemset(d_pref_src, 0, max_pref_cap * sizeof(uint8_t*)) != hipSuccess ||
       !aff::moe_plan_hip(A, nullptr) || hipDeviceSynchronize() != hipSuccess) {
     cleanup();
     return false;
@@ -308,10 +310,19 @@ inline bool check_moe_plan_overflow_ranking(int dev) {
 
   // Case B: within capacity (5 pooled misses <= pref_cap=8) -> preserve ascending expert order.
   A.pref_cap = 8u;
-  if (hipMemset(d_pref_src, 0, max_pref_cap * sizeof(uint8_t*)) != hipSuccess ||
+  if (hipMemset(d_status, 0, sizeof(aff::MoePlanStatus)) != hipSuccess ||
+      hipMemset(d_counts, 0, 8u * sizeof(uint32_t)) != hipSuccess ||
+      hipMemset(d_pref_src, 0, max_pref_cap * sizeof(uint8_t*)) != hipSuccess ||
       !aff::moe_plan_hip(A, nullptr) || hipDeviceSynchronize() != hipSuccess ||
+      hipMemcpy(&st, d_status, sizeof(st), hipMemcpyDeviceToHost) != hipSuccess ||
       hipMemcpy(h_pref.data(), d_pref_src, max_pref_cap * sizeof(uint8_t*),
                 hipMemcpyDeviceToHost) != hipSuccess) {
+    cleanup();
+    return false;
+  }
+  if (st.bad != 0u || st.over != 0u || st.n_res != 1u || st.n_uniq != 6u) {
+    std::fprintf(stderr, "FAIL: moe_plan within-cap status bad=%u over=%u n_res=%u n_uniq=%u\n",
+                 st.bad, st.over, st.n_res, st.n_uniq);
     cleanup();
     return false;
   }
