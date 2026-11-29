@@ -300,10 +300,14 @@ inline bool check_moe_plan_overflow_ranking(int dev) {
     }
   }
   if (h_pref[3] != nullptr) { cleanup(); return false; }
-  // Pooled bucket 3 (grp=7) holds e=2's 128-token tile mapped to pref_slab slot 0.
-  if (counts[7] != 1u ||
-      h_tiles[7u * cap].data != d_pref_slab + A.shard.data_off[0]) {
-    std::fprintf(stderr, "FAIL: moe_plan multi-tile e=2 not staged into pref_slab[0]\n");
+  // Pooled bucket 3 (grp=7) holds e=2 (nt=128 -> pref_slab[0]) and e=4 (nt=72 -> pref_slab[1]).
+  if (counts[7] != 2u ||
+      h_tiles[7u * cap].data != d_pref_slab + A.shard.data_off[0] ||
+      h_tiles[7u * cap + 1u].data != d_pref_slab + kSlabStride + A.shard.data_off[0]) {
+    std::fprintf(stderr,
+                 "FAIL: moe_plan multi-tile counts[7]=%u slot0=%p slot1=%p (slab=%p)\n",
+                 counts[7], (const void*)h_tiles[7u * cap].data,
+                 (const void*)h_tiles[7u * cap + 1u].data, (const void*)d_pref_slab);
     cleanup();
     return false;
   }
