@@ -336,7 +336,8 @@ public:
   Model::BatchOps batch_ops();
   uint32_t batch_cap() const { return b_cap_; }
   void moe_ext_arenas(size_t rank, void** bydn_ptr, size_t* bydn_bytes, void** ba8_ptr,
-                      size_t* ba8_bytes) const;
+                      size_t* ba8_bytes, void** ba8_narrow_ptr = nullptr,
+                      size_t* ba8_narrow_bytes = nullptr) const;
 
   // Everything the DSpark draft allocates, after batch_init and before static placement. `tap_in`
   // is n_embd * the tap count — main_proj's input width. Until this runs every draft entry point
@@ -849,11 +850,14 @@ private:
 
   uint32_t b_cap_ = 0, b_nb_ = 0, b_live_ = 0, b_pos0_ = 0, b_mid_ = 0;
   uint32_t b_qr_cap_ = 0, b_g_cap_ = 0, b_u_cap_ = 0, b_y_cap_ = 0, b_tm_cap_ = 0;
+  uint32_t b_embd_ = 0, b_hc_ = 0;
+  size_t b_nq_ = 0;
   uint32_t b_vocab_ = 0;                        // 0 until batch_init
   uint32_t b_tapin_ = 0;                        // 0 until draft_init
   void (*prefill_reclaim_pre_cb_)(void*) = nullptr;
   void (*prefill_reclaim_post_cb_)(void*) = nullptr;
   void* prefill_reclaim_ctx_ = nullptr;
+  bool try_tp_ar_fp8_hc_expand(bool has_control, uint32_t n_embd, uint32_t n_hc);
 };
 
 // Per-card VRAM as the driver reports it. Declared here rather than in hip_common.h so a caller

@@ -956,7 +956,8 @@ __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_kernel(
 }
 
 // Several fp8 weight matrices against one activation, one launch. See batch_gemm_multi_kernel.
-template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, int CACHE_MODE = 0>
+template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, int CACHE_MODE = 0,
+          uint32_t MTW = 1u>
 __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_multi_kernel(
     GemmJobsArgs J, const uint8_t* __restrict__ Xp, const float* __restrict__ Sx,
     float* __restrict__ FinalY0, unsigned int* __restrict__ Ctr, uint32_t cols, uint32_t nb,
@@ -970,7 +971,7 @@ __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_multi_kernel(
   const size_t band_off = (size_t)(y_job - (const float*)J.y[0]);
   float* const final_job = (ck && FinalY0) ? (FinalY0 + band_off) : nullptr;
   const uint32_t tile_id = blockIdx.y * gridDim.x + blockIdx.x;
-  gemm_fp8_body<Full, PS, NT, MW, FK, 1u, CACHE_MODE>(
+  gemm_fp8_body<Full, PS, NT, MW, FK, MTW, CACHE_MODE>(
       (const uint8_t*)J.w[j], J.s[j], Xp, Sx, y_job, final_job, Ctr, J.rows[j], cols, nb, sc_cols,
       J.xoff[j], J.woff[j], x_ld, sx_ld, 0, blockIdx.x - tbeg, blockIdx.y, kbeg, kend,
       ck ? total : 0u, tile_id);
@@ -1405,8 +1406,9 @@ __device__ __forceinline__ void gemm_fp8_grouped_b32_body(
 template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, uint32_t MTW = 1u,
           bool NT_LOAD = false, bool Q8Out = false>
 #ifdef __HIP_DEVICE_COMPILE__
-__attribute__((amdgpu_waves_per_eu((NT == 8u && MW == 8u && FK == 64u) ? 8 : 1,
-                                   (NT == 8u && MW == 8u && FK == 64u) ? 8 : 16)))
+__attribute__((amdgpu_waves_per_eu(
+    (Full && PS && NT == 8u && MW == 8u && FK == 64u) ? 12 : ((NT == 8u && MW == 8u && FK == 64u) ? 8 : 1),
+    (Full && PS && NT == 8u && MW == 8u && FK == 64u) ? 12 : ((NT == 8u && MW == 8u && FK == 64u) ? 8 : 16))))
 #endif
 __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_grouped_b32_kernel(
     const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, const uint8_t* __restrict__ Xp,
@@ -5259,16 +5261,26 @@ inline bool markov_persist_enabled() {
   return on;
 }
 
+inline bool fp8_prefill_fuse_multi_enabled() {
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_PREFILL_FUSE_MULTI");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }();
+  return on;
+}
+
 bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_t* X,
                               const float* Sx, uint32_t cols, uint32_t nb, uint32_t x_ld,
                               uint32_t sx_ld, void* stream, bool preshuffled, const char* aff_file,
                               uint32_t aff_line) {
-  if (!n || n > kGemmJobsMax || nb > wmma::kN) return false;
+  if (!n || n > kGemmJobsMax || !nb) return false;
+  const bool narrow = (nb <= wmma::kN);
+  if (!narrow && !fp8_prefill_fuse_multi_enabled()) return false;
   const bool n128 = fp8_narrow128_enabled();
-  const uint32_t min_align = n128 ? kFKNarrow : kFKNarrowWide;
+  const uint32_t min_align = narrow ? (n128 ? kFKNarrow : kFKNarrowWide) : 128u;
   if ((cols % min_align) != 0) return false;
-  const bool use128 = n128 && ((cols % kFKNarrowWide) != 0u);
-  const uint32_t k_unit = use128 ? kFKNarrow : kFKNarrowWide;
+  const bool use128 = narrow && n128 && ((cols % kFKNarrowWide) != 0u);
+  const uint32_t k_unit = narrow ? (use128 ? kFKNarrow : kFKNarrowWide) : 128u;
   if (gemm_profiling())
     for (uint32_t i = 0; i < n; ++i)
       gemm_tally(AFF_FP8_E4M3, jobs[i].rows, cols, nb, false, aff_file, aff_line);
@@ -5281,9 +5293,11 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
   // every job or blockIdx.x cannot be resolved to one.
   uint32_t big = 0;
   for (uint32_t i = 0; i < n; ++i) big = jobs[i].rows > big ? jobs[i].rows : big;
-  const uint32_t mw = fp8_narrow_mw(big);
+  const uint32_t nt = narrow ? 1u : kFNTiles;
+  const uint32_t mw = narrow ? fp8_narrow_mw(big) : kFWaves;
   const uint32_t fm = mw * kFMTiles * 16u;
-  bool full = (nb % 16 == 0) && (cols % 128 == 0);
+  const uint32_t fn = nt * 16u;
+  bool full = (nb % fn == 0) && (cols % 128 == 0);
   bool buf_fit = true;
   for (uint32_t i = 0; i < n; ++i) {
     J.rows[i] = jobs[i].rows;
@@ -5294,12 +5308,12 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
     if ((uint64_t)(jobs[i].w_row_off + jobs[i].rows) * cols > 0xffffff00ull) buf_fit = false;
   }
   J.n = n;
-  const uint32_t gy = (nb + 15u) / 16u;
+  const uint32_t gy = (nb + fn - 1u) / fn;
   const bool inline_split = fp8_split_inline_enabled();
   uint32_t ksplit = 1;
   float* ws = nullptr;
   unsigned int* ctr_buf = nullptr;
-  if (tiles * gy * mw < kSplitTarget && cols >= 512u) {
+  if (narrow && tiles * gy * mw < kSplitTarget && cols >= 512u) {
     const uint32_t want = (kSplitTarget + tiles * gy * mw - 1) / (tiles * gy * mw);
     uint32_t ckw = ((cols / want) + k_unit - 1u) / k_unit * k_unit;
     if (ckw < k_unit) ckw = k_unit;
@@ -5329,37 +5343,44 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
   const dim3 grid(tiles, gy, ksplit);
   const hipStream_t st = (hipStream_t)stream;
   float* const final_y0 = ksplit > 1 ? jobs[0].y : nullptr;
-  const int cache_mode =
-      aff::dense_nt_load_enabled()
-          ? 1
-          : ((buf_fit && fp8_gemm_v2_enabled() && aff::gfx12_cache_hints_enabled()) ? 2 : 0);
-#define AFF_F8M_CM(f, ps, mw_, fk_, cm)                                                           \
-  AFF_BLAUNCH((batch_gemm_fp8_multi_kernel<f, ps, 1u, mw_, fk_, cm>), grid, dim3(mw_ * kWave),    \
-              0, st, J, X, Sx, final_y0, ctr_buf, cols, nb, sc_cols, x_ld, sx_ld, ck, total)
-#define AFF_F8M(f, ps, mw_, fk_)                                                                  \
-  do {                                                                                            \
-    if (cache_mode == 2)      AFF_F8M_CM(f, ps, mw_, fk_, 2);                                     \
-    else if (cache_mode == 1) AFF_F8M_CM(f, ps, mw_, fk_, 1);                                     \
-    else                      AFF_F8M_CM(f, ps, mw_, fk_, 0);                                     \
+  const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
+  const int cache_mode = narrow
+      ? (aff::dense_nt_load_enabled()
+             ? 1
+             : ((buf_fit && fp8_gemm_v2_enabled() && aff::gfx12_cache_hints_enabled()) ? 2 : 0))
+      : 0;
+#define AFF_F8M_MTW(f, ps, nt_, mw_, fk_, cm, mtw_)                                                \
+  AFF_BLAUNCH((batch_gemm_fp8_multi_kernel<f, ps, nt_, mw_, fk_, cm, mtw_>), grid,                \
+              dim3(mw_ * kWave), 0, st, J, X, Sx, final_y0, ctr_buf, cols, nb, sc_cols, x_ld,     \
+              sx_ld, ck, total)
+#define AFF_F8M(f, ps, mw_, fk_)                                                                   \
+  do {                                                                                             \
+    if (cache_mode == 2)      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 2, 1u);                             \
+    else if (cache_mode == 1) AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 1, 1u);                             \
+    else                      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 0, 1u);                             \
   } while (0)
-#define AFF_F8M_FK(f, ps, mw_)                                                                    \
-  do {                                                                                            \
-    if (use128) AFF_F8M(f, ps, mw_, kFKNarrow);                                                   \
-    else        AFF_F8M(f, ps, mw_, kFKNarrowWide);                                               \
+#define AFF_F8M_FK(f, ps, mw_)                                                                     \
+  do {                                                                                             \
+    if (use128) AFF_F8M(f, ps, mw_, kFKNarrow);                                                    \
+    else        AFF_F8M(f, ps, mw_, kFKNarrowWide);                                                \
   } while (0)
-#define AFF_F8M_MW(f, ps)                                                                         \
-  do {                                                                                            \
-    if (mw == 1u)      AFF_F8M_FK(f, ps, 1u);                                                     \
-    else if (mw == 2u) AFF_F8M_FK(f, ps, 2u);                                                     \
-    else if (mw == 4u) AFF_F8M_FK(f, ps, 4u);                                                     \
-    else               AFF_F8M_FK(f, ps, 8u);                                                     \
+#define AFF_F8M_MW(f, ps)                                                                          \
+  do {                                                                                             \
+    if (!narrow) {                                                                                 \
+      if (prefill_4x2) AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 2u);                          \
+      else             AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 1u);                          \
+    }                                                                                              \
+    else if (mw == 1u) AFF_F8M_FK(f, ps, 1u);                                                      \
+    else if (mw == 2u) AFF_F8M_FK(f, ps, 2u);                                                      \
+    else if (mw == 4u) AFF_F8M_FK(f, ps, 4u);                                                      \
+    else               AFF_F8M_FK(f, ps, 8u);                                                      \
   } while (0)
   if (preshuffled) { if (full) AFF_F8M_MW(true, true);  else AFF_F8M_MW(false, true); }
   else             { if (full) AFF_F8M_MW(true, false); else AFF_F8M_MW(false, false); }
 #undef AFF_F8M_MW
 #undef AFF_F8M_FK
 #undef AFF_F8M
-#undef AFF_F8M_CM
+#undef AFF_F8M_MTW
   if (ksplit > 1 && !ctr_buf) {
     const size_t nn = (size_t)total * nb;
     AFF_BLAUNCH(splitk_reduce_kernel, dim3((uint32_t)((nn + 255) / 256)), dim3(256), 0, st, ws,

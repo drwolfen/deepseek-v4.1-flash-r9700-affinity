@@ -106,7 +106,7 @@ struct GenResult {
 enum class Delta { Content, Reasoning };
 
 #ifndef AFF_VERSION
-#define AFF_VERSION "v5.12.1"
+#define AFF_VERSION "v5.13.0"
 #endif
 
 #ifndef AFF_GIT_SHA
@@ -116,6 +116,29 @@ enum class Delta { Content, Reasoning };
 #ifndef AFF_BUILD_STAMP
 #define AFF_BUILD_STAMP ""
 #endif
+
+struct VramElasticDeviceStatus {
+  int device = 0;
+  uint64_t mapped_mib = 0;
+  uint64_t full_mib = 0;
+  uint64_t free_mib = 0;
+  uint64_t slots = 0;
+  uint64_t slots_full = 0;
+};
+
+struct VramElasticStatus {
+  bool enabled = false;
+  int64_t reserve_mib = 0;
+  int device = -1;
+  uint64_t expert_slots = 0;
+  uint64_t expert_slots_full = 0;
+  uint64_t expert_cache_mib = 0;
+  uint64_t expert_cache_full_mib = 0;
+  uint64_t vram_free_mib = 0;
+  uint64_t vram_free_on_device_mib = 0;
+  std::vector<VramElasticDeviceStatus> per_device;
+  std::string note;
+};
 
 struct ServerContext {
   std::string status = "ok";
@@ -127,6 +150,14 @@ struct ServerContext {
   // Optional pre-flight validator invoked after parse_completion_request and BEFORE sending
   // HTTP 200 OK headers or acquiring a slot. Non-empty return string produces HTTP 400.
   std::function<std::string(const CompletionRequest&)> preflight_check;
+  // Optional elastic VRAM resize callback (POST /v1/vram). `reserve_mib < 0` restores startup
+  // headroom reserve (`null` in JSON); `device < 0` resizes all devices.
+  std::function<bool(int64_t reserve_mib, int device, VramElasticStatus* out, std::string* err)>
+      resize_vram;
+  // Optional live elastic VRAM snapshot exposed in GET /health when `enabled == true`.
+  std::function<VramElasticStatus()> get_vram_elastic_status;
+  // Optional wait timeout (ms) for POST /v1/vram when requests are active before returning 409.
+  uint32_t vram_wait_ms = 0;
 };
 
 // Emits one piece of output. Returning false asks generation to stop (client disconnected).
@@ -174,6 +205,7 @@ private:
   std::mutex slot_mu_;
   std::condition_variable slot_cv_;
   uint64_t slot_busy_ = 0;              // bit s set == slot s is taken
+  bool vram_busy_ = false;
   uint32_t n_slots_ = 1;
   std::deque<uint64_t> wait_queue_;
   uint64_t next_ticket_ = 0;

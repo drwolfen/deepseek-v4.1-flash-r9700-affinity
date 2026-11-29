@@ -40,8 +40,10 @@
 #include "format/aff_reader.h"
 #include "gpu/expert_kernel_hip.h"
 #include "quant/blockquant.h"
+#include "server/server.h"
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -185,6 +187,26 @@ public:
   // init(). See the note at its use for what it covers.
   void set_driver_headroom_mib(double m) { headroom_mib_ = m; }
 
+  // Elastic VRAM (Strata #533 equivalent): allocate expert slabs in `VirtualSpan` segments of
+  // `seg_mib` MiB (min 64, default 512) so `vram_elastic_resize()` can unmap/remap physical
+  // pages incrementally without moving base addresses. Requires `pool_full_` at resize time.
+  // Call before init().
+  void set_vram_elastic(bool on, size_t seg_mib = 512);
+  bool vram_elastic_enabled() const { return vram_elastic_; }
+  bool vram_elastic_ready() const { return enabled_ && vram_elastic_ && pool_full_; }
+  size_t vram_segment_bytes() const { return vram_segment_bytes_; }
+  bool pool_full() const { return pool_full_; }
+
+  bool vram_elastic_resize(int64_t reserve_mib, int device, VramElasticStatus* out,
+                           std::string* err);
+  VramElasticStatus vram_elastic_status() const;
+
+  // Read-only view of the host mirror placement word for card `dv`, `(layer, expert)`.
+  uint64_t plc_at(size_t dv, uint32_t layer, uint32_t e) const {
+    const size_t i = dv * ((size_t)n_layer_ * n_expert_) + (size_t)layer * n_expert_ + e;
+    return i < plc_host_.size() ? plc_host_[i] : 0ull;
+  }
+
   bool enabled() const { return enabled_; }
 
   // The host tier for everything that did not fit in VRAM. Also registers the pool with the driver
@@ -282,6 +304,11 @@ public:
     ext_bydn_bytes_[dv] = bydn_bytes;
     ext_ba8_[dv] = ba8;
     ext_ba8_bytes_[dv] = ba8_bytes;
+  }
+  void set_ext_ba8_narrow(size_t dv, void* ba8_narrow, size_t bytes) {
+    if (dv >= 8) return;
+    ext_ba8_narrow_[dv] = ba8_narrow;
+    ext_ba8_narrow_bytes_[dv] = bytes;
   }
 
   // W4: Decode-only VRAM loan over idle prefill arena tails + bounded prefill SDMA stager.
@@ -474,11 +501,7 @@ private:
   //   a patch  append it, for `plc_publish_hip` to apply on that card's compute stream.
   // The host mirror is written either way, because the host reads it from this thread.
   void publish_base(size_t idx, struct PlcPatch* sink);
-  // What the dispatch reads: the host mirror, or 0 when there is no table yet.
-  uint64_t plc_at(size_t dv, uint32_t layer, uint32_t e) const {
-    const size_t i = dv * ((size_t)n_layer_ * n_expert_) + (size_t)layer * n_expert_ + e;
-    return i < plc_host_.size() ? plc_host_[i] : 0ull;
-  }
+  void publish_base_card(size_t dv, size_t idx, struct PlcPatch* patch_dv);
   // The load fill runs on worker threads and finishes BEFORE the host pool is registered, so a
   // per-index publish there would record 0 for every pooled expert. One sweep once both tiers exist
   // is simpler than ordering the two, and it is idempotent — call it from either.
@@ -577,8 +600,33 @@ private:
   size_t ext_bydn_bytes_[8] = {};
   void*  ext_ba8_[8] = {};
   size_t ext_ba8_bytes_[8] = {};
+  void*  ext_ba8_narrow_[8] = {};
+  size_t ext_ba8_narrow_bytes_[8] = {};
   bool   bydn_ext_[8] = {};
   bool   ba8_ext_[8] = {};
+
+  // Elastic VRAM state (`--vram-elastic` / `AFF_VRAM_ELASTIC=1`).
+  bool vram_elastic_ = false;
+  bool vram_elastic_configured_ = false;
+  size_t vram_segment_bytes_ = size_t{512} << 20;
+  std::vector<uint64_t> active_slots_;
+  std::vector<uint64_t> full_slots_;
+  std::vector<uint64_t> slab_full_bytes_;
+  std::vector<uint64_t> bonus_full_bytes_;
+  std::vector<uint64_t> full_bytes_;
+  std::vector<uint64_t> startup_reserve_bytes_;
+  std::vector<uint32_t> elastic_evicted_;
+  std::vector<std::vector<uint32_t>> card_slot_owner_;
+  std::vector<uint8_t> elastic_split_protected_;
+  int64_t last_reserve_mib_ = 0;
+  mutable std::mutex elastic_mu_;
+
+  bool is_resident_on_card(size_t dv, uint32_t idx) const;
+  bool elastic_quiesce_mover(std::string* err);
+  bool elastic_publish_cards(const std::vector<std::pair<size_t, uint32_t>>& edits,
+                             std::string* err);
+  VramElasticStatus build_vram_elastic_status_locked(int64_t reserve_mib, int device,
+                                                     const std::string& note) const;
   void* btiles_[8] = {};
   // Slices of `bpack_`, not allocations: one buffer laid out like the pinned slot so the layer's
   // five uploads are a single copy. See the note on bpin_ for what that is worth.
