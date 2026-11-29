@@ -17,6 +17,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -138,6 +140,23 @@ uint64_t sample_free_vram_best(int dev) {
   return (uint64_t)hfb;
 }
 
+uint64_t wait_sys_vram_settled(int dev) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  uint64_t last_fb = sample_free_vram_best(dev);
+  int stable_polls = 0;
+  for (;;) {
+    size_t hfb = 0, htb = 0;
+    (void)hipSetDevice(dev);
+    (void)hipMemGetInfo(&hfb, &htb);
+    const uint64_t fb = sample_free_vram_best(dev);
+    if (fb >= (uint64_t)hfb) return fb;
+    if (fb == last_fb) ++stable_polls;
+    else { last_fb = fb; stable_polls = 0; }
+    if (stable_polls >= 6 || std::chrono::steady_clock::now() >= deadline) return fb;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
 int check_vram_elastic_shrink_grow() {
   const auto devs = aff::gfx12_devices();
   assert(!devs.empty());
@@ -191,7 +210,15 @@ int check_vram_elastic_shrink_grow() {
     assert(span.segment_count() == 2u);
     assert(hipDeviceSynchronize() == hipSuccess);
 
-    const uint64_t free_shrunk = sample_free_vram_best(dev);
+    const uint64_t free_shrunk = [&] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      uint64_t f = sample_free_vram_best(dev);
+      while (f <= free_full + (96u << 20) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        f = sample_free_vram_best(dev);
+      }
+      return f;
+    }();
     assert(free_shrunk > free_full + (96u << 20));
 
     std::vector<uint8_t> rd_lo(4096u), rd_pad(4096u);
@@ -266,8 +293,14 @@ int check_vram_elastic_shrink_grow() {
   std::string sperr;
   assert(sp.init(&rd, cb, /*budget_gib=*/8.0, n_layer, n_expert, /*batch_tok=*/0, /*k=*/0,
                  &sperr));
+  assert(sp.enabled());
   assert(sp.vram_elastic_enabled());
   assert(!sp.vram_elastic_ready());  // host pool not attached yet
+  // Resident placement table must be populated immediately by init() even without set_host_pool().
+  for (size_t d = 0; d < devs.size(); ++d) {
+    assert((sp.plc_at(d, 0u, 0u) & 1ull) == 1ull);
+    assert((sp.plc_at(d, 1u, n_expert - 1u) & 1ull) == 1ull);
+  }
 
   std::vector<hipStream_t> comp_st(devs.size(), nullptr);
   std::vector<void*> comp_ptrs(devs.size(), nullptr);
@@ -298,7 +331,7 @@ int check_vram_elastic_shrink_grow() {
   // Sample free VRAM after full load and request >= 128 MiB additional free VRAM on all devices.
   uint64_t max_free_full_mib = 0;
   for (size_t d = 0; d < devs.size(); ++d) {
-    max_free_full_mib = std::max(max_free_full_mib, sample_free_vram_best(devs[d]) >> 20);
+    max_free_full_mib = std::max(max_free_full_mib, wait_sys_vram_settled(devs[d]) >> 20);
   }
   aff::VramElasticStatus st_shrunk{};
   assert(sp.vram_elastic_resize((int64_t)max_free_full_mib + 128ll, -1, &st_shrunk, &sperr));
@@ -362,7 +395,7 @@ int check_vram_elastic_shrink_grow() {
 
   // Multi-GPU single-device resize invariant (`device = 0`): shrinks only card 0 while peer stays resident.
   if (devs.size() >= 2) {
-    const uint64_t free0_mib = sample_free_vram_best(devs[0]) >> 20;
+    const uint64_t free0_mib = wait_sys_vram_settled(devs[0]) >> 20;
     aff::VramElasticStatus st_dev0{};
     assert(sp.vram_elastic_resize((int64_t)free0_mib + 128ll, 0, &st_dev0, &sperr));
     assert(st_dev0.device == 0);
@@ -460,7 +493,7 @@ int check_vram_elastic_with_mover() {
 
     // 1. Shrink while engine_on_ -> verify shadow slots preserved and snapshot_plane tiers match.
     uint64_t max_free_mib = 0;
-    for (int dev : plan) max_free_mib = std::max(max_free_mib, sample_free_vram_best(dev) >> 20);
+    for (int dev : plan) max_free_mib = std::max(max_free_mib, wait_sys_vram_settled(dev) >> 20);
     aff::VramElasticStatus st_shrunk{};
     assert(sp.vram_elastic_resize((int64_t)max_free_mib + 128ll, -1, &st_shrunk, &err));
     assert(st_shrunk.expert_slots < st_full.expert_slots);
@@ -564,6 +597,101 @@ int check_vram_elastic_with_mover() {
   rd.close();
   std::printf("PASS: check_vram_elastic_with_mover (1-GPU + %zu-GPU engine_on shrink/grow + preload)\n",
               devs.size());
+  return 0;
+}
+
+int check_static_placement_no_host_pool() {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+
+  TempFileGuard tmp;
+  tmp.path = "/tmp/aff_v513_nopool_test_" + std::to_string((long)::getpid()) + ".aff";
+
+  const uint32_t n_layer = 2u, n_expert = 32u;
+  const uint64_t hidden = 1024u, inter = 2048u;
+  std::vector<float> prof;
+  write_elastic_test_aff(tmp.path, n_layer, n_expert, hidden, inter, &prof);
+
+  aff::AffReader rd;
+  std::string rderr;
+  assert(rd.open(tmp.path, &rderr));
+
+  aff::Codebook cb;
+  cb.pair = 2;
+  cb.v.assign(128u, 0.5f);
+
+  // Mimic DSpark draft placement: all-resident StaticPlacement::init() without set_host_pool().
+  aff::StaticPlacement sp;
+  sp.set_rank_plan(devs.data(), devs.size());
+  sp.set_driver_headroom_mib(64.0);
+  std::string sperr;
+  assert(sp.init(&rd, cb, /*budget_gib=*/8.0, n_layer, n_expert, /*batch_tok=*/16u, /*k=*/1u,
+                 &sperr));
+  assert(sp.enabled());
+  assert(!sp.hybrid_ready());
+
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      assert(sp.resident(l, e));
+      for (size_t d = 0; d < devs.size(); ++d) {
+        const uint64_t w = sp.plc_at(d, l, e);
+        assert((w & 1ull) == 1ull);
+      }
+    }
+  }
+
+  // On multi-GPU TP=2, verify first run_batch_device latches plan_ready_ and device_dispatch(0) == true.
+  if (devs.size() >= 2) {
+    const uint32_t nb_tok = 1u, k = 1u, nb_stride = 16u;
+    std::vector<hipStream_t> comp_st(devs.size(), nullptr);
+    std::vector<void*> comp_ptrs(devs.size(), nullptr);
+    std::vector<const float*> d_x(devs.size(), nullptr);
+    std::vector<float*> d_blk(devs.size(), nullptr);
+    std::vector<uint32_t*> d_sel(devs.size(), nullptr);
+    std::vector<float*> d_wt(devs.size(), nullptr);
+    std::vector<aff::StaticPlacement::RouteDev> routes(devs.size());
+    const uint32_t h_sel = 0u;
+    const float h_wt = 1.0f;
+    for (size_t d = 0; d < devs.size(); ++d) {
+      assert(hipSetDevice(devs[d]) == hipSuccess);
+      assert(hipStreamCreateWithFlags(&comp_st[d], hipStreamNonBlocking) == hipSuccess);
+      comp_ptrs[d] = (void*)comp_st[d];
+      float* x_ptr = nullptr;
+      assert(hipMalloc(&x_ptr, (size_t)hidden * nb_stride * sizeof(float)) == hipSuccess);
+      assert(hipMemset(x_ptr, 0, (size_t)hidden * nb_stride * sizeof(float)) == hipSuccess);
+      d_x[d] = x_ptr;
+      assert(hipMalloc(&d_blk[d], (size_t)hidden * nb_stride * sizeof(float)) == hipSuccess);
+      assert(hipMemset(d_blk[d], 0, (size_t)hidden * nb_stride * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_sel[d], sizeof(uint32_t)) == hipSuccess);
+      assert(hipMemcpy(d_sel[d], &h_sel, sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMalloc(&d_wt[d], sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_wt[d], &h_wt, sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+      routes[d] = aff::StaticPlacement::RouteDev{d_sel[d], d_wt[d], nullptr};
+    }
+
+    uint8_t handled = 0u;
+    const uint32_t taken =
+        sp.run_batch_device(0u, &h_sel, &h_wt, nb_tok, k, d_x.data(), d_blk.data(), nb_stride,
+                            (uint32_t)hidden, (uint32_t)inter, 0.0f, comp_ptrs.data(), &handled,
+                            routes.data());
+    assert(taken == devs.size() * nb_tok * k);
+    assert(handled == 1u);
+    assert(sp.device_dispatch(0u));
+    assert(sp.device_dispatch(1u));
+    for (size_t d = 0; d < devs.size(); ++d) {
+      assert(hipSetDevice(devs[d]) == hipSuccess);
+      assert(hipStreamSynchronize(comp_st[d]) == hipSuccess);
+      assert(hipGetLastError() == hipSuccess);
+      (void)hipFree(const_cast<float*>(d_x[d]));
+      (void)hipFree(d_blk[d]);
+      (void)hipFree(d_sel[d]);
+      (void)hipFree(d_wt[d]);
+      (void)hipStreamDestroy(comp_st[d]);
+    }
+  }
+
+  rd.close();
+  std::printf("PASS: check_static_placement_no_host_pool (DSpark plc_at + device_dispatch)\n");
   return 0;
 }
 
@@ -812,6 +940,7 @@ int main() {
   }
   if (check_vram_elastic_shrink_grow() != 0) return 1;
   if (check_vram_elastic_with_mover() != 0) return 1;
+  if (check_static_placement_no_host_pool() != 0) return 1;
   if (check_vram_loan_expanded_isolation() != 0) return 1;
 #if __has_include("test_v513_prefill_checks.h")
   if (!run_v513_prefill_checks()) return 1;
