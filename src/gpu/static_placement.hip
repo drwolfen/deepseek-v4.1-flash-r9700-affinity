@@ -5192,6 +5192,29 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
     for (const auto& kv : evs) elastic_evicted_.push_back(kv.first);
   };
 
+  auto wait_vram_freed_settled = [&](size_t d, uint64_t free_before, uint64_t freed_bytes) {
+    if (!freed_bytes) return;
+    // amdgpu TTM updates /sys/bus/pci/devices/.../mem_info_vram_used asynchronously via a delayed
+    // destroy workqueue (~100-200 ms) after hipMemUnmap/hipMemRelease, so hip_free_vram_checked
+    // (min of hipFree and sysFree) can briefly lag behind hipMemGetInfo right after decommit_to.
+    constexpr uint64_t kSlack = 16ull << 20;
+    const uint64_t min_gain = (freed_bytes > kSlack) ? (freed_bytes - kSlack) : 0ull;
+    const uint64_t target =
+        (UINT64_MAX - free_before >= min_gain) ? (free_before + min_gain) : UINT64_MAX;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    for (;;) {
+      (void)hipSetDevice(devs_[d]);
+      size_t hfb = 0, htb = 0;
+      const bool have_hip = (hipMemGetInfo(&hfb, &htb) == hipSuccess);
+      uint64_t fb = have_hip ? (uint64_t)hfb : 0ull;
+      uint64_t tb = have_hip ? (uint64_t)htb : 0ull;
+      if (!hip_free_vram_checked(devs_[d], &fb, &tb) && have_hip) fb = (uint64_t)hfb;
+      const uint64_t goal = have_hip ? std::min<uint64_t>((uint64_t)hfb, target) : target;
+      if (fb >= goal || std::chrono::steady_clock::now() >= deadline) break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+  };
+
   // Pass 1: shrink target devices whose free VRAM falls below target_reserve.
   for (size_t d : target_devs) {
     uint64_t freeb = query_free(d);
@@ -5199,6 +5222,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
 
     std::vector<std::pair<size_t, uint32_t>> plc_edits;
     if (d < I.bonus_span.size() && I.bonus_span[d].committed() > 0u) {
+      const uint64_t bonus_before = I.bonus_span[d].committed();
       {
         std::lock_guard<std::mutex> lk(I.bonus_mu);
         if (d < I.bonus_owner.size()) {
@@ -5224,6 +5248,9 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
       plc_edits.clear();
       if (!I.bonus_span[d].decommit_to(0u, err)) return false;
       I.bonus_slab[d] = static_cast<uint8_t*>(I.bonus_span[d].ptr());
+      const uint64_t bonus_freed =
+          (bonus_before > I.bonus_span[d].committed()) ? (bonus_before - I.bonus_span[d].committed()) : 0ull;
+      wait_vram_freed_settled(d, freeb, bonus_freed);
       freeb = query_free(d);
       if (freeb >= target_reserve[d]) continue;
     }
@@ -5338,6 +5365,9 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
     if (!elastic_publish_cards(plc_edits, err)) return false;
     if (!I.slab_span[d].decommit_to(target_bytes, err)) return false;
     slab_alloc_bytes_[d] = I.slab_span[d].committed();
+    if (cur_bytes > slab_alloc_bytes_[d]) {
+      wait_vram_freed_settled(d, freeb, cur_bytes - slab_alloc_bytes_[d]);
+    }
   }
 
   // Pass 2: grow target devices that have free VRAM headroom above target_reserve.

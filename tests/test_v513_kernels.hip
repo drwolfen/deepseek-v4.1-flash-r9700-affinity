@@ -17,6 +17,7 @@
 #undef NDEBUG
 #endif
 #include <cassert>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -24,6 +25,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -138,6 +140,23 @@ uint64_t sample_free_vram_best(int dev) {
   return (uint64_t)hfb;
 }
 
+uint64_t wait_sys_vram_settled(int dev) {
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(400);
+  uint64_t last_fb = sample_free_vram_best(dev);
+  int stable_polls = 0;
+  for (;;) {
+    size_t hfb = 0, htb = 0;
+    (void)hipSetDevice(dev);
+    (void)hipMemGetInfo(&hfb, &htb);
+    const uint64_t fb = sample_free_vram_best(dev);
+    if (fb >= (uint64_t)hfb) return fb;
+    if (fb == last_fb) ++stable_polls;
+    else { last_fb = fb; stable_polls = 0; }
+    if (stable_polls >= 6 || std::chrono::steady_clock::now() >= deadline) return fb;
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+}
+
 int check_vram_elastic_shrink_grow() {
   const auto devs = aff::gfx12_devices();
   assert(!devs.empty());
@@ -191,7 +210,15 @@ int check_vram_elastic_shrink_grow() {
     assert(span.segment_count() == 2u);
     assert(hipDeviceSynchronize() == hipSuccess);
 
-    const uint64_t free_shrunk = sample_free_vram_best(dev);
+    const uint64_t free_shrunk = [&] {
+      const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+      uint64_t f = sample_free_vram_best(dev);
+      while (f <= free_full + (96u << 20) && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        f = sample_free_vram_best(dev);
+      }
+      return f;
+    }();
     assert(free_shrunk > free_full + (96u << 20));
 
     std::vector<uint8_t> rd_lo(4096u), rd_pad(4096u);
@@ -298,7 +325,7 @@ int check_vram_elastic_shrink_grow() {
   // Sample free VRAM after full load and request >= 128 MiB additional free VRAM on all devices.
   uint64_t max_free_full_mib = 0;
   for (size_t d = 0; d < devs.size(); ++d) {
-    max_free_full_mib = std::max(max_free_full_mib, sample_free_vram_best(devs[d]) >> 20);
+    max_free_full_mib = std::max(max_free_full_mib, wait_sys_vram_settled(devs[d]) >> 20);
   }
   aff::VramElasticStatus st_shrunk{};
   assert(sp.vram_elastic_resize((int64_t)max_free_full_mib + 128ll, -1, &st_shrunk, &sperr));
@@ -362,7 +389,7 @@ int check_vram_elastic_shrink_grow() {
 
   // Multi-GPU single-device resize invariant (`device = 0`): shrinks only card 0 while peer stays resident.
   if (devs.size() >= 2) {
-    const uint64_t free0_mib = sample_free_vram_best(devs[0]) >> 20;
+    const uint64_t free0_mib = wait_sys_vram_settled(devs[0]) >> 20;
     aff::VramElasticStatus st_dev0{};
     assert(sp.vram_elastic_resize((int64_t)free0_mib + 128ll, 0, &st_dev0, &sperr));
     assert(st_dev0.device == 0);
@@ -460,7 +487,7 @@ int check_vram_elastic_with_mover() {
 
     // 1. Shrink while engine_on_ -> verify shadow slots preserved and snapshot_plane tiers match.
     uint64_t max_free_mib = 0;
-    for (int dev : plan) max_free_mib = std::max(max_free_mib, sample_free_vram_best(dev) >> 20);
+    for (int dev : plan) max_free_mib = std::max(max_free_mib, wait_sys_vram_settled(dev) >> 20);
     aff::VramElasticStatus st_shrunk{};
     assert(sp.vram_elastic_resize((int64_t)max_free_mib + 128ll, -1, &st_shrunk, &err));
     assert(st_shrunk.expert_slots < st_full.expert_slots);
