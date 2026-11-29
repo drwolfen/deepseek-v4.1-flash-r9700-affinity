@@ -368,10 +368,14 @@ inline bool check_batch_hc_post_tap_fp8_ar(const std::vector<int>& devs) {
     return false;
   }
 
-  std::vector<uint16_t> w_fn((n_hc * 2u + n_hc * n_hc) * (n_embd * n_hc), f32_to_bf16(0.01f));
-  std::vector<uint16_t> w_sg((size_t)shexp_inter * n_embd, f32_to_bf16(0.02f));
-  std::vector<uint16_t> w_su((size_t)shexp_inter * n_embd, f32_to_bf16(0.02f));
-  std::vector<uint16_t> w_sd((size_t)n_embd * shexp_inter, f32_to_bf16(0.02f));
+  std::vector<uint16_t> w_fn((n_hc * 2u + n_hc * n_hc) * (n_embd * n_hc));
+  std::vector<uint16_t> w_sg((size_t)shexp_inter * n_embd);
+  std::vector<uint16_t> w_su((size_t)shexp_inter * n_embd);
+  std::vector<uint16_t> w_sd((size_t)n_embd * shexp_inter);
+  for (size_t i = 0; i < w_fn.size(); ++i) w_fn[i] = f32_to_bf16(0.01f * std::sin((float)((i % 199u) + 1u) * 0.19f));
+  for (size_t i = 0; i < w_sg.size(); ++i) w_sg[i] = f32_to_bf16(0.03f * std::sin((float)((i % 251u) + 1u) * 0.13f));
+  for (size_t i = 0; i < w_su.size(); ++i) w_su[i] = f32_to_bf16(0.03f * std::cos((float)((i % 257u) + 1u) * 0.17f));
+  for (size_t i = 0; i < w_sd.size(); ++i) w_sd[i] = f32_to_bf16(0.03f * std::sin((float)((i % 263u) + 1u) * 0.11f));
   std::vector<float> v_sv(n_hc * 2u + n_hc * n_hc, 0.0f);
   std::vector<float> v_bv(n_hc * 2u + n_hc * n_hc, 0.0f);
   for (uint32_t i = 0; i < n_hc; ++i) {
