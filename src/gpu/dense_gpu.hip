@@ -642,6 +642,25 @@ struct DenseGpu::Impl {
     void check_by_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
       abort_if_loan_overlap(op, "b_y", dev_idx, b_y, b_y_loan_lo, b_y_loan_hi, p, bytes);
     }
+    bool ensure_tap_slot(uint32_t slot, uint32_t n_slots, size_t want) {
+      const size_t need = std::max<size_t>(n_slots, (size_t)slot + 1u);
+      if (b_tap_s.size() < need) {
+        b_tap_s.resize(need, nullptr);
+        tap_bytes_s.resize(need, 0u);
+      }
+      if (tap_bytes_s[slot] < want) {
+        if (b_tap_s[slot]) (void)hipFree(b_tap_s[slot]);
+        b_tap_s[slot] = nullptr;
+        tap_bytes_s[slot] = 0u;
+        if (hipMalloc(&b_tap_s[slot], want) != hipSuccess) return false;
+        // Zeroed once so a row the taps never reach — a chunk shorter than the window — carries
+        // zeros rather than whatever the allocator returned. The host plane it replaces was
+        // value-initialised for the same reason.
+        AFF_HIP_CHECK(hipMemsetAsync(b_tap_s[slot], 0, want, stream));
+        tap_bytes_s[slot] = want;
+      }
+      return true;
+    }
     uint32_t* h_rsel = nullptr;  float* h_rwt = nullptr;  uint32_t* h_rn = nullptr;
     // Pinned staging for the host side of every transfer. A hipMemcpyAsync out of pageable memory is
     // neither async nor a DMA — the runtime pins and copies through its own bounce buffer, which
@@ -4548,6 +4567,7 @@ bool DenseGpu::attn_init(uint32_t n_layer, uint32_t n_head, uint32_t width, uint
     D.a_sink.assign(n_layer, nullptr);            // shared model state, not per-sequence
     // The slot dimension is sized HERE, not at device creation: --slots is parsed after the
     // devices exist, so init()'s sizing ran while n_slots_ was still 1.
+    for (float* p : D.b_tap_s) if (p) (void)hipFree(p);
     D.b_tap_s.assign(n_slots_, nullptr); D.tap_bytes_s.assign(n_slots_, 0);
     D.a_raw_s.resize(n_slots_);   D.a_comp_s.resize(n_slots_);
     D.a_comp_span_s.resize(n_slots_);
@@ -9257,16 +9277,7 @@ bool DenseGpu::batch_hc_tap(uint32_t slot, uint32_t n_taps, uint32_t b_lo, uint3
     AFF_HIP_CHECK(hipSetDevice(D.id));
     // Grown, never shrunk: `rows_cap` is `sliding` for the prompt's tail and B+1 for every block
     // after it, so one allocation on the first chunk serves the whole run.
-    if (D.tap_bytes_s[slot_] < want) {
-      if (D.b_tap_s[slot_]) (void)hipFree(D.b_tap_s[slot_]);
-      D.b_tap_s[slot_] = nullptr; D.tap_bytes_s[slot_] = 0;
-      if (hipMalloc(&D.b_tap_s[slot_], want) != hipSuccess) return false;
-      // Zeroed once so a row the taps never reach — a chunk shorter than the window — carries
-      // zeros rather than whatever the allocator returned. The host plane it replaces was
-      // value-initialised for the same reason.
-      AFF_HIP_CHECK(hipMemsetAsync(D.b_tap_s[slot_], 0, want, D.stream));
-      D.tap_bytes_s[slot_] = want;
-    }
+    if (!D.ensure_tap_slot(slot_, n_slots_, want)) return false;
     batch_hc_tap_hip(D.b_hc, D.b_tap_s[slot_], n_embd, n_hc, b_nb_, b_lo, n_keep, row0, rows_cap,
                      (uint32_t)stride, slot * n_embd, D.stream);
   }
@@ -9296,13 +9307,7 @@ bool DenseGpu::batch_hc_post_tap(bool has_control, uint32_t slot, uint32_t n_tap
     Impl::Dev& D = impl_->dev[d];
     AFF_HIP_CHECK(hipSetDevice(D.id));
     batch_shexp_join(d);
-    if (D.tap_bytes_s[slot_] < want) {
-      if (D.b_tap_s[slot_]) (void)hipFree(D.b_tap_s[slot_]);
-      D.b_tap_s[slot_] = nullptr; D.tap_bytes_s[slot_] = 0;
-      if (hipMalloc(&D.b_tap_s[slot_], want) != hipSuccess) return false;
-      AFF_HIP_CHECK(hipMemsetAsync(D.b_tap_s[slot_], 0, want, D.stream));
-      D.tap_bytes_s[slot_] = want;
-    }
+    if (!D.ensure_tap_slot(slot_, n_slots_, want)) return false;
   }
   const bool ar_fits = b_ar_pending_ == n_embd && impl_->tp.ready && impl_->dev.size() == 2 &&
                        b_nb_ <= kNarrowTok && b_live_ > 0 && b_live_ <= b_nb_ &&
@@ -9963,7 +9968,9 @@ bool DenseGpu::draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t col
   if (e.split == Split::Col && R > 1 && !impl_->tp.ready) return false;
   for (size_t d = 0; d < R; ++d) {
     const Impl::Dev& D = impl_->dev[d];
-    if (!D.b_dx || !D.b_dm || !D.b_tap_s[slot_] || !D.vec[norm_w]) return false;
+    if (!D.b_dx || !D.b_dm || slot_ >= D.b_tap_s.size() || !D.b_tap_s[slot_] || !D.vec[norm_w]) {
+      return false;
+    }
     if ((size_t)(tap_row0 + n) * cols * sizeof(float) > D.tap_bytes_s[slot_]) return false;
     if (e.split == Split::Col && (size_t)e.sh[d].col0 + e.sh[d].ncols > cols) return false;
   }
