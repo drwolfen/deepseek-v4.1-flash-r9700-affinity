@@ -472,6 +472,16 @@ int main(int argc, char** argv) {
   std::string imatrix_out_path;
   std::string imatrix_in_path;
   uint32_t imatrix_save_chunks = 100;
+  bool vram_elastic = [] {
+    const char* s = std::getenv("AFF_VRAM_ELASTIC");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }();
+  size_t vram_segment_mib = [] {
+    const char* s = std::getenv("AFF_VRAM_SEGMENT_MIB");
+    if (!s || !*s) return size_t{512};
+    const unsigned long v = std::strtoul(s, nullptr, 10);
+    return v ? (size_t)v : size_t{512};
+  }();
 #endif
   int default_effort = 75;
   int think_reply_reserve = 4096;
@@ -623,6 +633,8 @@ int main(int argc, char** argv) {
     else if (a == "--imatrix-out") imatrix_out_path = nxt();
     else if (a == "--imatrix-in") imatrix_in_path = nxt();
     else if (a == "--imatrix-save-chunks") imatrix_save_chunks = (uint32_t)std::strtoul(nxt(), nullptr, 10);
+    else if (a == "--vram-elastic") vram_elastic = true;
+    else if (a == "--vram-segment-mib") vram_segment_mib = (size_t)std::strtoul(nxt(), nullptr, 10);
 #endif
     else if (a == "-h" || a == "--help") {
       aff::ui::out(
@@ -777,6 +789,9 @@ int main(int argc, char** argv) {
         "      --pin-numa0 0|1         pin dispatch/HTTP/worker threads to NUMA node 0 when the\n"
         "                              allowed CPU mask intersects node 0 (default 1, env\n"
         "                              AFF_PIN_NUMA0)\n"
+        "      --vram-elastic          allocate expert slabs in VirtualSpan segments for POST /v1/vram\n"
+        "                              hot resize (requires full host pool, env AFF_VRAM_ELASTIC=1)\n"
+        "      --vram-segment-mib N    segment size in MiB for --vram-elastic (min 64, default 512)\n"
         "\n"
         "Diagnostics\n"
         "      --prefill-reps N        re-run the prefill N times in ONE process and report the\n"
@@ -1207,7 +1222,7 @@ int main(int argc, char** argv) {
           const unsigned long v = std::strtoul(ce, nullptr, 10);
           if (v > 0ul) {
             const uint32_t r128 = (uint32_t)((v + 127ul) & ~127ul);
-            want = std::clamp<uint32_t>(r128, 128u, 4096u);
+            want = std::clamp<uint32_t>(r128, 128u, 16384u);
           }
         }
         if (want > prefill_chunk) {
@@ -1520,6 +1535,9 @@ int main(int argc, char** argv) {
   if (!imatrix_out_path.empty())
     gpu_headroom_mib = std::max(gpu_headroom_mib, 512.0) + 420.0;
   placement.set_driver_headroom_mib(gpu_headroom_mib);
+  if (vram_elastic) {
+    placement.set_vram_elastic(true, vram_segment_mib);
+  }
   // ---- the expert profile override, and it must land BEFORE both consumers --------------------
   //
   // `placement.init` ranks the whole expert set to choose the VRAM residents, and `host_pool.init`
@@ -1560,10 +1578,11 @@ int main(int argc, char** argv) {
   // arena before it sizes its slabs, and a chunk it never heard about aborts the run mid-prefill.
   placement.set_rank_plan(rank_plan.data(), rank_plan.size());
   for (size_t d = 0; d < dense_gpu.ranks(); ++d) {
-    void *bydn = nullptr, *ba8 = nullptr;
-    size_t bydn_b = 0, ba8_b = 0;
-    dense_gpu.moe_ext_arenas(d, &bydn, &bydn_b, &ba8, &ba8_b);
+    void *bydn = nullptr, *ba8 = nullptr, *ba8_narrow = nullptr;
+    size_t bydn_b = 0, ba8_b = 0, ba8_narrow_b = 0;
+    dense_gpu.moe_ext_arenas(d, &bydn, &bydn_b, &ba8, &ba8_b, &ba8_narrow, &ba8_narrow_b);
     placement.set_ext_batch_arenas(d, bydn, bydn_b, ba8, ba8_b);
+    placement.set_ext_ba8_narrow(d, ba8_narrow, ba8_narrow_b);
   }
   if (placement.init(&model.reader(), model.codebook(), gpu_budget_mib / 1024.0, c.n_layer,
                      c.n_expert,
@@ -1762,8 +1781,10 @@ int main(int argc, char** argv) {
     }();
     const uint64_t full_need = (uint64_t)c.n_layer * c.n_expert * placement.pool_out_stride();
     const uint64_t eff_budget = (reserve && ceiling && budget > ceiling) ? ceiling : budget;
-    const bool want_full = pool_full_env &&
-                           placement.stats().resident_experts < placement.stats().total_experts &&
+    const bool need_pool_for_elastic = vram_elastic && placement.vram_elastic_enabled();
+    const bool want_full = (pool_full_env || need_pool_for_elastic) &&
+                           (need_pool_for_elastic ||
+                            placement.stats().resident_experts < placement.stats().total_experts) &&
                            eff_budget >= full_need;
     if (pool_full_env && placement.stats().resident_experts < placement.stats().total_experts &&
         !want_full) {
@@ -3501,6 +3522,19 @@ int main(int argc, char** argv) {
       }
     }
     return out;
+  };
+  if (const char* v = std::getenv("AFF_VRAM_WAIT_MS"); v && *v) {
+    srv_ctx.vram_wait_ms = (uint32_t)std::strtoul(v, nullptr, 10);
+  }
+  srv_ctx.resize_vram = [&](int64_t reserve_mib, int device, VramElasticStatus* out,
+                            std::string* rerr) -> bool {
+    std::lock_guard<std::mutex> step(engine_mu);
+    dense_gpu.sync_devices();
+    if (prefix_cache.ready()) prefix_cache.drain();
+    return placement.vram_elastic_resize(reserve_mib, device, out, rerr);
+  };
+  srv_ctx.get_vram_elastic_status = [&placement]() -> VramElasticStatus {
+    return placement.vram_elastic_status();
   };
 #else
   srv_ctx.get_resident_experts = []() -> int64_t { return 0; };

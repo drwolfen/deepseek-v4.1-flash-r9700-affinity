@@ -891,7 +891,11 @@ struct EngramBgWorker {
       if (cnt > 0) hc = hc ? std::min(hc, (unsigned)cnt) : (unsigned)cnt;
     }
 #endif
-    const unsigned nthr = std::min(8u, std::max(2u, hc ? hc / 2u : 4u));
+    unsigned nthr = std::min(8u, std::max(2u, hc ? hc / 2u : 4u));
+    if (const char* s = std::getenv("AFF_ENGRAM_THREADS"); s && *s) {
+      const long v = std::strtol(s, nullptr, 10);
+      if (v > 0) nthr = (unsigned)std::min<long>(v, 64l);
+    }
     pool = std::make_unique<aff::ThreadPool>(nthr);
     th = std::thread([this] { run(); });
   }

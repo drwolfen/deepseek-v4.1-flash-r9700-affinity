@@ -359,6 +359,22 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   const uint32_t cap = a.tile_cap;
   const bool custom_caps = a.plane_stride > 0u;
   const uint32_t pstride = custom_caps ? a.plane_stride : 8u * cap;
+  const bool rank_pref = (a.pref_slab && a.pref_src && a.pref_cap > 0u &&
+                          n_uniq > n_res && (n_uniq - n_res) > a.pref_cap);
+  if (rank_pref) {
+    for (uint32_t j = n_res + threadIdx.x; j < n_uniq; j += kPlanThreads) {
+      const uint32_t e = L.uniq[j];
+      const uint32_t ce = L.counts[e];
+      uint32_t r = 0u;
+      for (uint32_t k = n_res; k < n_uniq; ++k) {
+        const uint32_t ek = L.uniq[k];
+        const uint32_t ck = L.counts[ek];
+        if (ck > ce || (ck == ce && ek < e)) ++r;
+      }
+      L.fill[e] = (r < a.pref_cap) ? r : kNone;
+    }
+    aff::lds_barrier();
+  }
   for (uint32_t j = threadIdx.x; j < n_uniq; j += kPlanThreads) {
     const uint32_t e = L.uniq[j], c = L.counts[e], cls = (j < n_res) ? 0u : 1u;
     const bool tile128 = (cls == 0u) ? a.res_tile128 : a.hybrid_tile128;
@@ -367,10 +383,12 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     const uint32_t q = c / wmax, r = c % wmax;
     const uint64_t pv = plc[e];
     uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
-    if (cls == 1u && a.pref_slab && a.pref_src && (j - n_res) < a.pref_cap) {
-      const uint32_t pidx = j - n_res;
-      a.pref_src[pidx] = base;
-      base = a.pref_slab + (size_t)pidx * a.shard.stride;
+    if (cls == 1u && a.pref_slab && a.pref_src) {
+      const uint32_t pidx = rank_pref ? L.fill[e] : (j - n_res);
+      if (pidx < a.pref_cap) {
+        a.pref_src[pidx] = base;
+        base = a.pref_slab + (size_t)pidx * a.shard.stride;
+      }
     }
     // gate, up, down for one tile, at the same index in each of the three planes. `grp` is the
     // (class, NT bucket) region — EIGHT of them, not two, because the bucket decides the template
