@@ -181,9 +181,9 @@ inline bool check_moe_plan_overflow_ranking(int dev) {
   if (idx != nb_tok) return false;
 
   std::vector<uint64_t> h_plc(n_expert, 0ull);
-  h_plc[0] = 0x10000000ull;  // tier 0 (resident)
+  h_plc[0] = 0x10000000ull | 1ull;  // resident (bit 0 set)
   for (uint32_t e = 1u; e < n_expert; ++e) {
-    h_plc[e] = (0x20000000ull + (uint64_t)e * 0x100000ull) | 1ull;  // tier 1 (pooled)
+    h_plc[e] = 0x20000000ull + (uint64_t)e * 0x100000ull;  // pooled (bit 0 clear)
   }
 
   uint32_t *d_sel = nullptr, *d_tok = nullptr, *d_ord = nullptr, *d_run = nullptr;
@@ -404,6 +404,13 @@ inline bool check_batch_hc_post_tap_fp8_ar(const std::vector<int>& devs) {
            bops.hc_pre(bops.ctx, h_fn, h_sv, h_bv, h_nw, n_embd, n_hc, 1u, 1e-6f, 1e-6f, nullptr) &&
            bops.shexp(bops.ctx, h_sg, h_su, h_sd, n_embd, shexp_inter, 0.0f);
   };
+
+  // Ensure D.b_block starts zeroed via zb=1 before the first shexp(accum=true) pass.
+  if (!bops.begin(bops.ctx, nb, 0u, emb.data(), n_embd, n_hc) ||
+      !bops.hc_post(bops.ctx, false, n_embd, n_hc)) {
+    restore_env();
+    return false;
+  }
 
   // Pass 1: fused batch_hc_post_tap (uses try_tp_ar_fp8_hc_expand + post-swap batch_hc_tap_hip).
   std::vector<float> hc_fused0(n_embd), hc_fused_last(n_embd);
