@@ -355,8 +355,9 @@ inline bool check_batch_hc_post_tap_fp8_ar(const std::vector<int>& devs) {
   }
   const uint32_t tp = 2u;
   const uint32_t n_embd = 512u, n_hc = 4u, n_head = 16u, width = 128u;
-  const uint32_t max_mid = 1024u, vocab = 256u, idx_topk = 16u, shexp_inter = 512u;
+  const uint32_t max_mid = 2048u, vocab = 256u, idx_topk = 16u, shexp_inter = 512u;
   const uint32_t nb = 128u;  // 512 * 128 * 4 = 262144 >= kTpFp8MinBytes
+  const size_t hc_len = (size_t)n_embd * n_hc;
 
   aff::DenseGpu dg;
   std::string err;
@@ -428,7 +429,7 @@ inline bool check_batch_hc_post_tap_fp8_ar(const std::vector<int>& devs) {
   }
 
   // Pass 1: fused batch_hc_post_tap (uses try_tp_ar_fp8_hc_expand + post-swap batch_hc_tap_hip).
-  std::vector<float> hc_fused0(n_embd), hc_fused_last(n_embd);
+  std::vector<float> hc_fused0(hc_len), hc_fused_last(hc_len);
   if (!run_pre_shexp() ||
       !bops.hc_post_tap(bops.ctx, true, 0u, 2u, 0u, nb, 0u, nb, n_embd, n_hc)) {
     restore_env();
@@ -443,7 +444,7 @@ inline bool check_batch_hc_post_tap_fp8_ar(const std::vector<int>& devs) {
   }
 
   // Pass 2: separate hc_post + hc_tap under identical FP8 AR path -> bit-identical tap + hc_read.
-  std::vector<float> hc_split0(n_embd), hc_split_last(n_embd);
+  std::vector<float> hc_split0(hc_len), hc_split_last(hc_len);
   if (!run_pre_shexp() ||
       !bops.hc_post(bops.ctx, true, n_embd, n_hc) ||
       !bops.hc_tap(bops.ctx, 0u, 2u, 0u, nb, 0u, nb, n_embd, n_hc)) {
@@ -460,7 +461,7 @@ inline bool check_batch_hc_post_tap_fp8_ar(const std::vector<int>& devs) {
 
   // Pass 3: exact FP32 all-reduce baseline (AFF_PREFILL_FUSE_AR_HC=0) -> close agreement.
   ::setenv("AFF_PREFILL_FUSE_AR_HC", "0", 1);
-  std::vector<float> hc_exact0(n_embd), hc_exact_last(n_embd);
+  std::vector<float> hc_exact0(hc_len), hc_exact_last(hc_len);
   if (!run_pre_shexp() ||
       !bops.hc_post_tap(bops.ctx, true, 0u, 2u, 0u, nb, 0u, nb, n_embd, n_hc)) {
     restore_env();
@@ -479,23 +480,24 @@ inline bool check_batch_hc_post_tap_fp8_ar(const std::vector<int>& devs) {
                  (unsigned long long)tap_h_fused, (unsigned long long)tap_h_split);
     return false;
   }
-  for (uint32_t i = 0; i < n_embd; ++i) {
+  for (size_t i = 0; i < hc_len; ++i) {
     if (hc_fused0[i] != hc_split0[i] || hc_fused_last[i] != hc_split_last[i]) {
-      std::fprintf(stderr, "FAIL: batch_hc_post_tap hc_read mismatch at i=%u\n", i);
+      std::fprintf(stderr, "FAIL: batch_hc_post_tap hc_read mismatch at i=%zu\n", i);
       return false;
     }
     if (!std::isfinite(hc_fused0[i]) || !std::isfinite(hc_fused_last[i])) return false;
   }
-  double max_fp8_err = 0.0, max_delta = 0.0;
-  for (uint32_t i = 0; i < n_embd; ++i) {
+  double max_fp8_err = 0.0, max_mag = 0.0, max_tok_diff = 0.0;
+  for (size_t i = 0; i < hc_len; ++i) {
     max_fp8_err = std::max(max_fp8_err, std::fabs((double)hc_fused0[i] - (double)hc_exact0[i]));
     max_fp8_err =
         std::max(max_fp8_err, std::fabs((double)hc_fused_last[i] - (double)hc_exact_last[i]));
-    max_delta = std::max(max_delta, std::fabs((double)hc_fused0[i] - (double)emb[i]));
+    max_mag = std::max(max_mag, std::fabs((double)hc_fused0[i]));
+    max_tok_diff = std::max(max_tok_diff, std::fabs((double)hc_fused0[i] - (double)hc_fused_last[i]));
   }
-  if (max_delta < 1e-2 || max_fp8_err > 0.05) {
-    std::fprintf(stderr, "FAIL: batch_hc_post_tap FP8 AR error=%.4f delta=%.4f\n", max_fp8_err,
-                 max_delta);
+  if (max_mag < 5e-2 || max_tok_diff < 1e-4 || max_fp8_err > 0.05) {
+    std::fprintf(stderr, "FAIL: batch_hc_post_tap FP8 AR error=%.4f mag=%.4f tok_diff=%.4f\n",
+                 max_fp8_err, max_mag, max_tok_diff);
     return false;
   }
   std::printf("PASS: batch_hc_post_tap try_tp_ar_fp8_hc_expand (tap=0x%llx err=%.4e)\n",
