@@ -9478,13 +9478,13 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
     // The padding columns go through the transpose and the GEMM like any other, so the source of
     // them has to be finite; b_emb is the arena's upload slot and nothing else reads it here.
     if (x) {
-      if (!mx && !use_w4 && !use_fp8) {
-        AFF_HIP_CHECK(hipMemsetAsync(D.b_emb, 0, (size_t)n_embd * b_nb_ * sizeof(float),
-                                     D.stream));
-      }
       if (b_nb_ <= kNarrowTok) {
         D.check_by_loan_write("batch_head_local_argmax(b_emb)", d, D.b_emb,
                               (size_t)n_embd * b_nb_ * sizeof(float));
+      }
+      if (!mx && !use_w4 && !use_fp8) {
+        AFF_HIP_CHECK(hipMemsetAsync(D.b_emb, 0, (size_t)n_embd * b_nb_ * sizeof(float),
+                                     D.stream));
       }
       AFF_HIP_CHECK(hipMemcpyAsync(D.b_emb, x, (size_t)n * n_embd * sizeof(float),
                                    hipMemcpyHostToDevice, D.stream));
@@ -9749,12 +9749,12 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
     const bool use_b12 = !use_w4 && !use_fp8 && !e.sh[d].data && e.sh[d].b12_sm &&
                          (n_embd % 256) == 0;
     if (x) {
-      if (!use_w4 && !use_fp8)
-        AFF_HIP_CHECK(hipMemsetAsync(D.b_emb, 0, (size_t)n_embd * b_nb_ * sizeof(float), D.stream));
       if (b_nb_ <= kNarrowTok) {
         D.check_by_loan_write("batch_head_sample(b_emb)", d, D.b_emb,
                               (size_t)n_embd * b_nb_ * sizeof(float));
       }
+      if (!use_w4 && !use_fp8)
+        AFF_HIP_CHECK(hipMemsetAsync(D.b_emb, 0, (size_t)n_embd * b_nb_ * sizeof(float), D.stream));
       AFF_HIP_CHECK(hipMemcpyAsync(D.b_emb, x, (size_t)n * n_embd * sizeof(float),
                                    hipMemcpyHostToDevice, D.stream));
       if (!use_w4 && !use_fp8)
