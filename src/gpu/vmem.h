@@ -42,7 +42,8 @@ class VirtualSpan {
   // granularity, which is what every offset below is a multiple of.
   bool reserve(int dev, size_t bytes, std::string* err);
 
-  // Grows the mapped prefix to at least `bytes`, zeroing whatever is newly mapped on `zero_on`.
+  // Grows the mapped prefix to at least `bytes`, zeroing whatever is newly mapped on `zero_on`
+  // (skipped when `zero_on == nullptr`).
   // Cheap and a no-op when the prefix already covers it, so a watermark check can call it every
   // tick.
   //
@@ -53,6 +54,12 @@ class VirtualSpan {
   // and stranded experts on the SSD tier.
   bool commit_to(size_t bytes, hipStream_t zero_on, std::string* err);
 
+  // Grows the mapped prefix to at least `target_bytes` (clamped to `reserved_`) in physical chunks
+  // of `seg_bytes` (aligned up to `gran_`, default 512 MiB when 0, remainder on tail), so
+  // `decommit_to()` can release segments back to ROCm/KFD incrementally. If `zero_on == nullptr`,
+  // skips `hipMemsetAsync` (e.g. expert slabs overwritten by H2D DMA before publish).
+  bool commit_segments(size_t target_bytes, size_t seg_bytes, hipStream_t zero_on, std::string* err);
+
   // Shrinks the mapped prefix, releasing the physical pages above `bytes` back to the driver. The
   // caller owns the claim that nothing is reading up there.
   bool decommit_to(size_t bytes, std::string* err);
@@ -61,6 +68,10 @@ class VirtualSpan {
   size_t reserved() const { return reserved_; }
   size_t committed() const { return committed_; }
   size_t granularity() const { return gran_; }
+  size_t segment_count() const { return chunks_.size(); }
+  const std::vector<std::pair<hipMemGenericAllocationHandle_t, size_t>>& chunks() const {
+    return chunks_;
+  }
   void release();
 
   // The driver's minimum mapping unit for device memory. Every reservation and commitment is a
@@ -68,6 +79,7 @@ class VirtualSpan {
   static bool granularity_for(int dev, size_t* out, std::string* err);
 
  private:
+  bool commit_chunk(size_t add, hipStream_t zero_on, std::string* err);
   int dev_ = -1;
   char* base_ = nullptr;
   size_t reserved_ = 0, committed_ = 0, gran_ = 0;

@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <limits>
 #include <thread>
 #include "engine/cpu_dispatch.h"
 #if AFF_CPU_X86
@@ -805,7 +806,8 @@ int32_t Server::acquire_slot(int fd, bool stream, const std::string& envelope,
       remove_ticket();
       return -1;
     }
-    if (!wait_queue_.empty() && wait_queue_.front() == ticket && slot_busy_ != all_busy) {
+    if (!wait_queue_.empty() && wait_queue_.front() == ticket && slot_busy_ != all_busy &&
+        !vram_busy_) {
       for (uint32_t i = 0; i < n_slots_; ++i) {
         if (!(slot_busy_ & (1ull << i))) {
           slot_busy_ |= (1ull << i);
@@ -831,8 +833,8 @@ int32_t Server::acquire_slot(int fd, bool stream, const std::string& envelope,
       }
     }
     slot_cv_.wait_for(lk, kWakeInterval, [&] {
-      return !running_ ||
-             (!wait_queue_.empty() && wait_queue_.front() == ticket && slot_busy_ != all_busy);
+      return !running_ || (!wait_queue_.empty() && wait_queue_.front() == ticket &&
+                           slot_busy_ != all_busy && !vram_busy_);
     });
   }
 }
@@ -888,10 +890,30 @@ void Server::serve_one(int fd) {
   }
   const std::string head = req.substr(0, header_end);
   const std::string body = chunked ? std::move(chunk_dec.out) : req.substr(header_end + 4);
-  const bool is_chat = head.find("/v1/chat/completions") != std::string::npos;
-  const bool is_comp = head.find("/v1/completions") != std::string::npos;
-  const bool is_models = head.find("/v1/models") != std::string::npos;
-  const bool is_health = head.find("/health") != std::string::npos;
+  std::string method, path;
+  {
+    const size_t line_end = head.find("\r\n");
+    const std::string line = (line_end == std::string::npos) ? head : head.substr(0, line_end);
+    const size_t sp1 = line.find(' ');
+    if (sp1 != std::string::npos) {
+      method = line.substr(0, sp1);
+      const size_t sp2 = line.find(' ', sp1 + 1);
+      const std::string target =
+          (sp2 == std::string::npos) ? line.substr(sp1 + 1) : line.substr(sp1 + 1, sp2 - sp1 - 1);
+      const size_t qm = target.find('?');
+      path = (qm == std::string::npos) ? target : target.substr(0, qm);
+    }
+  }
+  const bool is_vram = (path == "/v1/vram");
+  const bool is_chat = !is_vram && (path == "/v1/chat/completions" ||
+                                    head.find("/v1/chat/completions") != std::string::npos);
+  const bool is_comp =
+      !is_vram && !is_chat &&
+      (path == "/v1/completions" || head.find("/v1/completions") != std::string::npos);
+  const bool is_models =
+      !is_vram && (path == "/v1/models" || head.find("/v1/models") != std::string::npos);
+  const bool is_health =
+      !is_vram && (path == "/health" || head.find("/health") != std::string::npos);
 
   // A browser sends OPTIONS before any cross-origin POST and will not send the request itself
   // unless the preflight is answered. Without this every web client fails before it starts.
@@ -914,16 +936,199 @@ void Server::serve_one(int fd) {
     send_all(fd, payload.data(), payload.size());
   };
 
-  auto send_400 = [&](const std::string& msg) {
-    const std::string e = "{\"error\":{\"message\":\"" + json_escape(msg) +
-                          "\",\"type\":\"invalid_request_error\"}}";
-    char h[256];
-    const int n = std::snprintf(h, sizeof(h),
-        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
-        "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n", e.size());
+  auto send_error_json = [&](int code, const char* reason, const std::string& type,
+                             const std::string& msg, const char* extra_hdr = nullptr) {
+    const std::string e =
+        "{\"error\":{\"message\":\"" + json_escape(msg) + "\",\"type\":\"" + json_escape(type) +
+        "\"}}";
+    char h[512];
+    const int n = std::snprintf(
+        h, sizeof(h),
+        "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %zu\r\n"
+        "Access-Control-Allow-Origin: *\r\n%sConnection: close\r\n\r\n",
+        code, reason, e.size(), extra_hdr ? extra_hdr : "");
     send_all(fd, h, (size_t)n);
     send_all(fd, e.data(), e.size());
   };
+
+  auto send_400 = [&](const std::string& msg) {
+    send_error_json(400, "Bad Request", "invalid_request_error", msg);
+  };
+
+  auto format_per_device = [](const std::vector<VramElasticDeviceStatus>& devs) {
+    std::string out = "[";
+    for (size_t i = 0; i < devs.size(); ++i) {
+      if (i > 0) out += ",";
+      const auto& d = devs[i];
+      out += "{\"device\":" + std::to_string(d.device) +
+             ",\"mapped_mib\":" + std::to_string(d.mapped_mib) +
+             ",\"full_mib\":" + std::to_string(d.full_mib) +
+             ",\"free_mib\":" + std::to_string(d.free_mib) +
+             ",\"slots\":" + std::to_string(d.slots) +
+             ",\"slots_full\":" + std::to_string(d.slots_full) + "}";
+    }
+    out += "]";
+    return out;
+  };
+
+  if (is_vram) {
+    if (method != "POST") {
+      send_error_json(405, "Method Not Allowed", "invalid_request_error",
+                      "POST required for /v1/vram", "Allow: POST\r\n");
+      ::close(fd);
+      return;
+    }
+    std::string h_lower = head;
+    for (char& c : h_lower) c = (char)std::tolower((unsigned char)c);
+    std::string ctype_media;
+    const size_t ct_pos = h_lower.find("\r\ncontent-type:");
+    if (ct_pos != std::string::npos) {
+      const size_t v0 = ct_pos + 15;
+      const size_t v1 = h_lower.find("\r\n", v0);
+      std::string raw_ct = (v1 == std::string::npos) ? h_lower.substr(v0)
+                                                     : h_lower.substr(v0, v1 - v0);
+      const size_t semi = raw_ct.find(';');
+      if (semi != std::string::npos) raw_ct.resize(semi);
+      const size_t lo = raw_ct.find_first_not_of(" \t");
+      const size_t hi = raw_ct.find_last_not_of(" \t");
+      if (lo != std::string::npos && hi != std::string::npos)
+        ctype_media = raw_ct.substr(lo, hi - lo + 1);
+    }
+    if (ctype_media != "application/json") {
+      send_error_json(415, "Unsupported Media Type", "invalid_request_error",
+                      "Content-Type must be application/json");
+      ::close(fd);
+      return;
+    }
+
+    std::vector<std::pair<std::string, JsonSpan>> fields;
+    if (!scan_top_level_object(body, &fields)) {
+      send_400("invalid JSON object");
+      ::close(fd);
+      return;
+    }
+    auto count_key = [&](const char* key) {
+      size_t cnt = 0;
+      for (const auto& kv : fields) if (kv.first == key) ++cnt;
+      return cnt;
+    };
+    if (count_key("reserve_mib") != 1u || count_key("device") > 1u) {
+      send_400("reserve_mib is required once (integer >= 0 or null)");
+      ::close(fd);
+      return;
+    }
+    auto parse_nonneg_int = [](const std::string& tok, int64_t* out) -> bool {
+      if (tok.empty()) return false;
+      if (tok.size() > 1 && tok[0] == '0') return false;
+      int64_t val = 0;
+      for (char c : tok) {
+        if (c < '0' || c > '9') return false;
+        const int d = c - '0';
+        if (val > (std::numeric_limits<int64_t>::max() - d) / 10) return false;
+        val = val * 10 + d;
+      }
+      *out = val;
+      return true;
+    };
+
+    const JsonSpan* r_sp = find_field(fields, "reserve_mib");
+    const std::string r_tok = body.substr(r_sp->start, r_sp->end - r_sp->start);
+    bool reserve_is_null = false;
+    int64_t reserve_mib = -1;
+    if (r_tok == "null") {
+      reserve_is_null = true;
+      reserve_mib = -1;
+    } else if (!parse_nonneg_int(r_tok, &reserve_mib)) {
+      send_400("reserve_mib: expected a whole number of MiB (0 or more), or null");
+      ::close(fd);
+      return;
+    }
+
+    int device = -1;
+    if (const JsonSpan* d_sp = find_field(fields, "device")) {
+      const std::string d_tok = body.substr(d_sp->start, d_sp->end - d_sp->start);
+      int64_t dv = -1;
+      if (!parse_nonneg_int(d_tok, &dv) || dv > std::numeric_limits<int>::max()) {
+        send_400("device: expected a non-negative integer");
+        ::close(fd);
+        return;
+      }
+      if (reserve_is_null) {
+        send_400("device cannot be specified when reserve_mib is null");
+        ::close(fd);
+        return;
+      }
+      device = (int)dv;
+    }
+
+    if (!ctx_.resize_vram) {
+      send_400("VRAM needs an engine started with --vram-elastic");
+      ::close(fd);
+      return;
+    }
+
+    {
+      std::unique_lock<std::mutex> lk(slot_mu_);
+      auto can_resize = [&] {
+        return !running_ || (slot_busy_ == 0 && !vram_busy_ && wait_queue_.empty());
+      };
+      if (ctx_.vram_wait_ms > 0) {
+        slot_cv_.wait_for(lk, std::chrono::milliseconds(ctx_.vram_wait_ms), can_resize);
+      }
+      if (!running_) {
+        lk.unlock();
+        send_error_json(503, "Service Unavailable", "server_error", "server is stopping");
+        ::close(fd);
+        return;
+      }
+      if (slot_busy_ != 0 || vram_busy_ || !wait_queue_.empty()) {
+        lk.unlock();
+        send_error_json(409, "Conflict", "model_busy",
+                        "a request is still running; try again when it has finished");
+        ::close(fd);
+        return;
+      }
+      vram_busy_ = true;
+    }
+    struct VramBusyGuard {
+      Server* s;
+      ~VramBusyGuard() {
+        {
+          std::lock_guard<std::mutex> lk(s->slot_mu_);
+          s->vram_busy_ = false;
+        }
+        s->slot_cv_.notify_all();
+      }
+    } vram_guard{this};
+
+    VramElasticStatus vst;
+    std::string rerr;
+    if (!ctx_.resize_vram(reserve_mib, device, &vst, &rerr)) {
+      send_400(rerr.empty() ? "VRAM resize refused" : rerr);
+      ::close(fd);
+      return;
+    }
+
+    std::string j = "{\"status\":\"ok\""
+                    ",\"reserve_mib\":" + std::to_string(vst.reserve_mib) +
+                    ",\"expert_slots\":" + std::to_string(vst.expert_slots) +
+                    ",\"expert_slots_full\":" + std::to_string(vst.expert_slots_full) +
+                    ",\"expert_cache_mib\":" + std::to_string(vst.expert_cache_mib) +
+                    ",\"expert_cache_full_mib\":" + std::to_string(vst.expert_cache_full_mib) +
+                    ",\"vram_free_mib\":" + std::to_string(vst.vram_free_mib) +
+                    ",\"per_device\":" + format_per_device(vst.per_device);
+    if (vst.device >= 0) {
+      j += ",\"device\":" + std::to_string(vst.device) +
+           ",\"vram_free_on_device_mib\":" + std::to_string(vst.vram_free_on_device_mib);
+    }
+    if (!vst.note.empty()) {
+      j += ",\"note\":\"" + json_escape(vst.note) + "\"";
+    }
+    j += "}";
+    reply("application/json", j);
+    ::close(fd);
+    return;
+  }
 
   if (is_health) {
     std::string vram_json = "[";
@@ -936,6 +1141,21 @@ void Server::serve_one(int fd) {
     }
     vram_json += "]";
 
+    std::string elastic_json;
+    if (ctx_.get_vram_elastic_status) {
+      const VramElasticStatus vst = ctx_.get_vram_elastic_status();
+      if (vst.enabled) {
+        elastic_json = ",\"vram_elastic\":{\"enabled\":true"
+                       ",\"reserve_mib\":" + std::to_string(vst.reserve_mib) +
+                       ",\"expert_slots\":" + std::to_string(vst.expert_slots) +
+                       ",\"expert_slots_full\":" + std::to_string(vst.expert_slots_full) +
+                       ",\"expert_cache_mib\":" + std::to_string(vst.expert_cache_mib) +
+                       ",\"expert_cache_full_mib\":" + std::to_string(vst.expert_cache_full_mib) +
+                       ",\"vram_free_mib\":" + std::to_string(vst.vram_free_mib) +
+                       ",\"per_device\":" + format_per_device(vst.per_device) + "}";
+      }
+    }
+
     const int64_t resident = ctx_.get_resident_experts ? ctx_.get_resident_experts() : 0;
     const std::string ver = ctx_.version.empty() ? AFF_VERSION : ctx_.version;
     const std::string sha = ctx_.git_sha.empty() ? AFF_GIT_SHA : ctx_.git_sha;
@@ -947,7 +1167,7 @@ void Server::serve_one(int fd) {
                           ",\"git_sha\":\"" + sha + "\""
                           ",\"build_stamp\":\"" + stamp + "\""
                           ",\"resident_experts\":" + std::to_string(resident) +
-                          ",\"free_vram_mib\":" + vram_json + "}";
+                          ",\"free_vram_mib\":" + vram_json + elastic_json + "}";
     reply("application/json", j);
     ::close(fd);
     return;

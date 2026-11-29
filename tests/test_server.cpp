@@ -7,6 +7,7 @@
 #include <unistd.h>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -495,6 +496,226 @@ void test_preencoded_ids_and_json_string_edges() {
   std::printf("PASS: test_preencoded_ids_and_json_string_edges\n");
 }
 
+void test_vram_elastic_endpoint_and_health() {
+  auto send_req = [](uint16_t port, const std::string& raw) {
+    int fd = connect_loopback(port);
+    write_all(fd, raw);
+    const std::string resp = read_until_eof(fd);
+    ::close(fd);
+    return resp;
+  };
+  auto post_vram = [&](uint16_t port, const std::string& body,
+                       const std::string& ctype = "application/json") {
+    std::string req = "POST /v1/vram HTTP/1.1\r\nHost: localhost\r\n";
+    if (!ctype.empty()) req += "Content-Type: " + ctype + "\r\n";
+    req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
+    return send_req(port, req);
+  };
+
+  // Disabled elastic callback -> /v1/vram returns 400 and /health omits "vram_elastic".
+  {
+    aff::Server srv;
+    aff::ServerContext ctx;
+    ctx.get_vram_elastic_status = []() {
+      aff::VramElasticStatus st;
+      st.enabled = false;
+      return st;
+    };
+    srv.set_context(ctx);
+    srv.set_slots(1);
+    std::string err;
+    CHECK(srv.start("127.0.0.1", 0,
+                    [](const aff::CompletionRequest&, const aff::TokenSink&, aff::GenResult*,
+                       uint32_t) {},
+                    &err));
+    const uint16_t port = srv.port();
+
+    const std::string h_resp = send_req(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(h_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+    CHECK(h_resp.find("\"vram_elastic\"") == std::string::npos);
+
+    const std::string get_resp = send_req(port, "GET /v1/vram HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(get_resp.find("HTTP/1.1 405 Method Not Allowed") != std::string::npos);
+    CHECK(get_resp.find("Allow: POST") != std::string::npos);
+
+    const std::string bad_ct = post_vram(port, R"({"reserve_mib":1024})", "text/plain");
+    CHECK(bad_ct.find("HTTP/1.1 415 Unsupported Media Type") != std::string::npos);
+
+    const std::string no_ct = post_vram(port, R"({"reserve_mib":1024})", "");
+    CHECK(no_ct.find("HTTP/1.1 415 Unsupported Media Type") != std::string::npos);
+
+    const std::string no_cb = post_vram(port, R"({"reserve_mib":1024})");
+    CHECK(no_cb.find("HTTP/1.1 400 Bad Request") != std::string::npos);
+    srv.stop();
+  }
+
+  // Enabled elastic callback: validation, resize all/single/null, /health, and 409 model_busy.
+  {
+    std::mutex busy_mu;
+    std::condition_variable busy_cv;
+    bool gen_started = false;
+    bool gen_release = false;
+
+    std::atomic<bool> resize_enabled{true};
+    std::mutex state_mu;
+    int64_t cur_reserve = 256;
+    uint64_t cur_slots = 4000;
+
+    aff::Server srv;
+    aff::ServerContext ctx;
+    ctx.vram_wait_ms = 0;
+    ctx.resize_vram = [&](int64_t reserve_mib, int device, aff::VramElasticStatus* out,
+                          std::string* err) -> bool {
+      std::lock_guard<std::mutex> lk(state_mu);
+      if (!resize_enabled.load()) {
+        if (err) *err = "vram_elastic disabled";
+        return false;
+      }
+      if (device < -1 || device > 1) {
+        if (err) *err = "invalid device";
+        return false;
+      }
+      cur_reserve = (reserve_mib < 0) ? 256 : reserve_mib;
+      if (reserve_mib < 0) cur_slots = 4000;
+      else if (reserve_mib >= 4096) cur_slots = (device >= 0) ? 3500 : 3000;
+      else cur_slots = 4000;
+
+      out->enabled = true;
+      out->reserve_mib = cur_reserve;
+      out->device = device;
+      out->expert_slots = cur_slots;
+      out->expert_slots_full = 4000;
+      out->expert_cache_mib = cur_slots * 8;
+      out->expert_cache_full_mib = 4000ull * 8;
+      out->per_device = {
+          {0, (device == 1 ? 16000ull : cur_slots * 4), 16000,
+           (uint64_t)(device == 1 ? 256 : cur_reserve),
+           (device == 1 ? 4000 : cur_slots), 4000},
+          {1, (device == 0 ? 16000ull : cur_slots * 4), 16000,
+           (uint64_t)(device == 0 ? 256 : cur_reserve),
+           (device == 0 ? 4000 : cur_slots), 4000},
+      };
+      out->vram_free_mib = (device >= 0) ? out->per_device[(size_t)device].free_mib : cur_reserve;
+      if (device >= 0) {
+        out->vram_free_on_device_mib = out->per_device[(size_t)device].free_mib;
+      }
+      return true;
+    };
+    ctx.get_vram_elastic_status = [&]() {
+      std::lock_guard<std::mutex> lk(state_mu);
+      aff::VramElasticStatus st;
+      st.enabled = true;
+      st.reserve_mib = cur_reserve;
+      st.expert_slots = cur_slots;
+      st.expert_slots_full = 4000;
+      st.expert_cache_mib = cur_slots * 8;
+      st.expert_cache_full_mib = 4000ull * 8;
+      st.vram_free_mib = (uint64_t)cur_reserve;
+      st.per_device = {{0, cur_slots * 4, 16000, (uint64_t)cur_reserve, cur_slots, 4000},
+                       {1, cur_slots * 4, 16000, (uint64_t)cur_reserve, cur_slots, 4000}};
+      return st;
+    };
+
+    srv.set_context(ctx);
+    srv.set_slots(1);
+    std::string err;
+    CHECK(srv.start("127.0.0.1", 0,
+                    [&](const aff::CompletionRequest&, const aff::TokenSink& sink,
+                        aff::GenResult* res, uint32_t) {
+                      {
+                        std::lock_guard<std::mutex> lk(busy_mu);
+                        gen_started = true;
+                      }
+                      busy_cv.notify_all();
+                      {
+                        std::unique_lock<std::mutex> lk(busy_mu);
+                        busy_cv.wait(lk, [&] { return gen_release; });
+                      }
+                      sink("ok", aff::Delta::Content, false);
+                      res->content = "ok";
+                      res->completion_tokens = 1;
+                    },
+                    &err));
+    const uint16_t port = srv.port();
+
+    // Validation checks -> 400
+    for (const char* bad_json : {
+             "[]",
+             "{}",
+             R"({"reserve_mib":-1})",
+             R"({"reserve_mib":12.5})",
+             R"({"reserve_mib":"4096"})",
+             R"({"reserve_mib":true})",
+             R"({"reserve_mib":4096,"device":-1})",
+             R"({"reserve_mib":4096,"device":"0"})",
+             R"({"reserve_mib":null,"device":0})",
+             R"({"reserve_mib":4096,"device":5})",
+         }) {
+      const std::string r = post_vram(port, bad_json);
+      CHECK(r.find("HTTP/1.1 400 Bad Request") != std::string::npos);
+    }
+
+    // Valid shrink with charset parameter on Content-Type
+    const std::string shrink_r =
+        post_vram(port, R"({"reserve_mib":4096})", "application/json; charset=utf-8");
+    CHECK(shrink_r.find("HTTP/1.1 200 OK") != std::string::npos);
+    CHECK(shrink_r.find(R"("status":"ok")") != std::string::npos);
+    CHECK(shrink_r.find(R"("reserve_mib":4096)") != std::string::npos);
+    CHECK(shrink_r.find(R"("expert_slots":3000)") != std::string::npos);
+    CHECK(shrink_r.find(R"("per_device":[)") != std::string::npos);
+    CHECK(shrink_r.find(R"("vram_free_on_device_mib")") == std::string::npos);
+
+    // Health check reflects vram_elastic status
+    const std::string health_r = send_req(port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    CHECK(health_r.find("HTTP/1.1 200 OK") != std::string::npos);
+    CHECK(health_r.find(R"("vram_elastic":{"enabled":true)") != std::string::npos);
+    CHECK(health_r.find(R"("reserve_mib":4096)") != std::string::npos);
+
+    // Single-device resize adds device + vram_free_on_device_mib
+    const std::string dev_r = post_vram(port, R"({"reserve_mib":4096,"device":1})");
+    CHECK(dev_r.find("HTTP/1.1 200 OK") != std::string::npos);
+    CHECK(dev_r.find(R"("device":1,"vram_free_on_device_mib":4096)") != std::string::npos);
+
+    // Null reserve restores default reserve
+    const std::string null_r = post_vram(port, R"({"reserve_mib":null})");
+    CHECK(null_r.find("HTTP/1.1 200 OK") != std::string::npos);
+    CHECK(null_r.find(R"("reserve_mib":256)") != std::string::npos);
+    CHECK(null_r.find(R"("expert_slots":4000)") != std::string::npos);
+
+    // Busy inference returns 409 model_busy
+    std::string chat_resp;
+    std::thread chat_th([&] {
+      const std::string cbody = R"({"messages":[{"role":"user","content":"hi"}]})";
+      chat_resp = send_req(port, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                                 "Content-Length: " +
+                                     std::to_string(cbody.size()) + "\r\n\r\n" + cbody);
+    });
+    {
+      std::unique_lock<std::mutex> lk(busy_mu);
+      busy_cv.wait(lk, [&] { return gen_started; });
+    }
+    const std::string busy_r = post_vram(port, R"({"reserve_mib":4096})");
+    CHECK(busy_r.find("HTTP/1.1 409 Conflict") != std::string::npos);
+    CHECK(busy_r.find(R"("type":"model_busy")") != std::string::npos);
+
+    {
+      std::lock_guard<std::mutex> lk(busy_mu);
+      gen_release = true;
+    }
+    busy_cv.notify_all();
+    chat_th.join();
+    CHECK(chat_resp.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    // Once idle again, POST /v1/vram succeeds
+    const std::string after_r = post_vram(port, R"({"reserve_mib":4096})");
+    CHECK(after_r.find("HTTP/1.1 200 OK") != std::string::npos);
+
+    srv.stop();
+  }
+
+  std::printf("PASS: test_vram_elastic_endpoint_and_health\n");
+}
+
 } // namespace
 
 int main() {
@@ -505,6 +726,7 @@ int main() {
   test_server_fifo_and_disconnect_abort();
   test_post_send_ordering_and_slot_hold();
   test_preencoded_ids_and_json_string_edges();
+  test_vram_elastic_endpoint_and_health();
   std::printf("PASS: all server tests passed.\n");
   return 0;
 }
