@@ -501,6 +501,7 @@ struct DenseGpu::Impl {
     float* e_in = nullptr; float* e_out = nullptr; float* e_stage = nullptr;
     uint32_t e_tile = 0;
     size_t e_in_bytes = 0, e_out_bytes = 0, e_stg_bytes = 0;
+    bool e_narrow = false;
     hipEvent_t ev_eng = nullptr, ev_eng_done = nullptr;
     hipEvent_t ev_idx = nullptr, ev_idx_read = nullptr;
     // ---- THE FOUR STAGING RINGS -----------------------------------------------------------------
@@ -585,6 +586,8 @@ struct DenseGpu::Impl {
     size_t b_qtm_bytes = 0;                      // byte capacity of b_qtm
     size_t b_q_c_end = 0;                        // byte end of c_* alias band in b_q
     size_t b_q_i_tail_off = 0;                   // byte start of i_q8/i_qs/i_w tail in b_q
+    mutable size_t b_q_loan_lo = 0;              // loaned slice [lo, hi) byte bounds inside b_q
+    mutable size_t b_q_loan_hi = 0;
     void*  b_hc_alloc = nullptr;                 // original b_hc allocation (for loan ranges/parity)
     void*  b_hc_next_alloc = nullptr;            // original b_hc_next allocation
     float* b_pre_base = nullptr;                 // original b_pre allocation (for parity)
@@ -600,6 +603,15 @@ struct DenseGpu::Impl {
       const uintptr_t base = reinterpret_cast<uintptr_t>(b_q);
       const uintptr_t addr = reinterpret_cast<uintptr_t>(p);
       return addr >= base && addr < base + b_q_floats * sizeof(float);
+    }
+    bool overlaps_bq_loan(const void* p, size_t bytes) const {
+      if (!b_q || b_q_loan_hi <= b_q_loan_lo || !p || !bytes) return false;
+      const uintptr_t base = reinterpret_cast<uintptr_t>(b_q);
+      const uintptr_t la = base + b_q_loan_lo;
+      const uintptr_t lb = base + b_q_loan_hi;
+      const uintptr_t pa = reinterpret_cast<uintptr_t>(p);
+      const uintptr_t pb = pa + bytes;
+      return pa < lb && pb > la;
     }
     uint32_t* h_rsel = nullptr;  float* h_rwt = nullptr;  uint32_t* h_rn = nullptr;
     // Pinned staging for the host side of every transfer. A hipMemcpyAsync out of pageable memory is
@@ -977,7 +989,8 @@ static bool ensure_comp_scratch(DevT& D, uint32_t tok, uint32_t width,
 
   const size_t usable_bq =
       (D.b_q && D.b_q_floats) ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u)) : 0u;
-  const size_t c_limit = (D.b_q_i_tail_off > 0u) ? D.b_q_i_tail_off : usable_bq;
+  size_t c_limit = (D.b_q_i_tail_off > 0u) ? D.b_q_i_tail_off : usable_bq;
+  if (D.b_q_loan_hi > D.b_q_loan_lo) c_limit = std::min(c_limit, D.b_q_loan_lo);
 
   if (!base_ok) {
     const uint32_t target_tok = std::max(tok, D.c_cap_tok);
@@ -6550,10 +6563,12 @@ bool DenseGpu::idx_grow(void* devp, uint32_t n, uint32_t n_head, uint32_t dim,
                                            : 0u)
           : 0u;
   const size_t head_floor = std::max(bot_bytes, c_used);
+  const size_t cand_tail_off = (tail_bytes <= usable_bq) ? (usable_bq - tail_bytes) : 0u;
+  const bool loan_ok = !(D.b_q_loan_hi > D.b_q_loan_lo && cand_tail_off < D.b_q_loan_hi);
   // Persistent tail [i_q8, i_qs, i_w] sits at the top of b_q so i_w written during batch_compress
-  // never overlaps c_* in [0, c_used) or i_q/i_sc in [0, bot_bytes).
+  // never overlaps c_* in [0, c_used) or i_q/i_sc in [0, bot_bytes) or loaned decode slices.
   if (dense_arena_alias_enabled() && D.b_q && tail_bytes <= usable_bq &&
-      head_floor <= usable_bq - tail_bytes) {
+      head_floor <= usable_bq - tail_bytes && loan_ok) {
     const size_t tail_off = usable_bq - tail_bytes;
     uint8_t* const base = reinterpret_cast<uint8_t*>(D.b_q);
     D.i_q = reinterpret_cast<float*>(base);
@@ -7019,10 +7034,17 @@ bool DenseGpu::engram_grow(void* devp, uint32_t tile, uint32_t in_dim, uint32_t 
   Impl::Dev& D = *(Impl::Dev*)devp;
   if (!D.ev_eng) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng, hipEventDisableTiming));
   if (!D.ev_eng_done) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng_done, hipEventDisableTiming));
+  const bool want_narrow = (tile <= kNarrowTok);
+  const uint32_t eff_tile = want_narrow ? kNarrowTok : tile;
   size_t raw_in = 0, raw_out = 0, raw_stg = 0;
-  engram_buf_bytes(tile, in_dim, out_dim, raw_mxfp8, &raw_in, &raw_out, &raw_stg);
-  if (D.e_tile >= tile && D.e_in && D.e_in_bytes >= raw_in && D.e_out_bytes >= raw_out &&
-      D.e_stg_bytes >= raw_stg)
+  // Decode (tile <= kNarrowTok) packs compactly inside b_q below any loaned decode slots and stays
+  // valid for both f32 and raw_mxfp8 paths without relayout (~2.3 MiB <= 64 MiB guard).
+  engram_buf_bytes(eff_tile, in_dim, out_dim, want_narrow ? false : raw_mxfp8, &raw_in, &raw_out,
+                   &raw_stg);
+  const bool alias_bq = (D.e_in && D.is_bq_alias(D.e_in));
+  const bool mode_ok = (!alias_bq || D.e_narrow == want_narrow);
+  if (mode_ok && D.e_tile >= eff_tile && D.e_in && D.e_in_bytes >= raw_in &&
+      D.e_out_bytes >= raw_out && D.e_stg_bytes >= raw_stg)
     return true;
   for (void** p : {(void**)&D.e_in, (void**)&D.e_out, (void**)&D.e_stage}) {
     if (*p && !D.is_bq_alias(*p)) (void)hipFree(*p);
@@ -7030,17 +7052,22 @@ bool DenseGpu::engram_grow(void* devp, uint32_t tile, uint32_t in_dim, uint32_t 
   }
   D.e_tile = 0u;
   D.e_in_bytes = D.e_out_bytes = D.e_stg_bytes = 0u;
+  D.e_narrow = false;
   const size_t b_in = align256(raw_in);
   const size_t b_out = align256(raw_out);
   const size_t b_stg = align256(raw_stg);
   const size_t usable_bq =
       (D.b_q && D.b_q_floats) ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u)) : 0u;
+  const size_t bq_limit =
+      (want_narrow && D.b_q_loan_hi > D.b_q_loan_lo) ? std::min(usable_bq, D.b_q_loan_lo)
+                                                     : usable_bq;
   // Engram runs before hc_pre/attn_qkv/compress/indexer, so all other b_q sub-allocations are dead.
-  if (dense_arena_alias_enabled() && D.b_q && b_in + b_out + b_stg <= usable_bq) {
+  if (dense_arena_alias_enabled() && D.b_q && b_in + b_out + b_stg <= bq_limit) {
     uint8_t* const base = reinterpret_cast<uint8_t*>(D.b_q);
     D.e_in = reinterpret_cast<float*>(base);
     D.e_out = reinterpret_cast<float*>(base + b_in);
     D.e_stage = reinterpret_cast<float*>(base + b_in + b_out);
+    D.e_narrow = want_narrow;
   } else {
     if (hipMalloc(&D.e_in, raw_in) != hipSuccess) return false;
     if (hipMalloc(&D.e_out, raw_out) != hipSuccess) return false;
@@ -7048,7 +7075,7 @@ bool DenseGpu::engram_grow(void* devp, uint32_t tile, uint32_t in_dim, uint32_t 
     // for the GEMM. At one token the two layouts are the same and the transpose is skipped.
     if (hipMalloc(&D.e_stage, raw_stg) != hipSuccess) return false;
   }
-  D.e_tile = tile;
+  D.e_tile = eff_tile;
   D.e_in_bytes = raw_in;
   D.e_out_bytes = raw_out;
   D.e_stg_bytes = raw_stg;
@@ -7100,6 +7127,9 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
       if (all_fit) tile = cand_tile;
     }
   }
+  if (tile > kNarrowTok && prefill_reclaim_pre_cb_) {
+    prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
+  }
   const uint32_t hc_stride = batched ? b_nb_ : n;
   const size_t token_bytes = raw_mxfp8 ? ((size_t)in_dim + (size_t)(in_dim / 32u))
                                        : (size_t)in_dim * sizeof(float);
@@ -7109,6 +7139,14 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
     Impl::Dev& D = impl_->dev[d];
     AFF_HIP_CHECK(hipSetDevice(D.id));
     if (!engram_grow(&D, tile, in_dim, (uint32_t)out_dim, raw_mxfp8)) return false;
+    if (tile <= kNarrowTok &&
+        (D.overlaps_bq_loan(D.e_in, D.e_in_bytes) || D.overlaps_bq_loan(D.e_out, D.e_out_bytes) ||
+         D.overlaps_bq_loan(D.e_stage, D.e_stg_bytes))) {
+      aff::ui::fatal("fatal: decode engram buffers overlap vram_loan range on dev %zu "
+                     "(tile=%u loan=[0x%zx, 0x%zx))\n",
+                     d, tile, D.b_q_loan_lo, D.b_q_loan_hi);
+      std::abort();
+    }
     if (!(batched ? (void*)D.b_hc : (void*)D.d_hc)) return false;
     if (batched) {
       D.b_ar_precollapsed = false;
@@ -9525,7 +9563,10 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
     return true;
   };
   Impl::Dev& D0 = impl_->dev[0];
-  bool pack_tm = (R > 1u) && (n < b_nb_) && D0.b_q && (D0.b_q_floats >= (size_t)vocab * n);
+  const size_t d0_bq_avail = (b_nb_ <= kNarrowTok && D0.b_q_loan_lo > 0u)
+                                 ? std::min(D0.b_q_floats, D0.b_q_loan_lo / sizeof(float))
+                                 : D0.b_q_floats;
+  bool pack_tm = (R > 1u) && (n < b_nb_) && D0.b_q && (d0_bq_avail >= (size_t)vocab * n);
   const bool hs_bf16 = pack_tm && head_sample_bf16_enabled();
   uint64_t r0_band[kMaxRanks] = {};
   uint64_t nr_band[kMaxRanks] = {};
@@ -9535,7 +9576,10 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
     if (d > 0 && nr_band[d]) {
       Impl::Dev& D = impl_->dev[d];
       const size_t packed_elems = (size_t)nr_band[d] * n;
-      if (D.b_q && D.b_q_floats >= packed_elems) peer_src[d] = D.b_q;
+      const size_t d_bq_avail = (b_nb_ <= kNarrowTok && D.b_q_loan_lo > 0u)
+                                    ? std::min(D.b_q_floats, D.b_q_loan_lo / sizeof(float))
+                                    : D.b_q_floats;
+      if (D.b_q && d_bq_avail >= packed_elems) peer_src[d] = D.b_q;
       else if ((size_t)r0_band[d] * b_nb_ >= packed_elems) peer_src[d] = D.b_head;
       else pack_tm = false;
     }
@@ -10630,8 +10674,11 @@ void DenseGpu::set_prefill_reclaim_cb(void (*pre_cb)(void*), void (*post_cb)(voi
 void DenseGpu::vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) const {
   if (!out) return;
   out->clear();
-  if (!vram_loan_enabled() || !impl_ || rank >= impl_->dev.size() || !b_cap_) return;
+  if (!impl_ || rank >= impl_->dev.size()) return;
   const Impl::Dev& D = impl_->dev[rank];
+  D.b_q_loan_lo = 0u;
+  D.b_q_loan_hi = 0u;
+  if (!vram_loan_enabled() || !b_cap_) return;
   constexpr size_t kGuard = 64u << 20;
   auto push_tail = [&](void* base, size_t total, size_t guard_off) {
     if (!base || total <= guard_off) return;
@@ -10659,7 +10706,13 @@ void DenseGpu::vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) co
     if (D.is_bq_alias(D.c_kv)) bq_guard = std::max(bq_guard, align256(D.b_q_c_end) + (4u << 20));
     if (D.i_sc == D.b_q && a_maxcomp_)
       bq_guard = std::max(bq_guard, align256((size_t)kNarrowTok * a_maxcomp_ * sizeof(float)));
+    const size_t n_before = out->size();
     push_tail(D.b_q, bq_hi, bq_guard);
+    if (out->size() > n_before && D.b_q) {
+      D.b_q_loan_lo = (size_t)(reinterpret_cast<const uint8_t*>(out->back().ptr) -
+                               reinterpret_cast<const uint8_t*>(D.b_q));
+      D.b_q_loan_hi = D.b_q_loan_lo + out->back().bytes;
+    }
   }
   {
     const size_t u_res = align256(std::max<size_t>((size_t)b_u_cap_ * b_cap_ * sizeof(float),

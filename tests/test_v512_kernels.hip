@@ -1378,6 +1378,84 @@ int check_pinchunk_boundary_memcpy_parity() {
   return 0;
 }
 
+int check_vram_loan_engram_and_lazy_grow_isolation() {
+  aff::DenseGpu dg;
+  std::string err;
+  const uint32_t cap = 4096u, n_embd = 5120u, n_hc = 4u, n_head = 32u, width = 512u,
+                 max_mid = 8192u, vocab = 1024u, idx_topk = 64u, in_dim = 6144u;
+  const uint32_t out_dim = (n_hc + 1u) * n_embd;  // 25600
+  assert(dg.init(max_mid, n_embd, &err, 1u));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  uint32_t comp_rows[2] = {64u, 64u};
+  assert(dg.attn_init(2u, 32u, width, n_head, n_head, comp_rows, aff::KvDtype::FP8R,
+                      aff::kIdxDim, 16u, &err));
+  assert(dg.batch_init(cap, n_embd, n_hc, n_head, width, max_mid, vocab, idx_topk, &err));
+  const uint32_t ratios[2] = {1u, 1u};
+  const uint8_t key_layers[2] = {1u, 0u};
+  assert(dg.reserve_runtime(2u, ratios, width, aff::kIdxDim, n_head, &err, key_layers));
+
+  assert(dg.engram_reserve(cap, in_dim, out_dim));
+
+  ::setenv("AFF_VRAM_LOAN", "1", 1);
+  ::setenv("AFF_ENGRAM_TILE_MAX", "1408", 1);
+  std::vector<aff::DenseGpu::VramLoanRange> ranges;
+  dg.vram_loan_ranges(0u, &ranges);
+  assert(!ranges.empty());
+
+  struct CbState { int pre = 0, post = 0; } cbs{};
+  dg.set_prefill_reclaim_cb(
+      [](void* ctx) { ++static_cast<CbState*>(ctx)->pre; },
+      [](void* ctx) { ++static_cast<CbState*>(ctx)->post; }, &cbs);
+
+  const aff::Model::DenseOps dops = dg.ops();
+  const aff::Model::BatchOps bops = dg.batch_ops();
+  std::vector<uint8_t> w_fp8((size_t)out_dim * in_dim, 0x38u);
+  std::vector<uint8_t> w_sc((size_t)(out_dim / 128u) * (in_dim / 128u), 0x7fu);
+  std::vector<float> qk_vec((size_t)n_hc * n_embd, 0.25f);
+  const int32_t h_wkv =
+      dops.reg(dops.ctx, "blk.1.engram_wkv", w_fp8.data(), w_sc.data(), aff::AFF_FP8_E4M3,
+               out_dim, in_dim);
+  const int32_t h_qk = dops.reg_vec(dops.ctx, qk_vec.data(), qk_vec.size());
+  assert(h_wkv >= 0 && h_qk >= 0);
+
+  // 1. Prefill (1408 tokens): pushes e_out + e_stage past 64 MiB inside b_q (to ~154.5 MiB).
+  const size_t mxfp8_tok_bytes = (size_t)in_dim + (size_t)(in_dim / 32u);
+  std::vector<float> emb_prefill((size_t)1408u * n_embd, 0.1f);
+  std::vector<uint8_t> raw_prefill((size_t)1408u * mxfp8_tok_bytes, 0x38u);
+  assert(bops.begin(bops.ctx, 1408u, 0u, emb_prefill.data(), n_embd, n_hc));
+  assert(cbs.pre == 1 && cbs.post == 0);
+  assert(bops.engram_mxfp8(bops.ctx, h_wkv, h_qk, raw_prefill.data(), 1408u, in_dim, n_embd, n_hc,
+                           1e-6f));
+  assert(hipGetLastError() == hipSuccess);
+
+  // 2. Decode (5 tokens batched + 1 token unbatched): previously kept prefill's 154.5 MiB
+  // b_q offsets and corrupted active vram_loan slots during decode. Must repack < 64 MiB and
+  // trigger zero loan-overlap aborts across both mxfp8 and f32 paths.
+  std::vector<float> emb_dec((size_t)5u * n_embd, 0.1f);
+  std::vector<uint8_t> raw_dec((size_t)5u * mxfp8_tok_bytes, 0x38u);
+  std::vector<float> f32_dec((size_t)5u * in_dim, 0.1f);
+  assert(bops.begin(bops.ctx, 5u, 1408u, emb_dec.data(), n_embd, n_hc));
+  assert(cbs.post == 1);
+  assert(bops.engram_mxfp8(bops.ctx, h_wkv, h_qk, raw_dec.data(), 5u, in_dim, n_embd, n_hc, 1e-6f));
+  assert(bops.engram(bops.ctx, h_wkv, h_qk, f32_dec.data(), 5u, in_dim, n_embd, n_hc, 1e-6f));
+  dops.hc_seed(dops.ctx, emb_dec.data(), n_embd, n_hc);
+  assert(dops.engram_mxfp8(dops.ctx, h_wkv, h_qk, raw_dec.data(), in_dim, n_embd, n_hc, 1e-6f));
+  assert(dops.engram(dops.ctx, h_wkv, h_qk, f32_dec.data(), in_dim, n_embd, n_hc, 1e-6f));
+
+  // 3. Direct wide engram call without a wide begin() still triggers prefill reclaim callback.
+  const int pre_before = cbs.pre;
+  assert(bops.engram_mxfp8(bops.ctx, h_wkv, h_qk, raw_prefill.data(), 1408u, in_dim, n_embd, n_hc,
+                           1e-6f));
+  assert(cbs.pre == pre_before + 1);
+  dg.sync_devices();
+  assert(hipGetLastError() == hipSuccess);
+
+  ::unsetenv("AFF_ENGRAM_TILE_MAX");
+  ::unsetenv("AFF_VRAM_LOAN");
+  std::printf("PASS: DenseGpu vram_loan Engram prefill->decode isolation\n");
+  return 0;
+}
+
 int check_draft_graph_per_stage_warmup_and_abort() {
   ::setenv("AFF_DSPARK_HIP_GRAPH", "1", 1);
   aff::DenseGpu dg;
@@ -1457,6 +1535,7 @@ int main() {
   if (check_flash_lowm_nosplit_parity() != 0) return 1;
   if (check_hip_graph_capture_replay_parity() != 0) return 1;
   if (check_vram_loan_ranges_and_reclaim_invariants() != 0) return 1;
+  if (check_vram_loan_engram_and_lazy_grow_isolation() != 0) return 1;
   if (check_pinchunk_boundary_memcpy_parity() != 0) return 1;
   if (check_draft_graph_per_stage_warmup_and_abort() != 0) return 1;
   std::printf("PASS: test_v512_kernels\n");

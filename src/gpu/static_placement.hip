@@ -250,6 +250,7 @@ struct StaticPlacement::Impl {
     bool copying = false;
     bool published = false;
     bool use_pending = false;
+    bool pending_use_record = false;
     hipEvent_t ev_copy = nullptr;
     hipEvent_t ev_use = nullptr;
   };
@@ -3499,6 +3500,13 @@ void StaticPlacement::engine_retire(void* const* streams) {
   const size_t R = devs_.size();
   const size_t n_total = (size_t)n_layer_ * n_expert_;
   const uint64_t ss = slot_stride();
+  int prev = 0;
+  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  struct DevRestore {
+    int dev;
+    bool active;
+    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
+  } dev_restore{prev, have_prev};
   auto recount_bonus_locked = [&] {
     uint64_t cnt = 0;
     for (const auto& owners : I.bonus_owner)
@@ -3842,6 +3850,20 @@ void StaticPlacement::engine_retire(void* const* streams) {
     AFF_HIP_CHECK(hipEventRecord(br.ev, (hipStream_t)streams[br.dv]));
     br.pending_record = false;
     br.active = true;
+  }
+  // Quarantine promoted-away VRAM loan slots strictly AFTER flush() has published the new
+  // base table entries on the compute stream so no kernel naming the old loaned pointer runs after
+  // ev_use is recorded.
+  for (size_t dv = 0; dv < R && dv < I.loan_slots.size(); ++dv) {
+    for (auto& ls : I.loan_slots[dv]) {
+      if (!ls.pending_use_record) continue;
+      if (ls.ev_use && streams[dv]) {
+        AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+        AFF_HIP_CHECK(hipEventRecord(ls.ev_use, (hipStream_t)streams[dv]));
+        ls.use_pending = true;
+      }
+      ls.pending_use_record = false;
+    }
   }
 }
 
@@ -4340,12 +4362,12 @@ void StaticPlacement::loan_free_expert_on_promote(uint32_t idx) {
     for (auto& ls : I.loan_slots[dv]) {
       if (ls.owner != idx) continue;
       ls.owner = UINT32_MAX;
-      ls.published = false;
-      ls.copying = false;
-      if (ls.ev_use && dv < I.compute_streams.size() && I.compute_streams[dv]) {
-        (void)hipSetDevice(devs_[dv]);
-        (void)hipEventRecord(ls.ev_use, I.compute_streams[dv]);
-        ls.use_pending = true;
+      // Leave ls.copying intact if a loan H2D is still in flight on I.mv[dv]; loan_tick_admit()
+      // retires it once ls.ev_copy signals and sees ls.owner == UINT32_MAX.
+      if (ls.published) {
+        ls.published = false;
+        // Deferred until after engine_retire()'s flush() so ls.ev_use sits after plc_publish_hip.
+        ls.pending_use_record = true;
       }
     }
   }
@@ -4373,7 +4395,7 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
   }
   Impl::LoanSlot* slot = nullptr;
   for (auto& ls : I.loan_slots[dv]) {
-    if (!ls.copying && !ls.published) { slot = &ls; break; }
+    if (!ls.copying && !ls.published && !ls.pending_use_record) { slot = &ls; break; }
   }
   if (!slot) return false;
   const uint64_t ss = shard_.stride;
@@ -4457,22 +4479,23 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
     }
     flush_dv();
 
-    if (dv < I.loan_need_barrier.size() && I.loan_need_barrier[dv]) {
-      if (I.loan_prefill_barrier[dv]) {
-        AFF_HIP_CHECK(hipEventRecord(I.loan_prefill_barrier[dv], cst));
-        AFF_HIP_CHECK(hipStreamWaitEvent(mst, I.loan_prefill_barrier[dv], 0));
-      }
-      I.loan_need_barrier[dv] = 0u;
+    // 2. Periodically admit hot pooled experts into free loan slots (or evict cold ones),
+    // yielding whenever primary slab moves are in flight or shadow free_slab drops below half so
+    // background VRAM loans never stall or starve primary expert promotions.
+    bool primary_copying = false;
+    for (const Impl::Move& M : I.moves) {
+      if (M.state == Impl::Move::State::Copying) { primary_copying = true; break; }
     }
+    const size_t min_free_slab = std::max<size_t>(2u, shadow_slots_ / 2u);
+    if (primary_copying || I.free_slab.size() < min_free_slab) continue;
 
-    // 2. Periodically admit hot pooled experts into free loan slots (or evict cold ones).
     if (n_free > 0u) {
       if ((tick & 7u) != 0u) continue;
     } else if ((tick & 31u) != 0u) {
       continue;
     }
     if (!heat_.ready()) continue;
-    constexpr size_t kMaxAdmitPerTick = 2u;
+    constexpr size_t kMaxAdmitPerTick = 1u;
     size_t issued = 0u;
     const size_t bonus_limit = bonus_off_.size();
     static thread_local std::vector<uint8_t> copying_mask;
@@ -4579,7 +4602,9 @@ void StaticPlacement::reclaim_vram_loan() {
     bool any_pub = false, any_state = false;
     for (const auto& ls : I.loan_slots[dv]) {
       any_pub |= ls.published;
-      any_state |= (ls.published || ls.copying || ls.use_pending || ls.owner != UINT32_MAX);
+      any_state |=
+          (ls.published || ls.copying || ls.use_pending || ls.pending_use_record ||
+           ls.owner != UINT32_MAX);
     }
     if (!has_mv && !any_state) continue;
     AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
@@ -4614,11 +4639,10 @@ void StaticPlacement::reclaim_vram_loan() {
       ls.copying = false;
       ls.published = false;
       ls.use_pending = false;
+      ls.pending_use_record = false;
     }
-    if (any_pub) {
-      flush_dv();
-      if (cst) AFF_HIP_CHECK(hipStreamSynchronize(cst));
-    }
+    if (any_pub) flush_dv();
+    if (any_state && cst) AFF_HIP_CHECK(hipStreamSynchronize(cst));
   }
   loan_any_active_ = false;
   ++estats_.loan_reclaims;
