@@ -19,7 +19,6 @@
 #include "engine/threadpool.h"
 #include "threadpool.h"
 #include "engine/instrument.h"
-#include "gpu/attention_gpu.h"          // kAttnBatch: the prefill attention sub-batch
 #include "quant/source_dtypes.h"
 
 #include "ui/log.h"

@@ -1,7 +1,6 @@
 // Token sampling: temperature, top-k, top-p, min-p, and repetition penalty.
 #pragma once
 #include <cstdint>
-#include <vector>
 
 namespace aff {
 
@@ -22,20 +21,6 @@ struct SamplerConfig {
   uint32_t dry_window = 512;
   uint32_t dry_min_repeats = 4;
   uint64_t seed = 0;
-};
-
-class Sampler {
-public:
-  explicit Sampler(const SamplerConfig& c) : cfg_(c), rng_(c.seed ? c.seed : 0x243F6A8885A308D3ull) {}
-  // Samples from `logits` (modified in place), honouring `history` for the repetition penalty.
-  uint32_t sample(std::vector<float>& logits, const std::vector<uint32_t>& history);
-  uint32_t argmax(const std::vector<float>& logits) const;
-  const SamplerConfig& config() const { return cfg_; }
-
-private:
-  SamplerConfig cfg_;
-  uint64_t rng_;
-  double next_uniform();
 };
 
 } // namespace aff

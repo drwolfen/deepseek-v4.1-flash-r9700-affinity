@@ -30,6 +30,10 @@ namespace aff {
 // path, it is a buffer overrun. gpu/batch_kernels.h's kNarrowTok is this.
 constexpr uint32_t kSpecTok = 16;
 
+// Maximum sub-batch of tokens attended in one prefill launch. Kept here alongside kSpecTok so
+// engine/ depends on zero HIP headers while dense_gpu / attention_gpu share the single definition.
+constexpr uint32_t kAttnBatch = 256;
+
 // ---- elementwise / norms ----------------------------------------------------------------------
 
 void  rms_norm(const float* x, const float* weight, uint64_t n, float eps, float* out) noexcept;

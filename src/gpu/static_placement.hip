@@ -9,11 +9,9 @@
 #include "gpu/hip_common.h"
 #include "gpu/moe_plan.h"
 #include "gpu/trace.h"
-#include "engine/expert_kernel.h"
 #include "engine/instrument.h"
 #include "engine/ops.h"
 #include "engine/route_trace.h"
-#include "engine/threadpool.h"
 #include "quant/imatrix.h"
 
 #include "ui/log.h"

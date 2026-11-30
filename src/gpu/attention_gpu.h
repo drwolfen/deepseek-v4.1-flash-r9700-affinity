@@ -1,6 +1,7 @@
 // Shared-KV MQA attention on device. See attention_gpu.hip for the semantics that matter.
 #pragma once
 
+#include "engine/ops.h"
 #include <cstdint>
 
 namespace aff {
@@ -117,7 +118,6 @@ void kv_store_hip(KvDtype d, const float* kv, void* slot, uint32_t width, uint32
 //
 // The slot rule is then ABSOLUTE: position q lives at q % ring_slots, at every batch size and in
 // decode as well. That is what removes the old `raw_head` cursor rather than complicating it.
-constexpr uint32_t kAttnBatch = 256;
 inline uint32_t attn_ring_slots(uint32_t sliding) { return sliding + kAttnBatch - 1; }
 
 // `q` is [n_head, width], already RoPE'd. `raw` is the ring and `comp` is [n_comp] rows, each

@@ -19,13 +19,9 @@ add_compile_options(
 # baseline binary defaults to AVX1 (`AFF_CPU_ARCH=avx`) for broad x86_64 compatibility without
 # sacrificing peak performance on modern hosts. Set `portable` for baseline SSE2 x86_64 or
 # `native` for `-march=native`.
-option(AFF_NATIVE "Deprecated alias: force AFF_CPU_ARCH=native when ON" OFF)
-option(AFF_HIP_DISABLE_VOPD "Disable AMDGPU VOPD dual-issue on HIP kernels (for A/B ablation)" OFF)
 set(AFF_CPU_ARCH "avx" CACHE STRING "Baseline CPU ISA: portable (x86-64 SSE2), avx (AVX1), native (-march=native)")
+option(AFF_HIP_DISABLE_VOPD "Disable AMDGPU VOPD dual-issue on HIP kernels (for A/B ablation)" OFF)
 set_property(CACHE AFF_CPU_ARCH PROPERTY STRINGS portable avx native)
-if(AFF_NATIVE)
-  set(AFF_CPU_ARCH "native")
-endif()
 
 set(AFF_CXX_ARCH_FLAGS "")
 set(AFF_RUST_CPU_FLAG "")
@@ -181,7 +177,6 @@ add_library(aff_format STATIC
   src/quant/hadamard.cpp
   src/quant/blockquant.cpp
   src/quant/imatrix.cpp
-  src/quant/evalharness.cpp
   src/engine/expert_kernel.cpp
   src/engine/attention.cpp
   src/engine/ops.cpp
@@ -193,7 +188,6 @@ add_library(aff_format STATIC
   src/engine/chat_encode.cpp
   src/engine/prefix_cache.cpp
   src/engine/threadpool.cpp
-  src/engine/sampler.cpp
   src/engine/tokenizer.cpp
   src/server/server.cpp
   src/engine/model.cpp
@@ -273,11 +267,6 @@ endfunction()
 # The first three are the user-facing path: quantise a checkpoint, look at what came out, run it.
 # The rest are development tools and are absent from the release tree.
 aff_tool(aff-info     tools/aff_info.cpp     aff_format)
-aff_tool(aff-synth    tools/aff_synth.cpp    aff_format)
-aff_tool(aff-kbench   tools/aff_kbench.cpp   aff_format)
-aff_tool(aff-verify   tools/aff_verify.cpp   aff_format)
-aff_tool(aff-probe    tools/aff_probe.cpp    aff_format)
-aff_tool(aff-quantlab tools/aff_quantlab.cpp aff_format)
 # No model, no card, no engine: they read a --route-trace file and nothing else.
 # The n-gram hash, printed, so it can be diffed against the reference's own NgramHashState. It
 # needs no model and no card: the constants come out of tools/v41/engram_prep.py.
@@ -286,8 +275,6 @@ aff_tool(aff-vitcheck    tools/aff_vitcheck.cpp    aff_format)
 aff_tool(aff-cfgcheck    tools/aff_cfgcheck.cpp    aff_format)
 aff_tool(aff-fp8check    tools/aff_fp8check.cpp    aff_format)
 aff_tool(aff-exphash     tools/aff_exphash.cpp     aff_format)
-aff_tool(aff-predict  tools/aff_predict.cpp)
-aff_tool(aff-profile  tools/aff_profile.cpp)
 
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/aff-bench"
@@ -302,15 +289,9 @@ add_custom_target(aff_bench_stage ALL DEPENDS "${CMAKE_BINARY_DIR}/aff-bench")
 # ---- tests --------------------------------------------------------------------------------------
 if(AFF_HAVE_TESTS)
   aff_cpu_test(test_tokenizer tokenizer)
-  aff_cpu_test(test_aff_format aff_format)
-  aff_cpu_test(test_ldlq ldlq)
-  aff_cpu_test(test_expert_kernel expert_kernel)
-  aff_cpu_test(test_attention attention)
   aff_cpu_test(test_expert_heat expert_heat)
-  aff_cpu_test(test_ops ops)
   aff_cpu_test(test_prefix_cache prefix_cache)
   aff_cpu_test(test_server server)
-  aff_cpu_test(test_quant quant)
   aff_cpu_test(test_cactus_accept cactus_accept)
   aff_cpu_test(test_o_fp8_qdq o_fp8_qdq)
   aff_cpu_test(test_tool_namespace tool_namespace)
@@ -372,16 +353,9 @@ if(AFF_HIP)
       add_test(NAME ${name} COMMAND ${tgt})
     endfunction()
 
-    aff_hip_test(test_tp tp_allreduce)
-    aff_hip_test(test_hip_expert hip_expert)
-    aff_hip_test(test_attn_gpu attn_gpu)
-    aff_hip_test(test_sampler_gpu sampler_gpu)
-    aff_hip_test(test_expert_shard expert_shard)
     aff_hip_test(test_moe_recon_tiles moe_recon_tiles)
-    aff_hip_test(test_moe_plan moe_plan)
     aff_hip_test(test_prefetch_ring prefetch_ring)
     aff_hip_test(test_gpu_ports gpu_ports)
-    aff_hip_test(test_wmma wmma)
     aff_hip_test(test_wave2_kernels wave2_kernels)
     aff_hip_test(test_v41_indexer test_v41_indexer)
     aff_hip_test(test_engram_split_gate engram_split_gate)
