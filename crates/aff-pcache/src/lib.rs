@@ -2391,7 +2391,7 @@ impl PrefixCache {
             libc::open(
                 c_tmp.as_ptr(),
                 libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
-                0o600,
+                0o644,
             )
         };
         if fd < 0 {
