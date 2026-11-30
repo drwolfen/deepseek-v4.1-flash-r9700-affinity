@@ -206,6 +206,8 @@ public:
     const size_t i = dv * ((size_t)n_layer_ * n_expert_) + (size_t)layer * n_expert_ + e;
     return i < plc_host_.size() ? plc_host_[i] : 0ull;
   }
+  // Direct host-side publish of one card's placement entry (used by C ABI / quiesced elastic resize).
+  void publish_card_direct(size_t dv, size_t idx) { publish_base_card(dv, idx, nullptr); }
 
   bool enabled() const { return enabled_; }
 

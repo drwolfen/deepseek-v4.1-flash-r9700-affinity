@@ -53,6 +53,8 @@ dependencies = [
  "aff-cpu-ops",
  "aff-draft",
  "aff-format",
+ "aff-gpu",
+ "aff-placement",
  "aff-quant",
  "aff-safetensors",
  "aff-tokenizer",
@@ -68,6 +70,28 @@ dependencies = [
  "aff-core",
  "libc",
  "memmap2",
+ "thiserror",
+]
+
+[[package]]
+name = "aff-gpu"
+version = "0.6.0"
+dependencies = [
+ "aff-core",
+ "aff-placement",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
+name = "aff-placement"
+version = "0.6.0"
+dependencies = [
+ "aff-core",
+ "aff-format",
+ "aff-ui",
+ "libc",
+ "rayon",
  "thiserror",
 ]
 

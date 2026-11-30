@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <ctime>
+#include <mutex>
 #include <thread>
 
 namespace aff {
@@ -48,6 +49,39 @@ void keepalive_notify_active(int dev) {
   if (dev < 0 || dev >= (int)kMaxGpuDevices) return;
   const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
   g_last_active_ns[dev].store(now_ns, std::memory_order_relaxed);
+}
+
+bool keepalive_ping_device(int dev) {
+  if (dev < 0 || dev >= (int)kMaxGpuDevices) return false;
+  struct PingState {
+    std::mutex mu;
+    hipStream_t stream = nullptr;
+    float* sink = nullptr;
+    ~PingState() {
+      if (sink) (void)hipFree(sink);
+      if (stream) (void)hipStreamDestroy(stream);
+    }
+  };
+  static PingState slots[kMaxGpuDevices];
+  PingState& s = slots[dev];
+  std::lock_guard<std::mutex> lk(s.mu);
+  if (hipSetDevice(dev) != hipSuccess) return false;
+  if (!s.stream) {
+    int lo = 0, hi = 0;
+    (void)hipDeviceGetStreamPriorityRange(&lo, &hi);
+    if (hipStreamCreateWithPriority(&s.stream, hipStreamNonBlocking, lo) != hipSuccess) {
+      s.stream = nullptr;
+      return false;
+    }
+  }
+  if (!s.sink) {
+    if (hipMalloc(&s.sink, sizeof(float)) != hipSuccess) {
+      s.sink = nullptr;
+      return false;
+    }
+  }
+  hipLaunchKernelGGL(keepalive_kernel, dim3(1), dim3(256), 0, s.stream, s.sink, kIters);
+  return hipStreamSynchronize(s.stream) == hipSuccess;
 }
 
 GpuKeepalive::~GpuKeepalive() { stop(); }

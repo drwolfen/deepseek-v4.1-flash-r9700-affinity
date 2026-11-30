@@ -5,11 +5,16 @@ pub use aff_core;
 pub use aff_cpu_ops;
 pub use aff_draft;
 pub use aff_format;
+pub use aff_gpu;
+pub use aff_placement;
 pub use aff_quant;
 pub use aff_safetensors;
 pub use aff_tokenizer;
 pub use aff_ui;
 pub use aff_vision;
+
+pub mod gpu_placement;
+pub use gpu_placement::*;
 
 pub mod quant_vis;
 pub use quant_vis::*;
@@ -236,6 +241,40 @@ mod tests {
             assert!(aff_rust_chat_parsed_ok(pm));
             assert_eq!(aff_rust_chat_parsed_tool_calls_len(pm), 1);
             aff_rust_chat_parsed_free(pm);
+        }
+    }
+
+    #[test]
+    fn gpu_placement_ffi_shims_sanity() {
+        assert_eq!(aff_rust_pretouch_thread_count(32, 100), 16);
+        assert!(aff_rust_is_v41_massive_expert(40, 384, 79));
+        assert!(!aff_rust_is_v41_massive_expert(40, 384, 0));
+
+        unsafe {
+            let eh = aff_rust_expert_heat_new();
+            assert!(!eh.is_null());
+            let params = aff_placement::HeatParams::default();
+            aff_rust_expert_heat_init(eh, 2, 4, &params);
+            assert!(aff_rust_expert_heat_ready(eh));
+            aff_rust_expert_heat_set_tier(eh, 0, 0);
+            aff_rust_expert_heat_set_tier(eh, 1, 0);
+            aff_rust_expert_heat_set_tier(eh, 2, 0);
+            aff_rust_expert_heat_set_tier(eh, 4, 0);
+            aff_rust_expert_heat_set_tier(eh, 5, 1);
+            let e = [1u32];
+            let c = [2u32];
+            aff_rust_expert_heat_observe(eh, 1, e.as_ptr(), 1, c.as_ptr());
+            let mut prom = 0u32;
+            let mut dem = 0u32;
+            assert!(aff_rust_expert_heat_pick(eh, &mut prom, &mut dem));
+            assert_eq!(prom, 5);
+            assert!(dem < 4);
+            aff_rust_expert_heat_free(eh);
+
+            let before = aff_rust_drain_count();
+            aff_rust_block_record(12, 50_000);
+            assert!(aff_rust_drain_count() >= before + 1);
+            assert!(aff_rust_block_site_name_len(12) > 0);
         }
     }
 }

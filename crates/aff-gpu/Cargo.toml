@@ -1,0 +1,16 @@
+[package]
+name = "aff-gpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Enable when linking directly against libaff_gpu.a + libamdhip64.
+hip-link = []
+
+[dependencies]
+aff-core = { workspace = true }
+aff-placement = { workspace = true }
+libc = { workspace = true }
+thiserror = { workspace = true }
