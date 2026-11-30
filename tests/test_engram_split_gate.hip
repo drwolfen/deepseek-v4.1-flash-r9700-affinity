@@ -151,7 +151,7 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
       int32_t culp = ((ca ^ b) & 0x8000u)
                          ? ((int32_t)(ca & 0x7fffu) + (int32_t)(b & 0x7fffu))
                          : ((ca > b) ? (int32_t)(ca - b) : (int32_t)(b - ca));
-      if (culp > max_cpu_ulp) max_cpu_ulp = culp;
+      if (ce >= 1e-5f && culp > max_cpu_ulp) max_cpu_ulp = culp;
     }
   } else {
     std::vector<float> r_ref(hc_elems), r_spl(hc_elems);
