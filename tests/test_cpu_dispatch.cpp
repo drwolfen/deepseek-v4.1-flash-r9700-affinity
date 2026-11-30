@@ -1,6 +1,7 @@
 #include "engine/cpu_dispatch.h"
 #include "engine/expert_kernel.h"
 #include "engine/ops.h"
+#include "format/aff_format.h"
 #include "quant/blockquant.h"
 #include "quant/source_dtypes.h"
 #include "server/server.h"
@@ -11,6 +12,29 @@
 #include <cstring>
 #include <string>
 #include <vector>
+
+#ifdef AFF_WITH_RUST
+extern "C" {
+uint8_t aff_rust_cpu_isa_hw_max();
+uint8_t aff_rust_cpu_isa_active();
+void aff_rust_cpu_isa_set_override(int32_t isa_or_neg1);
+const char* aff_rust_cpu_isa_name(uint8_t isa);
+uint32_t aff_rust_format_version();
+uint32_t aff_rust_spec_tok();
+uint32_t aff_rust_attn_batch();
+uint64_t aff_rust_quant_data_bytes(uint32_t quant, uint64_t n);
+uint64_t aff_rust_quant_scale_bytes(uint32_t quant, uint64_t n);
+uint64_t aff_rust_quant_row_scale_bytes(uint32_t quant, uint64_t rows);
+double aff_rust_quant_bpw(uint32_t quant, uint64_t rows, uint64_t cols);
+uint64_t aff_rust_compute_expert_layout(uint64_t hidden, uint64_t intermediate,
+                                        uint32_t gate_q, uint32_t up_q, uint32_t down_q,
+                                        aff::AffMatrixDesc* gate, aff::AffMatrixDesc* up,
+                                        aff::AffMatrixDesc* down);
+bool aff_rust_rope_derive(const aff::RopeParams* p, uint32_t n_rot, aff::RopeDerived* out);
+bool aff_rust_ui_bus_smoke();
+bool aff_rust_log_dashboard_active();
+}
+#endif
 
 #define CHECK(cond)                                                              \
   do {                                                                           \
@@ -205,6 +229,53 @@ int main() {
 
   set_cpu_isa_override(-1);
   CHECK(active_cpu_isa() == active);
+
+#ifdef AFF_WITH_RUST
+  CHECK(aff_rust_cpu_isa_hw_max() == static_cast<uint8_t>(hw));
+  CHECK(aff_rust_cpu_isa_active() == static_cast<uint8_t>(active));
+  for (int isa = 0; isa <= hw_i; ++isa) {
+    aff_rust_cpu_isa_set_override(isa);
+    CHECK(aff_rust_cpu_isa_active() == static_cast<uint8_t>(isa));
+    CHECK(std::strcmp(aff_rust_cpu_isa_name(static_cast<uint8_t>(isa)),
+                      cpu_isa_name(static_cast<CpuIsa>(isa))) == 0);
+  }
+  aff_rust_cpu_isa_set_override(-1);
+  CHECK(aff_rust_cpu_isa_active() == static_cast<uint8_t>(active));
+
+  CHECK(aff_rust_format_version() == kVersion);
+  CHECK(aff_rust_spec_tok() == kSpecTok);
+  CHECK(aff_rust_attn_batch() == kAttnBatch);
+  CHECK(aff_rust_ui_bus_smoke());
+  CHECK(!aff_rust_log_dashboard_active());
+
+  for (const auto& qi : kQuantTable) {
+    const uint32_t qid = static_cast<uint32_t>(qi.id);
+    CHECK(aff_rust_quant_data_bytes(qid, 4096) == quant_data_bytes(qi.id, 4096));
+    CHECK(aff_rust_quant_scale_bytes(qid, 4096) == quant_scale_bytes(qi.id, 4096));
+    CHECK(aff_rust_quant_row_scale_bytes(qid, 64) == quant_row_scale_bytes(qi.id, 64));
+    CHECK(std::fabs(aff_rust_quant_bpw(qid, 64, 4096) - quant_bpw(qi.id, 64, 4096)) < 1e-12);
+  }
+
+  ExpertGeometry geom{4096, 2048, AFF_Q2P875_Q4, AFF_Q2P875_Q4, AFF_Q2P875_Q4};
+  AffMatrixDesc cg{}, cu{}, cd{}, rg{}, ru{}, rd{};
+  const uint64_t cs = compute_expert_layout(geom, cg, cu, cd);
+  const uint64_t rs = aff_rust_compute_expert_layout(4096, 2048, AFF_Q2P875_Q4, AFF_Q2P875_Q4,
+                                                     AFF_Q2P875_Q4, &rg, &ru, &rd);
+  CHECK(cs == rs);
+  CHECK(std::memcmp(&cg, &rg, sizeof(AffMatrixDesc)) == 0);
+  CHECK(std::memcmp(&cu, &ru, sizeof(AffMatrixDesc)) == 0);
+  CHECK(std::memcmp(&cd, &rd, sizeof(AffMatrixDesc)) == 0);
+
+  RopeParams rp{160000.0f, 1.0f / 32.0f, 1.0f, 32.0f, 1.0f, 65536};
+  const RopeDerived crd = rope_derive(rp, 64);
+  RopeDerived rrd{};
+  CHECK(aff_rust_rope_derive(&rp, 64, &rrd));
+  CHECK(std::fabs(crd.freq_scale - rrd.freq_scale) < 1e-6f);
+  CHECK(std::fabs(crd.theta_scale - rrd.theta_scale) < 1e-6f);
+  CHECK(std::fabs(crd.lo - rrd.lo) < 1e-5f);
+  CHECK(std::fabs(crd.hi - rrd.hi) < 1e-5f);
+#endif
+
   std::printf("PASS: test_cpu_dispatch (tiers 0..%d checked)\n", hw_i);
   return 0;
 }

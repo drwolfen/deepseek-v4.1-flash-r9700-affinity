@@ -1,0 +1,16 @@
+[package]
+name = "aff-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "aff_rust"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+aff-core = { workspace = true }
+aff-format = { workspace = true }
+aff-safetensors = { workspace = true }
+aff-ui = { workspace = true }
+libc = { workspace = true }

@@ -204,30 +204,38 @@ target_compile_options(aff_format PRIVATE -Wall -Wextra -Wno-unused-parameter)
 # differently between build units.
 target_compile_options(aff_format PRIVATE -ffp-contract=off)
 
-option(AFF_RUST "Enable Rust acceleration staticlib (libaff_rust_accel.a)" ON)
-if(AFF_RUST AND EXISTS "${CMAKE_SOURCE_DIR}/src/rust_accel/lib.rs")
-  find_program(AFF_RUSTC rustc HINTS /usr/bin /root/.cargo/bin $ENV{HOME}/.cargo/bin)
-  if(AFF_RUSTC)
-    set(AFF_RUST_LIB "${CMAKE_BINARY_DIR}/libaff_rust_accel.a")
-    set(AFF_RUST_DEP "${CMAKE_BINARY_DIR}/libaff_rust_accel.d")
+option(AFF_RUST "Enable Rust workspace staticlib (libaff_rust.a)" ON)
+if(AFF_RUST AND EXISTS "${CMAKE_SOURCE_DIR}/Cargo.toml")
+  find_program(AFF_CARGO cargo HINTS /usr/bin /root/.cargo/bin $ENV{HOME}/.cargo/bin)
+  if(AFF_CARGO)
+    string(JOIN " " AFF_RUST_CPU_FLAG_STR ${AFF_RUST_CPU_FLAG})
+    set(AFF_RUST_CARGO_LIB "${CMAKE_BINARY_DIR}/rust-target/release/libaff_rust.a")
+    set(AFF_RUST_LIB "${CMAKE_BINARY_DIR}/libaff_rust.a")
+    file(GLOB_RECURSE AFF_RUST_SOURCES CONFIGURE_DEPENDS
+      "${CMAKE_SOURCE_DIR}/Cargo.toml"
+      "${CMAKE_SOURCE_DIR}/crates/*/Cargo.toml"
+      "${CMAKE_SOURCE_DIR}/crates/*/src/*.rs"
+      "${CMAKE_SOURCE_DIR}/src/rust_accel/lib.rs"
+    )
     add_custom_command(
       OUTPUT "${AFF_RUST_LIB}"
-      BYPRODUCTS "${AFF_RUST_DEP}"
-      COMMAND "${AFF_RUSTC}" --edition=2021 --crate-type=staticlib
-              -C opt-level=3 ${AFF_RUST_CPU_FLAG} -C codegen-units=1 -C panic=abort
-              --emit=dep-info="${AFF_RUST_DEP}",link
-              "${CMAKE_SOURCE_DIR}/src/rust_accel/lib.rs" -o "${AFF_RUST_LIB}"
-      DEPENDS "${CMAKE_SOURCE_DIR}/src/rust_accel/lib.rs"
-      DEPFILE "${AFF_RUST_DEP}"
-      COMMENT "Building Rust staticlib libaff_rust_accel.a"
+      COMMAND ${CMAKE_COMMAND} -E env "RUSTFLAGS=${AFF_RUST_CPU_FLAG_STR}"
+              "${AFF_CARGO}" build --offline --release
+              --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
+              --target-dir "${CMAKE_BINARY_DIR}/rust-target"
+              -p aff-ffi
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${AFF_RUST_CARGO_LIB}" "${AFF_RUST_LIB}"
+      DEPENDS ${AFF_RUST_SOURCES}
+      COMMENT "Building Rust staticlib libaff_rust.a (${AFF_CPU_ARCH})"
     )
     add_custom_target(aff_rust_accel DEPENDS "${AFF_RUST_LIB}")
     add_dependencies(aff_format aff_rust_accel)
-    target_link_libraries(aff_format PUBLIC "${AFF_RUST_LIB}")
+    target_link_libraries(aff_format PUBLIC "${AFF_RUST_LIB}" ${CMAKE_DL_LIBS})
     target_compile_definitions(aff_format PUBLIC AFF_WITH_RUST=1)
-    message(STATUS "Rust accel enabled: ${AFF_RUSTC}")
+    message(STATUS "Rust workspace enabled: ${AFF_CARGO} (RUSTFLAGS=${AFF_RUST_CPU_FLAG_STR})")
   else()
-    message(STATUS "Rust accel disabled (rustc not found) — C++ fallback")
+    message(STATUS "Rust accel disabled (cargo not found) — C++ fallback")
   endif()
 endif()
 

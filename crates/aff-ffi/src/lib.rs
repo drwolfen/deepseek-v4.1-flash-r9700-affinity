@@ -1,0 +1,197 @@
+#![allow(non_camel_case_types)]
+
+pub use aff_core;
+pub use aff_format;
+pub use aff_safetensors;
+pub use aff_ui;
+
+// Re-export all existing `aff_sam_*` C ABI symbols from `src/rust_accel/lib.rs`
+// until Wave 2 migrates `aff-draft`.
+#[path = "../../../src/rust_accel/lib.rs"]
+pub mod rust_accel;
+pub use rust_accel::*;
+
+// Re-export `aff_ui` C ABI log callbacks so they are guaranteed linked into `libaff_rust.a`.
+pub use aff_ui::{
+    aff_rust_log_dashboard_active, aff_rust_log_err, aff_rust_log_fatal, aff_rust_log_out,
+    aff_rust_log_tok,
+};
+
+use aff_core::{
+    active_cpu_isa, block_site_name, compute_expert_layout, hw_max_cpu_isa, pin_thread_numa0,
+    quant_bpw, quant_data_bytes, quant_row_scale_bytes, quant_scale_bytes, rope_derive,
+    set_cpu_isa_override, AffMatrixDesc, AffQuant, BlockSite, CpuIsa, ExpertGeometry, RopeDerived,
+    RopeParams, K_ATTN_BATCH, K_SPEC_TOK, K_VERSION,
+};
+use aff_ui::{Bus, Snapshot, Stage};
+use std::ffi::c_char;
+
+#[no_mangle]
+pub extern "C" fn aff_rust_cpu_isa_hw_max() -> u8 {
+    hw_max_cpu_isa() as u8
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_cpu_isa_active() -> u8 {
+    active_cpu_isa() as u8
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_cpu_isa_set_override(isa_or_neg1: i32) {
+    set_cpu_isa_override(isa_or_neg1);
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_cpu_isa_name(isa: u8) -> *const c_char {
+    let s: &'static [u8] = match isa {
+        0 => b"scalar\0",
+        1 => b"avx1\0",
+        2 => b"avx2\0",
+        3 => b"avx512\0",
+        4 => b"avx512vbmi\0",
+        _ => b"unknown\0",
+    };
+    s.as_ptr() as *const c_char
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_format_version() -> u32 {
+    K_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_spec_tok() -> u32 {
+    K_SPEC_TOK
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_attn_batch() -> u32 {
+    K_ATTN_BATCH
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_quant_data_bytes(quant: u32, n: u64) -> u64 {
+    AffQuant::from_u32(quant).map_or(0, |q| quant_data_bytes(q, n))
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_quant_scale_bytes(quant: u32, n: u64) -> u64 {
+    AffQuant::from_u32(quant).map_or(0, |q| quant_scale_bytes(q, n))
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_quant_row_scale_bytes(quant: u32, rows: u64) -> u64 {
+    AffQuant::from_u32(quant).map_or(0, |q| quant_row_scale_bytes(q, rows))
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_quant_bpw(quant: u32, rows: u64, cols: u64) -> f64 {
+    AffQuant::from_u32(quant).map_or(0.0, |q| quant_bpw(q, rows, cols))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aff_rust_compute_expert_layout(
+    hidden: u64,
+    intermediate: u64,
+    gate_q: u32,
+    up_q: u32,
+    down_q: u32,
+    gate: *mut AffMatrixDesc,
+    up: *mut AffMatrixDesc,
+    down: *mut AffMatrixDesc,
+) -> u64 {
+    if gate.is_null() || up.is_null() || down.is_null() {
+        return 0;
+    }
+    let (Some(gq), Some(uq), Some(dq)) = (
+        AffQuant::from_u32(gate_q),
+        AffQuant::from_u32(up_q),
+        AffQuant::from_u32(down_q),
+    ) else {
+        return 0;
+    };
+    let geom = ExpertGeometry {
+        hidden,
+        intermediate,
+        gate_q: gq,
+        up_q: uq,
+        down_q: dq,
+    };
+    compute_expert_layout(&geom, &mut *gate, &mut *up, &mut *down)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aff_rust_rope_derive(
+    p: *const RopeParams,
+    n_rot: u32,
+    out: *mut RopeDerived,
+) -> bool {
+    if p.is_null() || out.is_null() || n_rot == 0 {
+        return false;
+    }
+    *out = rope_derive(&*p, n_rot);
+    true
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_pin_thread_numa0() -> bool {
+    pin_thread_numa0()
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_ui_bus_smoke() -> bool {
+    let bus = Bus::new();
+    let ok = bus.publish(|s| {
+        s.stage = Stage::Decode;
+        s.generated = 42;
+        s.decode_tok_s = 123.5;
+    });
+    if !ok {
+        return false;
+    }
+    let mut dst = Snapshot::default();
+    let mut seq = 0u64;
+    bus.read(&mut dst, &mut seq)
+        && seq == 1
+        && dst.stage == Stage::Decode
+        && dst.generated == 42
+        && (dst.decode_tok_s - 123.5).abs() < 1e-9
+}
+
+#[no_mangle]
+pub extern "C" fn aff_rust_block_site_valid(site: u8) -> bool {
+    (site as usize) < BlockSite::COUNT
+}
+
+#[allow(dead_code)]
+fn _check_imports() {
+    let _ = CpuIsa::Scalar;
+    let _ = block_site_name(BlockSite::Other);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_shims_sanity() {
+        assert_eq!(aff_rust_format_version(), 1);
+        assert_eq!(aff_rust_spec_tok(), 16);
+        assert_eq!(aff_rust_attn_batch(), 256);
+        assert!(aff_rust_ui_bus_smoke());
+
+        let hw = aff_rust_cpu_isa_hw_max();
+        aff_rust_cpu_isa_set_override(0);
+        assert_eq!(aff_rust_cpu_isa_active(), 0);
+        aff_rust_cpu_isa_set_override(-1);
+        assert!(aff_rust_cpu_isa_active() <= hw);
+
+        let mut g = AffMatrixDesc::default();
+        let mut u = AffMatrixDesc::default();
+        let mut d = AffMatrixDesc::default();
+        let stride = unsafe {
+            aff_rust_compute_expert_layout(4096, 2048, 33, 33, 33, &mut g, &mut u, &mut d)
+        };
+        assert!(stride > 0 && stride % 4096 == 0);
+    }
+}

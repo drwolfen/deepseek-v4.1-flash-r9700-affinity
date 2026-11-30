@@ -1,0 +1,11 @@
+[package]
+name = "aff-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aff-core = { workspace = true }
+libc = { workspace = true }
+memmap2 = { workspace = true }
+thiserror = { workspace = true }

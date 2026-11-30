@@ -51,7 +51,12 @@ def classify_fn(fn_name: str) -> str:
         return "VBMI"
     if "_avx512" in low or "::avx512" in low:
         return "AVX512"
-    if "_avx2" in low or "memchr::arch::x86_64::avx2::" in low:
+    if (
+        "_avx2" in low
+        or "::avx2::" in low
+        or "compiler_builtins::math::libm_math::arch::x86::fma::fma_with_fma" in low
+        or "compiler_builtins::math::libm_math::arch::x86::fma::fmaf_with_fma" in low
+    ):
         return "AVX2"
     if "_avx1" in low or "::avx1" in low:
         return "AVX1"
@@ -128,6 +133,7 @@ def main() -> int:
         ("test_expert_kernel", False),
         ("test_expert_heat", False),
         ("libaff_rust_accel.a", True),
+        ("libaff_rust.a", True),
     ]
     all_violations = []
     checked = 0
