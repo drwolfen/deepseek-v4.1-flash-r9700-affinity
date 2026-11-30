@@ -530,61 +530,66 @@ where
             if draft_suffix_on && sfx_lease.is_some() && max_nd >= sfx_min_match as u32 {
                 let sam = sfx_lease.as_ref().unwrap().sam();
                 let cur_mlen = sam.match_len();
-                let v2_on = suffix_gate_v2_enabled();
-                let burst_ok = v2_on
-                    && sfx_gate.good_steps >= 2
-                    && sfx_gate.miss_streak == 0
-                    && sfx_gate.acc_ema >= 0.85
-                    && cur_mlen >= 12;
-                let burst_hi_ok =
-                    burst_ok && sfx_gate.good_steps >= 3 && sfx_gate.acc_ema >= 0.94 && cur_mlen >= 16;
-                let eff_sfx_max = if burst_hi_ok {
-                    sfx_burst_hi
-                } else if burst_ok {
-                    sfx_burst_max
-                } else {
-                    sfx_max
-                };
-                let max_draft = eff_sfx_max.min(max_nd) as usize;
-                let prop = sam.propose_impl(
-                    hist,
-                    max_draft,
-                    sfx_min_match as usize,
-                    sfx_min_score,
-                    &mut suffix_buf[..max_draft],
-                );
-                let accept_suffix = if draft_suffix_dynamic_on {
-                    let max_d = (b_sz as usize).min(K_MAX_Q - 1);
-                    let mut dspark_exp_acc = 0.0f32;
-                    for d in 1..=max_d {
-                        dspark_exp_acc += surv_ema[d];
-                    }
-                    let dspark_cost_ms = cost_ema[((b_sz + 1) as usize).min(K_MAX_Q - 1)];
-                    let prop_nd = (prop.len as u32).min(max_nd);
-                    let raw_sfx_ms = cost_ema[((prop_nd + 1) as usize).min(K_MAX_Q - 1)];
-                    let sfx_cost_ms = if v2_on {
-                        (raw_sfx_ms - 20.0).max(cost_ema[1])
+                if cur_mlen >= sfx_min_match as usize {
+                    let v2_on = suffix_gate_v2_enabled();
+                    let burst_ok = v2_on
+                        && sfx_gate.good_steps >= 2
+                        && sfx_gate.miss_streak == 0
+                        && sfx_gate.acc_ema >= 0.85
+                        && cur_mlen >= 12;
+                    let burst_hi_ok = burst_ok
+                        && sfx_gate.good_steps >= 3
+                        && sfx_gate.acc_ema >= 0.94
+                        && cur_mlen >= 16;
+                    let eff_sfx_max = if burst_hi_ok {
+                        sfx_burst_hi
+                    } else if burst_ok {
+                        sfx_burst_max
                     } else {
-                        raw_sfx_ms
+                        sfx_max
                     };
-                    sfx_gate.should_preempt(
-                        prop,
+                    let max_draft = eff_sfx_max.min(max_nd) as usize;
+                    let tail_len = hist.len().min(64.max(cur_mlen + 1));
+                    let prop = sam.propose_impl(
+                        &hist[hist.len() - tail_len..],
+                        max_draft,
                         sfx_min_match as usize,
-                        sfx_min_expect,
-                        dspark_eligible,
-                        dspark_exp_acc,
-                        dspark_cost_ms,
-                        sfx_cost_ms,
-                        sfx_gain,
-                    )
-                } else {
-                    prop.len >= sfx_min_match as usize && prop.expect >= sfx_min_expect
-                };
-                if accept_suffix {
-                    nd = (prop.len as u32).min(max_nd);
-                    used_suffix = true;
-                    for i in 0..nd as usize {
-                        draft[i] = suffix_buf[i];
+                        sfx_min_score,
+                        &mut suffix_buf[..max_draft],
+                    );
+                    let accept_suffix = if draft_suffix_dynamic_on {
+                        let max_d = (b_sz as usize).min(K_MAX_Q - 1);
+                        let mut dspark_exp_acc = 0.0f32;
+                        for d in 1..=max_d {
+                            dspark_exp_acc += surv_ema[d];
+                        }
+                        let dspark_cost_ms = cost_ema[((b_sz + 1) as usize).min(K_MAX_Q - 1)];
+                        let prop_nd = (prop.len as u32).min(max_nd);
+                        let raw_sfx_ms = cost_ema[((prop_nd + 1) as usize).min(K_MAX_Q - 1)];
+                        let sfx_cost_ms = if v2_on {
+                            (raw_sfx_ms - 20.0).max(cost_ema[1])
+                        } else {
+                            raw_sfx_ms
+                        };
+                        sfx_gate.should_preempt(
+                            prop,
+                            sfx_min_match as usize,
+                            sfx_min_expect,
+                            dspark_eligible,
+                            dspark_exp_acc,
+                            dspark_cost_ms,
+                            sfx_cost_ms,
+                            sfx_gain,
+                        )
+                    } else {
+                        prop.len >= sfx_min_match as usize && prop.expect >= sfx_min_expect
+                    };
+                    if accept_suffix {
+                        nd = (prop.len as u32).min(max_nd);
+                        used_suffix = true;
+                        for i in 0..nd as usize {
+                            draft[i] = suffix_buf[i];
+                        }
                     }
                 }
             }
@@ -620,7 +625,7 @@ where
                         std::process::abort();
                     }
                     nd = b_sz.min(max_nd);
-                    let conf = model.dspark_confidence();
+                    let conf = model.dspark_confidence_slice();
                     if k_conf_t > 0.0 {
                         if conf.len() >= b_sz as usize {
                             let mut n2 = 0u32;
@@ -1002,7 +1007,7 @@ where
                         }
                     }
                 }
-                let conf = model.dspark_confidence();
+                let conf = model.dspark_confidence_slice();
                 for d in 1..=(nd as usize).min(K_MAX_Q - 1) {
                     let survived = if (k as usize) >= d { 1.0 } else { 0.0 };
                     surv_ema[d] = 0.80 * surv_ema[d] + 0.20 * survived;

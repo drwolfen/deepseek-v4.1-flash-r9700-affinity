@@ -189,16 +189,17 @@ pub unsafe extern "C" fn placement_ffn_batch_cb(
     let mut bwdone = [0u8; AFF_GPU_MAX_DEVICES];
 
     for r in 0..ranks {
-        d_x[r] = g.batch_norm_dev(r) as *const f32;
-        d_blk[r] = g.batch_block_dev(r);
-        st[r] = g.stream(r);
+        let bp = c.batch_ptrs(g, r);
+        d_x[r] = bp.d_x;
+        d_blk[r] = bp.d_block;
+        st[r] = bp.stream;
         if d_x[r].is_null() || d_blk[r].is_null() {
             return 0;
         }
-        if let Some(d) = g.route_dev(r) {
-            rt[r] = d;
+        if bp.has_route {
+            rt[r] = bp.route;
         }
-        bwev[r] = g.batch_shexp_event(r);
+        bwev[r] = bp.block_wait_ev;
     }
 
     let ret = c.run_batch_device(

@@ -1,10 +1,10 @@
 //! Safe RAII wrapper for `AffPlacement*` (`PlacementHandle`).
 
-use crate::dense::DigestItem;
+use crate::dense::{DenseGpuHandle, DigestItem};
 use crate::sys::{
-    cbuf_to_string, global_api, AffDigestItem, AffPlacement, AffPlacementEngineConfig,
-    AffPlacementEngineStats, AffPlacementStats, AffRouteDev, AffVramElasticStatus,
-    AffVramLoanRange, GpuApi, AFF_GPU_MAX_DEVICES,
+    cbuf_to_string, global_api, AffDigestItem, AffPlacement, AffPlacementBatchPtrs,
+    AffPlacementEngineConfig, AffPlacementEngineStats, AffPlacementStats, AffRouteDev,
+    AffVramElasticStatus, AffVramLoanRange, GpuApi, AFF_GPU_MAX_DEVICES,
 };
 use crate::GpuError;
 use aff_core::VramElasticStatus;
@@ -506,6 +506,11 @@ impl PlacementHandle {
         let mut buf = [0i32; AFF_GPU_MAX_DEVICES];
         let n = unsafe { (self.api.placement_devices)(self.ptr.as_ptr(), buf.as_mut_ptr(), buf.len()) };
         buf[..n.min(buf.len())].to_vec()
+    }
+
+    /// Fetches all per-rank device dispatch pointers for `rank` in one C ABI call.
+    pub fn batch_ptrs(&self, dense: &DenseGpuHandle, rank: usize) -> AffPlacementBatchPtrs {
+        unsafe { (self.api.placement_batch_ptrs)(dense.as_ptr(), rank) }
     }
 }
 

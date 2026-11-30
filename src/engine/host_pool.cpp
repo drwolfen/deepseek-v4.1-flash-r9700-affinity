@@ -340,7 +340,15 @@ bool HostExpertPool::init(const AffReader* aff, uint64_t budget_bytes, Wanted wa
   // permission fault from the expert GEMM. AFF_POOL_THP=0 restores the upstream order.
   const char* thp_env = std::getenv("AFF_POOL_THP");
   const bool thp_first = !(thp_env && thp_env[0] == '0');
-  void* p = ::mmap(nullptr, alloc_bytes_, PROT_READ | PROT_WRITE,
+  constexpr uint64_t kAlign = kPoolAlign;
+  if (alloc_bytes_ > SIZE_MAX - kAlign) {
+    if (err) *err = "could not reserve " + std::to_string(alloc_bytes_ >> 20) + " MiB for the pool";
+    alloc_bytes_ = 0;
+    st_.ssd = want.size();
+    return false;
+  }
+  const size_t reserve_bytes_map = (size_t)alloc_bytes_ + (size_t)kAlign;
+  void* p = ::mmap(nullptr, reserve_bytes_map, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | (thp_first ? 0 : MAP_POPULATE), -1, 0);
   if (p == MAP_FAILED) {
     // Not fatal: without a pool every non-resident expert simply falls to the SSD tier, which is
@@ -350,7 +358,20 @@ bool HostExpertPool::init(const AffReader* aff, uint64_t budget_bytes, Wanted wa
     st_.ssd = want.size();
     return false;
   }
-  base_ = (uint8_t*)p;
+  const uintptr_t raw_addr = (uintptr_t)p;
+  const uintptr_t aligned_addr = (raw_addr + (uintptr_t)kAlign - 1u) & ~((uintptr_t)kAlign - 1u);
+  const size_t prefix = (size_t)(aligned_addr - raw_addr);
+  const size_t suffix = (size_t)kAlign - prefix;
+  const long page_sz_raw = ::sysconf(_SC_PAGESIZE);
+  const size_t page_sz = page_sz_raw > 0 ? (size_t)page_sz_raw : 4096u;
+  const size_t tail_off = (((size_t)alloc_bytes_) + page_sz - 1u) & ~(page_sz - 1u);
+  if (prefix > 0) {
+    ::munmap((void*)raw_addr, prefix);
+  }
+  if (suffix > 0) {
+    ::munmap((void*)(aligned_addr + tail_off), suffix);
+  }
+  base_ = (uint8_t*)aligned_addr;
 #ifdef __linux__
   {
     const char* numa_env = std::getenv("AFF_POOL_NUMA_NODE");

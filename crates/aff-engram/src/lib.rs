@@ -471,7 +471,7 @@ impl EngramHash {
 
         // Pass 2: Rayon-parallel across token positions for batches; zero-overhead direct loop for small n.
         let out_slice = &mut out[..n * token_stride];
-        if n >= 64 {
+        if n >= 256 {
             out_slice
                 .par_chunks_exact_mut(token_stride)
                 .with_min_len(64)

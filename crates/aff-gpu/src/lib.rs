@@ -38,8 +38,9 @@ pub use placement::{PlacementHandle, PlaneSnapshot};
 pub use sys::{
     global_api, register_global_api, AffCppCodebook, AffCppHostPool, AffCppReader, AffDenseGpu,
     AffDenseGpuStats, AffDigestItem, AffGpuDeviceInfo, AffHeatParams, AffHostPoolStats,
-    AffKvDtype, AffKvPart, AffPlacement, AffPlacementEngineConfig, AffPlacementEngineStats,
-    AffPlacementStats, AffPlacementStrategy, AffRouteDev, AffUiSinkFn, AffUiTeardownFn,
+    AffKvDtype, AffKvPart, AffPlacement, AffPlacementBatchPtrs, AffPlacementEngineConfig,
+    AffPlacementEngineStats, AffPlacementStats, AffPlacementStrategy, AffRouteDev, AffUiSinkFn,
+    AffUiTeardownFn,
     AffVirtualSpan, AffVramElasticDeviceStatus, AffVramElasticStatus, AffVramLoanRange,
     AffVramSample, GpuApi, AFF_GPU_MAX_DEVICES,
 };
@@ -165,6 +166,20 @@ mod tests {
             *out.add(1) = 1;
         }
         2
+    }
+    unsafe extern "C" fn m_plc_batch_ptrs(_: *const AffDenseGpu, rank: usize) -> AffPlacementBatchPtrs {
+        AffPlacementBatchPtrs {
+            d_x: (0x1000usize + rank * 0x100) as *const f32,
+            d_block: (0x2000usize + rank * 0x100) as *mut f32,
+            stream: (0x3000usize + rank * 0x100) as *mut c_void,
+            route: AffRouteDev {
+                sel: (0x4000usize + rank * 0x100) as *const u32,
+                wt: (0x5000usize + rank * 0x100) as *const f32,
+                ready: (0x6000usize + rank * 0x100) as *mut c_void,
+            },
+            block_wait_ev: (0x7000usize + rank * 0x100) as *mut c_void,
+            has_route: true,
+        }
     }
 
     unsafe extern "C" fn m_vs_new() -> *mut AffVirtualSpan {
@@ -302,6 +317,7 @@ mod tests {
         dense_batch_block_dev: m_dense_fptr,
         dense_batch_shexp_event: m_dense_ptr,
         dense_clear_batch_shexp_event: m_dense_clear_ev,
+        placement_batch_ptrs: m_plc_batch_ptrs,
         placement_new: m_plc_new,
         placement_free: m_plc_free,
         placement_init: m_plc_init,
@@ -427,6 +443,13 @@ mod tests {
             assert_eq!(st.reserve_mib, 2048);
             assert_eq!(st.expert_slots, 512);
             assert_eq!(plc.plc_at(0, 0, 0), 0x1001);
+            let bp = plc.batch_ptrs(&dg, 1);
+            assert!(bp.has_route);
+            assert_eq!(bp.d_x as usize, 0x1100);
+            assert_eq!(bp.d_block as usize, 0x2100);
+            assert_eq!(bp.stream as usize, 0x3100);
+            assert_eq!(bp.route.sel as usize, 0x4100);
+            assert_eq!(bp.block_wait_ev as usize, 0x7100);
 
             let mut vs = VirtualSpanHandle::new_with_api(&MOCK_API).unwrap();
             assert_eq!(VirtualSpanHandle::granularity_for_with(&MOCK_API, 0).unwrap(), 2 << 20);

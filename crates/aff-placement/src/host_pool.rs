@@ -6,7 +6,7 @@
 //! - Rayon/worker parallel `pread` + transform + shard straight into the anonymous mapping.
 //! - Parallel `posix_fadvise(DONTNEED)` across loaded experts to release duplicate page cache.
 
-use aff_core::{detect_gpu_numa_node, mbind_preferred_node, pin_thread_numa0};
+use aff_core::{detect_gpu_numa_node, mbind_preferred_node, pin_thread_numa0, K_POOL_ALIGN};
 use aff_format::AffReader;
 use rayon::prelude::*;
 use std::ffi::c_void;
@@ -312,10 +312,22 @@ impl HostExpertPool {
         let map_flags = libc::MAP_PRIVATE
             | libc::MAP_ANONYMOUS
             | if thp_first { 0 } else { libc::MAP_POPULATE };
+        const K_ALIGN: usize = K_POOL_ALIGN as usize;
+        let Some(reserve_len) = usize::try_from(self.alloc_bytes)
+            .ok()
+            .and_then(|n| n.checked_add(K_ALIGN))
+        else {
+            let mib = self.alloc_bytes >> 20;
+            self.alloc_bytes = 0;
+            self.stats.ssd = want.len() as u64;
+            return Err(HostPoolError::Message(format!(
+                "could not reserve {mib} MiB for the pool"
+            )));
+        };
         let p = unsafe {
             libc::mmap(
                 ptr::null_mut(),
-                self.alloc_bytes as usize,
+                reserve_len,
                 libc::PROT_READ | libc::PROT_WRITE,
                 map_flags,
                 -1,
@@ -330,7 +342,21 @@ impl HostExpertPool {
                 "could not reserve {mib} MiB for the pool"
             )));
         }
-        self.base = p as *mut u8;
+        let raw_addr = p as usize;
+        let aligned_addr = (raw_addr + K_ALIGN - 1) & !(K_ALIGN - 1);
+        let prefix = aligned_addr - raw_addr;
+        let suffix = K_ALIGN - prefix;
+        let page_sz = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        let tail_off = ((self.alloc_bytes as usize) + page_sz - 1) & !(page_sz - 1);
+        unsafe {
+            if prefix > 0 {
+                let _ = libc::munmap(raw_addr as *mut c_void, prefix);
+            }
+            if suffix > 0 {
+                let _ = libc::munmap((aligned_addr + tail_off) as *mut c_void, suffix);
+            }
+        }
+        self.base = aligned_addr as *mut u8;
 
         #[cfg(target_os = "linux")]
         {
@@ -720,6 +746,7 @@ mod tests {
         .unwrap();
 
         assert!(pool.enabled());
+        assert_eq!((pool.base() as usize) % (2 * 1024 * 1024), 0);
         let st = pool.stats();
         assert_eq!(st.pooled, 6);
         assert_eq!(st.ssd, 2);
@@ -745,6 +772,74 @@ mod tests {
         assert_eq!(pool.slot_of(0, 0), 0);
 
         drop(pool);
+        drop(reader);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn host_pool_mmap_is_2mib_aligned() {
+        let path = std::env::temp_dir().join(format!(
+            "aff_host_pool_align_{}.aff",
+            std::process::id()
+        ));
+        let geom = ExpertGeometry {
+            hidden: 64,
+            intermediate: 32,
+            gate_q: AffQuant::F16,
+            up_q: AffQuant::F16,
+            down_q: AffQuant::F16,
+        };
+        let mut gd = AffMatrixDesc::default();
+        let mut ud = AffMatrixDesc::default();
+        let mut dd = AffMatrixDesc::default();
+        let stride = compute_expert_layout(&geom, &mut gd, &mut ud, &mut dd) as usize;
+
+        let mut w = AffWriter::begin(
+            &path,
+            r#"{"n_layer":1,"n_expert":2}"#,
+            &[LayerDecl { n_experts: 2, geom }],
+            &[],
+        )
+        .unwrap();
+        for e in 0..2u32 {
+            let fill = (e + 1) as u8;
+            let g_data = vec![fill; gd.data_size as usize];
+            let u_data = vec![fill; ud.data_size as usize];
+            let d_data = vec![fill; dd.data_size as usize];
+            w.write_expert(
+                0,
+                e,
+                &ExpertData {
+                    gate: MatrixData { data: &g_data, scales: &[], rscales: &[] },
+                    up: MatrixData { data: &u_data, scales: &[], rscales: &[] },
+                    down: MatrixData { data: &d_data, scales: &[], rscales: &[] },
+                },
+            )
+            .unwrap();
+        }
+        w.finalize().unwrap();
+
+        let reader = AffReader::open(&path).unwrap();
+        for _ in 0..4 {
+            let mut pool = HostExpertPool::new();
+            pool.init(
+                &reader,
+                (2 * stride) as u64,
+                |_l, _e| true,
+                1,
+                2,
+                None::<fn(u32, &[u8], &mut [u8])>,
+                stride as u64,
+                0,
+                0,
+            )
+            .unwrap();
+            let ptr = pool.base();
+            assert!(!ptr.is_null());
+            assert_eq!(ptr as usize % (2 * 1024 * 1024), 0);
+            assert_eq!(pool.slot_base(0) as usize % (2 * 1024 * 1024), 0);
+        }
+
         drop(reader);
         let _ = fs::remove_file(&path);
     }

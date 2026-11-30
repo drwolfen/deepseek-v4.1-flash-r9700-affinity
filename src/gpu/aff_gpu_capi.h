@@ -63,6 +63,15 @@ typedef struct AffRouteDev {
   void*           ready;
 } AffRouteDev;
 
+typedef struct AffPlacementBatchPtrs {
+  const float* d_x;
+  float*       d_block;
+  void*        stream;
+  AffRouteDev  route;
+  void*        block_wait_ev;
+  bool         has_route;
+} AffPlacementBatchPtrs;
+
 typedef struct AffVramLoanRange {
   void*  ptr;
   size_t bytes;
@@ -249,6 +258,7 @@ float* aff_gpu_dense_batch_norm_dev(const AffDenseGpu* g, size_t rank);
 float* aff_gpu_dense_batch_block_dev(const AffDenseGpu* g, size_t rank);
 void* aff_gpu_dense_batch_shexp_event(const AffDenseGpu* g, size_t rank);
 void aff_gpu_dense_clear_batch_shexp_event(AffDenseGpu* g, size_t rank);
+AffPlacementBatchPtrs aff_gpu_placement_batch_ptrs(const AffDenseGpu* g, size_t rank);
 
 // ---- StaticPlacement C ABI --------------------------------------------------------------------
 
