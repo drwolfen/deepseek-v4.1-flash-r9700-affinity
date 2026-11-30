@@ -1,0 +1,46 @@
+[package]
+name = "aff-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "aff-quantize"
+path = "src/bin/aff_quantize.rs"
+
+[[bin]]
+name = "aff-info"
+path = "src/bin/aff_info.rs"
+
+[[bin]]
+name = "aff-cfgcheck"
+path = "src/bin/aff_cfgcheck.rs"
+
+[[bin]]
+name = "aff-engramcheck"
+path = "src/bin/aff_engramcheck.rs"
+
+[[bin]]
+name = "aff-exphash"
+path = "src/bin/aff_exphash.rs"
+
+[[bin]]
+name = "aff-fp8check"
+path = "src/bin/aff_fp8check.rs"
+
+[[bin]]
+name = "aff-vitcheck"
+path = "src/bin/aff_vitcheck.rs"
+
+[dependencies]
+aff-core = { workspace = true }
+aff-cpu-ops = { workspace = true }
+aff-engram = { workspace = true }
+aff-format = { workspace = true }
+aff-quant = { workspace = true }
+aff-safetensors = { workspace = true }
+aff-ui = { workspace = true }
+aff-vision = { workspace = true }
+libc = { workspace = true }
+rayon = { workspace = true }
+serde_json = { workspace = true }

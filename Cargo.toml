@@ -16,6 +16,7 @@ members = [
     "crates/aff-placement",
     "crates/aff-gpu",
     "crates/aff-ffi",
+    "crates/aff-tools",
 ]
 resolver = "2"
 

@@ -169,6 +169,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "aff-tools"
+version = "0.6.0"
+dependencies = [
+ "aff-core",
+ "aff-cpu-ops",
+ "aff-engram",
+ "aff-format",
+ "aff-quant",
+ "aff-safetensors",
+ "aff-ui",
+ "aff-vision",
+ "libc",
+ "rayon",
+ "serde_json",
+]
+
+[[package]]
 name = "aff-ui"
 version = "0.6.0"
 dependencies = [
