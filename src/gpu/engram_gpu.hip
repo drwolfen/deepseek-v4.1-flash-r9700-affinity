@@ -289,57 +289,175 @@ void engram_gate_hip(void* hc, bool hc_bf16, const float* kv, const float* w, ui
   AFF_HIP_CHECK(hipGetLastError());
 }
 
+__device__ __forceinline__ float engram_gate_from_partials(float fsh, float fsk, float fdot,
+                                                       uint32_t n_embd, float eps) {
+  const float rstd = rsqrtf(fsh / (float)n_embd + eps) * rsqrtf(fsk / (float)n_embd + eps);
+  const float d = fdot * rstd * rsqrtf((float)n_embd);
+  const float s = copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d);
+  return 1.0f / (1.0f + __expf(-s));
+}
+
 template <bool BF16>
-__global__ __launch_bounds__(kEngThreads) void engram_gate_partial_tok_kernel(
+__global__ __launch_bounds__(kEngThreads) void engram_gate_partial_dec_kernel(
     const void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ w,
     float* __restrict__ part_out, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
     uint32_t row_lo, uint32_t row_hi) {
-  const uint32_t t = blockIdx.x;
+  const uint32_t c = blockIdx.x;
   const uint32_t tid = threadIdx.x;
   const uint32_t lane = tid & 31u;
   const uint32_t wave = tid >> 5;
-  if (t >= nb || n_hc > kEngMaxHc) return;
-
-  __shared__ float s_sh[kEngMaxHc][kEngWaves];
-  __shared__ float s_sk[kEngMaxHc][kEngWaves];
-  __shared__ float s_dot[kEngMaxHc][kEngWaves];
+  const uint32_t t = tid & 15u;
+  if (c >= n_hc || n_hc > kEngMaxHc || nb > 16u) return;
 
   const uint32_t key_hi = row_hi < n_hc * n_embd ? row_hi : n_hc * n_embd;
-  for (uint32_t c = 0; c < n_hc; ++c) {
-    const uint32_t b_lo = c * n_embd;
-    const uint32_t b_hi = b_lo + n_embd;
-    const uint32_t lo = (row_lo > b_lo) ? (row_lo - b_lo) : 0u;
-    const uint32_t hi = (key_hi < b_hi) ? (key_hi > b_lo ? key_hi - b_lo : 0u) : n_embd;
-    float sh = 0.0f, sk = 0.0f, dot = 0.0f;
-    for (uint32_t i = lo + tid; i < hi; i += kEngThreads) {
+  const uint32_t b_lo = c * n_embd;
+  const uint32_t b_hi = b_lo + n_embd;
+  const uint32_t lo = (row_lo > b_lo) ? (row_lo - b_lo) : 0u;
+  const uint32_t hi = (key_hi < b_hi) ? (key_hi > b_lo ? key_hi - b_lo : 0u) : n_embd;
+  if (lo >= hi) {
+    if (tid < nb) {
+      part_out[(size_t)c * nb + tid] = 0.0f;
+      part_out[((size_t)n_hc + c) * nb + tid] = 0.0f;
+      part_out[((size_t)2u * n_hc + c) * nb + tid] = 0.0f;
+    }
+    return;
+  }
+
+  __shared__ float s_red[3][16][kEngWaves];
+  const bool tok_live = (t < nb);
+  float sh = 0.0f, sk = 0.0f, dot = 0.0f;
+  for (uint32_t i = lo + (tid >> 4); i < hi; i += 16u) {
+    if (tok_live) {
       const float h = ld_hc(hc, ((size_t)b_lo + i) * hs + t, BF16);
       const float k = kv[((size_t)b_lo + i) * nb + t];
       sh = fmaf(h, h, sh);
       sk = fmaf(k, k, sk);
       dot = fmaf(h * w[b_lo + i], k, dot);
     }
-    sh = aff::wave_reduce_add_dpp(sh);
-    sk = aff::wave_reduce_add_dpp(sk);
-    dot = aff::wave_reduce_add_dpp(dot);
-    if (lane == 0u) {
-      s_sh[c][wave] = sh;
-      s_sk[c][wave] = sk;
-      s_dot[c][wave] = dot;
+  }
+  sh += aff::dpp_xor_lane<16u>(sh);
+  sk += aff::dpp_xor_lane<16u>(sk);
+  dot += aff::dpp_xor_lane<16u>(dot);
+  if (lane < nb) {
+    s_red[0][lane][wave] = sh;
+    s_red[1][lane][wave] = sk;
+    s_red[2][lane][wave] = dot;
+  }
+  aff::lds_barrier();
+
+  if (tid < nb) {
+    float fsh = 0.0f, fsk = 0.0f, fdot = 0.0f;
+#pragma unroll
+    for (uint32_t wp = 0; wp < kEngWaves; ++wp) {
+      fsh += s_red[0][tid][wp];
+      fsk += s_red[1][tid][wp];
+      fdot += s_red[2][tid][wp];
+    }
+    part_out[(size_t)c * nb + tid] = fsh;
+    part_out[((size_t)n_hc + c) * nb + tid] = fsk;
+    part_out[((size_t)2u * n_hc + c) * nb + tid] = fdot;
+  }
+}
+
+template <bool BF16>
+__global__ __launch_bounds__(kEngThreads) void engram_gate_partial_tok_kernel(
+    const void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ w,
+    float* __restrict__ part_out, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
+    uint32_t row_lo, uint32_t row_hi) {
+  const uint32_t block_t0 = blockIdx.x * 32u;
+  const uint32_t c = blockIdx.y;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t t = block_t0 + lane;
+  if (c >= n_hc || n_hc > kEngMaxHc) return;
+
+  const bool tok_live = (t < nb);
+  const uint32_t key_hi = row_hi < n_hc * n_embd ? row_hi : n_hc * n_embd;
+  const uint32_t b_lo = c * n_embd;
+  const uint32_t b_hi = b_lo + n_embd;
+  const uint32_t lo = (row_lo > b_lo) ? (row_lo - b_lo) : 0u;
+  const uint32_t hi = (key_hi < b_hi) ? (key_hi > b_lo ? key_hi - b_lo : 0u) : n_embd;
+  if (lo >= hi) {
+    if (wave == 0u && tok_live) {
+      part_out[(size_t)c * nb + t] = 0.0f;
+      part_out[((size_t)n_hc + c) * nb + t] = 0.0f;
+      part_out[((size_t)2u * n_hc + c) * nb + t] = 0.0f;
+    }
+    return;
+  }
+
+  __shared__ float s_red[3][kEngWaves][32];
+  float sh = 0.0f, sk = 0.0f, dot = 0.0f;
+  for (uint32_t i = lo + wave; i < hi; i += kEngWaves) {
+    if (tok_live) {
+      const float h = ld_hc(hc, ((size_t)b_lo + i) * hs + t, BF16);
+      const float k = kv[((size_t)b_lo + i) * nb + t];
+      sh = fmaf(h, h, sh);
+      sk = fmaf(k, k, sk);
+      dot = fmaf(h * w[b_lo + i], k, dot);
+    }
+  }
+  s_red[0][wave][lane] = sh;
+  s_red[1][wave][lane] = sk;
+  s_red[2][wave][lane] = dot;
+  aff::lds_barrier();
+
+  if (wave == 0u && tok_live) {
+    float fsh = 0.0f, fsk = 0.0f, fdot = 0.0f;
+#pragma unroll
+    for (uint32_t wp = 0; wp < kEngWaves; ++wp) {
+      fsh += s_red[0][wp][lane];
+      fsk += s_red[1][wp][lane];
+      fdot += s_red[2][wp][lane];
+    }
+    part_out[(size_t)c * nb + t] = fsh;
+    part_out[((size_t)n_hc + c) * nb + t] = fsk;
+    part_out[((size_t)2u * n_hc + c) * nb + t] = fdot;
+  }
+}
+
+template <bool BF16>
+__global__ __launch_bounds__(kEngThreads) void engram_gate_apply_dec_kernel(
+    void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ part_a,
+    const float* __restrict__ part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
+    float eps) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t t = tid & 15u;
+  if (n_hc > kEngMaxHc || nb > 16u) return;
+
+  __shared__ float s_gate[kEngMaxHc][16];
+  if (tid < n_hc * 16u) {
+    const uint32_t c = tid >> 4;
+    const uint32_t tt = tid & 15u;
+    if (tt < nb) {
+      const float fsh = part_a[(size_t)c * nb + tt] + part_b[(size_t)c * nb + tt];
+      const float fsk = part_a[((size_t)n_hc + c) * nb + tt] +
+                        part_b[((size_t)n_hc + c) * nb + tt];
+      const float fdot = part_a[((size_t)2u * n_hc + c) * nb + tt] +
+                         part_b[((size_t)2u * n_hc + c) * nb + tt];
+      s_gate[c][tt] = engram_gate_from_partials(fsh, fsk, fdot, n_embd, eps);
     }
   }
   aff::lds_barrier();
 
-  if (tid < n_hc) {
-    float fsh = 0.0f, fsk = 0.0f, fdot = 0.0f;
-#pragma unroll
-    for (uint32_t wp = 0; wp < kEngWaves; ++wp) {
-      fsh += s_sh[tid][wp];
-      fsk += s_sk[tid][wp];
-      fdot += s_dot[tid][wp];
+  const bool tok_live = (t < nb);
+  float g[kEngMaxHc];
+  if (tok_live) {
+    for (uint32_t c = 0; c < n_hc; ++c) g[c] = s_gate[c][t];
+  }
+  const uint32_t d_per = (n_embd + gridDim.x - 1u) / gridDim.x;
+  const uint32_t d_lo = blockIdx.x * d_per;
+  const uint32_t d_hi = (d_lo + d_per < n_embd) ? (d_lo + d_per) : n_embd;
+  const size_t vband = (size_t)n_hc * n_embd;
+  for (uint32_t i = d_lo + (tid >> 4); i < d_hi; i += 16u) {
+    if (tok_live) {
+      const float val = kv[(vband + i) * nb + t];
+      for (uint32_t c = 0; c < n_hc; ++c) {
+        const size_t off = ((size_t)c * n_embd + i) * hs + t;
+        st_hc(hc, off, ld_hc(hc, off, BF16) + g[c] * val, BF16);
+      }
     }
-    part_out[(size_t)tid * nb + t] = fsh;
-    part_out[((size_t)n_hc + tid) * nb + t] = fsk;
-    part_out[((size_t)2u * n_hc + tid) * nb + t] = fdot;
   }
 }
 
@@ -348,30 +466,40 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_tok_kernel(
     void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ part_a,
     const float* __restrict__ part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
     float eps) {
-  const uint32_t t = blockIdx.x;
+  const uint32_t block_t0 = blockIdx.x * 32u;
   const uint32_t tid = threadIdx.x;
-  if (t >= nb || n_hc > kEngMaxHc) return;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t t = block_t0 + lane;
+  if (n_hc > kEngMaxHc) return;
 
-  __shared__ float s_gate[kEngMaxHc];
-  if (tid < n_hc) {
-    const float fsh = part_a[(size_t)tid * nb + t] + part_b[(size_t)tid * nb + t];
-    const float fsk = part_a[((size_t)n_hc + tid) * nb + t] +
-                      part_b[((size_t)n_hc + tid) * nb + t];
-    const float fdot = part_a[((size_t)2u * n_hc + tid) * nb + t] +
-                       part_b[((size_t)2u * n_hc + tid) * nb + t];
-    const float rstd = rsqrtf(fsh / (float)n_embd + eps) * rsqrtf(fsk / (float)n_embd + eps);
-    const float d = fdot * rstd * rsqrtf((float)n_embd);
-    const float s = copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d);
-    s_gate[tid] = 1.0f / (1.0f + __expf(-s));
+  const bool tok_live = (t < nb);
+  __shared__ float s_gate[kEngMaxHc][32];
+  if (wave < n_hc && tok_live) {
+    const float fsh = part_a[(size_t)wave * nb + t] + part_b[(size_t)wave * nb + t];
+    const float fsk = part_a[((size_t)n_hc + wave) * nb + t] +
+                      part_b[((size_t)n_hc + wave) * nb + t];
+    const float fdot = part_a[((size_t)2u * n_hc + wave) * nb + t] +
+                       part_b[((size_t)2u * n_hc + wave) * nb + t];
+    s_gate[wave][lane] = engram_gate_from_partials(fsh, fsk, fdot, n_embd, eps);
   }
   aff::lds_barrier();
 
+  float g[kEngMaxHc];
+  if (tok_live) {
+    for (uint32_t c = 0; c < n_hc; ++c) g[c] = s_gate[c][lane];
+  }
+  const uint32_t d_per = (n_embd + gridDim.y - 1u) / gridDim.y;
+  const uint32_t d_lo = blockIdx.y * d_per;
+  const uint32_t d_hi = (d_lo + d_per < n_embd) ? (d_lo + d_per) : n_embd;
   const size_t vband = (size_t)n_hc * n_embd;
-  for (uint32_t i = tid; i < n_embd; i += kEngThreads) {
-    const float val = kv[(vband + i) * nb + t];
-    for (uint32_t c = 0; c < n_hc; ++c) {
-      const size_t off = ((size_t)c * n_embd + i) * hs + t;
-      st_hc(hc, off, ld_hc(hc, off, BF16) + s_gate[c] * val, BF16);
+  for (uint32_t i = d_lo + wave; i < d_hi; i += kEngWaves) {
+    if (tok_live) {
+      const float val = kv[(vband + i) * nb + t];
+      for (uint32_t c = 0; c < n_hc; ++c) {
+        const size_t off = ((size_t)c * n_embd + i) * hs + t;
+        st_hc(hc, off, ld_hc(hc, off, BF16) + g[c] * val, BF16);
+      }
     }
   }
 }
@@ -382,13 +510,23 @@ void engram_gate_partial_hip(const void* hc, bool hc_bf16, const float* kv, cons
   if (!hc || !kv || !w || !part_out || !n_embd || !n_hc || !nb || hc_stride < nb ||
       n_hc > kEngMaxHc)
     return;
-  const dim3 g(nb), b(kEngThreads);
-  if (hc_bf16)
-    hipLaunchKernelGGL(engram_gate_partial_tok_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
-                       w, part_out, n_embd, n_hc, nb, hc_stride, row_lo, row_hi);
-  else
-    hipLaunchKernelGGL(engram_gate_partial_tok_kernel<false>, g, b, 0, (hipStream_t)stream, hc,
-                       kv, w, part_out, n_embd, n_hc, nb, hc_stride, row_lo, row_hi);
+  if (nb <= 16u) {
+    const dim3 g(n_hc), b(kEngThreads);
+    if (hc_bf16)
+      hipLaunchKernelGGL(engram_gate_partial_dec_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         w, part_out, n_embd, n_hc, nb, hc_stride, row_lo, row_hi);
+    else
+      hipLaunchKernelGGL(engram_gate_partial_dec_kernel<false>, g, b, 0, (hipStream_t)stream, hc,
+                         kv, w, part_out, n_embd, n_hc, nb, hc_stride, row_lo, row_hi);
+  } else {
+    const dim3 g((nb + 31u) / 32u, n_hc), b(kEngThreads);
+    if (hc_bf16)
+      hipLaunchKernelGGL(engram_gate_partial_tok_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         w, part_out, n_embd, n_hc, nb, hc_stride, row_lo, row_hi);
+    else
+      hipLaunchKernelGGL(engram_gate_partial_tok_kernel<false>, g, b, 0, (hipStream_t)stream, hc,
+                         kv, w, part_out, n_embd, n_hc, nb, hc_stride, row_lo, row_hi);
+  }
   AFF_HIP_CHECK(hipGetLastError());
 }
 
@@ -398,13 +536,29 @@ void engram_gate_apply_hip(void* hc, bool hc_bf16, const float* kv, const float*
   if (!hc || !kv || !part_a || !part_b || !n_embd || !n_hc || !nb || hc_stride < nb ||
       n_hc > kEngMaxHc)
     return;
-  const dim3 g(nb), b(kEngThreads);
-  if (hc_bf16)
-    hipLaunchKernelGGL(engram_gate_apply_tok_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
-                       part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
-  else
-    hipLaunchKernelGGL(engram_gate_apply_tok_kernel<false>, g, b, 0, (hipStream_t)stream, hc, kv,
-                       part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
+  if (nb <= 16u) {
+    uint32_t d_tiles = (n_embd >= 2048u) ? 8u : 1u;
+    const uint32_t max_tiles = (n_embd + 15u) / 16u;
+    if (d_tiles > max_tiles) d_tiles = max_tiles;
+    const dim3 g(d_tiles), b(kEngThreads);
+    if (hc_bf16)
+      hipLaunchKernelGGL(engram_gate_apply_dec_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
+    else
+      hipLaunchKernelGGL(engram_gate_apply_dec_kernel<false>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
+  } else {
+    uint32_t d_tiles = (nb < 512u) ? 8u : 4u;
+    const uint32_t max_tiles = (n_embd + kEngWaves - 1u) / kEngWaves;
+    if (d_tiles > max_tiles) d_tiles = max_tiles;
+    const dim3 g((nb + 31u) / 32u, d_tiles), b(kEngThreads);
+    if (hc_bf16)
+      hipLaunchKernelGGL(engram_gate_apply_tok_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
+    else
+      hipLaunchKernelGGL(engram_gate_apply_tok_kernel<false>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
+  }
   AFF_HIP_CHECK(hipGetLastError());
 }
 

@@ -3,6 +3,7 @@
 #include "format/aff_format.h"
 #include "format/aff_reader.h"
 #include "format/aff_writer.h"
+#include "gpu/batch_kernels.h"
 #include "gpu/dense_gpu.h"
 #include "gpu/hip_common.h"
 #include "gpu/indexer_gpu.h"
@@ -930,6 +931,107 @@ int check_vram_loan_expanded_isolation() {
   return 0;
 }
 
+int check_router_topk_v2_prefill_parity() {
+  struct Case {
+    uint32_t ne;
+    uint32_t nb;
+    uint32_t live;
+    uint32_t k;
+    float res_bias;
+  };
+  const Case cases[] = {
+      {256u, 1u, 1u, 6u, 0.0f},
+      {256u, 5u, 5u, 6u, 0.25f},
+      {256u, 32u, 29u, 6u, 0.0f},
+      {384u, 64u, 64u, 8u, 0.25f},
+      {256u, 4096u, 4093u, 6u, 0.0f},
+      {384u, 8192u, 8192u, 8u, 0.25f},
+  };
+  const char* prev_v2 = std::getenv("AFF_ROUTER_TOPK_V2");
+  const bool had_v2 = (prev_v2 != nullptr);
+  const std::string saved_v2 = prev_v2 ? prev_v2 : "";
+
+  for (const Case& c : cases) {
+    std::vector<float> logits((size_t)c.ne * c.nb);
+    std::vector<float> bias(c.ne);
+    std::vector<uint8_t> res(c.ne);
+    uint32_t rng = 0x9e3779b9u ^ c.nb ^ (c.ne << 8);
+    for (uint32_t e = 0; e < c.ne; ++e) {
+      rng = rng * 1664525u + 1013904223u;
+      bias[e] = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 0.25f;
+      res[e] = (e % 7u == 0u) ? 2u : ((e % 3u == 0u) ? 1u : 0u);
+    }
+    for (size_t i = 0; i < logits.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      logits[i] = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 4.0f;
+    }
+    if (c.live > 0u && c.ne > 20u) {
+      logits[(size_t)12u * c.nb + 0u] = 25.0f;
+      logits[(size_t)19u * c.nb + (c.live - 1u)] = -0.0f;
+    }
+
+    float *d_log = nullptr, *d_bias = nullptr, *d_wt0 = nullptr, *d_wt1 = nullptr;
+    uint8_t* d_res = nullptr;
+    uint32_t *d_sel0 = nullptr, *d_sel1 = nullptr, *d_ns0 = nullptr, *d_ns1 = nullptr;
+    assert(hipMalloc(&d_log, logits.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_bias, bias.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_res, res.size()) == hipSuccess);
+    assert(hipMalloc(&d_sel0, (size_t)c.live * c.k * sizeof(uint32_t)) == hipSuccess);
+    assert(hipMalloc(&d_sel1, (size_t)c.live * c.k * sizeof(uint32_t)) == hipSuccess);
+    assert(hipMalloc(&d_wt0, (size_t)c.live * c.k * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_wt1, (size_t)c.live * c.k * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_ns0, c.live * sizeof(uint32_t)) == hipSuccess);
+    assert(hipMalloc(&d_ns1, c.live * sizeof(uint32_t)) == hipSuccess);
+    assert(hipMemcpy(d_log, logits.data(), logits.size() * sizeof(float), hipMemcpyHostToDevice) ==
+           hipSuccess);
+    assert(hipMemcpy(d_bias, bias.data(), bias.size() * sizeof(float), hipMemcpyHostToDevice) ==
+           hipSuccess);
+    assert(hipMemcpy(d_res, res.data(), res.size(), hipMemcpyHostToDevice) == hipSuccess);
+
+    ::setenv("AFF_ROUTER_TOPK_V2", "0", 1);
+    aff::router_topk_hip(d_log, d_bias, c.res_bias > 0.0f ? d_res : nullptr, d_sel0, d_wt0, d_ns0,
+                         c.ne, c.nb, c.live, c.k, 1, 2.5f, nullptr, c.res_bias);
+    ::setenv("AFF_ROUTER_TOPK_V2", "1", 1);
+    aff::router_topk_hip(d_log, d_bias, c.res_bias > 0.0f ? d_res : nullptr, d_sel1, d_wt1, d_ns1,
+                         c.ne, c.nb, c.live, c.k, 1, 2.5f, nullptr, c.res_bias);
+    assert(hipDeviceSynchronize() == hipSuccess);
+
+    std::vector<uint32_t> s0((size_t)c.live * c.k), s1((size_t)c.live * c.k), ns0(c.live),
+        ns1(c.live);
+    std::vector<float> w0((size_t)c.live * c.k), w1((size_t)c.live * c.k);
+    assert(hipMemcpy(s0.data(), d_sel0, s0.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(hipMemcpy(s1.data(), d_sel1, s1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(hipMemcpy(w0.data(), d_wt0, w0.size() * sizeof(float), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(hipMemcpy(w1.data(), d_wt1, w1.size() * sizeof(float), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(hipMemcpy(ns0.data(), d_ns0, ns0.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(hipMemcpy(ns1.data(), d_ns1, ns1.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+
+    for (void* p : {(void*)d_log, (void*)d_bias, (void*)d_res, (void*)d_sel0, (void*)d_sel1,
+                    (void*)d_wt0, (void*)d_wt1, (void*)d_ns0, (void*)d_ns1})
+      (void)hipFree(p);
+
+    assert(ns0 == ns1);
+    for (uint32_t b = 0; b < c.live; ++b) {
+      for (uint32_t i = 0; i < ns0[b]; ++i) {
+        const size_t idx = (size_t)b * c.k + i;
+        assert(s0[idx] == s1[idx]);
+        assert(std::memcmp(&w0[idx], &w1[idx], sizeof(float)) == 0);
+      }
+    }
+  }
+  if (had_v2) ::setenv("AFF_ROUTER_TOPK_V2", saved_v2.c_str(), 1);
+  else ::unsetenv("AFF_ROUTER_TOPK_V2");
+
+  std::printf("PASS: check_router_topk_v2_prefill_parity (nb=1,5,32,64,4096,8192 bitwise)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -942,6 +1044,7 @@ int main() {
   if (check_vram_elastic_with_mover() != 0) return 1;
   if (check_static_placement_no_host_pool() != 0) return 1;
   if (check_vram_loan_expanded_isolation() != 0) return 1;
+  if (check_router_topk_v2_prefill_parity() != 0) return 1;
 #if __has_include("test_v513_prefill_checks.h")
   if (!run_v513_prefill_checks()) return 1;
 #endif

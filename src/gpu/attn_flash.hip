@@ -781,8 +781,10 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   float* po = nsp > 1u ? split->o : nullptr;
   float* pm = nsp > 1u ? split->ml : nullptr;
   const uint32_t ptok = nsp > 1u ? split->tok_cap : 0u;
-  const char* r4v = std::getenv("AFF_FLASH_4WAVE_RESOLVE");
-  const bool resolve_4w = !r4v || !*r4v || !(r4v[0] == '0' && r4v[1] == '\0');
+  static const bool resolve_4w = [] {
+    const char* r4v = std::getenv("AFF_FLASH_4WAVE_RESOLVE");
+    return !r4v || !*r4v || !(r4v[0] == '0' && r4v[1] == '\0');
+  }();
   const bool exp2 = flash_exp2_enabled();
   const bool klate = flash_klate_enabled();
   const bool nt_kv = (n == 1u) && flash_longctx_nt_enabled() &&

@@ -262,6 +262,90 @@ struct StageRing {
   hipError_t done(uint32_t s, hipStream_t st) { return hipEventRecord(ev[s], st); }
 };
 
+// Shared portable pinned ring across all ranks so multi-GPU Engram staging copies host rows once
+// and every rank's H2D DMA reads from the same pinned slot.
+struct SharedStageRing {
+  static constexpr uint32_t kMaxSlots = StageRing::kMaxSlots;
+  uint8_t* host = nullptr;
+  hipEvent_t ev[kMaxSlots][kMaxRanks] = {};
+  uint32_t next = 0;
+  uint32_t slots = 0;
+  size_t stride = 0;
+  size_t ranks = 0;
+
+  template <typename DevVec>
+  bool fit(size_t bytes_per_slot, size_t budget_bytes, const DevVec& devs) {
+    if (!bytes_per_slot || devs.empty() || devs.size() > kMaxRanks) return false;
+    if (ready() && ranks == devs.size() && stride >= bytes_per_slot &&
+        (stride <= (2u << 20) || stride <= 4 * bytes_per_slot))
+      return true;
+    for (uint32_t i = 0; i < slots; ++i) {
+      for (size_t d = 0; d < ranks; ++d) {
+        if (ev[i][d]) {
+          (void)hipSetDevice(devs[d].id);
+          if (hipEventSynchronize(ev[i][d]) != hipSuccess) {
+            (void)hipDeviceSynchronize();
+            break;
+          }
+        }
+      }
+    }
+    free(devs);
+    size_t n = budget_bytes / bytes_per_slot;
+    if (n < 1) n = 1;
+    if (n > kMaxSlots) n = kMaxSlots;
+    if (hipHostMalloc((void**)&host, n * bytes_per_slot, hipHostMallocPortable) != hipSuccess) {
+      host = nullptr;
+      return false;
+    }
+    stride = bytes_per_slot;
+    slots = (uint32_t)n;
+    ranks = devs.size();
+    next = 0;
+    for (size_t d = 0; d < ranks; ++d) {
+      if (hipSetDevice(devs[d].id) != hipSuccess) { free(devs); return false; }
+      for (uint32_t i = 0; i < slots; ++i) {
+        if (hipEventCreateWithFlags(&ev[i][d], hipEventDisableTiming) != hipSuccess) {
+          free(devs);
+          return false;
+        }
+      }
+    }
+    return true;
+  }
+  template <typename DevVec>
+  void free(const DevVec& devs) {
+    if (host) { (void)hipHostFree(host); host = nullptr; }
+    for (uint32_t i = 0; i < kMaxSlots; ++i) {
+      for (size_t d = 0; d < kMaxRanks; ++d) {
+        if (ev[i][d]) {
+          if (d < devs.size()) (void)hipSetDevice(devs[d].id);
+          (void)hipEventDestroy(ev[i][d]);
+          ev[i][d] = nullptr;
+        }
+      }
+    }
+    stride = 0; next = 0; slots = 0; ranks = 0;
+  }
+  bool ready() const { return host != nullptr && slots != 0; }
+  uint8_t* claim(uint32_t* s) {
+    const uint32_t i = next;
+    next = (i + 1) % slots;
+    if (s) *s = i;
+    return host + (size_t)i * stride;
+  }
+  hipError_t wait(uint32_t s) {
+    for (size_t d = 0; d < ranks; ++d) {
+      if (ev[s][d]) {
+        const hipError_t e = hipEventSynchronize(ev[s][d]);
+        if (e != hipSuccess) return e;
+      }
+    }
+    return hipSuccess;
+  }
+  hipError_t done(uint32_t s, size_t d, hipStream_t st) { return hipEventRecord(ev[s][d], st); }
+};
+
 // ---- THE RING BUDGETS, AND WHY THEY ARE SMALL ----------------------------------------------------
 //
 // These are PINNED pages, and pinned pages come out of the same host RAM the expert pool is sized
@@ -519,7 +603,7 @@ struct DenseGpu::Impl {
     //
     // If any of the ring rows is ever non-zero in the AFF_BLOCK table, that ring is shallower than
     // the host's lookahead and the fix is a larger budget, not a different design.
-    StageRing ncomp, ncomp_idx, ncomp_idxb, rsel, emb, emb_dec, eng, rres;
+    StageRing ncomp, ncomp_idx, ncomp_idxb, rsel, emb, emb_dec, rres;
     uint32_t* b_ncomp = nullptr;                          // device, the same counts
     // The lightning indexer, all of it on device. `i_q`/`i_w`/`i_k` are the staged f32 inputs,
     // `i_q8`/`i_k8` their E4M3 forms with one scale a row, `i_sc` the [n][n_keys] score plane.
@@ -683,6 +767,7 @@ struct DenseGpu::Impl {
     std::vector<RuntimeSlab> runtime_slabs;
   };
   std::vector<Dev> dev;
+  SharedStageRing eng, eng_dec;
   TpContext tp;
   bool router_split = false;
   size_t router_owner = 0;
@@ -762,78 +847,131 @@ struct DenseGpu::Impl {
 enum StageSlot { kStgMv = 0, kStgMvg = 1, kStgQ = 2, kStgKv = 3, kStgShexp = 4 };
 
 inline bool fuse_ar_rmsnorm_enabled() {
-  const char* v = std::getenv("AFF_FUSE_AR_RMSNORM");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_FUSE_AR_RMSNORM");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 inline bool lmhead_bf16x12_enabled() {
-  const char* v = std::getenv("AFF_LMHEAD_BF16X12");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_LMHEAD_BF16X12");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 inline bool lmhead_fp8_enabled() {
-  const char* v = std::getenv("AFF_LMHEAD_FP8");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_LMHEAD_FP8");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
+}
+
+inline bool lmhead_int4_enabled() {
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_LMHEAD_INT4");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool idx_wqb_fp8_enabled() {
-  const char* v = std::getenv("AFF_IDX_WQB_FP8");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_IDX_WQB_FP8");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool o_fp8_qdq_enabled() {
-  const char* v = std::getenv("AFF_O_FP8_QDQ");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_O_FP8_QDQ");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool attn_out_a_fp8_enabled() {
-  const char* v = std::getenv("AFF_ATTN_OUT_A_FP8");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_ATTN_OUT_A_FP8");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool mtp_proj_fp8_enabled() {
-  const char* v = std::getenv("AFF_MTP_PROJ_FP8");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_MTP_PROJ_FP8");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool markov_w2_fp8_enabled() {
-  const char* v = std::getenv("AFF_MARKOV_W2_FP8");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_MARKOV_W2_FP8");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool markov_w1_uva_enabled() {
-  const char* v = std::getenv("AFF_MARKOV_W1_UVA");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_MARKOV_W1_UVA");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool markov_p2p_spin_enabled() {
-  const char* v = std::getenv("AFF_MARKOV_P2P_SPIN");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_MARKOV_P2P_SPIN");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool markov_exact_prune_enabled() {
-  const char* v = std::getenv("AFF_MARKOV_EXACT_PRUNE");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_MARKOV_EXACT_PRUNE");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool fuse_woa_q8_enabled() {
-  const char* v = std::getenv("AFF_FUSE_WOA_Q8");
-  return v && *v && std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_FUSE_WOA_Q8");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool head_sample_bf16_enabled() {
-  const char* v = std::getenv("AFF_HEAD_SAMPLE_BF16");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_HEAD_SAMPLE_BF16");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool flash_q_e4m3_enabled() {
-  const char* v = std::getenv("AFF_FLASH_Q_E4M3");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_FLASH_Q_E4M3");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool dense_arena_alias_enabled() {
-  const char* v = std::getenv("AFF_DENSE_ARENA_ALIAS");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_DENSE_ARENA_ALIAS");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 inline bool hc_inplace_enabled() {
@@ -901,13 +1039,19 @@ inline bool alias_bdx_enabled() {
 }
 
 inline bool idx_full_bq_enabled() {
-  const char* v = std::getenv("AFF_IDX_FULL_BQ");
-  return v && *v && std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_IDX_FULL_BQ");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool fuse_idx_q_enabled() {
-  const char* v = std::getenv("AFF_FUSE_IDX_Q");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_FUSE_IDX_Q");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool flash_split_v2_enabled() {
@@ -919,13 +1063,19 @@ inline bool flash_split_v2_enabled() {
 }
 
 inline bool comp_idx_w8a8_enabled() {
-  const char* v = std::getenv("AFF_COMP_IDX_W8A8");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_COMP_IDX_W8A8");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool idx_tp_split_enabled() {
-  const char* v = std::getenv("AFF_IDX_TP_SPLIT");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_IDX_TP_SPLIT");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool prefill_fuse_ar_hc_enabled() {
@@ -934,8 +1084,11 @@ inline bool prefill_fuse_ar_hc_enabled() {
 }
 
 inline bool tp_scratch_fp8_enabled() {
-  const char* v = std::getenv("AFF_TP_SCRATCH_FP8");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_TP_SCRATCH_FP8");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 inline uint32_t engram_tile_max_cfg() {
@@ -986,18 +1139,27 @@ inline bool mtp_proj_tp_shard_enabled() {
 }
 
 inline bool route_wt_alias_enabled() {
-  const char* v = std::getenv("AFF_ROUTE_WT_ALIAS");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_ROUTE_WT_ALIAS");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 inline bool head_tm_fast_enabled() {
-  const char* v = std::getenv("AFF_HEAD_TM_FAST");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_HEAD_TM_FAST");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 inline bool head_greedy_local_enabled() {
-  const char* v = std::getenv("AFF_HEAD_GREEDY_LOCAL");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_HEAD_GREEDY_LOCAL");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 inline bool vram_loan_enabled() {
@@ -1011,8 +1173,11 @@ inline bool dspark_hip_graph_enabled() {
 }
 
 inline bool dg_tp_ar_parity_enabled() {
-  const char* v = std::getenv("AFF_TP_AR_PARITY");
-  return !v || !*v || std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_TP_AR_PARITY");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
@@ -1147,29 +1312,41 @@ inline bool prefill_fuse_hc_q8_enabled() {
 }
 
 inline uint32_t lmhead_fp8_max_t_cfg() {
-  const char* v = std::getenv("AFF_LMHEAD_FP8_MAX_T");
-  if (!v || !*v) return 16u;
-  const int t = std::atoi(v);
-  if (t <= 1) return 1u;
-  return t > 16 ? 16u : (uint32_t)t;
+  static const uint32_t max_t = []() -> uint32_t {
+    const char* v = std::getenv("AFF_LMHEAD_FP8_MAX_T");
+    if (!v || !*v) return 16u;
+    const int t = std::atoi(v);
+    if (t <= 1) return 1u;
+    return t > 16 ? 16u : (uint32_t)t;
+  }();
+  return max_t;
 }
 
 inline bool draft_kv_fp8_wmma_enabled() {
-  const char* v = std::getenv("AFF_DRAFT_KV_FP8_WMMA");
-  return v && *v && std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_DRAFT_KV_FP8_WMMA");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool lmhead_wmma_enabled() {
-  const char* v = std::getenv("AFF_LMHEAD_WMMA");
-  return v && *v && std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_LMHEAD_WMMA");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline uint32_t lmhead_wmma_min_t_cfg() {
-  const char* v = std::getenv("AFF_LMHEAD_WMMA_MIN_T");
-  if (!v || !*v) return 2u;
-  const int t = std::atoi(v);
-  if (t <= 1) return 1u;
-  return t > 16 ? 16u : (uint32_t)t;
+  static const uint32_t min_t = []() -> uint32_t {
+    const char* v = std::getenv("AFF_LMHEAD_WMMA_MIN_T");
+    if (!v || !*v) return 2u;
+    const int t = std::atoi(v);
+    if (t <= 1) return 1u;
+    return t > 16 ? 16u : (uint32_t)t;
+  }();
+  return min_t;
 }
 
 inline float* b_qtm_qscales(uint16_t* b_qtm, uint32_t nh, uint32_t width, uint32_t nb) {
@@ -1199,15 +1376,21 @@ static bool launch_fp8_g128_head(const uint8_t* fp8, const uint16_t* sc, const f
 }
 
 inline bool prefetch_beside_enabled() {
-  const char* v = std::getenv("AFF_PREFETCH_BESIDE");
-  return v && *v && std::strcmp(v, "0") != 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_PREFETCH_BESIDE");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }();
+  return on;
 }
 
 inline uint32_t prefetch_blocks_cfg() {
-  const char* v = std::getenv("AFF_PREFETCH_BLOCKS");
-  if (!v || !*v) return 16u;
-  const int n = std::atoi(v);
-  return n > 1 ? (uint32_t)n : 1u;
+  static const uint32_t blocks = []() -> uint32_t {
+    const char* v = std::getenv("AFF_PREFETCH_BLOCKS");
+    if (!v || !*v) return 16u;
+    const int n = std::atoi(v);
+    return n > 1 ? (uint32_t)n : 1u;
+  }();
+  return blocks;
 }
 
 inline bool dense_weight_slab_enabled() {
@@ -1546,7 +1729,7 @@ DenseGpu::~DenseGpu() {
     free_rt(D.q8_sw);
     free_rt(D.qs_sw);
     for (StageRing* r : {&D.ncomp, &D.ncomp_idx, &D.ncomp_idxb, &D.rsel, &D.emb, &D.emb_dec,
-                         &D.eng, &D.rres})
+                         &D.rres})
       r->free();
     free_rt(D.b_ncomp);
     // b_rwt/b_rn alias interior offsets of b_rsel; h_rwt/h_rn alias interior offsets of h_rsel.
@@ -1575,6 +1758,8 @@ DenseGpu::~DenseGpu() {
     batch_splitk_release_hip(D.stream);
     if (D.stream) (void)hipStreamDestroy(D.stream);
   }
+  impl_->eng.free(impl_->dev);
+  impl_->eng_dec.free(impl_->dev);
   for (Entry& e : ent_) {
     if (e.uva_host) { (void)hipHostFree(e.uva_host); e.uva_host = nullptr; }
   }
@@ -1874,19 +2059,28 @@ bool DenseGpu::shexp_collect_cb(void* ctx, float* out, uint64_t hidden) {
 //
 // Everything that reads these bytes as rows aborts rather than proceeding; see `shard_rows`.
 inline bool engram_fp8_enabled() {
-  const char* s = std::getenv("AFF_ENGRAM_FP8");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_ENGRAM_FP8");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool engram_raw_h2d_enabled() {
   if (!engram_fp8_enabled()) return false;
-  const char* s = std::getenv("AFF_ENGRAM_RAW_H2D");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_ENGRAM_RAW_H2D");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }();
+  return on;
 }
 
 inline bool engram_split_gate_enabled() {
-  const char* s = std::getenv("AFF_ENGRAM_SPLIT_GATE");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_ENGRAM_SPLIT_GATE");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }();
+  return on;
 }
 
 bool DenseGpu::ps_for(const char* name) {
@@ -2024,10 +2218,12 @@ int32_t DenseGpu::reg(const char* name, const void* host, const uint8_t* scales,
     return slack;
   };
 
-  const char* l_int4 = std::getenv("AFF_LMHEAD_INT4");
-  const char* d_int4 = std::getenv("AFF_DRAFT_HEAD_INT4");
-  const bool lmhead_int4_only = l_int4 && *l_int4 && std::strcmp(l_int4, "0") != 0;
-  const bool want_w4_head = (d_int4 && *d_int4 && std::strcmp(d_int4, "0") != 0) || lmhead_int4_only;
+  const bool lmhead_int4_only = lmhead_int4_enabled();
+  static const bool draft_head_int4 = [] {
+    const char* d_int4 = std::getenv("AFF_DRAFT_HEAD_INT4");
+    return d_int4 && *d_int4 && std::strcmp(d_int4, "0") != 0;
+  }();
+  const bool want_w4_head = draft_head_int4 || lmhead_int4_only;
   const bool lmhead_fp8 = lmhead_fp8_enabled();
   const bool lmhead_bf16x12 = lmhead_bf16x12_enabled();
   const bool want_w1_uva =
@@ -2544,8 +2740,7 @@ bool DenseGpu::mv_multi(const int32_t* h, const uint64_t* rows, uint64_t cols, u
       if (!nr[d][i]) continue;
       const Entry& e = ent_[h[i]];
       const uint64_t local = r0[d][i] - e.sh[d].row0;
-      const char* l_int4 = std::getenv("AFF_LMHEAD_INT4");
-      const bool lmhead_int4 = l_int4 && *l_int4 && std::strcmp(l_int4, "0") != 0;
+      const bool lmhead_int4 = lmhead_int4_enabled();
       if (!e.sh[d].data && e.sh[d].b12_sm && (cols % 256) == 0) {
         if (!matvec_bf16x12_multix_hip(
                 e.sh[d].b12_sm + local * cols,
@@ -2712,8 +2907,11 @@ bool DenseGpu::comp_collect() {
 
 namespace {
 inline bool router_rank0_only_enabled() {
-  const char* v = std::getenv("AFF_ROUTER_RANK0_ONLY");
-  return !(v && *v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0));
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_ROUTER_RANK0_ONLY");
+    return !(v && *v && (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0));
+  }();
+  return on;
 }
 inline void router_band(size_t rank, size_t R, uint32_t n_expert, bool r0_only, size_t owner,
                         uint64_t* r0, uint64_t* nr) {
@@ -5054,8 +5252,7 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
   // — so it is written for correctness rather than for speed: reduce, then take rank 0's copy.
   if (e.split != Split::Row) {
     float* in[kMaxRanks]; float* out[kMaxRanks];
-    const char* l_int4 = std::getenv("AFF_LMHEAD_INT4");
-    const bool lmhead_int4 = l_int4 && *l_int4 && std::strcmp(l_int4, "0") != 0;
+    const bool lmhead_int4 = lmhead_int4_enabled();
     for (size_t d = 0; d < I.dev.size(); ++d) {
       if (!ensure_single_arena(I, d)) return;
       const Shard& s = e.sh[d];
@@ -5091,8 +5288,7 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
 
   // Issue every rank before synchronising any of them, so the two cards overlap. Synchronising
   // inside the loop would serialise them and give back exactly the parallelism this is for.
-  const char* l_int4 = std::getenv("AFF_LMHEAD_INT4");
-  const bool lmhead_int4 = l_int4 && *l_int4 && std::strcmp(l_int4, "0") != 0;
+  const bool lmhead_int4 = lmhead_int4_enabled();
   for (size_t d = 0; d < I.dev.size(); ++d) {
     const Shard& s = e.sh[d];
     if (!s.nrows || s.row0 >= rows) continue;
@@ -7267,17 +7463,23 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
         }
       }
     }
+    SharedStageRing& eng_ring = (nt <= kNarrowTok) ? impl_->eng_dec : impl_->eng;
+    const size_t eng_fit_bytes =
+        (nt <= kNarrowTok) ? ((size_t)kNarrowTok * token_bytes) : row_bytes;
+    uint32_t eng_es = 0;
+    uint8_t* eng_pin = nullptr;
+    if (eng_ring.fit(eng_fit_bytes, kEngRingBudget, impl_->dev)) {
+      eng_pin = eng_ring.claim(&eng_es);
+      AFF_BLOCK_AT(aff::BlockSite::Begin, AFF_HIP_CHECK(eng_ring.wait(eng_es)));
+      std::memcpy(eng_pin, slice_rows, row_bytes);
+    }
     for (size_t d = 0; d < R; ++d) {
       Impl::Dev& D = impl_->dev[d];
       AFF_HIP_CHECK(hipSetDevice(D.id));
       hipStream_t st = D.stream;
-      if (D.eng.fit(row_bytes, kEngRingBudget)) {
-        uint32_t es = 0;
-        uint8_t* const pin = D.eng.claim(&es);
-        AFF_BLOCK_AT(aff::BlockSite::Begin, AFF_HIP_CHECK(D.eng.wait(es)));
-        std::memcpy(pin, slice_rows, row_bytes);
-        AFF_HIP_CHECK(hipMemcpyAsync(D.e_stage, pin, row_bytes, hipMemcpyHostToDevice, st));
-        AFF_HIP_CHECK(D.eng.done(es, st));
+      if (eng_pin) {
+        AFF_HIP_CHECK(hipMemcpyAsync(D.e_stage, eng_pin, row_bytes, hipMemcpyHostToDevice, st));
+        AFF_HIP_CHECK(eng_ring.done(eng_es, d, st));
       } else {
         AFF_HIP_CHECK(hipMemcpyAsync(D.e_stage, slice_rows, row_bytes, hipMemcpyHostToDevice, st));
       }
@@ -8958,11 +9160,11 @@ bool DenseGpu::batch_shexp(int32_t hg, int32_t hu, int32_t hd, uint64_t hidden, 
     max_li = std::max<uint64_t>(max_li, G.sh[d].nrows);
   }
   if (g_is_blk && !ensure_by((uint32_t)(shexp_off + 2ull * max_li))) return false;
-  auto overlap_shexp_enabled = []() -> bool {
+  static const bool overlap_shexp = [] {
     const char* s = std::getenv("AFF_OVERLAP_SHEXP");
     return s && *s && std::strcmp(s, "0") != 0;
-  };
-  const bool want_overlap = overlap_shexp_enabled() && !impl_->draft_graph_capturing;
+  }();
+  const bool want_overlap = overlap_shexp && !impl_->draft_graph_capturing;
 
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
@@ -9134,10 +9336,10 @@ bool DenseGpu::batch_block_reduce(uint32_t n_embd) {
     reduce(prev, prev, (uint64_t)b_ar_pending_ * b_nb_);
     b_ar_pending_ = 0;
   }
-  auto fuse_batch_ar_hc_enabled = []() -> bool {
+  static const bool fuse_batch_ar_hc = [] {
     const char* v = std::getenv("AFF_FUSE_BATCH_AR_HC");
     return !(v && *v && std::strcmp(v, "0") == 0);
-  };
+  }();
   auto prefill_fuse_ar_ready = [&]() -> bool {
     if (!prefill_fuse_ar_hc_enabled() || !tp_scratch_fp8_enabled()) return false;
     if (!impl_->tp.ready || impl_->dev.size() != 2) return false;
@@ -9155,7 +9357,7 @@ bool DenseGpu::batch_block_reduce(uint32_t n_embd) {
     return n_total <= (size_t)INT32_MAX && n_total * sizeof(float) >= kTpFp8MinBytes &&
            need <= impl_->tp.scratch_peer_bytes;
   };
-  if ((fuse_batch_ar_hc_enabled() && impl_->tp.ready && impl_->dev.size() == 2 &&
+  if ((fuse_batch_ar_hc && impl_->tp.ready && impl_->dev.size() == 2 &&
        b_nb_ <= kNarrowTok && b_live_ > 0 && b_live_ <= b_nb_ && !xrank_trace_enabled() &&
        ((size_t)n_embd * b_live_ * sizeof(float) <= impl_->tp.scratch_peer_bytes)) ||
       prefill_fuse_ar_ready()) {
@@ -9433,8 +9635,7 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
     if (!D.b_head || !D.b_amx || !D.b_apeer || !D.b_hids || !D.h_hids || !D.ev_amx) return false;
     if ((has_rep || has_dry) && (!D.b_pen || !D.h_pen)) return false;
     AFF_HIP_CHECK(hipSetDevice(D.id));
-    const char* l_int4 = std::getenv("AFF_LMHEAD_INT4");
-    const bool lmhead_int4 = l_int4 && *l_int4 && std::strcmp(l_int4, "0") != 0;
+    const bool lmhead_int4 = lmhead_int4_enabled();
     const bool use_fp8 = !lmhead_int4 && !e.sh[d].data && e.sh[d].fp8_data &&
                          e.sh[d].fp8_scales && (n_embd % 256) == 0;
     const bool use_w4 =
@@ -9709,8 +9910,7 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
     Impl::Dev& D = impl_->dev[d];
     if (!D.b_head) return false;
     AFF_HIP_CHECK(hipSetDevice(D.id));
-    const char* l_int4 = std::getenv("AFF_LMHEAD_INT4");
-    const bool lmhead_int4 = l_int4 && *l_int4 && std::strcmp(l_int4, "0") != 0;
+    const bool lmhead_int4 = lmhead_int4_enabled();
     const bool use_fp8 = !lmhead_int4 && !e.sh[d].data && e.sh[d].fp8_data &&
                          e.sh[d].fp8_scales && (n_embd % 256) == 0;
     const bool use_w4 =
@@ -10090,8 +10290,10 @@ bool DenseGpu::draft_attend(uint32_t layer, uint32_t n, uint32_t pos0, uint32_t 
   if (win_lo > hi) return false;
   const uint32_t win = hi - win_lo + 1u;
   if (win > a_ring_) return false;                // the window may not lap its own ring
-  const char* df_env = std::getenv("AFF_DRAFT_FLASH");
-  const bool draft_flash = !df_env || !*df_env || std::strcmp(df_env, "0") != 0;
+  static const bool draft_flash = [] {
+    const char* df_env = std::getenv("AFF_DRAFT_FLASH");
+    return !df_env || !*df_env || std::strcmp(df_env, "0") != 0;
+  }();
   const bool use_flash =
       draft_flash && a_dt_ == KvDtype::FP8R && a_width_ == kFlashWidth && (a_hpr_ % 16u) == 0u;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {

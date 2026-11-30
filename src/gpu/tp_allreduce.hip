@@ -1910,8 +1910,11 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
 static inline size_t tp_npeer(const TpContext* ctx) { return ctx->ranks ? ctx->ranks - 1 : 0; }
 
 static inline bool tp_scratch_fp8_enabled() {
-  const char* v = std::getenv("AFF_TP_SCRATCH_FP8");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_TP_SCRATCH_FP8");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 bool tp_grow(TpContext* ctx, size_t max_floats, std::string* err) {
@@ -2190,8 +2193,11 @@ static inline bool tp_ar_staged_cache_enabled() {
 }
 
 static inline bool tp_ar_fast_rel_enabled() {
-  const char* v = std::getenv("AFF_AR_FAST_REL");
-  return v && std::strcmp(v, "1") == 0;
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_AR_FAST_REL");
+    return v && std::strcmp(v, "1") == 0;
+  }();
+  return on;
 }
 
 static inline bool tp_ar_wake_store_enabled() {
@@ -2210,8 +2216,11 @@ static inline bool tp_ar_hc_bf16_enabled() {
 }
 
 static inline bool tp_hc_dpp_enabled() {
-  const char* v = std::getenv("AFF_TP_HC_DPP");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_TP_HC_DPP");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 static inline bool tp_ar_coded_enabled() {
@@ -2228,20 +2237,29 @@ static inline int tp_ar_fixed_blk_cfg() {
 }
 
 static inline bool tp_draft_proj_fixed_ar_enabled() {
-  const char* v = std::getenv("AFF_DRAFT_PROJ_FIXED_AR");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_DRAFT_PROJ_FIXED_AR");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 static inline size_t tp_ar_prefetch_max_bytes() {
-  const char* v = std::getenv("AFF_PREFETCH_MB");
-  if (!v || !*v) return (size_t)8u << 20;
-  const long mb = std::strtol(v, nullptr, 10);
-  return mb > 0 ? ((size_t)mb << 20) : 0u;
+  static const size_t max_bytes = []() -> size_t {
+    const char* v = std::getenv("AFF_PREFETCH_MB");
+    if (!v || !*v) return (size_t)8u << 20;
+    const long mb = std::strtol(v, nullptr, 10);
+    return mb > 0 ? ((size_t)mb << 20) : 0u;
+  }();
+  return max_bytes;
 }
 
 static inline bool tp_ar_parity_enabled() {
-  const char* v = std::getenv("AFF_TP_AR_PARITY");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  static const bool on = [] {
+    const char* v = std::getenv("AFF_TP_AR_PARITY");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }();
+  return on;
 }
 
 static inline uint32_t tp_ar_flags_cfg() {

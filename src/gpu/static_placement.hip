@@ -61,22 +61,49 @@ inline bool env_default_on(const char* name) {
   const char* s = std::getenv(name);
   return !s || !*s || std::strcmp(s, "0") != 0;
 }
-inline bool batch_arena_alias_enabled() { return env_default_on("AFF_BATCH_ARENA_ALIAS"); }
-inline bool moe_cross_alias_enabled() { return env_default_on("AFF_MOE_CROSS_ALIAS"); }
-inline bool skip_bounce_pin_enabled() { return env_default_on("AFF_SKIP_BOUNCE_PIN"); }
-inline bool mover_ev_wait_enabled() {
-  const char* s = std::getenv("AFF_MOVER_EV_WAIT");
-  return s && *s && std::strcmp(s, "0") != 0;
+inline bool batch_arena_alias_enabled() {
+  static const bool on = env_default_on("AFF_BATCH_ARENA_ALIAS");
+  return on;
 }
-inline bool moe_bucket_caps_enabled() { return env_default_on("AFF_MOE_BUCKET_CAPS"); }
-inline bool hybrid_tile128_enabled() { return env_default_on("AFF_HYBRID_TILE128"); }
-inline bool res_tile128_enabled() { return env_default_on("AFF_RES_TILE128"); }
-inline bool prefill_hyb_split_enabled() { return env_default_on("AFF_PREFILL_HYB_SPLIT"); }
+inline bool moe_cross_alias_enabled() {
+  static const bool on = env_default_on("AFF_MOE_CROSS_ALIAS");
+  return on;
+}
+inline bool skip_bounce_pin_enabled() {
+  static const bool on = env_default_on("AFF_SKIP_BOUNCE_PIN");
+  return on;
+}
+inline bool mover_ev_wait_enabled() {
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_MOVER_EV_WAIT");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }();
+  return on;
+}
+inline bool moe_bucket_caps_enabled() {
+  static const bool on = env_default_on("AFF_MOE_BUCKET_CAPS");
+  return on;
+}
+inline bool hybrid_tile128_enabled() {
+  static const bool on = env_default_on("AFF_HYBRID_TILE128");
+  return on;
+}
+inline bool res_tile128_enabled() {
+  static const bool on = env_default_on("AFF_RES_TILE128");
+  return on;
+}
+inline bool prefill_hyb_split_enabled() {
+  static const bool on = env_default_on("AFF_PREFILL_HYB_SPLIT");
+  return on;
+}
 } // namespace
 
 bool bonus_d2d_enabled() {
-  const char* s = std::getenv("AFF_BONUS_D2D");
-  return s && *s && std::strcmp(s, "0") != 0;
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_BONUS_D2D");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }();
+  return on;
 }
 
 static inline bool sp_vram_loan_enabled() {
@@ -85,16 +112,22 @@ static inline bool sp_vram_loan_enabled() {
 }
 
 static inline bool sp_prefill_stager_enabled() {
-  const char* s = std::getenv("AFF_PREFILL_STAGER");
-  return s && *s && std::strcmp(s, "0") != 0;
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_PREFILL_STAGER");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }();
+  return on;
 }
 
 static inline uint32_t sp_prefill_stage_slots() {
-  const char* s = std::getenv("AFF_PREFILL_STAGE_SLOTS");
-  if (!s || !*s) return 32u;
-  const long v = std::strtol(s, nullptr, 10);
-  if (v <= 0) return 0u;
-  return (uint32_t)std::min<long>(v, 256l);
+  static const uint32_t slots = [] {
+    const char* s = std::getenv("AFF_PREFILL_STAGE_SLOTS");
+    if (!s || !*s) return 32u;
+    const long v = std::strtol(s, nullptr, 10);
+    if (v <= 0) return 0u;
+    return (uint32_t)std::min<long>(v, 256l);
+  }();
+  return slots;
 }
 
 static inline bool sp_capturing(hipStream_t st) {
@@ -1644,23 +1677,18 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
     };
     size_t verify_every = 0;
     if (const char* v = getenv("AFF_SLAB_VERIFY")) verify_every = (size_t)atoll(v);
-    constexpr size_t kMaxDevs = kMaxRanks;
-    hipStream_t loader_st[kMaxDevs] = {};
-    std::mutex loader_mu[kMaxDevs];
-    for (size_t d = 0; d < devs_.size(); ++d) {
-      note(hipSetDevice(devs_[d]), "hipSetDevice", d, 0);
-      note(hipStreamCreate(&loader_st[d]), "hipStreamCreate", d, 0);
-    }
     std::vector<std::thread> th;
     for (int t = 0; t < kReaders; ++t) {
       th.emplace_back([&, t] {
-        // One pinned buffer per reader, sharing one loader stream per card (guarded by
-        // loader_mu[d]). Pinned is what lets the H2D be a real DMA rather than a staged copy
-        // through a bounce buffer.
+        // One pinned buffer and one non-blocking loader stream per worker per card so H2D
+        // staging and hipStreamSynchronize never serialize behind a per-device mutex.
         std::vector<void*> pin(devs_.size(), nullptr);
+        std::vector<hipStream_t> worker_st(devs_.size(), nullptr);
         std::vector<uint8_t> scratch;      // one plane's worth, reused; grows once per reader
         for (size_t d = 0; d < devs_.size(); ++d) {
           note(hipSetDevice(devs_[d]), "hipSetDevice", d, 0);
+          note(hipStreamCreateWithFlags(&worker_st[d], hipStreamNonBlocking),
+               "hipStreamCreateWithFlags", d, 0);
           note(hipHostMalloc(&pin[d], I.stride, hipHostMallocDefault), "hipHostMalloc(pin)", d, 0);
         }
         std::vector<uint8_t> vrf;    // readback target, grown on first use
@@ -1704,37 +1732,34 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
                     (const uint8_t*)pin_sh[p]);
                 if (bad) tp2_bad.fetch_add(bad);
               }
-              {
-                std::lock_guard<std::mutex> lk(loader_mu[p]);
-                note(hipSetDevice(devs_[p]), "hipSetDevice", p, slot);
-                note(hipMemcpyAsync(I.slab[p] + slot * shard_.stride, pin_sh[p], shard_.stride,
-                                    hipMemcpyHostToDevice, loader_st[p]), "hipMemcpyAsync(shard)", p, slot);
-                note(hipStreamSynchronize(loader_st[p]), "hipStreamSynchronize(shard)", p, slot);
-                if (verify_every && j % verify_every == 0) {
-                  if (vrf.size() < shard_.stride) vrf.resize(shard_.stride);
-                  note(hipMemcpy(vrf.data(), I.slab[p] + slot * shard_.stride, shard_.stride,
-                                 hipMemcpyDeviceToHost), "hipMemcpy(verify)", p, slot);
-                  vrf_n.fetch_add(1);
-                  if (memcmp(vrf.data(), pin_sh[p], shard_.stride)) vrf_bad.fetch_add(1);
-                }
+              note(hipSetDevice(devs_[p]), "hipSetDevice", p, slot);
+              note(hipMemcpyAsync(I.slab[p] + slot * shard_.stride, pin_sh[p], shard_.stride,
+                                  hipMemcpyHostToDevice, worker_st[p]), "hipMemcpyAsync(shard)", p, slot);
+            }
+            for (size_t p = 0; p < devs_.size(); ++p) {
+              note(hipSetDevice(devs_[p]), "hipSetDevice", p, slot);
+              note(hipStreamSynchronize(worker_st[p]), "hipStreamSynchronize(shard)", p, slot);
+              if (verify_every && j % verify_every == 0) {
+                if (vrf.size() < shard_.stride) vrf.resize(shard_.stride);
+                note(hipMemcpy(vrf.data(), I.slab[p] + slot * shard_.stride, shard_.stride,
+                               hipMemcpyDeviceToHost), "hipMemcpy(verify)", p, slot);
+                vrf_n.fetch_add(1);
+                if (memcmp(vrf.data(), pin_sh[p], shard_.stride)) vrf_bad.fetch_add(1);
               }
             }
             device_of_[idx] = 0;                    // resident; "which card" no longer applies
             offset_of_[idx] = slot * shard_.stride;
           } else {
-            {
-              std::lock_guard<std::mutex> lk(loader_mu[d]);
-              note(hipSetDevice(devs_[d]), "hipSetDevice", d, slot);
-              note(hipMemcpyAsync(I.slab[d] + slot * I.stride, pin[d], I.stride,
-                                  hipMemcpyHostToDevice, loader_st[d]), "hipMemcpyAsync", d, slot);
-              note(hipStreamSynchronize(loader_st[d]), "hipStreamSynchronize", d, slot);
-              if (verify_every && j % verify_every == 0) {
-                if (vrf.size() < I.stride) vrf.resize(I.stride);
-                note(hipMemcpy(vrf.data(), I.slab[d] + slot * I.stride, I.stride,
-                               hipMemcpyDeviceToHost), "hipMemcpy(verify)", d, slot);
-                vrf_n.fetch_add(1);
-                if (memcmp(vrf.data(), pin[d], I.stride)) vrf_bad.fetch_add(1);
-              }
+            note(hipSetDevice(devs_[d]), "hipSetDevice", d, slot);
+            note(hipMemcpyAsync(I.slab[d] + slot * I.stride, pin[d], I.stride,
+                                hipMemcpyHostToDevice, worker_st[d]), "hipMemcpyAsync", d, slot);
+            note(hipStreamSynchronize(worker_st[d]), "hipStreamSynchronize", d, slot);
+            if (verify_every && j % verify_every == 0) {
+              if (vrf.size() < I.stride) vrf.resize(I.stride);
+              note(hipMemcpy(vrf.data(), I.slab[d] + slot * I.stride, I.stride,
+                             hipMemcpyDeviceToHost), "hipMemcpy(verify)", d, slot);
+              vrf_n.fetch_add(1);
+              if (memcmp(vrf.data(), pin[d], I.stride)) vrf_bad.fetch_add(1);
             }
             device_of_[idx] = (int)d;
             offset_of_[idx] = slot * I.stride;
@@ -1758,18 +1783,16 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
           if (tr) aff::expert_transpose_planes_host((uint8_t*)pin[0], aff->layer(layer), scratch);
           aff::expert_shard_host((const uint8_t*)pin[0], aff->layer(layer), shard_, tp_parts_,
                                  (uint32_t)d, (uint8_t*)pin_sh[d]);
-          {
-            std::lock_guard<std::mutex> lk(loader_mu[d]);
-            note(hipSetDevice(devs_[d]), "hipSetDevice(bonus)", d, bslot);
-            note(hipMemcpyAsync(I.bonus_slab[d] + bslot * shard_.stride, pin_sh[d], shard_.stride,
-                                hipMemcpyHostToDevice, loader_st[d]), "hipMemcpyAsync(bonus)", d, bslot);
-            note(hipStreamSynchronize(loader_st[d]), "hipStreamSynchronize(bonus)", d, bslot);
-          }
+          note(hipSetDevice(devs_[d]), "hipSetDevice(bonus)", d, bslot);
+          note(hipMemcpyAsync(I.bonus_slab[d] + bslot * shard_.stride, pin_sh[d], shard_.stride,
+                              hipMemcpyHostToDevice, worker_st[d]), "hipMemcpyAsync(bonus)", d, bslot);
+          note(hipStreamSynchronize(worker_st[d]), "hipStreamSynchronize(bonus)", d, bslot);
           bonus_off_[d * order.size() + idx] = bslot * shard_.stride;
           I.bonus_owner[d][bslot] = idx;
         }
         for (size_t d = 0; d < devs_.size(); ++d) {
           (void)hipSetDevice(devs_[d]);
+          if (worker_st[d]) (void)hipStreamDestroy(worker_st[d]);
           (void)hipHostFree(pin[d]);
         }
         for (size_t d = 0; d < pin_sh.size(); ++d) {
@@ -1779,12 +1802,6 @@ bool StaticPlacement::init(const AffReader* aff, const Codebook& cb, double budg
       });
     }
     for (auto& x : th) x.join();
-    for (size_t d = 0; d < devs_.size(); ++d) {
-      if (loader_st[d]) {
-        (void)hipSetDevice(devs_[d]);
-        (void)hipStreamDestroy(loader_st[d]);
-      }
-    }
     if (verify_every)
       aff::ui::err("slab verify: %zu experts read back, %zu mismatched\n",
                    vrf_n.load(), vrf_bad.load());

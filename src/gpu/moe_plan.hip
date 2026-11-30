@@ -140,11 +140,10 @@ __device__ void wg_excl_scan(uint32_t* __restrict__ a, uint32_t* __restrict__ tm
 struct PlanLds {
   uint32_t* counts;      // [n_expert] slots routed to each expert
   uint32_t* start;       // [n_expert] that expert's first arena column
-  uint32_t* rank;        // [n_expert] its index in `uniq`, or kNone
   uint32_t* fill;        // [n_expert] running slot cursor across phase C's groups
   uint32_t* uniq;        // [n_expert] the expert at each index, residents first
   uint32_t* tc;          // [8][n_expert] tiles each uniq entry puts in each (class, bucket)
-  uint32_t* run;         // [nb_tok+1]
+  uint32_t* run;         // [nb_tok+1] (aliases tc[2*NE..8*NE) + gm, disjoint Phases C/D-E/F)
   uint32_t* tmp;         // scan scratch, the largest of the above
   unsigned long long* gm;  // [n_expert] phase C's per-group token mask
 };
@@ -154,20 +153,20 @@ __device__ inline PlanLds plan_lds(char* raw, uint32_t n_expert, uint32_t nb_tok
   uint32_t* p = (uint32_t*)raw;
   L.counts = p; p += n_expert;
   L.start = p; p += n_expert;
-  L.rank = p; p += n_expert;
   L.fill = p; p += n_expert;
   L.uniq = p; p += n_expert;
-  L.tc = p; p += 8u * n_expert;
-  L.run = p; p += nb_tok + 1u;
+  L.tc = p;
+  // Base is 4*NE uint32s from 16B-aligned raw; tc + 8*NE is 12*NE uint32s = 48*NE B (8B-aligned).
+  L.gm = (unsigned long long*)(L.tc + 8u * n_expert);
+  // Union-alias L.run over L.tc[2*NE..8*NE) + L.gm (Phase C ends before D; Phase E ends before F).
+  L.run = L.tc + 2u * n_expert;
+  const uint32_t alias_words = (8u * n_expert > nb_tok + 1u) ? (8u * n_expert) : (nb_tok + 1u);
+  p = L.run + alias_words;
   const uint32_t nw_e = (n_expert + 31u) >> 5;
   const uint32_t nw_t = (nb_tok + 32u) >> 5;
   const uint32_t t1 = (8u * nw_e > nw_t) ? (8u * nw_e) : nw_t;
   const uint32_t tmpn = (n_expert > t1) ? n_expert : t1;
   L.tmp = p; p += tmpn;
-  // 8-byte aligned by construction: every block above is a whole number of uint32 and the base of a
-  // dynamic LDS allocation is 16-byte aligned.
-  p += ((uintptr_t)p & 7u) ? 1u : 0u;
-  L.gm = (unsigned long long*)p;
   return L;
 }
 
@@ -183,7 +182,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
 
   // ---- A. histogram ----------------------------------------------------------------------------
   for (uint32_t e = threadIdx.x; e < NE; e += kPlanThreads) {
-    L.counts[e] = 0u; L.fill[e] = 0u; L.gm[e] = 0ull; L.rank[e] = kNone;
+    L.counts[e] = 0u; L.fill[e] = 0u; L.gm[e] = 0ull;
   }
   aff::lds_barrier();
   for (uint32_t i = threadIdx.x; i < TOTAL; i += kPlanThreads) {
@@ -232,7 +231,6 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     const uint64_t pv = plc[e];
     if (!L.counts[e] || !pv) continue;
     const uint32_t j = (pv & 1ull) ? L.tc[e] : n_res + L.tc[NE + e];
-    L.rank[e] = j;
     L.uniq[j] = e;
   }
   aff::lds_barrier();
@@ -957,8 +955,8 @@ size_t moe_plan_lds_bytes(uint32_t n_expert, uint32_t nb_tok) {
   const uint32_t nw_t = (nb_tok + 32u) >> 5;
   const uint32_t t1 = (8u * nw_e > nw_t) ? (8u * nw_e) : nw_t;
   const uint32_t tmpn = (n_expert > t1) ? n_expert : t1;
-  return (size_t)(5u * n_expert + 8u * n_expert + nb_tok + 1u + tmpn) * sizeof(uint32_t) + 8u +
-         (size_t)n_expert * sizeof(unsigned long long);
+  const uint32_t alias_words = (8u * n_expert > nb_tok + 1u) ? (8u * n_expert) : (nb_tok + 1u);
+  return (size_t)(6u * n_expert + alias_words + tmpn) * sizeof(uint32_t);
 }
 
 size_t moe_plan_narrow_lds_bytes(uint32_t n_expert, uint32_t nb_tok) {

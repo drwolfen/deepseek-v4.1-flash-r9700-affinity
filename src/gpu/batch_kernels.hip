@@ -4924,8 +4924,11 @@ inline void gemm_tally(uint32_t quant, uint32_t rows, uint32_t cols, uint32_t nb
 }
 
 inline bool bf16_split_inline_enabled() {
-  const char* s = std::getenv("AFF_BF16_SPLIT_INLINE");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  static const bool on = [] {
+    const char* s = std::getenv("AFF_BF16_SPLIT_INLINE");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }();
+  return on;
 }
 
 void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X, float* Y,
@@ -6692,36 +6695,17 @@ __device__ __forceinline__ uint32_t router_topk_select_wave(
 }
 
 template <uint32_t MAXOWN>
-__global__ __launch_bounds__(32) void router_topk_v2_kernel(
-    const float* __restrict__ logits, const float* __restrict__ bias,
+__device__ __forceinline__ void router_topk_finish_token(
+    const float (&sc)[MAXOWN], const float (&bi_v)[MAXOWN], const uint8_t (&res_v)[MAXOWN],
     const uint8_t* __restrict__ resident, uint32_t* __restrict__ sel, float* __restrict__ wt,
-    uint32_t* __restrict__ nsel, uint32_t n_expert, uint32_t nb, uint32_t k, int norm_topk_prob,
-    float routed_scaling, float res_bias) {
-  const uint32_t b = blockIdx.x;
-  const uint32_t lane = threadIdx.x & 31u;
-
-  float raw[MAXOWN];
-  float bi_v[MAXOWN];
-  uint8_t res_v[MAXOWN];
-#pragma unroll
-  for (uint32_t i = 0; i < MAXOWN; ++i) {
-    const uint32_t e = lane + i * aff::kWave;
-    const uint32_t ee = (e < n_expert) ? e : 0u;
-    raw[i] = logits[(size_t)ee * nb + b];
-    bi_v[i] = bias ? bias[ee] : 0.0f;
-    res_v[i] = resident ? resident[ee] : 1u;
-  }
-
-  float sc[MAXOWN];
+    uint32_t* __restrict__ nsel, uint32_t n_expert, uint32_t b, uint32_t k, int norm_topk_prob,
+    float routed_scaling, float res_bias, uint32_t lane) {
   uint64_t key[MAXOWN];
   const bool use_res_bias = (res_bias > 0.0f && resident != nullptr);
 #pragma unroll
   for (uint32_t i = 0; i < MAXOWN; ++i) {
     const uint32_t e = lane + i * aff::kWave;
     const bool ok = e < n_expert;
-    const float x = raw[i];
-    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
-    sc[i] = ok ? sqrtf(sp) : 0.0f;
     if (use_res_bias) {
       key[i] = ok ? router_topk_key_f32(sc[i] + bi_v[i], e) : 0ull;
     } else {
@@ -6766,20 +6750,126 @@ __global__ __launch_bounds__(32) void router_topk_v2_kernel(
   if (lane == 0u) nsel[b] = got;
 }
 
+template <uint32_t MAXOWN>
+__global__ __launch_bounds__(32) void router_topk_v2_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias,
+    const uint8_t* __restrict__ resident, uint32_t* __restrict__ sel, float* __restrict__ wt,
+    uint32_t* __restrict__ nsel, uint32_t n_expert, uint32_t nb, uint32_t k, int norm_topk_prob,
+    float routed_scaling, float res_bias) {
+  const uint32_t b = blockIdx.x;
+  const uint32_t lane = threadIdx.x & 31u;
+
+  float raw[MAXOWN];
+  float bi_v[MAXOWN];
+  uint8_t res_v[MAXOWN];
+#pragma unroll
+  for (uint32_t i = 0; i < MAXOWN; ++i) {
+    const uint32_t e = lane + i * aff::kWave;
+    const uint32_t ee = (e < n_expert) ? e : 0u;
+    raw[i] = logits[(size_t)ee * nb + b];
+    bi_v[i] = bias ? bias[ee] : 0.0f;
+    res_v[i] = resident ? resident[ee] : 1u;
+  }
+
+  float sc[MAXOWN];
+#pragma unroll
+  for (uint32_t i = 0; i < MAXOWN; ++i) {
+    const uint32_t e = lane + i * aff::kWave;
+    const bool ok = e < n_expert;
+    const float x = raw[i];
+    const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+    sc[i] = ok ? sqrtf(sp) : 0.0f;
+  }
+
+  router_topk_finish_token(sc, bi_v, res_v, resident, sel, wt, nsel, n_expert, b, k,
+                           norm_topk_prob, routed_scaling, res_bias, lane);
+}
+
+template <uint32_t MAXOWN>
+__global__ __launch_bounds__(256) void router_topk_v2_prefill_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias,
+    const uint8_t* __restrict__ resident, uint32_t* __restrict__ sel, float* __restrict__ wt,
+    uint32_t* __restrict__ nsel, uint32_t n_expert, uint32_t nb, uint32_t live, uint32_t k,
+    int norm_topk_prob, float routed_scaling, float res_bias) {
+  constexpr uint32_t kStride = (MAXOWN <= 8u) ? 33u : 32u;
+  __shared__ float s_tile[MAXOWN][32][kStride];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t t0 = blockIdx.x * 32u;
+
+  float bi_v[MAXOWN];
+  uint8_t res_v[MAXOWN];
+#pragma unroll
+  for (uint32_t i = 0; i < MAXOWN; ++i) {
+    const uint32_t e = lane + i * aff::kWave;
+    const uint32_t ee = (e < n_expert) ? e : 0u;
+    bi_v[i] = bias ? bias[ee] : 0.0f;
+    res_v[i] = resident ? resident[ee] : 1u;
+  }
+
+  const uint32_t tok = t0 + lane;
+  const bool tok_ok = tok < live;
+#pragma unroll
+  for (uint32_t i = 0; i < MAXOWN; ++i) {
+#pragma unroll
+    for (uint32_t r = 0; r < 4u; ++r) {
+      const uint32_t e_local = wave * 4u + r;
+      const uint32_t e = i * aff::kWave + e_local;
+      const uint32_t ee = (e < n_expert) ? e : 0u;
+      const uint32_t col = (kStride == 33u) ? lane : (lane ^ e_local);
+      s_tile[i][e_local][col] = tok_ok ? logits[(size_t)ee * nb + tok] : 0.0f;
+    }
+  }
+  aff::lds_barrier();
+
+#pragma nounroll
+  for (uint32_t p = 0; p < 4u; ++p) {
+    const uint32_t tok_local = wave * 4u + p;
+    const uint32_t b = t0 + tok_local;
+    if (b >= live) break;
+    float sc[MAXOWN];
+#pragma unroll
+    for (uint32_t i = 0; i < MAXOWN; ++i) {
+      const uint32_t e = lane + i * aff::kWave;
+      const bool ok = e < n_expert;
+      const uint32_t col = (kStride == 33u) ? tok_local : (tok_local ^ lane);
+      const float x = s_tile[i][lane][col];
+      const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+      sc[i] = ok ? sqrtf(sp) : 0.0f;
+    }
+    router_topk_finish_token(sc, bi_v, res_v, resident, sel, wt, nsel, n_expert, b, k,
+                             norm_topk_prob, routed_scaling, res_bias, lane);
+  }
+}
+
 void router_topk_hip(const float* logits, const float* bias, const uint8_t* resident,
                      uint32_t* sel, float* wt, uint32_t* nsel, uint32_t n_expert, uint32_t nb,
                      uint32_t live, uint32_t k, int norm_topk_prob, float routed_scaling,
                      void* stream, float res_bias) {
   if (!live || !n_expert || !k || k > kTopKMax) return;
   if (router_topk_v2_enabled() && n_expert <= 512u) {
-    if (n_expert <= 256u) {
-      hipLaunchKernelGGL((router_topk_v2_kernel<8u>), dim3(live), dim3(aff::kWave), 0,
-                         (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
-                         k, norm_topk_prob, routed_scaling, res_bias);
+    if (nb > 16u) {
+      const dim3 g((live + 31u) / 32u);
+      if (n_expert <= 256u) {
+        hipLaunchKernelGGL((router_topk_v2_prefill_kernel<8u>), g, dim3(256u), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           live, k, norm_topk_prob, routed_scaling, res_bias);
+      } else {
+        hipLaunchKernelGGL((router_topk_v2_prefill_kernel<16u>), g, dim3(256u), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           live, k, norm_topk_prob, routed_scaling, res_bias);
+      }
     } else {
-      hipLaunchKernelGGL((router_topk_v2_kernel<16u>), dim3(live), dim3(aff::kWave), 0,
-                         (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
-                         k, norm_topk_prob, routed_scaling, res_bias);
+      if (n_expert <= 256u) {
+        hipLaunchKernelGGL((router_topk_v2_kernel<8u>), dim3(live), dim3(aff::kWave), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           k, norm_topk_prob, routed_scaling, res_bias);
+      } else {
+        hipLaunchKernelGGL((router_topk_v2_kernel<16u>), dim3(live), dim3(aff::kWave), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           k, norm_topk_prob, routed_scaling, res_bias);
+      }
     }
     AFF_HIP_CHECK(hipGetLastError());
     return;

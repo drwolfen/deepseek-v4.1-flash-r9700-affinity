@@ -96,18 +96,62 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
 
   float max_err = 0.0f;
   int32_t max_bf16_ulp = 0;
+  float max_cpu_err = 0.0f;
+  int32_t max_cpu_ulp = 0;
+  const size_t vband = (size_t)n_hc * n_embd;
+  std::vector<float> cpu_ref_f32(hc_elems);
+  std::vector<uint16_t> cpu_ref_bf16(bf16 ? hc_elems : 0u);
+  for (uint32_t t = 0; t < nb; ++t) {
+    for (uint32_t c = 0; c < n_hc; ++c) {
+      const size_t band = (size_t)c * n_embd;
+      float sh = 0.0f, sk = 0.0f, dot = 0.0f;
+      for (uint32_t i = 0; i < n_embd; ++i) {
+        const float h = hc0_f32[(band + i) * hs + t];
+        const float k = kv_full[(band + i) * nb + t];
+        sh += h * h;
+        sk += k * k;
+        dot += (h * w_host[band + i]) * k;
+      }
+      const float rstd =
+          (1.0f / std::sqrt(sh / (float)n_embd + eps)) * (1.0f / std::sqrt(sk / (float)n_embd + eps));
+      const float d = dot * rstd * (1.0f / std::sqrt((float)n_embd));
+      const float s = std::copysign(std::sqrt(std::fmax(std::fabs(d), 1e-6f)), d);
+      const float gate = 1.0f / (1.0f + std::exp(-s));
+      for (uint32_t i = 0; i < n_embd; ++i) {
+        const size_t off = (band + i) * hs + t;
+        const float v = hc0_f32[off] + gate * kv_full[(vband + i) * nb + t];
+        if (bf16) {
+          const uint16_t bv = f32_to_bf16(v);
+          cpu_ref_bf16[off] = bv;
+          cpu_ref_f32[off] = bf16_to_f32(bv);
+        } else {
+          cpu_ref_f32[off] = v;
+        }
+      }
+    }
+  }
+
   if (bf16) {
     std::vector<uint16_t> r_ref(hc_elems), r_spl(hc_elems);
     (void)hipMemcpy(r_ref.data(), d_hc_ref, hc_bytes, hipMemcpyDeviceToHost);
     (void)hipMemcpy(r_spl.data(), d_hc_spl, hc_bytes, hipMemcpyDeviceToHost);
     for (size_t i = 0; i < hc_elems; ++i) {
-      float e = std::fabs(bf16_to_f32(r_ref[i]) - bf16_to_f32(r_spl[i]));
+      const float spl_f = bf16_to_f32(r_spl[i]);
+      float e = std::fabs(bf16_to_f32(r_ref[i]) - spl_f);
       if (e > max_err) max_err = e;
       uint16_t a = r_ref[i], b = r_spl[i];
       int32_t ulp = ((a ^ b) & 0x8000u)
                         ? ((int32_t)(a & 0x7fffu) + (int32_t)(b & 0x7fffu))
                         : ((a > b) ? (int32_t)(a - b) : (int32_t)(b - a));
       if (ulp > max_bf16_ulp) max_bf16_ulp = ulp;
+
+      float ce = std::fabs(cpu_ref_f32[i] - spl_f);
+      if (ce > max_cpu_err) max_cpu_err = ce;
+      uint16_t ca = cpu_ref_bf16[i];
+      int32_t culp = ((ca ^ b) & 0x8000u)
+                         ? ((int32_t)(ca & 0x7fffu) + (int32_t)(b & 0x7fffu))
+                         : ((ca > b) ? (int32_t)(ca - b) : (int32_t)(b - ca));
+      if (culp > max_cpu_ulp) max_cpu_ulp = culp;
     }
   } else {
     std::vector<float> r_ref(hc_elems), r_spl(hc_elems);
@@ -116,6 +160,8 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
     for (size_t i = 0; i < hc_elems; ++i) {
       float e = std::fabs(r_ref[i] - r_spl[i]);
       if (e > max_err) max_err = e;
+      float ce = std::fabs(cpu_ref_f32[i] - r_spl[i]);
+      if (ce > max_cpu_err) max_cpu_err = ce;
     }
   }
 
@@ -127,14 +173,17 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
   (void)hipFree(d_part0);
   (void)hipFree(d_part1);
 
-  const bool ok = bf16 ? (max_bf16_ulp <= 1 && max_err < 1e-4f) : (max_err < 1e-5f);
+  const bool ok = bf16 ? (max_bf16_ulp <= 1 && max_err < 1e-4f &&
+                          max_cpu_ulp <= 1 && max_cpu_err < 1e-4f)
+                       : (max_err < 1e-5f && max_cpu_err < 1e-5f);
   if (!ok) {
-    std::fprintf(stderr, "FAIL: nb=%u hs=%u bf16=%d max_err=%.6g max_bf16_ulp=%d\n", nb, hs,
-                 (int)bf16, max_err, max_bf16_ulp);
+    std::fprintf(stderr,
+                 "FAIL: nb=%u hs=%u bf16=%d max_err=%.6g max_ulp=%d cpu_err=%.6g cpu_ulp=%d\n",
+                 nb, hs, (int)bf16, max_err, max_bf16_ulp, max_cpu_err, max_cpu_ulp);
     return 1;
   }
-  std::printf("PASS: engram split-gate nb=%u hs=%u bf16=%d max_err=%.3e max_bf16_ulp=%d\n", nb, hs,
-              (int)bf16, max_err, max_bf16_ulp);
+  std::printf("PASS: engram split-gate nb=%u hs=%u bf16=%d max_err=%.3e ulp=%d cpu_err=%.3e\n",
+              nb, hs, (int)bf16, max_err, max_bf16_ulp, max_cpu_err);
   return 0;
 }
 
@@ -145,9 +194,19 @@ int main() {
     std::printf("PASS: test_engram_split_gate offline (no GPU devices in environment)\n");
     return 0;
   }
-  if (run_case(512u, 4u, 1u, 1u, false)) return 1;
-  if (run_case(512u, 4u, 16u, 16u, true)) return 1;
-  if (run_case(512u, 4u, 128u, 256u, true)) return 1;
-  if (run_case(512u, 4u, 128u, 256u, false)) return 1;
+  // Decode cases (nb <= 16)
+  for (bool bf16 : {false, true}) {
+    if (run_case(512u, 4u, 1u, 1u, bf16)) return 1;
+    if (run_case(512u, 4u, 1u, 16u, bf16)) return 1;
+    if (run_case(512u, 4u, 5u, 16u, bf16)) return 1;
+    if (run_case(512u, 4u, 16u, 16u, bf16)) return 1;
+  }
+  // Prefill cases (nb > 16)
+  for (bool bf16 : {false, true}) {
+    if (run_case(512u, 4u, 64u, 64u, bf16)) return 1;
+    if (run_case(512u, 4u, 128u, 256u, bf16)) return 1;
+    if (run_case(512u, 4u, 512u, 512u, bf16)) return 1;
+    if (run_case(512u, 4u, 1408u, 1408u, bf16)) return 1;
+  }
   return 0;
 }
