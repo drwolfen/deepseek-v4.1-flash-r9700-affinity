@@ -10,7 +10,7 @@ checksum = "320119579fcad9c21884f5c4861d16174d0e06250625266f50fe6898340abefa"
 
 [[package]]
 name = "aff-chat"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "memchr",
  "rayon",
@@ -18,7 +18,7 @@ dependencies = [
 
 [[package]]
 name = "aff-cli"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-chat",
  "aff-core",
@@ -42,7 +42,7 @@ dependencies = [
 
 [[package]]
 name = "aff-core"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "libc",
  "serde",
@@ -52,7 +52,7 @@ dependencies = [
 
 [[package]]
 name = "aff-cpu-ops"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "aff-quant",
@@ -62,7 +62,7 @@ dependencies = [
 
 [[package]]
 name = "aff-draft"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "crossbeam-channel",
  "parking_lot",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "aff-engine"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "aff-cpu-ops",
@@ -89,7 +89,7 @@ dependencies = [
 
 [[package]]
 name = "aff-engram"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "aff-quant",
@@ -100,7 +100,7 @@ dependencies = [
 
 [[package]]
 name = "aff-ffi"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-chat",
  "aff-core",
@@ -122,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "aff-format"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "libc",
@@ -132,7 +132,7 @@ dependencies = [
 
 [[package]]
 name = "aff-gpu"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "aff-placement",
@@ -142,7 +142,7 @@ dependencies = [
 
 [[package]]
 name = "aff-pcache"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "aff-placement"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "aff-format",
@@ -166,7 +166,7 @@ dependencies = [
 
 [[package]]
 name = "aff-quant"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "memmap2",
@@ -176,7 +176,7 @@ dependencies = [
 
 [[package]]
 name = "aff-safetensors"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "memmap2",
  "rayon",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "aff-server"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "crossbeam-channel",
@@ -200,7 +200,7 @@ dependencies = [
 
 [[package]]
 name = "aff-tokenizer"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aho-corasick",
  "memchr",
@@ -213,7 +213,7 @@ dependencies = [
 
 [[package]]
 name = "aff-tools"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "aff-cpu-ops",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "aff-ui"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "crossbeam-channel",
  "libc",
@@ -238,7 +238,7 @@ dependencies = [
 
 [[package]]
 name = "aff-vision"
-version = "0.6.0"
+version = "6.0.0"
 dependencies = [
  "aff-core",
  "aff-quant",

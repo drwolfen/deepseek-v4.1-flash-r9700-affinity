@@ -130,6 +130,13 @@ def main() -> int:
     objdump = pick_objdump()
     targets = [
         ("affinity", False),
+        ("aff-quantize", True),
+        ("aff-info", True),
+        ("aff-cfgcheck", True),
+        ("aff-engramcheck", True),
+        ("aff-exphash", True),
+        ("aff-fp8check", True),
+        ("aff-vitcheck", True),
         ("test_cpu_dispatch", False),
         ("test_ops", False),
         ("test_quant", False),

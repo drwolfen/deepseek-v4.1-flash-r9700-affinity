@@ -161,9 +161,6 @@ endif()
 # that a cycle. Nothing here calls HIP, so it builds in the CPU-only configure too.
 add_library(aff_ui STATIC
   src/ui/log.cpp
-  src/ui/term.cpp
-  src/ui/sysprobe.cpp
-  src/ui/dashboard.cpp
 )
 target_include_directories(aff_ui PUBLIC src)
 target_compile_options(aff_ui PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -172,9 +169,7 @@ add_library(aff_format STATIC
   src/format/aff_format.cpp
   src/format/aff_writer.cpp
   src/format/aff_reader.cpp
-  src/model/safetensors.cpp
   src/quant/source_dtypes.cpp
-  src/quant/hadamard.cpp
   src/quant/blockquant.cpp
   src/quant/imatrix.cpp
   src/engine/expert_kernel.cpp
@@ -184,19 +179,10 @@ add_library(aff_format STATIC
   src/engine/expert_heat.cpp
   src/engine/instrument.cpp
   src/engine/route_trace.cpp
-  src/engine/config.cpp
-  src/engine/chat_encode.cpp
-  src/engine/prefix_cache.cpp
   src/engine/threadpool.cpp
-  src/engine/tokenizer.cpp
-  src/server/server.cpp
-  src/engine/model.cpp
-  src/engine/engram.cpp
   src/engine/cpu_dispatch.cpp
-  src/vision/image_decode.cpp
-  src/vision/vit.cpp
 )
-target_include_directories(aff_format PUBLIC src src/vision)
+target_include_directories(aff_format PUBLIC src)
 find_package(Threads REQUIRED)
 target_link_libraries(aff_format PUBLIC Threads::Threads aff_ui)
 target_compile_options(aff_format PRIVATE -Wall -Wextra -Wno-unused-parameter)
@@ -273,18 +259,40 @@ function(aff_cpu_test tgt name)
   add_test(NAME ${name} COMMAND ${tgt})
 endfunction()
 
-# ---- tools --------------------------------------------------------------------------------------
-# The first three are the user-facing path: quantise a checkpoint, look at what came out, run it.
-# The rest are development tools and are absent from the release tree.
-aff_tool(aff-info     tools/aff_info.cpp     aff_format)
-# No model, no card, no engine: they read a --route-trace file and nothing else.
-# The n-gram hash, printed, so it can be diffed against the reference's own NgramHashState. It
-# needs no model and no card: the constants come out of tools/v41/engram_prep.py.
-aff_tool(aff-engramcheck tools/aff_engramcheck.cpp aff_format)
-aff_tool(aff-vitcheck    tools/aff_vitcheck.cpp    aff_format)
-aff_tool(aff-cfgcheck    tools/aff_cfgcheck.cpp    aff_format)
-aff_tool(aff-fp8check    tools/aff_fp8check.cpp    aff_format)
-aff_tool(aff-exphash     tools/aff_exphash.cpp     aff_format)
+# ---- tools (native Rust workspace binaries) ---------------------------------------------------
+if(AFF_RUST AND AFF_CARGO)
+  set(AFF_TOOLS_NAMES
+    aff-quantize
+    aff-info
+    aff-cfgcheck
+    aff-engramcheck
+    aff-exphash
+    aff-fp8check
+    aff-vitcheck
+  )
+  set(AFF_TOOLS_OUTS "")
+  set(AFF_TOOLS_CMDS "")
+  foreach(t IN LISTS AFF_TOOLS_NAMES)
+    list(APPEND AFF_TOOLS_OUTS "${CMAKE_BINARY_DIR}/${t}")
+    list(APPEND AFF_TOOLS_CMDS
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${CMAKE_BINARY_DIR}/rust-target/release/${t}" "${CMAKE_BINARY_DIR}/${t}"
+    )
+  endforeach()
+  add_custom_command(
+    OUTPUT ${AFF_TOOLS_OUTS}
+    COMMAND ${CMAKE_COMMAND} -E env
+            "RUSTFLAGS=${AFF_RUST_CPU_FLAG_STR}"
+            "${AFF_CARGO}" build --offline --release
+            --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
+            --target-dir "${CMAKE_BINARY_DIR}/rust-target"
+            -p aff-tools --bins
+    ${AFF_TOOLS_CMDS}
+    DEPENDS ${AFF_RUST_SOURCES}
+    COMMENT "Building native Rust CLI tools (${AFF_CPU_ARCH})"
+  )
+  add_custom_target(aff_tools_stage ALL DEPENDS ${AFF_TOOLS_OUTS})
+endif()
 
 add_custom_command(
   OUTPUT "${CMAKE_BINARY_DIR}/aff-bench"
@@ -298,16 +306,16 @@ add_custom_target(aff_bench_stage ALL DEPENDS "${CMAKE_BINARY_DIR}/aff-bench")
 
 # ---- tests --------------------------------------------------------------------------------------
 if(AFF_HAVE_TESTS)
-  aff_cpu_test(test_tokenizer tokenizer)
+  if(AFF_RUST AND AFF_CARGO)
+    add_test(NAME cargo_workspace
+             COMMAND "${AFF_CARGO}" test --workspace --offline --release
+                     --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
+                     --target-dir "${CMAKE_BINARY_DIR}/rust-target")
+  endif()
   aff_cpu_test(test_expert_heat expert_heat)
-  aff_cpu_test(test_prefix_cache prefix_cache)
   aff_cpu_test(test_server server)
-  aff_cpu_test(test_cactus_accept cactus_accept)
   aff_cpu_test(test_o_fp8_qdq o_fp8_qdq)
-  aff_cpu_test(test_tool_namespace tool_namespace)
   aff_cpu_test(test_w4_head w4_head)
-  aff_cpu_test(test_hadamard_block32 hadamard_block32)
-  aff_cpu_test(test_thinking_budget thinking_budget)
   aff_cpu_test(test_suffix_draft suffix_draft)
   aff_cpu_test(test_cpu_dispatch cpu_dispatch)
 endif()
@@ -396,9 +404,6 @@ if(AFF_HIP)
   endif()
 endif()
 
-add_executable(aff-quantize tools/aff_quantize.cpp)
-target_link_libraries(aff-quantize PRIVATE aff_format)
-
 # HIP-only, and that is a statement about what it IS rather than a build convenience. Every tier
 # `affinity` drives — the dense weights, the KV cache, the expert slabs, the placement engine —
 # lives on the cards; without them there is no model resident anywhere and the first forward aborts.
@@ -407,10 +412,8 @@ if(AFF_HIP)
   if(AFF_RUST AND AFF_CARGO)
     set(AFF_CLI_CARGO_BIN "${CMAKE_BINARY_DIR}/rust-target/release/affinity")
     set(AFF_CLI_BIN "${CMAKE_BINARY_DIR}/affinity")
-    set(AFF_CLI_STAMP "${CMAKE_BINARY_DIR}/rust-target/affinity.stamp")
     add_custom_command(
-      OUTPUT "${AFF_CLI_STAMP}"
-      BYPRODUCTS "${AFF_CLI_BIN}"
+      OUTPUT "${AFF_CLI_BIN}"
       COMMAND ${CMAKE_COMMAND} -E env
               "RUSTFLAGS=${AFF_RUST_CPU_FLAG_STR}"
               "AFF_GPU_LIB_DIR=${CMAKE_BINARY_DIR}"
@@ -425,11 +428,10 @@ if(AFF_HIP)
               -p aff-cli --bin affinity --features hip-link
       COMMAND ${CMAKE_COMMAND} -E copy_if_different
               "${AFF_CLI_CARGO_BIN}" "${AFF_CLI_BIN}"
-      COMMAND ${CMAKE_COMMAND} -E touch "${AFF_CLI_STAMP}"
       DEPENDS aff_gpu aff_format aff_ui aff_rust_accel ${AFF_RUST_SOURCES}
       COMMENT "Building native Rust affinity binary (${AFF_CPU_ARCH} + ${AFF_GPU_ARCH})"
     )
-    add_custom_target(affinity ALL DEPENDS "${AFF_CLI_STAMP}")
+    add_custom_target(affinity_stage ALL DEPENDS "${AFF_CLI_BIN}")
   else()
     message(FATAL_ERROR "Native Rust affinity binary requires AFF_RUST=ON and cargo")
   endif()

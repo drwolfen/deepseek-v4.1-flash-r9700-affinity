@@ -2,12 +2,17 @@ ARG BASE_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.1.0-full
 FROM ${BASE_IMAGE}
 ARG JOBS=16
 ARG AFF_GIT_SHA=unknown
-ARG AFF_VERSION=v5.13.0
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build git bash sudo passwd python3 procps iproute2 curl ca-certificates rustc && rm -rf /var/lib/apt/lists/*
+ARG AFF_VERSION=v6.0.0
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends cmake ninja-build git bash sudo passwd python3 procps iproute2 curl ca-certificates && rm -rf /var/lib/apt/lists/*
+ENV CARGO_HOME=/root/.cargo RUSTUP_HOME=/root/.rustup PATH=/opt/affinity-src/build:/root/.cargo/bin:/opt/rocm/bin:$PATH
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 \
+ && rustc --version && cargo --version \
+ && rm -rf /root/.rustup/tmp /root/.rustup/downloads
 COPY . /opt/affinity-src
 RUN ln -s /opt/affinity-src /opt/affinity
-ENV ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm PATH=/opt/affinity-src/build:/opt/rocm/bin:$PATH LD_LIBRARY_PATH=/opt/rocm/lib
+ENV ROCM_PATH=/opt/rocm HIP_PATH=/opt/rocm LD_LIBRARY_PATH=/opt/rocm/lib
 RUN cd /opt/affinity-src \
+ && cargo fetch --locked \
  && cmake -S . -B build -G Ninja \
       -DCMAKE_BUILD_TYPE=Release \
       -DAFF_HIP=ON \
@@ -36,15 +41,13 @@ RUN cd /opt/affinity-src \
       build/aff-vitcheck \
       build/aff-engramcheck \
       build/aff-bench \
-      build/test_prefix_cache \
-      build/test_tool_namespace \
-      build/test_cactus_accept \
+      build/aff-gpucheck \
+      build/test_expert_heat \
+      build/test_server \
       build/test_gpu_ports \
       build/test_moe_recon_tiles \
       build/test_o_fp8_qdq \
-      build/test_hadamard_block32 \
       build/test_w4_head \
-      build/test_thinking_budget \
       build/test_suffix_draft \
       build/test_wave2_kernels \
       build/test_v41_indexer \
@@ -53,7 +56,8 @@ RUN cd /opt/affinity-src \
       build/test_v511_kernels \
       build/test_v512_kernels \
       build/test_v513_kernels \
-      build/test_cpu_dispatch
+      build/test_cpu_dispatch \
+ && rm -rf /root/.cargo/registry/cache /root/.cargo/registry/src /root/.rustup/tmp
 RUN if getent passwd ubuntu >/dev/null; then userdel -r ubuntu 2>/dev/null || userdel ubuntu; fi \
  && if getent group ubuntu >/dev/null; then groupdel ubuntu 2>/dev/null || true; fi \
  && rm -rf /home/ubuntu /root/.bash_history /tmp/* /var/tmp/*

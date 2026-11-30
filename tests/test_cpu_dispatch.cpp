@@ -4,7 +4,6 @@
 #include "format/aff_format.h"
 #include "quant/blockquant.h"
 #include "quant/source_dtypes.h"
-#include "server/server.h"
 
 #include <cmath>
 #include <cstdio>
@@ -33,6 +32,8 @@ uint64_t aff_rust_compute_expert_layout(uint64_t hidden, uint64_t intermediate,
 bool aff_rust_rope_derive(const aff::RopeParams* p, uint32_t n_rot, aff::RopeDerived* out);
 bool aff_rust_ui_bus_smoke();
 bool aff_rust_log_dashboard_active();
+void aff_rust_bytes_free(uint8_t* ptr, size_t len);
+uint8_t* aff_rust_server_json_escape(const uint8_t* ptr, size_t len, size_t* out_len);
 }
 #endif
 
@@ -201,16 +202,28 @@ void check_blockquant_all_tiers(int hw_max) {
 }
 
 void check_json_escape_all_tiers(int hw_max) {
+#ifdef AFF_WITH_RUST
+  auto call_escape = [](const std::string& s) {
+    size_t n = 0;
+    uint8_t* p = aff_rust_server_json_escape(reinterpret_cast<const uint8_t*>(s.data()), s.size(), &n);
+    std::string out(reinterpret_cast<const char*>(p), n);
+    aff_rust_bytes_free(p, n);
+    return out;
+  };
   const std::string clean(96, 'a');
   const std::string dirty = std::string(40, 'x') + "\"hello\"\n\\world\\" + std::string(45, 'z');
-  set_cpu_isa_override(0);
-  const std::string ref_clean = json_escape(clean);
-  const std::string ref_dirty = json_escape(dirty);
+  aff_rust_cpu_isa_set_override(0);
+  const std::string ref_clean = call_escape(clean);
+  const std::string ref_dirty = call_escape(dirty);
   for (int isa = 1; isa <= hw_max; ++isa) {
-    set_cpu_isa_override(isa);
-    CHECK(json_escape(clean) == ref_clean);
-    CHECK(json_escape(dirty) == ref_dirty);
+    aff_rust_cpu_isa_set_override(isa);
+    CHECK(call_escape(clean) == ref_clean);
+    CHECK(call_escape(dirty) == ref_dirty);
   }
+  aff_rust_cpu_isa_set_override(-1);
+#else
+  (void)hw_max;
+#endif
 }
 
 }  // namespace
