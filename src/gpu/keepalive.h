@@ -48,5 +48,6 @@ private:
 };
 
 void keepalive_notify_active(int dev = -1);
+bool keepalive_ping_device(int dev);
 
 } // namespace aff

@@ -65,7 +65,9 @@ dependencies = [
  "aff-draft",
  "aff-engram",
  "aff-format",
+ "aff-gpu",
  "aff-pcache",
+ "aff-placement",
  "aff-quant",
  "aff-safetensors",
  "aff-server",
@@ -86,6 +88,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "aff-gpu"
+version = "0.6.0"
+dependencies = [
+ "aff-core",
+ "aff-placement",
+ "libc",
+ "thiserror",
+]
+
+[[package]]
 name = "aff-pcache"
 version = "0.6.0"
 dependencies = [
@@ -94,6 +106,18 @@ dependencies = [
  "parking_lot",
  "rayon",
  "sha2",
+ "thiserror",
+]
+
+[[package]]
+name = "aff-placement"
+version = "0.6.0"
+dependencies = [
+ "aff-core",
+ "aff-format",
+ "aff-ui",
+ "libc",
+ "rayon",
  "thiserror",
 ]
 

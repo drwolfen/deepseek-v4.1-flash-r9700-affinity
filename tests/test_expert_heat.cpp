@@ -598,6 +598,185 @@ void test_demand_append_dedup_and_clear() {
   std::printf("PASS: test_demand_append_dedup_and_clear\n");
 }
 
+#ifdef AFF_WITH_RUST
+struct RustHeatParams {
+  float decay;
+  float hysteresis;
+  float min_gain;
+  uint32_t warmup_ticks;
+  uint32_t max_block_credit;
+  uint32_t cooldown_steps;
+};
+
+extern "C" {
+void* aff_rust_expert_heat_new();
+void aff_rust_expert_heat_free(void* eh);
+void aff_rust_expert_heat_init(void* eh, uint32_t n_layer, uint32_t n_expert,
+                               const RustHeatParams* params);
+bool aff_rust_expert_heat_ready(const void* eh);
+void aff_rust_expert_heat_set_tier(void* eh, uint32_t idx, uint8_t tier);
+uint8_t aff_rust_expert_heat_tier(const void* eh, uint32_t idx);
+void aff_rust_expert_heat_set_busy(void* eh, uint32_t idx, bool busy);
+void aff_rust_expert_heat_set_protected(void* eh, uint32_t idx, bool prot);
+bool aff_rust_expert_heat_is_protected(const void* eh, uint32_t idx);
+void aff_rust_expert_heat_observe(void* eh, uint32_t layer, const uint32_t* experts, uint32_t n,
+                                  const uint32_t* counts);
+uint64_t aff_rust_expert_heat_ticks(const void* eh);
+float aff_rust_expert_heat_heat(const void* eh, uint32_t idx);
+bool aff_rust_expert_heat_pick(const void* eh, uint32_t* promote, uint32_t* demote);
+void aff_rust_expert_heat_clear_demand(void* eh);
+void aff_rust_expert_heat_note_missing(void* eh, uint32_t layer, const uint32_t* experts,
+                                       uint32_t n, bool append);
+bool aff_rust_expert_heat_pick_demand(void* eh, uint32_t* promote, uint32_t* demote);
+bool aff_rust_expert_heat_pick_hint(const void* eh, uint32_t idx, uint32_t* demote,
+                                    const uint32_t* protect_list, uint32_t n_protect);
+size_t aff_rust_expert_heat_resident_per_layer(const void* eh, uint32_t* out, size_t cap);
+bool aff_rust_expert_heat_save_profile(const void* eh, const char* path);
+bool aff_rust_is_v41_massive_expert(uint32_t n_layer, uint32_t n_expert, uint32_t idx);
+size_t aff_rust_pretouch_thread_count(size_t cores, uint64_t n_pages);
+void aff_rust_block_record(uint8_t site, uint64_t ns);
+uint64_t aff_rust_drain_count();
+void* aff_rust_route_trace_new();
+void aff_rust_route_trace_free(void* rt);
+bool aff_rust_route_trace_open(void* rt, const char* path, uint32_t nl, uint32_t ne, uint32_t k);
+void aff_rust_route_trace_resident(void* rt, uint32_t layer, const uint32_t* experts, uint32_t n);
+void aff_rust_route_trace_dispatch(void* rt, char tag, uint32_t layer, uint32_t nb_tok,
+                                   const uint32_t* sel, uint32_t n_sel, const uint32_t* miss,
+                                   uint32_t n_miss);
+uint64_t aff_rust_route_trace_records(const void* rt);
+bool aff_rust_route_trace_close(void* rt);
+}
+
+void test_rust_expert_heat_differential_parity() {
+  const uint32_t n_layer = 3u, n_expert = 6u;
+  HeatParams cp;
+  cp.decay = 0.985f;
+  cp.hysteresis = 1.25f;
+  cp.min_gain = 1.5f;
+  cp.warmup_ticks = 0u;
+  cp.max_block_credit = 3u;
+  cp.cooldown_steps = 4u;
+  RustHeatParams rp{cp.decay, cp.hysteresis, cp.min_gain, cp.warmup_ticks,
+                    cp.max_block_credit, cp.cooldown_steps};
+
+  ExpertHeat cpp_eh;
+  cpp_eh.init(n_layer, n_expert, cp);
+  void* rust_eh = aff_rust_expert_heat_new();
+  CHECK(rust_eh != nullptr);
+  aff_rust_expert_heat_init(rust_eh, n_layer, n_expert, &rp);
+  CHECK(aff_rust_expert_heat_ready(rust_eh));
+
+  // Asymmetric initial residency: L0 has 4 VRAM, L1 has 2 VRAM, L2 has 3 VRAM.
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    const uint32_t vram_n = (l == 0) ? 4u : (l == 1 ? 2u : 3u);
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      const uint32_t idx = l * n_expert + e;
+      const ExpertTier t = (e < vram_n) ? ExpertTier::Vram
+                         : (e + 1u == n_expert ? ExpertTier::Ssd : ExpertTier::Pool);
+      cpp_eh.set_tier(idx, t);
+      aff_rust_expert_heat_set_tier(rust_eh, idx, static_cast<uint8_t>(t));
+      CHECK(aff_rust_expert_heat_tier(rust_eh, idx) == static_cast<uint8_t>(cpp_eh.tier(idx)));
+    }
+  }
+  cpp_eh.set_protected(0, true);
+  aff_rust_expert_heat_set_protected(rust_eh, 0, true);
+  CHECK(aff_rust_expert_heat_is_protected(rust_eh, 0));
+
+  uint64_t rng = 0x123456789ABCDEF0ULL;
+  auto next_u32 = [&]() -> uint32_t {
+    rng ^= rng >> 12;
+    rng ^= rng << 25;
+    rng ^= rng >> 27;
+    return static_cast<uint32_t>((rng * 0x2545F4914F6CDD1DULL) >> 32);
+  };
+
+  for (uint32_t step = 0; step < 64u; ++step) {
+    const uint32_t l = step % n_layer;
+    const uint32_t e_arr[3] = {next_u32() % n_expert, next_u32() % n_expert, next_u32() % n_expert};
+    const uint32_t c_arr[3] = {1u + (next_u32() % 5u), 1u + (next_u32() % 5u), 1u + (next_u32() % 5u)};
+    cpp_eh.observe(l, e_arr, 3u, c_arr);
+    aff_rust_expert_heat_observe(rust_eh, l, e_arr, 3u, c_arr);
+    CHECK(aff_rust_expert_heat_ticks(rust_eh) == cpp_eh.ticks());
+
+    for (uint32_t i = 0; i < n_layer * n_expert; ++i) {
+      CHECK(std::fabs(aff_rust_expert_heat_heat(rust_eh, i) - cpp_eh.heat(i)) < 1e-6f);
+    }
+
+    uint32_t cp_p = 0, cp_d = 0, rp_p = 0, rp_d = 0;
+    const bool c_ok = cpp_eh.pick(&cp_p, &cp_d);
+    const bool r_ok = aff_rust_expert_heat_pick(rust_eh, &rp_p, &rp_d);
+    CHECK(c_ok == r_ok);
+    if (c_ok) {
+      CHECK(cp_p == rp_p && cp_d == rp_d);
+      cpp_eh.set_tier(cp_p, ExpertTier::Vram);
+      cpp_eh.set_tier(cp_d, ExpertTier::Pool);
+      aff_rust_expert_heat_set_tier(rust_eh, rp_p, static_cast<uint8_t>(ExpertTier::Vram));
+      aff_rust_expert_heat_set_tier(rust_eh, rp_d, static_cast<uint8_t>(ExpertTier::Pool));
+    }
+
+    cpp_eh.note_missing(l, e_arr, 3u, (step & 1u) != 0u);
+    aff_rust_expert_heat_note_missing(rust_eh, l, e_arr, 3u, (step & 1u) != 0u);
+    const bool cd_ok = cpp_eh.pick_demand(&cp_p, &cp_d);
+    const bool rd_ok = aff_rust_expert_heat_pick_demand(rust_eh, &rp_p, &rp_d);
+    CHECK(cd_ok == rd_ok);
+    if (cd_ok) CHECK(cp_p == rp_p && cp_d == rp_d);
+
+    const uint32_t hint_idx = l * n_expert + (e_arr[0] % n_expert);
+    const uint32_t prot_list[2] = {1u, 2u};
+    const bool ch_ok = cpp_eh.pick_hint(hint_idx, &cp_d, prot_list, 2u);
+    const bool rh_ok = aff_rust_expert_heat_pick_hint(rust_eh, hint_idx, &rp_d, prot_list, 2u);
+    CHECK(ch_ok == rh_ok);
+    if (ch_ok) CHECK(cp_d == rp_d);
+  }
+
+  std::vector<uint32_t> c_rpl;
+  cpp_eh.resident_per_layer(&c_rpl);
+  uint32_t r_rpl[8] = {};
+  CHECK(aff_rust_expert_heat_resident_per_layer(rust_eh, r_rpl, 8) == n_layer);
+  for (uint32_t l = 0; l < n_layer; ++l) CHECK(r_rpl[l] == c_rpl[l]);
+
+  // Verify save_heat_profile file format and Rust callbacks.
+  const std::string ppath = "/tmp/aff_w4_heat_prof_" + std::to_string(::getpid()) + ".bin";
+  CHECK(aff_rust_expert_heat_save_profile(rust_eh, ppath.c_str()));
+  {
+    std::FILE* f = std::fopen(ppath.c_str(), "rb");
+    CHECK(f != nullptr);
+    char magic[8] = {};
+    uint32_t dims[2] = {};
+    CHECK(std::fread(magic, 1, 8, f) == 8 && std::memcmp(magic, "affprof1", 8) == 0);
+    CHECK(std::fread(dims, sizeof(uint32_t), 2, f) == 2 && dims[0] == n_layer && dims[1] == n_expert);
+    std::vector<float> loaded(n_layer * n_expert);
+    CHECK(std::fread(loaded.data(), sizeof(float), loaded.size(), f) == loaded.size());
+    std::fclose(f);
+    for (size_t i = 0; i < loaded.size(); ++i) CHECK(loaded[i] == cpp_eh.heat((uint32_t)i));
+  }
+  std::remove(ppath.c_str());
+
+  CHECK(aff_rust_is_v41_massive_expert(40u, 384u, 79u));
+  CHECK(aff_rust_pretouch_thread_count(32u, 100u) == 16u);
+  const uint64_t dc0 = aff_rust_drain_count();
+  aff_rust_block_record(12u, 1000u);
+  CHECK(aff_rust_drain_count() >= dc0 + 1u);
+
+  const std::string rtpath = "/tmp/aff_w4_rt_" + std::to_string(::getpid()) + ".txt";
+  void* rt = aff_rust_route_trace_new();
+  CHECK(rt != nullptr);
+  CHECK(aff_rust_route_trace_open(rt, rtpath.c_str(), 2u, 4u, 2u));
+  const uint32_t res_e[2] = {0u, 1u};
+  const uint32_t sel_e[2] = {0u, 2u};
+  const uint32_t miss_e[1] = {2u};
+  aff_rust_route_trace_resident(rt, 0u, res_e, 2u);
+  aff_rust_route_trace_dispatch(rt, 'D', 0u, 1u, sel_e, 2u, miss_e, 1u);
+  CHECK(aff_rust_route_trace_records(rt) == 1u);
+  CHECK(aff_rust_route_trace_close(rt));
+  aff_rust_route_trace_free(rt);
+  std::remove(rtpath.c_str());
+
+  aff_rust_expert_heat_free(rust_eh);
+  std::printf("PASS: test_rust_expert_heat_differential_parity\n");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -608,6 +787,9 @@ int main() {
   test_expert_kernel_v2_parity();
   test_pin_numa0_behavior();
   test_demand_append_dedup_and_clear();
+#ifdef AFF_WITH_RUST
+  test_rust_expert_heat_differential_parity();
+#endif
   std::printf("PASS: all expert_heat tests passed.\n");
   return 0;
 }

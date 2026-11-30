@@ -1,0 +1,751 @@
+//! Explicitly owned anonymous RAM pool for host-tier routed experts (`HostExpertPool`).
+//!
+//! Improvements over C++ `src/engine/host_pool.cpp`:
+//! - Scalable parallel NUMA0 hugepage pre-touch: `min(cores / 2, 16)` threads (instead of 4),
+//!   pinned to NUMA0 via `aff_core::pin_thread_numa0()`.
+//! - Rayon/worker parallel `pread` + transform + shard straight into the anonymous mapping.
+//! - Parallel `posix_fadvise(DONTNEED)` across loaded experts to release duplicate page cache.
+
+use aff_core::{detect_gpu_numa_node, mbind_preferred_node, pin_thread_numa0};
+use aff_format::AffReader;
+use rayon::prelude::*;
+use std::ffi::c_void;
+use std::fs;
+use std::os::unix::io::RawFd;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Instant;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum HostPoolError {
+    #[error("{0}")]
+    Message(String),
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HostPoolStats {
+    pub pooled: u64,
+    pub ssd: u64,
+    pub bytes: u64,
+    pub ssd_reads: u64,
+    pub thp_bytes: u64,
+    pub load_seconds: f64,
+    pub load_gbps: f64,
+}
+
+/// Scalable NUMA0 pre-touch thread count: `min(cores / 2, 16)`, clamped to `[1, n_pages]`.
+#[inline]
+pub fn pretouch_thread_count(cores: usize, n_pages: u64) -> usize {
+    if n_pages == 0 {
+        return 1;
+    }
+    let half = (cores / 2).clamp(1, 16);
+    (half as u64).min(n_pages).max(1) as usize
+}
+
+/// Reads a named field (e.g. `"MemAvailable:"`) from `/proc/meminfo` in bytes; 0 on failure.
+pub fn meminfo_bytes(key: &str) -> u64 {
+    let Ok(text) = fs::read_to_string("/proc/meminfo") else {
+        return 0;
+    };
+    for line in text.lines() {
+        if let Some(rest) = line.strip_prefix(key) {
+            if let Some(tok) = rest.split_whitespace().next() {
+                if let Ok(kb) = tok.parse::<u64>() {
+                    return kb.saturating_mul(1024);
+                }
+            }
+            break;
+        }
+    }
+    0
+}
+
+/// Parses `/proc/self/smaps` to report `AnonHugePages` bytes for the VMA starting at `base`.
+pub fn thp_bytes_of(base: *const u8) -> u64 {
+    if base.is_null() {
+        return 0;
+    }
+    let Ok(text) = fs::read_to_string("/proc/self/smaps") else {
+        return 0;
+    };
+    let target = base as usize;
+    let mut in_vma = false;
+    for line in text.lines() {
+        if let Some((range, _)) = line.split_once(' ') {
+            if let Some((lo_hex, _hi_hex)) = range.split_once('-') {
+                if let Ok(lo) = usize::from_str_radix(lo_hex, 16) {
+                    if in_vma {
+                        break;
+                    }
+                    in_vma = lo == target;
+                    continue;
+                }
+            }
+        }
+        if in_vma {
+            if let Some(rest) = line.strip_prefix("AnonHugePages:") {
+                if let Some(tok) = rest.split_whitespace().next() {
+                    if let Ok(kb) = tok.parse::<u64>() {
+                        return kb << 10;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    0
+}
+
+fn pread_exact(fd: RawFd, mut dst: *mut u8, mut len: usize, mut off: u64) -> bool {
+    while len > 0 {
+        let rc = unsafe { libc::pread(fd, dst as *mut c_void, len, off as libc::off_t) };
+        if rc <= 0 {
+            if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            return false;
+        }
+        let n = rc as usize;
+        dst = unsafe { dst.add(n) };
+        len -= n;
+        off += n as u64;
+    }
+    true
+}
+
+pub struct HostExpertPool {
+    fd: RawFd,
+    layer_base_off: Vec<u64>,
+    expert_pool_off: u64,
+    base: *mut u8,
+    alloc_bytes: u64,
+    stride: u64,
+    out_stride: u64,
+    n_layer: u32,
+    n_expert: u32,
+    n_stage: u64,
+    stage0: u64,
+    slot: Vec<i64>,
+    ssd_reads: AtomicU64,
+    stats: HostPoolStats,
+}
+
+// SAFETY: `base` points to an exclusively-owned anonymous mmap freed in Drop;
+// concurrent reads and disjoint-slot writes follow the same thread contract as C++ HostExpertPool.
+unsafe impl Send for HostExpertPool {}
+unsafe impl Sync for HostExpertPool {}
+
+impl Default for HostExpertPool {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostExpertPool {
+    pub fn new() -> Self {
+        Self {
+            fd: -1,
+            layer_base_off: Vec::new(),
+            expert_pool_off: 0,
+            base: ptr::null_mut(),
+            alloc_bytes: 0,
+            stride: 0,
+            out_stride: 0,
+            n_layer: 0,
+            n_expert: 0,
+            n_stage: 0,
+            stage0: 0,
+            slot: Vec::new(),
+            ssd_reads: AtomicU64::new(0),
+            stats: HostPoolStats::default(),
+        }
+    }
+
+    fn unmap(&mut self) {
+        if !self.base.is_null() && self.alloc_bytes > 0 {
+            unsafe {
+                let _ = libc::munmap(self.base as *mut c_void, self.alloc_bytes as usize);
+            }
+        }
+        self.base = ptr::null_mut();
+        self.alloc_bytes = 0;
+    }
+
+    /// Initializes the RAM pool from `aff`, admitting `wanted(layer, expert)` experts hottest-first
+    /// up to `budget_bytes` (clamped by `MemAvailable - reserve_bytes` when `reserve_bytes > 0`).
+    ///
+    /// Optional `transform(layer, src, dst)` permutes/shards container bytes into device slab layout
+    /// on parallel reader threads.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init<W, T>(
+        &mut self,
+        aff: &AffReader,
+        mut budget_bytes: u64,
+        mut wanted: W,
+        n_layer: u32,
+        n_expert: u32,
+        transform: Option<T>,
+        out_stride: u64,
+        n_stage: u64,
+        reserve_bytes: u64,
+    ) -> Result<(), HostPoolError>
+    where
+        W: FnMut(u32, u32) -> bool,
+        T: Fn(u32, &[u8], &mut [u8]) + Sync,
+    {
+        self.unmap();
+        if n_layer == 0 || n_expert == 0 || (n_layer as u64) > aff.layer_count() {
+            return Err(HostPoolError::Message(
+                "invalid layer/expert dimensions for host pool".into(),
+            ));
+        }
+        self.fd = aff.raw_fd();
+        self.expert_pool_off = aff.header().expert_pool_off;
+        self.layer_base_off = (0..n_layer as usize)
+            .map(|l| aff.layer(l).base_off)
+            .collect();
+        self.n_layer = n_layer;
+        self.n_expert = n_expert;
+        let total = (n_layer as usize).saturating_mul(n_expert as usize);
+        self.slot = vec![-1i64; total];
+        self.stride = aff.layer(0).stride;
+        self.out_stride = if transform.is_some() {
+            if out_stride != 0 {
+                out_stride
+            } else {
+                self.stride
+            }
+        } else {
+            self.stride
+        };
+        self.stats = HostPoolStats::default();
+        self.ssd_reads.store(0, Ordering::Relaxed);
+
+        if self.stride == 0 {
+            return Err(HostPoolError::Message(
+                "container reports a zero expert stride".into(),
+            ));
+        }
+        if self.out_stride == 0 {
+            return Err(HostPoolError::Message(
+                "transform declares a zero output stride".into(),
+            ));
+        }
+
+        let mut want: Vec<u32> = Vec::with_capacity(total);
+        for l in 0..n_layer {
+            for e in 0..n_expert {
+                if wanted(l, e) {
+                    want.push(l * n_expert + e);
+                }
+            }
+        }
+        if want.is_empty() {
+            return Err(HostPoolError::Message("nothing to pool".into()));
+        }
+
+        if let Some(prof) = aff.profile() {
+            if prof.len() >= total {
+                want.sort_by(|&a, &b| {
+                    let pa = prof[a as usize];
+                    let pb = prof[b as usize];
+                    pb.total_cmp(&pa)
+                });
+            }
+        }
+
+        if reserve_bytes > 0 {
+            let avail = meminfo_bytes("MemAvailable:");
+            let ceiling = avail.saturating_sub(reserve_bytes);
+            if ceiling > 0 && budget_bytes > ceiling {
+                aff_ui::log::err(&format!(
+                    "host pool: asked for {:.1} GiB, capping at {:.1} GiB — {:.1} GiB available, keeping {:.1} GiB free.\n",
+                    (budget_bytes as f64) / 1_073_741_824.0,
+                    (ceiling as f64) / 1_073_741_824.0,
+                    (avail as f64) / 1_073_741_824.0,
+                    (reserve_bytes as f64) / 1_073_741_824.0,
+                ));
+                budget_bytes = ceiling;
+            }
+        }
+
+        let fit = budget_bytes / self.out_stride;
+        self.n_stage = 0;
+        if n_stage > 0 {
+            for _pass in 0..2 {
+                let pooled = (fit.saturating_sub(self.n_stage)).min(want.len() as u64) as usize;
+                let mut per_layer = vec![0u32; n_layer as usize];
+                for &idx in &want[pooled..] {
+                    per_layer[(idx / n_expert) as usize] += 1;
+                }
+                let worst = per_layer.into_iter().max().unwrap_or(0);
+                let need = n_stage.min(worst as u64 + (worst / 4) as u64 + 4);
+                if need <= self.n_stage {
+                    break;
+                }
+                self.n_stage = need;
+            }
+        }
+        if self.n_stage > fit {
+            self.n_stage = 0;
+        }
+        let n_pool = (fit.saturating_sub(self.n_stage)).min(want.len() as u64);
+        if n_pool == 0 {
+            return Err(HostPoolError::Message(format!(
+                "budget holds no experts ({} MiB, {} MiB each)",
+                budget_bytes >> 20,
+                self.out_stride >> 20
+            )));
+        }
+        self.stats.ssd = (want.len() as u64).saturating_sub(n_pool);
+        self.alloc_bytes = (n_pool + self.n_stage) * self.out_stride;
+        self.stage0 = n_pool;
+
+        let thp_first = match std::env::var("AFF_POOL_THP") {
+            Ok(v) if v.starts_with('0') => false,
+            _ => true,
+        };
+        let map_flags = libc::MAP_PRIVATE
+            | libc::MAP_ANONYMOUS
+            | if thp_first { 0 } else { libc::MAP_POPULATE };
+        let p = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                self.alloc_bytes as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                map_flags,
+                -1,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            let mib = self.alloc_bytes >> 20;
+            self.alloc_bytes = 0;
+            self.stats.ssd = want.len() as u64;
+            return Err(HostPoolError::Message(format!(
+                "could not reserve {mib} MiB for the pool"
+            )));
+        }
+        self.base = p as *mut u8;
+
+        #[cfg(target_os = "linux")]
+        {
+            static NUMA_LOGGED: AtomicBool = AtomicBool::new(false);
+            let (numa_node, numa_src) = match std::env::var("AFF_POOL_NUMA_NODE") {
+                Ok(v) if !v.is_empty() => {
+                    (v.trim().parse::<i32>().unwrap_or(0), "AFF_POOL_NUMA_NODE")
+                }
+                _ => (detect_gpu_numa_node(), "sysfs"),
+            };
+            if (0..63).contains(&numa_node) {
+                let res = unsafe {
+                    mbind_preferred_node(self.base as *mut c_void, self.alloc_bytes as usize, numa_node)
+                };
+                if !NUMA_LOGGED.swap(true, Ordering::Relaxed) {
+                    match res {
+                        Ok(()) => aff_ui::log::err(&format!(
+                            "host pool: NUMA policy MPOL_PREFERRED -> node {numa_node} ({numa_src})\n"
+                        )),
+                        Err(e) => aff_ui::log::err(&format!(
+                            "host pool: NUMA mbind(node {numa_node}, {numa_src}) skipped (errno={e})\n"
+                        )),
+                    }
+                }
+            }
+            unsafe {
+                let _ = libc::madvise(
+                    self.base as *mut c_void,
+                    self.alloc_bytes as usize,
+                    libc::MADV_HUGEPAGE,
+                );
+            }
+            if let Ok(v) = std::env::var("AFF_POOL_MLOCK") {
+                if !v.is_empty() && v != "0" {
+                    const MLOCK_ONFAULT: libc::c_uint = 1;
+                    let rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_mlock2,
+                            self.base as *const c_void,
+                            self.alloc_bytes as usize,
+                            MLOCK_ONFAULT,
+                        )
+                    };
+                    if rc != 0 {
+                        aff_ui::log::err(&format!(
+                            "host pool: mlock2(ONFAULT) failed for {:.1} GiB — continuing unlocked\n",
+                            (self.alloc_bytes as f64) / 1_073_741_824.0
+                        ));
+                    }
+                }
+            }
+        }
+
+        // Scalable parallel NUMA0 hugepage pre-touch: min(cores/2, 16) threads.
+        if thp_first {
+            let tp0 = Instant::now();
+            const K_TOUCH_STRIDE: u64 = 2u64 << 20;
+            const MADV_POPULATE_WRITE: libc::c_int = 23;
+            let n_pages = self.alloc_bytes.div_ceil(K_TOUCH_STRIDE);
+            let cores = thread::available_parallelism().map_or(1, |n| n.get());
+            let nt = pretouch_thread_count(cores, n_pages);
+            let base_addr = self.base as usize;
+            let alloc_bytes = self.alloc_bytes;
+
+            thread::scope(|scope| {
+                for tid in 0..nt {
+                    scope.spawn(move || {
+                        let _ = pin_thread_numa0();
+                        let p0 = (n_pages * (tid as u64)) / (nt as u64);
+                        let p1 = (n_pages * ((tid + 1) as u64)) / (nt as u64);
+                        let lo = p0 * K_TOUCH_STRIDE;
+                        let hi = (p1 * K_TOUCH_STRIDE).min(alloc_bytes);
+                        if lo >= hi {
+                            return;
+                        }
+                        let ptr = (base_addr + lo as usize) as *mut u8;
+                        let len = (hi - lo) as usize;
+                        let rc = unsafe {
+                            libc::madvise(ptr as *mut c_void, len, MADV_POPULATE_WRITE)
+                        };
+                        if rc != 0 {
+                            let mut off = 0usize;
+                            while off < len {
+                                unsafe {
+                                    ptr::write_volatile(ptr.add(off), 0u8);
+                                }
+                                off += K_TOUCH_STRIDE as usize;
+                            }
+                        }
+                    });
+                }
+            });
+            aff_ui::log::err(&format!(
+                "host pool: hugepage-first populate of {:.1} GiB on {nt} NUMA0 threads in {:.2} s\n",
+                (self.alloc_bytes as f64) / 1_073_741_824.0,
+                tp0.elapsed().as_secs_f64()
+            ));
+        }
+
+        // Parallel pread + optional transform/shard across workers.
+        let t0 = Instant::now();
+        let fd = self.fd;
+        let stride = self.stride as usize;
+        let out_stride = self.out_stride as usize;
+        let base_addr = self.base as usize;
+        let n_pool_usize = n_pool as usize;
+        let want_slice = &want[..n_pool_usize];
+
+        let results: Vec<(u32, i64)> = want_slice
+            .par_iter()
+            .enumerate()
+            .map_init(
+                || {
+                    if transform.is_some() {
+                        vec![0u8; stride]
+                    } else {
+                        Vec::new()
+                    }
+                },
+                |stage, (k, &idx)| {
+                    let layer = idx / n_expert;
+                    let expert = idx % n_expert;
+                    let off = aff.expert_file_offset(layer, expert);
+                    let dst = (base_addr + k * out_stride) as *mut u8;
+                    if let Some(ref tf) = transform {
+                        if !pread_exact(fd, stage.as_mut_ptr(), stride, off) {
+                            return (idx, -1i64);
+                        }
+                        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst, out_stride) };
+                        tf(layer, stage.as_slice(), dst_slice);
+                        (idx, k as i64)
+                    } else {
+                        if !pread_exact(fd, dst, stride, off) {
+                            return (idx, -1i64);
+                        }
+                        (idx, k as i64)
+                    }
+                },
+            )
+            .collect();
+
+        let mut pooled_count = 0u64;
+        for (idx, s) in results {
+            self.slot[idx as usize] = s;
+            if s >= 0 {
+                pooled_count += 1;
+            }
+        }
+
+        let load_seconds = t0.elapsed().as_secs_f64();
+        self.stats.load_seconds = load_seconds;
+        self.stats.load_gbps = if load_seconds > 0.0 {
+            (self.alloc_bytes as f64) / load_seconds / 1e9
+        } else {
+            0.0
+        };
+        self.stats.pooled = pooled_count;
+        self.stats.ssd = (want.len() as u64).saturating_sub(pooled_count);
+        self.stats.bytes = self.alloc_bytes;
+        self.stats.thp_bytes = thp_bytes_of(self.base);
+
+        // Parallel posix_fadvise(DONTNEED) over loaded experts to release container page cache.
+        let slot_ref = &self.slot;
+        (0..total).into_par_iter().for_each(|idx| {
+            if slot_ref[idx] >= 0 {
+                let l = (idx as u32) / n_expert;
+                let e = (idx as u32) % n_expert;
+                aff.advise_expert(l, e, false);
+            }
+        });
+
+        Ok(())
+    }
+
+    #[inline]
+    pub fn enabled(&self) -> bool {
+        !self.base.is_null()
+    }
+
+    #[inline]
+    pub fn stride(&self) -> u64 {
+        self.stride
+    }
+
+    #[inline]
+    pub fn out_stride(&self) -> u64 {
+        self.out_stride
+    }
+
+    #[inline]
+    pub fn n_layer(&self) -> u32 {
+        self.n_layer
+    }
+
+    #[inline]
+    pub fn n_expert(&self) -> u32 {
+        self.n_expert
+    }
+
+    #[inline]
+    pub fn slots(&self) -> u64 {
+        if self.out_stride == 0 {
+            0
+        } else {
+            self.alloc_bytes / self.out_stride
+        }
+    }
+
+    #[inline]
+    pub fn slot_of(&self, layer: u32, expert: u32) -> i64 {
+        if self.base.is_null() || layer >= self.n_layer || expert >= self.n_expert {
+            return -1;
+        }
+        self.slot[(layer as usize) * (self.n_expert as usize) + (expert as usize)]
+    }
+
+    #[inline]
+    pub fn resident(&self, layer: u32, expert: u32) -> *const u8 {
+        let s = self.slot_of(layer, expert);
+        if s < 0 {
+            ptr::null()
+        } else {
+            unsafe { self.base.add((s as usize) * (self.out_stride as usize)) }
+        }
+    }
+
+    #[inline]
+    pub fn slot_base(&self, slot: i64) -> *mut u8 {
+        if self.base.is_null() || slot < 0 || (slot as u64) >= self.slots() {
+            ptr::null_mut()
+        } else {
+            unsafe { self.base.add((slot as usize) * (self.out_stride as usize)) }
+        }
+    }
+
+    #[inline]
+    pub fn bind(&mut self, layer: u32, expert: u32, slot: i64) {
+        if !self.base.is_null() && layer < self.n_layer && expert < self.n_expert {
+            self.slot[(layer as usize) * (self.n_expert as usize) + (expert as usize)] = slot;
+        }
+    }
+
+    #[inline]
+    pub fn stage_slots(&self) -> u64 {
+        self.n_stage
+    }
+
+    #[inline]
+    pub fn stage_base(&self, i: u64) -> *mut u8 {
+        if self.base.is_null() || i >= self.n_stage {
+            ptr::null_mut()
+        } else {
+            unsafe {
+                self.base
+                    .add(((self.stage0 + i) as usize) * (self.out_stride as usize))
+            }
+        }
+    }
+
+    #[inline]
+    pub fn base(&self) -> *const u8 {
+        self.base
+    }
+
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.alloc_bytes
+    }
+
+    /// Synchronous SSD-tier expert pread into `dst` (must be at least `stride()` bytes).
+    pub fn fetch(&self, layer: u32, expert: u32, dst: &mut [u8]) -> bool {
+        if self.fd < 0
+            || self.stride == 0
+            || (dst.len() as u64) < self.stride
+            || (layer as usize) >= self.layer_base_off.len()
+            || expert >= self.n_expert
+        {
+            return false;
+        }
+        let off = self.expert_pool_off
+            + self.layer_base_off[layer as usize]
+            + (expert as u64) * self.stride;
+        if !pread_exact(self.fd, dst.as_mut_ptr(), self.stride as usize, off) {
+            return false;
+        }
+        self.ssd_reads.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    pub fn stats(&self) -> HostPoolStats {
+        let mut s = self.stats;
+        s.ssd_reads = self.ssd_reads.load(Ordering::Relaxed);
+        s
+    }
+}
+
+impl Drop for HostExpertPool {
+    fn drop(&mut self) {
+        self.unmap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aff_core::{compute_expert_layout, AffMatrixDesc, AffQuant, ExpertGeometry};
+    use aff_format::{AffWriter, ExpertData, LayerDecl, MatrixData};
+
+    #[test]
+    fn pretouch_threads_scale_up_to_16() {
+        assert_eq!(pretouch_thread_count(1, 100), 1);
+        assert_eq!(pretouch_thread_count(8, 100), 4);
+        assert_eq!(pretouch_thread_count(32, 100), 16);
+        assert_eq!(pretouch_thread_count(64, 100), 16);
+        assert_eq!(pretouch_thread_count(64, 5), 5);
+        assert_eq!(pretouch_thread_count(64, 0), 1);
+    }
+
+    #[test]
+    fn host_pool_loads_transforms_and_fetches_from_synthetic_aff() {
+        let path = std::env::temp_dir().join(format!(
+            "aff_host_pool_test_{}.aff",
+            std::process::id()
+        ));
+        let geom = ExpertGeometry {
+            hidden: 64,
+            intermediate: 32,
+            gate_q: AffQuant::F16,
+            up_q: AffQuant::F16,
+            down_q: AffQuant::F16,
+        };
+        let mut gd = AffMatrixDesc::default();
+        let mut ud = AffMatrixDesc::default();
+        let mut dd = AffMatrixDesc::default();
+        let stride = compute_expert_layout(&geom, &mut gd, &mut ud, &mut dd) as usize;
+
+        let mut w = AffWriter::begin(
+            &path,
+            r#"{"n_layer":2,"n_expert":4}"#,
+            &[
+                LayerDecl { n_experts: 4, geom },
+                LayerDecl { n_experts: 4, geom },
+            ],
+            &[],
+        )
+        .unwrap();
+        for l in 0..2u32 {
+            for e in 0..4u32 {
+                let fill = ((l * 16 + e + 1) & 0xFF) as u8;
+                let g_data = vec![fill; gd.data_size as usize];
+                let u_data = vec![fill; ud.data_size as usize];
+                let d_data = vec![fill; dd.data_size as usize];
+                w.write_expert(
+                    l,
+                    e,
+                    &ExpertData {
+                        gate: MatrixData { data: &g_data, scales: &[], rscales: &[] },
+                        up: MatrixData { data: &u_data, scales: &[], rscales: &[] },
+                        down: MatrixData { data: &d_data, scales: &[], rscales: &[] },
+                    },
+                )
+                .unwrap();
+            }
+        }
+        w.write_profile(&[1.0, 8.0, 2.0, 7.0, 3.0, 6.0, 4.0, 5.0])
+            .unwrap();
+        w.finalize().unwrap();
+
+        let reader = AffReader::open(&path).unwrap();
+        let mut pool = HostExpertPool::new();
+        // Admit 6 of 8 experts (budget = 6 * stride), transforming by XOR 0x5A.
+        pool.init(
+            &reader,
+            (6 * stride) as u64,
+            |_l, _e| true,
+            2,
+            4,
+            Some(|_layer: u32, src: &[u8], dst: &mut [u8]| {
+                for (d, &s) in dst.iter_mut().zip(src.iter()) {
+                    *d = s ^ 0x5A;
+                }
+            }),
+            stride as u64,
+            0,
+            0,
+        )
+        .unwrap();
+
+        assert!(pool.enabled());
+        let st = pool.stats();
+        assert_eq!(st.pooled, 6);
+        assert_eq!(st.ssd, 2);
+        assert_eq!(st.bytes, (6 * stride) as u64);
+
+        // Hottest expert (layer 0, expert 1, profile 8.0) must be in slot 0.
+        assert_eq!(pool.slot_of(0, 1), 0);
+        let p01 = pool.resident(0, 1);
+        assert!(!p01.is_null());
+        unsafe {
+            assert_eq!(*p01, ((0 * 16 + 1 + 1) as u8) ^ 0x5A);
+        }
+
+        // Coldest expert (layer 0, expert 0, profile 1.0) spilled to SSD; fetch() reads verbatim.
+        assert_eq!(pool.slot_of(0, 0), -1);
+        let mut raw = vec![0u8; stride];
+        assert!(pool.fetch(0, 0, &mut raw));
+        assert_eq!(raw[0], 1);
+        assert_eq!(pool.stats().ssd_reads, 1);
+
+        // Bind seam: move (0, 0) into slot 0.
+        pool.bind(0, 0, 0);
+        assert_eq!(pool.slot_of(0, 0), 0);
+
+        drop(pool);
+        drop(reader);
+        let _ = fs::remove_file(&path);
+    }
+}

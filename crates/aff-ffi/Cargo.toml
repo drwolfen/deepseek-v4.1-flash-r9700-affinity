@@ -22,4 +22,6 @@ aff-vision = { workspace = true }
 aff-engram = { workspace = true }
 aff-pcache = { workspace = true }
 aff-server = { workspace = true }
+aff-placement = { workspace = true }
+aff-gpu = { workspace = true }
 libc = { workspace = true }

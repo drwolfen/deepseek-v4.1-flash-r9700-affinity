@@ -13,6 +13,8 @@ members = [
     "crates/aff-engram",
     "crates/aff-pcache",
     "crates/aff-server",
+    "crates/aff-placement",
+    "crates/aff-gpu",
     "crates/aff-ffi",
 ]
 resolver = "2"
@@ -47,6 +49,8 @@ aff-vision = { path = "crates/aff-vision" }
 aff-engram = { path = "crates/aff-engram" }
 aff-pcache = { path = "crates/aff-pcache" }
 aff-server = { path = "crates/aff-server" }
+aff-placement = { path = "crates/aff-placement" }
+aff-gpu = { path = "crates/aff-gpu" }
 
 [profile.release]
 opt-level = 3

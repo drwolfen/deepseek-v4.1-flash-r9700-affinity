@@ -318,7 +318,7 @@ if(AFF_HIP)
                              src/gpu/attention_gpu.hip src/gpu/keepalive.hip
                              src/gpu/batch_kernels.hip src/gpu/attn_flash.hip
                              src/gpu/indexer_gpu.hip src/gpu/compressor_gpu.hip
-                             src/gpu/engram_gpu.hip)
+                             src/gpu/engram_gpu.hip src/gpu/aff_gpu_capi.hip)
   set_source_files_properties(src/gpu/expert_kernel.hip src/gpu/tp_allreduce.hip
                               src/gpu/sampler_gpu.hip src/gpu/moe_plan.hip
                               src/gpu/digest.hip src/gpu/vmem.hip
@@ -326,7 +326,7 @@ if(AFF_HIP)
                               src/gpu/attention_gpu.hip src/gpu/keepalive.hip
                               src/gpu/batch_kernels.hip src/gpu/attn_flash.hip
                               src/gpu/indexer_gpu.hip src/gpu/compressor_gpu.hip
-                              src/gpu/engram_gpu.hip
+                              src/gpu/engram_gpu.hip src/gpu/aff_gpu_capi.hip
                               PROPERTIES LANGUAGE HIP)
   target_include_directories(aff_gpu PUBLIC src)
   target_link_libraries(aff_gpu PUBLIC "${AFF_HIP_RT}" aff_format)
