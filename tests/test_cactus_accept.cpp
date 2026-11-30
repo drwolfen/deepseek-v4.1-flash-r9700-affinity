@@ -5,6 +5,18 @@
 #include <cstdio>
 #include <cstdlib>
 
+#ifdef AFF_WITH_RUST
+extern "C" {
+double aff_rust_cactus_threshold(double q, uint32_t generated, double delta, double cap_r,
+                                 uint32_t fade_start, uint32_t fade_end);
+double aff_rust_cactus_accept_prob(double q, double p, uint32_t generated, double delta,
+                                   double cap_r, uint32_t fade_start, uint32_t fade_end,
+                                   double escape);
+void aff_rust_cactus_params_from_env(double* delta, double* cap_r, uint32_t* fade_start,
+                                     uint32_t* fade_end, double* escape);
+}
+#endif
+
 int main() {
   using namespace aff;
 
@@ -89,6 +101,39 @@ int main() {
   assert(std::fabs(clamp_lo.escape - 0.0) < 1e-6);
 
   ::unsetenv("AFF_CACTUS_ESCAPE");
+
+#ifdef AFF_WITH_RUST
+  // Differential parity: Rust aff-draft CactusAccept vs C++ cactus.h across grid & env.
+  for (double q = 0.0; q <= 1.0; q += 0.05) {
+    for (double p = 0.0; p <= 1.0; p += 0.1) {
+      for (uint32_t gen : {0u, 2048u, 4096u, 8192u, 16384u, 20000u}) {
+        for (double eps : {0.0, 0.25, 0.5, 1.0}) {
+          CactusParams cp{};
+          cp.delta = 0.5;
+          cp.cap_r = 0.5;
+          cp.escape = eps;
+          double cpp_h = cactus_threshold(q, gen, cp.delta, cp.cap_r, cp.fade_start, cp.fade_end);
+          double rust_h = aff_rust_cactus_threshold(q, gen, cp.delta, cp.cap_r, cp.fade_start, cp.fade_end);
+          assert(std::fabs(cpp_h - rust_h) < 1e-12);
+          double cpp_a = cactus_accept_prob(q, p, gen, cp);
+          double rust_a = aff_rust_cactus_accept_prob(q, p, gen, cp.delta, cp.cap_r,
+                                                      cp.fade_start, cp.fade_end, cp.escape);
+          assert(std::fabs(cpp_a - rust_a) < 1e-12);
+        }
+      }
+    }
+  }
+  ::setenv("AFF_CACTUS_ESCAPE", "0.375", 1);
+  CactusParams env_cpp = CactusParams::from_env();
+  double rd = 0.0, rc = 0.0, re = 0.0;
+  uint32_t rfs = 0, rfe = 0;
+  aff_rust_cactus_params_from_env(&rd, &rc, &rfs, &rfe, &re);
+  assert(std::fabs(env_cpp.delta - rd) < 1e-12);
+  assert(std::fabs(env_cpp.cap_r - rc) < 1e-12);
+  assert(env_cpp.fade_start == rfs && env_cpp.fade_end == rfe);
+  assert(std::fabs(env_cpp.escape - re) < 1e-12);
+  ::unsetenv("AFF_CACTUS_ESCAPE");
+#endif
 
   std::printf("PASS: test_cactus_accept\n");
   return 0;

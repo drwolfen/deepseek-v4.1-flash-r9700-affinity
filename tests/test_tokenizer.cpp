@@ -8,6 +8,24 @@
 #include <unistd.h>
 #include <vector>
 
+#ifdef AFF_WITH_RUST
+extern "C" {
+struct AffRustTok;
+AffRustTok* aff_rust_tok_load(const char* path, char* err_buf, size_t err_cap);
+void aff_rust_tok_free(AffRustTok* tok);
+uint32_t aff_rust_tok_vocab_size(const AffRustTok* tok);
+int32_t aff_rust_tok_bos(const AffRustTok* tok);
+int32_t aff_rust_tok_eos(const AffRustTok* tok);
+uint32_t* aff_rust_tok_encode(const AffRustTok* tok, const uint8_t* ptr, size_t len,
+                              bool add_bos, size_t* out_len);
+uint8_t* aff_rust_tok_decode(const AffRustTok* tok, const uint32_t* ptr, size_t len,
+                             size_t* out_len);
+const uint8_t* aff_rust_tok_decode_one(const AffRustTok* tok, uint32_t id, size_t* out_len);
+void aff_rust_u32_free(uint32_t* ptr, size_t len);
+void aff_rust_bytes_free(uint8_t* ptr, size_t len);
+}
+#endif
+
 #define CHECK(cond)                                                               \
   do {                                                                            \
     if (!(cond)) {                                                                \
@@ -219,6 +237,79 @@ int main() {
     });
   }
   for (auto& th : threads) th.join();
+
+#ifdef AFF_WITH_RUST
+  // 5. Differential parity: Rust aff-tokenizer vs C++ Tokenizer (vocab, decode_one, LCP, >=4 KiB parallel, 5000 prompts)
+  {
+    char err_buf[256] = {};
+    AffRustTok* rtok = aff_rust_tok_load(tok_path.c_str(), err_buf, sizeof(err_buf));
+    CHECK(rtok != nullptr);
+    CHECK(aff_rust_tok_vocab_size(rtok) == tok.vocab_size());
+    CHECK(aff_rust_tok_bos(rtok) == tok.bos());
+    CHECK(aff_rust_tok_eos(rtok) == tok.eos());
+
+    for (uint32_t id = 0; id < tok.vocab_size(); ++id) {
+      size_t rlen = 0;
+      const uint8_t* rptr = aff_rust_tok_decode_one(rtok, id, &rlen);
+      std::string rstr(reinterpret_cast<const char*>(rptr ? rptr : (const uint8_t*)""), rlen);
+      CHECK(rstr == tok.decode_one(id));
+    }
+
+    auto rust_encode = [&](const std::string& s, bool add_bos) {
+      size_t out_n = 0;
+      uint32_t* ptr = aff_rust_tok_encode(rtok, reinterpret_cast<const uint8_t*>(s.data()),
+                                          s.size(), add_bos, &out_n);
+      std::vector<uint32_t> res(ptr, ptr + out_n);
+      aff_rust_u32_free(ptr, out_n);
+      return res;
+    };
+    auto rust_decode = [&](const std::vector<uint32_t>& ids) {
+      size_t out_n = 0;
+      uint8_t* ptr = aff_rust_tok_decode(rtok, ids.data(), ids.size(), &out_n);
+      std::string res(reinterpret_cast<const char*>(ptr ? ptr : (const uint8_t*)""), out_n);
+      aff_rust_bytes_free(ptr, out_n);
+      return res;
+    };
+
+    for (const auto& [txt, add_bos] : cases) {
+      auto c_ids = tok.encode(txt, add_bos);
+      auto r_ids = rust_encode(txt, add_bos);
+      CHECK(r_ids == c_ids);
+      CHECK(rust_decode(r_ids) == tok.decode(c_ids));
+    }
+    CHECK(rust_encode(dsml_edge_a, false) == tok.encode(dsml_edge_a, false));
+    CHECK(rust_encode(dsml_edge_b, false) == tok.encode(dsml_edge_b, false));
+
+    // >= 4 KiB prompt exercising Rayon parallel chunked encode parity.
+    std::string big;
+    big.reserve(16384);
+    for (int it = 0; it < 200; ++it) {
+      big += "turn " + std::to_string(it) + ": hello world 1234567890 param 北京 🚀\n";
+      if (it % 40 == 20) big += "<｜DSML｜ calls><｜User｜>";
+    }
+    CHECK(rust_encode(big, true) == tok.encode(big, true));
+
+    // 5000 differential prompts -> 0/5000 diffs.
+    const char* frags[] = {
+        "hello", " world", "the", " the", "param", "123", "4567", " ", "  ", "\n", "\r\n",
+        "'s", "(x)", "北京", "カタカナ", "🚀", "\xC2\xA0", "<｜DSML｜", "<｜DSML｜ calls>",
+        "<think>", "</think>", "!", "?", "a", "b", "c", "\t"
+    };
+    uint64_t rng = 0x5eed1234cafebabeULL;
+    for (int c = 0; c < 5000; ++c) {
+      std::string s;
+      const int pieces = 1 + (c % 20);
+      for (int p = 0; p < pieces; ++p) {
+        rng = rng * 6364136223846793005ULL + 1442695040888963407ULL;
+        s += frags[(rng >> 32) % (sizeof(frags) / sizeof(frags[0]))];
+      }
+      const bool ab = (c & 1) != 0;
+      CHECK(rust_encode(s, ab) == tok.encode(s, ab));
+    }
+
+    aff_rust_tok_free(rtok);
+  }
+#endif
 
   ::unlink(tok_path.c_str());
   std::printf("PASS: test_tokenizer\n");

@@ -13,4 +13,7 @@ aff-core = { workspace = true }
 aff-format = { workspace = true }
 aff-safetensors = { workspace = true }
 aff-ui = { workspace = true }
+aff-tokenizer = { workspace = true }
+aff-chat = { workspace = true }
+aff-draft = { workspace = true }
 libc = { workspace = true }

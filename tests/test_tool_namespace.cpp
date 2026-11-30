@@ -3,8 +3,63 @@
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
+
+#ifdef AFF_WITH_RUST
+extern "C" {
+struct AffChatToolDef {
+  const uint8_t* function_json_ptr; size_t function_json_len;
+  const uint8_t* ns_ptr; size_t ns_len;
+  const uint8_t* ns_desc_ptr; size_t ns_desc_len;
+};
+struct AffChatToolCall {
+  const uint8_t* id_ptr; size_t id_len;
+  const uint8_t* name_ptr; size_t name_len;
+  const uint8_t* arguments_ptr; size_t arguments_len;
+  const uint8_t* ns_ptr; size_t ns_len;
+};
+struct AffChatMsg {
+  const uint8_t* role_ptr; size_t role_len;
+  const uint8_t* content_ptr; size_t content_len;
+  const uint8_t* reasoning_ptr; size_t reasoning_len;
+  const uint8_t* tool_call_id_ptr; size_t tool_call_id_len;
+  const uint8_t* task_ptr; size_t task_len;
+  const AffChatToolCall* tool_calls_ptr; size_t tool_calls_len;
+  const AffChatToolDef* tools_ptr; size_t tools_len;
+  const uint8_t* response_format_ptr; size_t response_format_len;
+};
+struct AffChatEncodeOpts {
+  uint8_t thinking_mode;
+  uint8_t reasoning_effort;
+  bool drop_thinking;
+  bool add_bos;
+  bool v41;
+  int32_t effort_budget;
+  bool suppress_final_think;
+};
+struct AffRustParsedMsg;
+uint8_t* aff_rust_chat_encode_messages(const AffChatMsg* msgs, size_t n_msgs,
+                                       const AffChatEncodeOpts* opts, size_t* out_len);
+AffRustParsedMsg* aff_rust_chat_parse_completion(const uint8_t* ptr, size_t len, uint8_t mode);
+void aff_rust_chat_parsed_free(AffRustParsedMsg* pm);
+bool aff_rust_chat_parsed_ok(const AffRustParsedMsg* pm);
+const uint8_t* aff_rust_chat_parsed_content(const AffRustParsedMsg* pm, size_t* out_len);
+const uint8_t* aff_rust_chat_parsed_reasoning(const AffRustParsedMsg* pm, size_t* out_len);
+size_t aff_rust_chat_parsed_tool_calls_len(const AffRustParsedMsg* pm);
+bool aff_rust_chat_parsed_tool_call_get(const AffRustParsedMsg* pm, size_t idx,
+                                        const uint8_t** name_ptr, size_t* name_len,
+                                        const uint8_t** args_ptr, size_t* args_len,
+                                        const uint8_t** ns_ptr, size_t* ns_len);
+size_t aff_rust_chat_tool_block_close_end(const uint8_t* ptr, size_t len, size_t at);
+struct AffRustToolScan;
+AffRustToolScan* aff_rust_chat_tool_scan_new();
+void aff_rust_chat_tool_scan_free(AffRustToolScan* st);
+size_t aff_rust_chat_tool_scan_step(AffRustToolScan* st, const uint8_t* ptr, size_t len, size_t at);
+void aff_rust_bytes_free(uint8_t* ptr, size_t len);
+}
+#endif
 
 #define CHECK(cond)                                                               \
   do {                                                                            \
@@ -339,6 +394,132 @@ int main() {
     CHECK(!pm_no_te.ok);
     CHECK(pm_no_te.content == no_think_close);
   }
+
+#ifdef AFF_WITH_RUST
+  // 11. Differential parity: Rust aff-chat vs C++ chat_encode (encode_messages, parse_completion, tool scanner)
+  {
+    auto rust_encode = [](const std::vector<ChatMsg>& msgs, const EncodeOpts& o) {
+      std::vector<std::vector<AffChatToolDef>> tools_keep(msgs.size());
+      std::vector<std::vector<AffChatToolCall>> tcs_keep(msgs.size());
+      std::vector<AffChatMsg> c_msgs(msgs.size());
+      auto bptr = [](const std::string& s) -> const uint8_t* {
+        return reinterpret_cast<const uint8_t*>(s.data());
+      };
+      for (size_t i = 0; i < msgs.size(); ++i) {
+        const auto& m = msgs[i];
+        for (const auto& t : m.tools) {
+          tools_keep[i].push_back(AffChatToolDef{
+              bptr(t.function_json), t.function_json.size(),
+              bptr(t.ns), t.ns.size(),
+              bptr(t.ns_desc), t.ns_desc.size(),
+          });
+        }
+        for (const auto& tc : m.tool_calls) {
+          tcs_keep[i].push_back(AffChatToolCall{
+              bptr(tc.id), tc.id.size(),
+              bptr(tc.name), tc.name.size(),
+              bptr(tc.arguments), tc.arguments.size(),
+              bptr(tc.ns), tc.ns.size(),
+          });
+        }
+        c_msgs[i] = AffChatMsg{
+            bptr(m.role), m.role.size(),
+            bptr(m.content), m.content.size(),
+            bptr(m.reasoning_content), m.reasoning_content.size(),
+            bptr(m.tool_call_id), m.tool_call_id.size(),
+            bptr(m.task), m.task.size(),
+            tcs_keep[i].data(), tcs_keep[i].size(),
+            tools_keep[i].data(), tools_keep[i].size(),
+            bptr(m.response_format), m.response_format.size(),
+        };
+      }
+      AffChatEncodeOpts co{
+          static_cast<uint8_t>(o.thinking_mode == ThinkingMode::Chat ? 0 : 1),
+          static_cast<uint8_t>(o.reasoning_effort == ReasoningEffort::Low ? 0
+                               : (o.reasoning_effort == ReasoningEffort::High ? 1 : 2)),
+          o.drop_thinking, o.add_bos, o.v41, o.effort_budget, o.suppress_final_think,
+      };
+      size_t out_len = 0;
+      uint8_t* ptr = aff_rust_chat_encode_messages(c_msgs.data(), c_msgs.size(), &co, &out_len);
+      std::string res(reinterpret_cast<const char*>(ptr ? ptr : (const uint8_t*)""), out_len);
+      aff_rust_bytes_free(ptr, out_len);
+      return res;
+    };
+
+    CHECK(rust_encode({sys, usr}, opts) == prompt);
+    CHECK(rust_encode({sys, usr, asst, tool_res}, opts) == prompt2);
+    CHECK(rust_encode({asst_typed}, opts) == re_encoded);
+
+    auto check_parse = [](const std::string& input, ThinkingMode mode) {
+      ParsedMessage cpp = parse_completion(input, mode);
+      AffRustParsedMsg* rpm = aff_rust_chat_parse_completion(
+          reinterpret_cast<const uint8_t*>(input.data()), input.size(),
+          static_cast<uint8_t>(mode == ThinkingMode::Chat ? 0 : 1));
+      CHECK(rpm != nullptr);
+      CHECK(aff_rust_chat_parsed_ok(rpm) == cpp.ok);
+      size_t clen = 0, rlen = 0;
+      const uint8_t* cptr = aff_rust_chat_parsed_content(rpm, &clen);
+      const uint8_t* rptr = aff_rust_chat_parsed_reasoning(rpm, &rlen);
+      std::string r_content(reinterpret_cast<const char*>(cptr ? cptr : (const uint8_t*)""), clen);
+      std::string r_reason(reinterpret_cast<const char*>(rptr ? rptr : (const uint8_t*)""), rlen);
+      CHECK(r_content == cpp.content);
+      CHECK(r_reason == cpp.reasoning_content);
+      size_t ntcs = aff_rust_chat_parsed_tool_calls_len(rpm);
+      CHECK(ntcs == cpp.tool_calls.size());
+      for (size_t i = 0; i < ntcs; ++i) {
+        const uint8_t *np = nullptr, *ap = nullptr, *nsp = nullptr;
+        size_t nl = 0, al = 0, nsl = 0;
+        CHECK(aff_rust_chat_parsed_tool_call_get(rpm, i, &np, &nl, &ap, &al, &nsp, &nsl));
+        CHECK(std::string(reinterpret_cast<const char*>(np), nl) == cpp.tool_calls[i].name);
+        CHECK(std::string(reinterpret_cast<const char*>(ap), al) == cpp.tool_calls[i].arguments);
+        CHECK(std::string(reinterpret_cast<const char*>(nsp), nsl) == cpp.tool_calls[i].ns);
+      }
+      aff_rust_chat_parsed_free(rpm);
+    };
+
+    for (const std::string& sample : {
+             raw, v41_typed, v41_multi, v41_bad, v41_embedded, v41_split,
+             v41_unclosed_param, v41_unclosed_inv, v41_malformed}) {
+      check_parse(sample, ThinkingMode::Thinking);
+    }
+    const std::string reordered =
+        "ok</think>\n\n<" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " calls>\n"
+        "<" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " invoke name=\"lookup\">\n"
+        "<" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " parameter string=\"false\" name=\"limit\">42</" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " parameter>\n"
+        "</" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " invoke>\n"
+        "</" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " calls>";
+    const std::string bad_eof_json =
+        "ok</think>\n\n<" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " calls>\n"
+        "<" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " invoke name=\"lookup\">\n"
+        "<" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " parameter name=\"limit\" string=\"false\">not_json</" + std::string("\xef\xbd\x9c" "DSML" "\xef\xbd\x9c") + " parameter>";
+    const std::string no_think_close =
+        "reasoning mentions <invoke name=\"example\">foo</invoke> literally";
+    for (const std::string& sample : {reordered, bad_eof_json, no_think_close}) {
+      check_parse(sample, ThinkingMode::Thinking);
+    }
+
+    const std::string ds = "\xef\xbd\x9c" "DSML" "\xef\xbd\x9c";
+    const std::string stream_sample =
+        "<" + ds + " calls>\n<" + ds + " invoke name=\"bash\">\n<" + ds +
+        " parameter name=\"cmd\" string=\"true\">grep '</" + ds + " calls>' a.cpp\n"
+        "</" + ds + " parameter>\n</" + ds + " invoke>\n</" + ds + " calls>\ntrail";
+    AffRustToolScan* rscan = aff_rust_chat_tool_scan_new();
+    ToolBlockScanState cscan;
+    for (size_t len = 1; len <= stream_sample.size(); ++len) {
+      std::string sub = stream_sample.substr(0, len);
+      size_t c_stateless = tool_block_close_end(sub, 0);
+      size_t r_stateless = aff_rust_chat_tool_block_close_end(
+          reinterpret_cast<const uint8_t*>(sub.data()), sub.size(), 0);
+      CHECK((c_stateless == std::string::npos && r_stateless == SIZE_MAX) ||
+            c_stateless == r_stateless);
+      size_t c_step = cscan.scan(sub, 0);
+      size_t r_step = aff_rust_chat_tool_scan_step(
+          rscan, reinterpret_cast<const uint8_t*>(sub.data()), sub.size(), 0);
+      CHECK((c_step == std::string::npos && r_step == SIZE_MAX) || c_step == r_step);
+    }
+    aff_rust_chat_tool_scan_free(rscan);
+  }
+#endif
 
   std::printf("PASS: test_tool_namespace\n");
   return 0;

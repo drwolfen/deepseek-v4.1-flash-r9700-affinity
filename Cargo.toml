@@ -4,6 +4,9 @@ members = [
     "crates/aff-format",
     "crates/aff-safetensors",
     "crates/aff-ui",
+    "crates/aff-tokenizer",
+    "crates/aff-chat",
+    "crates/aff-draft",
     "crates/aff-ffi",
 ]
 resolver = "2"
@@ -22,11 +25,16 @@ crossbeam-channel = "0.5"
 parking_lot = "0.12"
 memmap2 = "0.9"
 thiserror = "2.0"
+aho-corasick = { version = "1.1", default-features = false }
+memchr = "2.8"
 
 aff-core = { path = "crates/aff-core" }
 aff-format = { path = "crates/aff-format" }
 aff-safetensors = { path = "crates/aff-safetensors" }
 aff-ui = { path = "crates/aff-ui" }
+aff-tokenizer = { path = "crates/aff-tokenizer" }
+aff-chat = { path = "crates/aff-chat" }
+aff-draft = { path = "crates/aff-draft" }
 
 [profile.release]
 opt-level = 3
