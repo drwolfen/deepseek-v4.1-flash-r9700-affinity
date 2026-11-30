@@ -253,6 +253,70 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_tok_v2_kernel(
   }
 }
 
+__device__ __forceinline__ float engram_gate_from_partials(float fsh, float fsk, float fdot,
+                                                       uint32_t n_embd, float eps) {
+  const float rstd = rsqrtf(fsh / (float)n_embd + eps) * rsqrtf(fsk / (float)n_embd + eps);
+  const float d = fdot * rstd * rsqrtf((float)n_embd);
+  const float s = copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d);
+  return 1.0f / (1.0f + __expf(-s));
+}
+
+template <bool BF16>
+__global__ __launch_bounds__(kEngThreads) void engram_gate_tok_wide_kernel(
+    void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ w,
+    uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, float eps) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t t = blockIdx.x * 32u + lane;
+  if (n_hc > kEngMaxHc) return;
+  const bool tok_live = (t < nb);
+
+  __shared__ float s_red[3][kEngWaves][32];
+  __shared__ float s_gate[kEngMaxHc][32];
+
+  for (uint32_t c = 0; c < n_hc; ++c) {
+    const size_t band = (size_t)c * n_embd;
+    float sh = 0.0f, sk = 0.0f, dot = 0.0f;
+    for (uint32_t i = wave; i < n_embd; i += kEngWaves) {
+      if (tok_live) {
+        const float h = ld_hc(hc, (band + i) * hs + t, BF16);
+        const float k = kv[(band + i) * nb + t];
+        sh = fmaf(h, h, sh);
+        sk = fmaf(k, k, sk);
+        dot = fmaf(h * w[band + i], k, dot);
+      }
+    }
+    s_red[0][wave][lane] = sh;
+    s_red[1][wave][lane] = sk;
+    s_red[2][wave][lane] = dot;
+    aff::lds_barrier();
+
+    if (wave == 0u && tok_live) {
+      float fsh = 0.0f, fsk = 0.0f, fdot = 0.0f;
+#pragma unroll
+      for (uint32_t wp = 0; wp < kEngWaves; ++wp) {
+        fsh += s_red[0][wp][lane];
+        fsk += s_red[1][wp][lane];
+        fdot += s_red[2][wp][lane];
+      }
+      s_gate[c][lane] = engram_gate_from_partials(fsh, fsk, fdot, n_embd, eps);
+    }
+    aff::lds_barrier();
+  }
+
+  const size_t vband = (size_t)n_hc * n_embd;
+  for (uint32_t i = wave; i < n_embd; i += kEngWaves) {
+    if (tok_live) {
+      const float val = kv[(vband + i) * nb + t];
+      for (uint32_t c = 0; c < n_hc; ++c) {
+        const size_t off = ((size_t)c * n_embd + i) * hs + t;
+        st_hc(hc, off, ld_hc(hc, off, BF16) + s_gate[c][lane] * val, BF16);
+      }
+    }
+  }
+}
+
 void engram_gate_hip(void* hc, bool hc_bf16, const float* kv, const float* w, uint32_t n_embd,
                      uint32_t n_hc, uint32_t nb, uint32_t hc_stride, float eps, void* stream) {
   if (!hc || !kv || !w || !n_embd || !n_hc || !nb || hc_stride < nb) return;
@@ -263,6 +327,17 @@ void engram_gate_hip(void* hc, bool hc_bf16, const float* kv, const float* w, ui
                          n_embd, n_hc, nb, hc_stride, eps);
     else
       hipLaunchKernelGGL(engram_gate_tok_v2_kernel<false>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         w, n_embd, n_hc, nb, hc_stride, eps);
+    AFF_HIP_CHECK(hipGetLastError());
+    return;
+  }
+  if (nb > 16u && n_hc <= kEngMaxHc) {
+    const dim3 g((nb + 31u) / 32u), b(kEngThreads);
+    if (hc_bf16)
+      hipLaunchKernelGGL(engram_gate_tok_wide_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
+                         w, n_embd, n_hc, nb, hc_stride, eps);
+    else
+      hipLaunchKernelGGL(engram_gate_tok_wide_kernel<false>, g, b, 0, (hipStream_t)stream, hc, kv,
                          w, n_embd, n_hc, nb, hc_stride, eps);
     AFF_HIP_CHECK(hipGetLastError());
     return;
@@ -287,14 +362,6 @@ void engram_gate_hip(void* hc, bool hc_bf16, const float* kv, const float* w, ui
     hipLaunchKernelGGL(engram_gate_kernel<false>, g, b, 0, (hipStream_t)stream, hc, kv, w, n_embd,
                        n_hc, nb, hc_stride, eps);
   AFF_HIP_CHECK(hipGetLastError());
-}
-
-__device__ __forceinline__ float engram_gate_from_partials(float fsh, float fsk, float fdot,
-                                                       uint32_t n_embd, float eps) {
-  const float rstd = rsqrtf(fsh / (float)n_embd + eps) * rsqrtf(fsk / (float)n_embd + eps);
-  const float d = fdot * rstd * rsqrtf((float)n_embd);
-  const float s = copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d);
-  return 1.0f / (1.0f + __expf(-s));
 }
 
 template <bool BF16>
@@ -442,10 +509,6 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_dec_kernel(
   aff::lds_barrier();
 
   const bool tok_live = (t < nb);
-  float g[kEngMaxHc];
-  if (tok_live) {
-    for (uint32_t c = 0; c < n_hc; ++c) g[c] = s_gate[c][t];
-  }
   const uint32_t d_per = (n_embd + gridDim.x - 1u) / gridDim.x;
   const uint32_t d_lo = blockIdx.x * d_per;
   const uint32_t d_hi = (d_lo + d_per < n_embd) ? (d_lo + d_per) : n_embd;
@@ -455,7 +518,7 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_dec_kernel(
       const float val = kv[(vband + i) * nb + t];
       for (uint32_t c = 0; c < n_hc; ++c) {
         const size_t off = ((size_t)c * n_embd + i) * hs + t;
-        st_hc(hc, off, ld_hc(hc, off, BF16) + g[c] * val, BF16);
+        st_hc(hc, off, ld_hc(hc, off, BF16) + s_gate[c][t] * val, BF16);
       }
     }
   }
@@ -485,10 +548,6 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_tok_kernel(
   }
   aff::lds_barrier();
 
-  float g[kEngMaxHc];
-  if (tok_live) {
-    for (uint32_t c = 0; c < n_hc; ++c) g[c] = s_gate[c][lane];
-  }
   const uint32_t d_per = (n_embd + gridDim.y - 1u) / gridDim.y;
   const uint32_t d_lo = blockIdx.y * d_per;
   const uint32_t d_hi = (d_lo + d_per < n_embd) ? (d_lo + d_per) : n_embd;
@@ -498,7 +557,7 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_tok_kernel(
       const float val = kv[(vband + i) * nb + t];
       for (uint32_t c = 0; c < n_hc; ++c) {
         const size_t off = ((size_t)c * n_embd + i) * hs + t;
-        st_hc(hc, off, ld_hc(hc, off, BF16) + g[c] * val, BF16);
+        st_hc(hc, off, ld_hc(hc, off, BF16) + s_gate[c][lane] * val, BF16);
       }
     }
   }

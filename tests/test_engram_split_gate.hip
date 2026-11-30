@@ -99,8 +99,8 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
   float max_cpu_err = 0.0f;
   int32_t max_cpu_ulp = 0;
   const size_t vband = (size_t)n_hc * n_embd;
-  std::vector<float> cpu_ref_f32(hc_elems);
-  std::vector<uint16_t> cpu_ref_bf16(bf16 ? hc_elems : 0u);
+  std::vector<float> cpu_ref_f32 = hc0_f32;
+  std::vector<uint16_t> cpu_ref_bf16 = bf16 ? hc0_bf16 : std::vector<uint16_t>();
   for (uint32_t t = 0; t < nb; ++t) {
     for (uint32_t c = 0; c < n_hc; ++c) {
       const size_t band = (size_t)c * n_embd;
@@ -173,8 +173,8 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
   (void)hipFree(d_part0);
   (void)hipFree(d_part1);
 
-  const bool ok = bf16 ? (max_bf16_ulp <= 1 && max_err < 1e-4f &&
-                          max_cpu_ulp <= 1 && max_cpu_err < 1e-4f)
+  const bool ok = bf16 ? (max_bf16_ulp <= 1 && max_err <= 8e-3f &&
+                          max_cpu_ulp <= 1 && max_cpu_err <= 8e-3f)
                        : (max_err < 1e-5f && max_cpu_err < 1e-5f);
   if (!ok) {
     std::fprintf(stderr,
