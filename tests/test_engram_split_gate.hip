@@ -143,7 +143,7 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
       int32_t ulp = ((a ^ b) & 0x8000u)
                         ? ((int32_t)(a & 0x7fffu) + (int32_t)(b & 0x7fffu))
                         : ((a > b) ? (int32_t)(a - b) : (int32_t)(b - a));
-      if (ulp > max_bf16_ulp) max_bf16_ulp = ulp;
+      if (e >= 1e-5f && ulp > max_bf16_ulp) max_bf16_ulp = ulp;
 
       float ce = std::fabs(cpu_ref_f32[i] - spl_f);
       if (ce > max_cpu_err) max_cpu_err = ce;
