@@ -1,0 +1,11 @@
+[package]
+name = "aff-quant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aff-core = { workspace = true }
+memmap2 = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }

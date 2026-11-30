@@ -5,6 +5,7 @@ pub mod instrument;
 pub mod numa;
 pub mod ops;
 pub mod route_trace;
+pub mod vram;
 
 pub use config::{ConfigError, ModelConfig, ScoreFunc};
 pub use cpu_dispatch::{
@@ -27,3 +28,4 @@ pub use ops::{
     K_ATTN_BATCH, K_MAX_TOP_K, K_SPEC_TOK,
 };
 pub use route_trace::RouteTrace;
+pub use vram::{VramElasticDeviceStatus, VramElasticStatus};

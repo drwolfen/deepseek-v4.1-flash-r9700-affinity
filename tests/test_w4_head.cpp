@@ -6,6 +6,13 @@
 #include <cstring>
 #include <vector>
 
+#ifdef AFF_WITH_RUST
+extern "C" {
+void aff_rust_quantize_bf16_to_w4_g128(const uint16_t* src, uint8_t* w4, uint16_t* scales,
+                                        uint32_t rows, uint32_t cols);
+}
+#endif
+
 static uint16_t f32_to_bf16(float f) {
   uint32_t u;
   std::memcpy(&u, &f, 4);
@@ -111,6 +118,20 @@ int main() {
   }
   const double cos_sim = dot_ab / (std::sqrt(norm_a) * std::sqrt(norm_b));
   assert(cos_sim > 0.996);
+
+#ifdef AFF_WITH_RUST
+  {
+    std::vector<uint8_t> rw4(w4.size(), 0);
+    std::vector<uint16_t> rscales(scales.size(), 0);
+    aff_rust_quantize_bf16_to_w4_g128(w_bf16.data(), rw4.data(), rscales.data(), rows, cols);
+    if (std::memcmp(rw4.data(), w4.data(), w4.size()) != 0 ||
+        std::memcmp(rscales.data(), scales.data(), scales.size() * sizeof(uint16_t)) != 0) {
+      std::fprintf(stderr, "FAIL: Rust W4 head quantization differs from C++\n");
+      return 1;
+    }
+  }
+#endif
+
   std::printf("PASS: test_w4_head (cos_sim=%.6f)\n", cos_sim);
   return 0;
 }
