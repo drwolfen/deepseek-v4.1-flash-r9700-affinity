@@ -7756,28 +7756,6 @@ uint32_t hc_chained_min_rows() {
   return min_rows;
 }
 
-// Barrier ordering LDS only, leaving global loads in flight across workgroup (Radiance 222cbe7)
-__device__ __forceinline__ void hc_lds_barrier() {
-  aff::lds_barrier();
-}
-
-// e4m3x8_bf16 on codes in registers (Radiance 222cbe7)
-__device__ __forceinline__ uint4 e4m3x8_bf16v(uint2 c, float sc) {
-  uint4 res;
-  uint16_t* out = (uint16_t*)&res;
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    uint32_t b0 = (c.x >> (i * 8)) & 0xFFu;
-    out[i] = wmma::f32_to_bf16(e4m3_decode(b0) * sc);
-  }
-#pragma unroll
-  for (int i = 0; i < 4; ++i) {
-    uint32_t b1 = (c.y >> (i * 8)) & 0xFFu;
-    out[4 + i] = wmma::f32_to_bf16(e4m3_decode(b1) * sc);
-  }
-  return res;
-}
-
 // Role wait for ticket-based fused grid (Radiance c896a87)
 __device__ __forceinline__ void hc_role_wait(uint32_t* __restrict__ sync, uint32_t na, uint32_t nb_all) {
   if (!sync) return;

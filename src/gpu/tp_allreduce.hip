@@ -1914,11 +1914,6 @@ static inline bool tp_scratch_fp8_enabled() {
   return !(v && *v && std::strcmp(v, "0") == 0);
 }
 
-// Floats one double-buffer slot spans on one rank: every peer's message, back to back.
-static inline size_t tp_slot_floats(const TpContext* ctx) {
-  return tp_npeer(ctx) * (ctx->scratch_peer_bytes / sizeof(float));
-}
-
 bool tp_grow(TpContext* ctx, size_t max_floats, std::string* err) {
   if (!ctx->ready) return false;
   const size_t want = (max_floats + 3) / 4 * 4;

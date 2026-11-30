@@ -555,80 +555,6 @@ __global__ __launch_bounds__(kAttnThreads) void mqa_attend_batch_kernel(
       n_raw, ring, n_comp, width, nope, stride, scale, nh);
 }
 
-
-// One pow2 scale for a whole `width`-wide row, reduced through LDS in two levels: `width/64` group
-// maxima, then one thread over those. `s_abs` must already hold |v| for every element and `s_scale`
-// must have width/64 + 1 slots; the chosen scale lands in s_scale[width/64] and in the row.
-//
-// The group level is not an optimisation, it is the same shape the per-64 encoders use — and the
-// reason THEY use it is that `__shfl_xor(v, 32)` is a no-op at wave32, so an apparent 64-lane
-// shuffle reduction silently scales each group from its first 32 elements only.
-__device__ __forceinline__ void row_scale(float* s_abs, float* s_scale, uint32_t i, uint32_t width,
-                                          uint8_t* slot) {
-  const uint32_t n_grp = width / 64u;
-  lds_barrier();
-  if (i < n_grp) {
-    float a = 0.0f;
-    for (uint32_t j = 0; j < 64u; ++j) a = fmaxf(a, s_abs[i * 64u + j]);
-    s_scale[i] = a;
-  }
-  lds_barrier();
-  if (i == 0) {
-    float a = 0.0f;
-    for (uint32_t g = 0; g < n_grp; ++g) a = fmaxf(a, s_scale[g]);
-    const float sc = exp2f(ceilf(log2f(fmaxf(a, 1e-4f) / 448.0f)));
-    s_scale[n_grp] = sc;
-    *(float*)(slot + width) = sc;
-  }
-  lds_barrier();
-}
-
-// One block, `width` threads, one cache row out.
-//
-// THE GROUP REDUCTION GOES THROUGH LDS, NOT SHUFFLES. It used to be
-//     for (int o = 32; o; o >>= 1) amax = fmaxf(amax, __shfl_xor(amax, o));
-// which looks like a 64-lane reduction and is not: waves are 32 lanes here, so `__shfl_xor(v, 32)`
-// returns v unchanged and the scale for each 64-group came from its FIRST 32 elements only. When
-// the back half held a larger magnitude the scale was too small and those elements clamped at 448 —
-// silently, on the device commit path only, at whatever rate the data happened to trigger it.
-template <int DT>
-__global__ void kv_store_kernel(const float* __restrict__ kv, uint8_t* __restrict__ slot,
-                                uint32_t width, uint32_t nope) {
-  extern __shared__ float s_abs[];                  // width floats, then width/64 scales
-  const uint32_t i = threadIdx.x;
-  // Every row the reference caches has been through np.float16 first. Round here so that what the
-  // scale is chosen from, and what gets encoded, is the value the model committed to.
-  const float v = (i < width) ? __half2float(__float2half(kv[i])) : 0.0f;
-
-  if (DT == 0) {                                    // uniform over the block: DT is compile-time
-    if (i < width) ((float*)slot)[i] = v;
-    return;
-  }
-  float* s_scale = s_abs + width;
-  if (DT == 4) {                                    // one scale over the whole row
-    s_abs[i] = (i < width) ? fabsf(v) : 0.0f;
-    row_scale(s_abs, s_scale, i, width, slot);
-    if (i < width) slot[i] = e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v / s_scale[width / 64u])));
-    return;
-  }
-  const uint32_t n_e4m3 = (DT == 3) ? nope : width;
-  const uint32_t n_grp  = n_e4m3 / 64u;
-  float* g_scale = (float*)(slot + ((DT == 3) ? nope + (size_t)(width - nope) * 2 : width));
-
-  if (i < n_e4m3) s_abs[i] = fabsf(v);
-  lds_barrier();
-  if (i < n_grp) {
-    float amax = 0.0f;
-    for (uint32_t j = 0; j < 64u; ++j) amax = fmaxf(amax, s_abs[i * 64u + j]);
-    s_scale[i] = exp2f(ceilf(log2f(fmaxf(amax, 1e-4f) / 448.0f)));
-    g_scale[i] = s_scale[i];
-  }
-  lds_barrier();
-
-  if (i < n_e4m3) slot[i] = e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v / s_scale[i >> 6])));
-  else if (DT == 3 && i < width) ((__half*)(slot + nope))[i - nope] = __float2half(v);
-}
-
 // kv_qat + kv_store for a whole sub-batch, one block per token, from the chunk's dim-major latent.
 //
 // The two steps are fused rather than merely batched because they were never separable in the
@@ -869,29 +795,6 @@ __global__ __launch_bounds__(256) void kv_norm_commit_fp8r_coalesced_kernel(
 
 } // namespace
 
-
-void kv_store_hip(KvDtype d, const float* kv, void* slot, uint32_t width, uint32_t n_rot,
-                  void* stream) {
-  const size_t lds = ((size_t)width + width / 64u + 1) * sizeof(float);
-  const dim3 g(1), b(width);
-  hipStream_t st = (hipStream_t)stream;
-  const uint32_t nope = width - n_rot;
-  switch (d) {
-    case KvDtype::F32:
-      hipLaunchKernelGGL((kv_store_kernel<0>), g, b, lds, st, kv, (uint8_t*)slot, width, nope);
-      break;
-    case KvDtype::FP8:
-      hipLaunchKernelGGL((kv_store_kernel<2>), g, b, lds, st, kv, (uint8_t*)slot, width, nope);
-      break;
-    case KvDtype::MIXED:
-      hipLaunchKernelGGL((kv_store_kernel<3>), g, b, lds, st, kv, (uint8_t*)slot, width, nope);
-      break;
-    case KvDtype::FP8R:
-      hipLaunchKernelGGL((kv_store_kernel<4>), g, b, lds, st, kv, (uint8_t*)slot, width, nope);
-      break;
-  }
-  AFF_HIP_CHECK(hipGetLastError());
-}
 
 void kv_commit_batch_hip(KvDtype d, const float* kv, uint32_t nb, uint32_t b0, uint32_t n,
                          uint8_t* raw, uint32_t pos0, uint32_t ring, uint32_t width,

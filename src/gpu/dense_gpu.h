@@ -130,8 +130,6 @@ public:
   // Host-Pinned embed_tokens mapped for multi-GPU UVA access (AFF_EMBED_HOST).
   bool embed_host_init(uint64_t vocab, uint64_t n_embd, const void* host_src, std::string* err);
   const uint16_t* embed_dev_ptr() const;
-  const uint16_t* embed_host_ptr() const;
-  void embed_tokens_gather(const uint32_t* ids, uint32_t n, float* out_emb, void* stream = nullptr);
   // control + reduce + rms_norm, leaving `norm` on device on both cards and copied to `norm_host`
   // for the router top-k, the expert dispatch and the indexer — the one sync per sublayer this
   // design is left with. `defer` leaves that copy in flight for norm_collect().
@@ -220,8 +218,6 @@ public:
   // ahead of the sequence leaves thousands of blocks of slack. Cheap and a no-op once the range is
   // already backed, so the caller can ask on every tick.
   bool kv_commit_positions(uint64_t positions, std::string* err);
-  // Physical bytes the compressed cache currently holds, summed over cards.
-  uint64_t kv_committed_bytes() const;
 
   // Starts a thread that keeps the cache backed `margin` positions ahead of wherever the sequence
   // has reached, and stops it. THIS is what keeps growth off the dispatch path: the alternative —
@@ -239,7 +235,6 @@ public:
   bool attn_init(uint32_t n_layer, uint32_t n_head, uint32_t width, uint32_t n_rot,
                  uint32_t sliding, const uint32_t* comp_rows, KvDtype dt,
                  uint64_t max_pos, uint64_t init_pos, std::string* err);
-  KvDtype kv_dtype() const { return a_dt_; }
   // Safe to call before attn_init, and always is: the loader binds `attn_sinks` while walking the
   // layers, and attn_init needs the layer count that walk produces. Held on the host until then.
   void attn_set_sinks(uint32_t layer, const float* sinks, uint32_t n);

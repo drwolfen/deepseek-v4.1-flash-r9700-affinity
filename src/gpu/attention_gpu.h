@@ -47,26 +47,6 @@ namespace aff {
 // cached row has already been through, at the same 2 bytes — strictly worse than f16 on both axes.
 enum class KvDtype { F32 = 0, FP8 = 2, MIXED = 3, FP8R = 4 };
 
-inline const char* kv_dtype_name(KvDtype d) {
-  switch (d) {
-    case KvDtype::F32:   return "f32";
-    case KvDtype::FP8:   return "fp8";
-    case KvDtype::MIXED: return "mixed";
-    case KvDtype::FP8R:  return "fp8r";
-  }
-  return "?";
-}
-// Parses a --kv-dtype value. Returns false on an unknown name and leaves `out` alone, so a typo is
-// a usage error rather than a silent switch to some other cache format.
-inline bool kv_dtype_parse(const char* s, KvDtype* out) {
-  if (!s) return false;
-  if (!__builtin_strcmp(s, "f32"))   { *out = KvDtype::F32;   return true; }
-  if (!__builtin_strcmp(s, "fp8"))   { *out = KvDtype::FP8;   return true; }
-  if (!__builtin_strcmp(s, "mixed")) { *out = KvDtype::MIXED; return true; }
-  if (!__builtin_strcmp(s, "fp8r"))  { *out = KvDtype::FP8R;  return true; }
-  return false;
-}
-
 constexpr uint32_t kKvScaleGroup = 64;   // elements per FP8 scale; matches fp8_kv_qat
 
 // Bytes one cached row occupies, scales and padding included. `n_rot` is the width of the rope tail
@@ -99,9 +79,6 @@ inline uint64_t kv_row_bytes(KvDtype d, uint32_t width, uint32_t n_rot) {
 // Converts one f32 row into the cache format, into `dst` (kv_row_bytes wide). Host side: a row is
 // 512 values and is written once, so this is not worth a kernel launch.
 void kv_encode_row(KvDtype d, const float* src, uint32_t width, uint32_t n_rot, void* dst);
-
-void kv_store_hip(KvDtype d, const float* kv, void* slot, uint32_t width, uint32_t n_rot,
-                  void* stream);
 
 // ---- the raw ring, and why it is wider than the sliding window --------------------------------
 //

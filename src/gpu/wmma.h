@@ -70,11 +70,6 @@ __device__ __forceinline__ f8v mma_bf16(s8v a, s8v b, f8v c) {
 __device__ __forceinline__ f8v mma_fp8(i2v a, i2v b, f8v c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
 }
-// Signed both sides, no clamp: the accumulator is i32 and K is 16, so int8 x int8 x 16 peaks at
-// 2^21 and cannot overflow. Clamping would cost nothing but says something untrue about the range.
-__device__ __forceinline__ i8v mma_i8(i2v a, i2v b, i8v c) {
-  return __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32_gfx12(true, a, true, b, c, false);
-}
 
 // ---- element conversion ------------------------------------------------------------------------
 
@@ -134,67 +129,6 @@ __device__ __forceinline__ f8v acc_zero() {
 #pragma unroll
   for (int j = 0; j < 8; ++j) z[j] = 0.0f;
   return z;
-}
-
-// ---- loads from a row-major tile ---------------------------------------------------------------
-//
-// The reference forms: correct, unswizzled, and what the test checks against. A kernel that stages
-// through LDS should use frag_c/frag_k0 directly and swizzle, because `load_b_bf16` below walks a
-// column and is 16 separate rows of LDS.
-//
-// The engine's dense GEMM is Y[row][tok] = sum_c W[row][c] * X[c][tok], so W lands on A with
-// lda = cols and X lands on B with ldb = nb, both already row-major. No transpose anywhere.
-
-__device__ __forceinline__ s8v load_a_bf16(const uint16_t* __restrict__ a, uint32_t lda,
-                                           uint32_t lane) {
-  const uint32_t c = frag_c(lane), k0 = frag_k0(lane);
-  s8v f;
-#pragma unroll
-  for (int j = 0; j < 8; ++j) f[j] = (short)a[(size_t)c * lda + k0 + j];
-  return f;
-}
-
-__device__ __forceinline__ s8v load_b_bf16(const uint16_t* __restrict__ b, uint32_t ldb,
-                                           uint32_t lane) {
-  const uint32_t c = frag_c(lane), k0 = frag_k0(lane);
-  s8v f;
-#pragma unroll
-  for (int j = 0; j < 8; ++j) f[j] = (short)b[(size_t)(k0 + j) * ldb + c];
-  return f;
-}
-
-// fp8 operands are 8 bytes in 2 VGPRs, same (c, k0+j) mapping, one byte per j.
-__device__ __forceinline__ i2v load_a_fp8(const uint8_t* __restrict__ a, uint32_t lda,
-                                          uint32_t lane) {
-  const uint32_t c = frag_c(lane), k0 = frag_k0(lane);
-  uint32_t w[2] = {0, 0};
-#pragma unroll
-  for (int j = 0; j < 8; ++j) w[j >> 2] |= (uint32_t)a[(size_t)c * lda + k0 + j] << (8 * (j & 3));
-  i2v f;
-  f[0] = (int)w[0];
-  f[1] = (int)w[1];
-  return f;
-}
-
-__device__ __forceinline__ i2v load_b_fp8(const uint8_t* __restrict__ b, uint32_t ldb,
-                                          uint32_t lane) {
-  const uint32_t c = frag_c(lane), k0 = frag_k0(lane);
-  uint32_t w[2] = {0, 0};
-#pragma unroll
-  for (int j = 0; j < 8; ++j) w[j >> 2] |= (uint32_t)b[(size_t)(k0 + j) * ldb + c] << (8 * (j & 3));
-  i2v f;
-  f[0] = (int)w[0];
-  f[1] = (int)w[1];
-  return f;
-}
-
-// ---- accumulator store -------------------------------------------------------------------------
-
-__device__ __forceinline__ void store_acc(f8v d, float* __restrict__ out, uint32_t ldd,
-                                          uint32_t lane) {
-  const uint32_t c = frag_c(lane);
-#pragma unroll
-  for (int j = 0; j < 8; ++j) out[(size_t)acc_row(lane, j) * ldd + c] = d[j];
 }
 
 }  // namespace wmma

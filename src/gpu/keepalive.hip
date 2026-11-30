@@ -50,8 +50,6 @@ void keepalive_notify_active(int dev) {
   g_last_active_ns[dev].store(now_ns, std::memory_order_relaxed);
 }
 
-void GpuKeepalive::notify_active(int dev) { keepalive_notify_active(dev); }
-
 GpuKeepalive::~GpuKeepalive() { stop(); }
 
 bool GpuKeepalive::start(const std::vector<int>& devices, double interval_us) {

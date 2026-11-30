@@ -41,8 +41,6 @@ public:
 
   bool running() const { return running_; }
 
-  static void notify_active(int dev = -1);
-
 private:
   struct Impl;
   Impl* impl_ = nullptr;

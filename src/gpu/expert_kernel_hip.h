@@ -168,25 +168,6 @@ bool expert_gemv_split_hip(const DeviceMatrix* mats, const float* const* xs, flo
                            const float* weights, uint32_t n_mats, const float* cb,
                            void* stream = nullptr);
 
-// ---- the batched form: one expert, T token columns, ONE pass over the weights ------------------
-//
-// `y[rows][nt] += wscale * m * x[cols][nt]`, both tiles dim-major and compact. This is the prefill
-// shape: a chunk of C tokens gives each expert `C * top_k / n_expert` = C/42.7 of them, so at chunk
-// 2048 one pass over an expert's 9 MB serves ~48 tokens instead of one. `nt` must be a power of two
-// up to 32 (it sizes a register array); pad and ignore the spare columns.
-//
-// `y` is STORED, not accumulated: a tile belongs to one expert for the length of one call, so
-// there was never anything to accumulate onto and the memsets that used to zero it are gone.
-bool expert_gemm_tokens_hip(const DeviceMatrix& m, const float* cb, const float* x, float* y,
-                            uint32_t nt, float wscale, void* stream = nullptr);
-
-// Two matrices of the SAME shape against the same `x`, in one launch (blockIdx.y picks one). gate
-// and up are exactly that pair, and they were two of the nine launches an expert used to cost.
-// `b` may be null, which is the single-matrix form.
-bool expert_gemm_tokens_pair_hip(const DeviceMatrix& a, float* ya, const DeviceMatrix* b, float* yb,
-                                 const float* cb, const float* x, uint32_t nt, float wscale,
-                                 void* stream = nullptr);
-
 // The widest token block one tile may carry. This is a CLIFF, not a ceiling: one step wider and the
 // accumulators alone exceed the wave32 register file — `raw` and `out` are a double accumulator for
 // the 128-column block-scale fold — so they spill to scratch and occupancy collapses. Splitting a
@@ -263,15 +244,6 @@ void expert_scatter_slots_summed_hip(const uint16_t* y, float* block, const uint
                                      uint32_t nb_stride, uint32_t total, bool first_pass,
                                      void* stream = nullptr);
 
-void expert_scatter_tokens_summed_hip(const float* src, float* dst, const uint32_t* tok,
-                                      const float* w, uint32_t dim, uint32_t nb, uint32_t nt,
-                                      bool first_pass, void* stream = nullptr);
-
-// Gather `nt` token columns out of a dim-major [dim][nb] chunk arena into a compact [dim][nt] tile,
-// which is what the above consumes.
-void expert_gather_tokens_hip(const float* src, float* dst, const uint32_t* tok, uint32_t dim,
-                              uint32_t nb, uint32_t nt, void* stream = nullptr);
-
 // One expert's three matrices, as they sit in VRAM.
 struct DeviceExpert {
   DeviceMatrix gate, up, down;
@@ -290,26 +262,6 @@ struct DeviceExpert {
 void expert_ffn_hip(const DeviceExpert* experts, const float* weights, uint32_t n_experts,
                     const float* cb, const float* x, float swiglu_limit,
                     float* scratch, float* out, void* stream = nullptr);
-
-// Largest token tile the batched form takes in one call. It is the register array's size, so this
-// is a hardware limit, not a policy: a chunk giving an expert more than this is split.
-constexpr uint32_t kExpertTokMax = 32;
-
-// ONE expert's complete FFN over `nt` of the chunk's token columns, entirely on device:
-//
-//   block[:, tok[t]] += w[t] * down( swiglu( gate(x[:, tok[t]]), up(x[:, tok[t]]) ) )
-//
-// `x_arena` and `d_block` are the chunk's dim-major [dim][nb] buffers and are NOT copied; the
-// gather and the scatter are the only two places the token list is touched. `d_tok` and `d_w` are
-// device arrays of `nt` entries. `scratch` must hold (2*hidden + 2*inter) * T floats, where T is
-// `nt` rounded up to a power of two.
-//
-// This is the prefill shape. The decode path keeps expert_ffn_hip: at one token the two are the
-// same arithmetic and this one only adds a gather.
-bool expert_ffn_tokens_hip(const DeviceExpert& e, const float* cb, const float* x_arena,
-                           const uint32_t* d_tok, const float* d_w, uint32_t nt, uint32_t nb,
-                           uint32_t hidden, uint32_t inter, float limit, float* scratch,
-                           float* d_block, void* stream = nullptr);
 
 // The same FFN in ONE cooperative launch. Removes thirteen of the fourteen launches and the gaps
 // between them; requires a device with cooperativeLaunch (gfx1201 has it, the iGPU does not).

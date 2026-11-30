@@ -523,12 +523,6 @@ private:
   uint32_t tp_parts_ = 1;
 
   ExpertShardLayout shard_{};
-  // "Card `dv` should evaluate expert `e` of this layer." Sharded, every card evaluates every
-  // resident expert; otherwise only its owner does.
-  bool mine_for(uint32_t layer, uint32_t e, size_t dv) const {
-    const int d = device_of_[(size_t)layer * n_expert_ + e];
-    return tp_parts_ > 1 ? d >= 0 : d == (int)dv;
-  }
   // The intermediate width one card sees. Every caller passes the model's `moe_inter`; the split
   // is StaticPlacement's own business and stops here rather than being threaded through the engine.
   uint32_t shard_inter(uint32_t inter) const { return inter / tp_parts_; }

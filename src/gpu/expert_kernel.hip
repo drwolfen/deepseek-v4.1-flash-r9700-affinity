@@ -182,115 +182,6 @@ constexpr int kMaxFieldBytes = 6;
 // the chunk arena first; that gather is small against the weight re-reads it removes. `y` is
 // [rows][T] and accumulated into, so several experts can share an output tile. blockIdx.y selects
 // one of up to two matrices sharing `x` — gate and up are exactly that pair.
-struct GemmJob {
-  const uint8_t* data;
-  const uint8_t* fields;
-  const uint16_t* rscales;
-  float* y;
-};
-
-template <int T>
-__global__ __launch_bounds__(kThreads) void expert_gemm_tokens_kernel(
-    GemmJob j0, GemmJob j1, const float* __restrict__ cb,
-    const float* __restrict__ x, float wscale, uint32_t rows, uint32_t cols) {
-
-  const GemmJob jb = blockIdx.y ? j1 : j0;
-  const uint8_t* __restrict__ data = jb.data;
-  const uint8_t* __restrict__ fields = jb.fields;
-  const uint16_t* __restrict__ rscales = jb.rscales;
-  float* __restrict__ y = jb.y;
-
-  __shared__ float s_cb[4 * 32 * 2];
-  __shared__ uint32_t s_code[kWavesPerBlock][320];
-  __shared__ uint32_t s_field[kWavesPerBlock][48];
-
-  const int tid  = threadIdx.x;
-  const int lane = tid & (kWave - 1);
-  const int wave = tid / kWave;
-
-  for (int i = tid; i < 4 * 32 * 2; i += kThreads) s_cb[i] = cb[i];
-  aff::lds_barrier();
-
-  const uint32_t nblk = cols / 16;
-  const uint32_t bpl  = nblk / kWave;
-  const uint32_t code_words_row  = cols / 2 * 5 / 8 / 4;
-  const uint32_t field_words_row = nblk * 6 / 8 / 4;
-  const uint32_t code_bytes_lane = bpl * 5;
-  const uint32_t field_bytes_lane = bpl * 6 / 8;
-
-  for (uint32_t row = blockIdx.x * kWavesPerBlock + wave; row < rows;
-       row += gridDim.x * kWavesPerBlock) {
-
-    float acc[T];
-    #pragma unroll
-    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
-
-    const float rs = bf16_to_f32_dev(rscales[row]) * wscale;
-    if (rs != 0.0f) {
-      const uint32_t* crow = (const uint32_t*)data + (size_t)row * code_words_row;
-      const uint32_t* frow = (const uint32_t*)fields + (size_t)row * field_words_row;
-      for (uint32_t i = lane; i < code_words_row; i += kWave) s_code[wave][i] = crow[i];
-      for (uint32_t i = lane; i < field_words_row; i += kWave) s_field[wave][i] = frow[i];
-      const uint32_t next_row = row + gridDim.x * kWavesPerBlock;
-      if (next_row < rows) {
-        const uint32_t code_bytes = code_words_row * 4u;
-        const int cl = (int)((code_bytes + 127u) >> 7);
-        s_prefetch_data_u(data + (size_t)next_row * code_bytes, cl > 31 ? 31 : cl);
-      }
-      s_wait_ds_only();
-      __builtin_amdgcn_wave_barrier();
-
-      const uint8_t* cb_lane = (const uint8_t*)s_code[wave] + lane * code_bytes_lane;
-      const uint8_t* fb_lane = (const uint8_t*)s_field[wave] + lane * field_bytes_lane;
-
-      for (uint32_t b = 0; b < bpl; ++b) {
-        const uint32_t fbit = b * 6;
-        const uint32_t fw = (uint32_t)fb_lane[fbit >> 3] | ((uint32_t)fb_lane[(fbit >> 3) + 1] << 8);
-        const uint32_t field = (fw >> (fbit & 7)) & 63u;
-        const float bs = rs * (float)(field & 15u);
-        if (bs == 0.0f) continue;
-        const float* lut = s_cb + (size_t)(field >> 4) * 64;
-
-        const uint32_t cbit = b * 40;
-        uint64_t win = 0;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) win |= (uint64_t)cb_lane[(cbit >> 3) + i] << (8 * i);
-        win >>= (cbit & 7);
-
-        // The 16 columns this block covers, as a base row index into the [cols][T] tile.
-        const uint32_t c0col = (lane * bpl + b) * 16;
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-          const uint32_t code = (uint32_t)((win >> (5 * i)) & 31u);
-          const float w0 = lut[code * 2 + 0] * bs;
-          const float w1 = lut[code * 2 + 1] * bs;
-          const float* xa = x + (size_t)(c0col + i * 2 + 0) * T;
-          const float* xb2 = x + (size_t)(c0col + i * 2 + 1) * T;
-          #pragma unroll
-          for (int t = 0; t < T; ++t) acc[t] = fmaf(w0, xa[t], acc[t]);
-          #pragma unroll
-          for (int t = 0; t < T; ++t) acc[t] = fmaf(w1, xb2[t], acc[t]);
-        }
-      }
-      __builtin_amdgcn_wave_barrier();
-    }
-
-    // One reduction per token instead of one per row. T of them, all wave-wide -- this is the cost
-    // the "lane = token" mapping in batch_kernels.hip avoids, and it is affordable here only
-    // because T columns share the whole decode above.
-    //
-    // STORE, not accumulate. Every tile belongs to exactly one expert for the length of one call,
-    // so there is nothing to accumulate onto -- and the tiles then need no zeroing pass, which is
-    // three launches and 768 KB of writes an expert saved.
-    #pragma unroll
-    for (int t = 0; t < T; ++t) {
-      const float total = wave_reduce_add(acc[t]);
-      if (lane == 0) y[(size_t)row * T + t] = total;
-    }
-  }
-}
-
-
 // ---- the W8A8 expert GEMM ---------------------------------------------------------------------
 //
 // The scalar kernel was activation bound, not weight bound: one wave owned one output row and its
@@ -1028,29 +919,6 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
     }
 }
 
-// Gather T token columns out of a dim-major [dim][nb] arena into a compact [dim][T] tile.
-__global__ void expert_gather_tokens_kernel(const float* __restrict__ src, float* __restrict__ dst,
-                                            const uint32_t* __restrict__ tok, uint32_t dim,
-                                            uint32_t nb, uint32_t nt) {
-  const uint32_t t = blockIdx.y * blockDim.y + threadIdx.y;
-  const uint32_t c = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= nt || c >= dim) return;
-  dst[(size_t)c * nt + t] = src[(size_t)c * nb + tok[t]];
-}
-
-// SwiGLU over a [n][nt] tile. Same asymmetric clamp as the dense path and as Expert.forward in
-// the checkpoint's own inference/model.py — gate bounded above only, `up` on both sides. Written
-// here rather than borrowed from batch_kernels.hip so the expert semantics cannot drift from the
-// dense ones by someone editing the other file.
-__global__ void expert_swiglu_tile_kernel(const float* __restrict__ g, const float* __restrict__ u,
-                                          float* __restrict__ out, uint32_t n, float limit) {
-  const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= n) return;
-  float gv = g[i], uv = u[i];
-  if (limit > 0.0f) { gv = fminf(gv, limit); uv = fminf(limit, fmaxf(-limit, uv)); }
-  out[i] = (gv / (1.0f + expf(-gv))) * uv;
-}
-
 // SwiGLU and the requantise in one pass, so the f32 intermediate never reaches memory. This is
 // `batch_quant_fp8_kernel` with its load replaced by the SwiGLU of two arenas and the router weight;
 // keeping them separate would write [inter][total] f32 and read it straight back for a value used
@@ -1346,38 +1214,6 @@ __global__ void expert_scatter_slots_summed_kernel(const uint16_t* __restrict__ 
     } else {
       block[(size_t)blockIdx.x * nb_stride + t] += acc;
     }
-  }
-}
-
-// Scatter a [dim][nt] result back into the chunk's [dim][nb] accumulator, applying each token's own
-// router weight on the way. The weight cannot ride along in the GEMM's `wscale` because it differs
-// per COLUMN and the GEMM's scale is per matrix.
-//
-// atomicAdd because a token appears in several experts' lists and two experts may be in flight on
-// the same stream position; float atomics make the accumulation order non-deterministic, which is
-// the same reassociation the batched dense path already accepts.
-__global__ void expert_scatter_tokens_kernel(const float* __restrict__ src, float* __restrict__ dst,
-                                             const uint32_t* __restrict__ tok,
-                                             const float* __restrict__ w, uint32_t dim,
-                                             uint32_t nb, uint32_t nt) {
-  const uint32_t t = blockIdx.y * blockDim.y + threadIdx.y;
-  const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= nt || d >= dim) return;
-  atomicAdd(&dst[(size_t)d * nb + tok[t]], w[t] * src[(size_t)d * nt + t]);
-}
-
-__global__ void expert_scatter_tokens_summed_kernel(const float* __restrict__ src, float* __restrict__ dst,
-                                                    const uint32_t* __restrict__ tok,
-                                                    const float* __restrict__ w, uint32_t dim,
-                                                    uint32_t nb, uint32_t nt, bool first_pass) {
-  const uint32_t t = blockIdx.y * blockDim.y + threadIdx.y;
-  const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= nt || d >= dim) return;
-  const float val = w[t] * src[(size_t)d * nt + t];
-  if (first_pass) {
-    dst[(size_t)d * nb + tok[t]] = val;
-  } else {
-    atomicAdd(&dst[(size_t)d * nb + tok[t]], val);
   }
 }
 
@@ -2119,104 +1955,6 @@ __global__ __launch_bounds__(kDenseThreads) void matvec_bf16_kernel(
 
 
 } // namespace
-
-void expert_gather_tokens_hip(const float* src, float* dst, const uint32_t* tok, uint32_t dim,
-                              uint32_t nb, uint32_t nt, void* stream) {
-  if (!nt || !dim) return;
-  const dim3 blk(64, 4);
-  constexpr uint32_t kMaxChunk = 65535u * 4u;
-  for (uint32_t off = 0; off < nt; off += kMaxChunk) {
-    const uint32_t cur_nt = std::min(nt - off, kMaxChunk);
-    const dim3 grd((dim + blk.x - 1) / blk.x, (cur_nt + blk.y - 1) / blk.y);
-    hipLaunchKernelGGL(expert_gather_tokens_kernel, grd, blk, 0, (hipStream_t)stream, src,
-                       dst + (size_t)off * dim, tok + off, dim, nb, cur_nt);
-    AFF_HIP_CHECK(hipGetLastError());
-  }
-}
-
-bool expert_gemm_tokens_hip(const DeviceMatrix& m, const float* cb, const float* x, float* y,
-                            uint32_t nt, float wscale, void* stream) {
-  return expert_gemm_tokens_pair_hip(m, y, nullptr, nullptr, cb, x, nt, wscale, stream);
-}
-
-bool expert_gemm_tokens_pair_hip(const DeviceMatrix& a, float* ya, const DeviceMatrix* b, float* yb,
-                                 const float* cb, const float* x, uint32_t nt, float wscale,
-                                 void* stream) {
-  // This one can decline rather than abort: `bool` already means "did it run", and every caller
-  // handles false. It is the tile path, which the engine never reaches while its planes are
-  // colgroup-major.
-  if (expert_planes_are_colgroup_major()) return false;
-  const DeviceMatrix& m = a;
-  if (b && (b->rows != a.rows || b->cols != a.cols)) return false;
-  // cols % 2048, not % 512. `field_bytes_lane = bpl * 6 / 8` is an integer division, so a lane's
-  // fields only start on a byte boundary when bpl % 4 == 0, i.e. cols % 2048. Below that, odd lanes
-  // read their fields half a byte early and the result is uncorrelated rather than merely imprecise.
-  // Both real expert shapes satisfy it.
-  if (!nt || m.cols % 2048 != 0) return false;
-  const uint32_t blocks = aff::safe_grid_blocks(
-      std::min<uint32_t>(2048u, (m.rows + kWavesPerBlock - 1) / kWavesPerBlock), kWavesPerBlock);
-  // T is a template parameter because it sizes a REGISTER array; spilling the accumulators to
-  // scratch would give back exactly the reuse the kernel exists to get. Sizes between the tiers are
-  // padded up by the caller: a few wasted columns, no correctness cost.
-  const GemmJob j0{a.data, a.scales, a.rscales, ya};
-  const GemmJob j1 = b ? GemmJob{b->data, b->scales, b->rscales, yb} : j0;
-  #define AFF_GEMM_T(TT) \
-    hipLaunchKernelGGL(expert_gemm_tokens_kernel<TT>, dim3(blocks, b ? 2u : 1u), dim3(kThreads), \
-                       0, (hipStream_t)stream, j0, j1, cb, x, wscale, m.rows, m.cols); AFF_HIP_CHECK(hipGetLastError())
-  switch (nt) {
-    case 1:  AFF_GEMM_T(1);  break;
-    case 2:  AFF_GEMM_T(2);  break;
-    case 4:  AFF_GEMM_T(4);  break;
-    case 8:  AFF_GEMM_T(8);  break;
-    case 16: AFF_GEMM_T(16); break;
-    case 32: AFF_GEMM_T(32); break;
-    default: return false;
-  }
-  #undef AFF_GEMM_T
-  AFF_HIP_CHECK(hipGetLastError());
-  return true;
-}
-
-bool expert_ffn_tokens_hip(const DeviceExpert& e, const float* cb, const float* x_arena,
-                           const uint32_t* d_tok, const float* d_w, uint32_t nt, uint32_t nb,
-                           uint32_t hidden, uint32_t inter, float limit, float* scratch,
-                           float* d_block, void* stream) {
-  if (!nt || nt > kExpertTokMax) return false;
-  uint32_t T = 1;                        // the kernel's register array is a power of two
-  while (T < nt) T <<= 1;
-
-  hipStream_t st = (hipStream_t)stream;
-  // scratch layout, all dim-major [dim][T]: x | g | u(then a, in place) | y
-  float* x_tile = scratch;
-  float* g_tile = x_tile + (size_t)hidden * T;
-  float* u_tile = g_tile + (size_t)inter * T;
-  float* y_tile = u_tile + (size_t)inter * T;
-
-  // Padded columns nt..T carry token 0 and weight 0: they compute a real result that is then
-  // scattered with a zero weight. Cheaper than a bounds test on every FMA in the inner loop, and
-  // they are at most T/2 of the work only when nt is just past a power of two. No memset any more —
-  // the GEMM stores rather than accumulates, so there is nothing to zero.
-  expert_gather_tokens_hip(x_arena, x_tile, d_tok, hidden, nb, T, stream);
-  if (!expert_gemm_tokens_pair_hip(e.gate, g_tile, &e.up, u_tile, cb, x_tile, T, 1.0f, stream))
-    return false;
-  {
-    const uint32_t n = inter * T, thr = 256;
-    hipLaunchKernelGGL(expert_swiglu_tile_kernel, dim3((n + thr - 1) / thr), dim3(thr), 0, st,
-                       g_tile, u_tile, u_tile, n, limit);
-    AFF_HIP_CHECK(hipGetLastError());
-  }
-  if (!expert_gemm_tokens_hip(e.down, cb, u_tile, y_tile, T, 1.0f, stream)) return false;
-  if (moe_summed_down_enabled()) {
-    expert_scatter_tokens_summed_hip(y_tile, d_block, d_tok, d_w, hidden, nb, T, /*first_pass=*/false, stream);
-  } else {
-    const dim3 blk(64, 4);
-    const dim3 grd((hidden + blk.x - 1) / blk.x, (T + blk.y - 1) / blk.y);
-    hipLaunchKernelGGL(expert_scatter_tokens_kernel, grd, blk, 0, st, y_tile, d_block, d_tok, d_w,
-                       hidden, nb, T);
-    AFF_HIP_CHECK(hipGetLastError());
-  }
-  return true;
-}
 
 void matvec_bf16_hip(const uint16_t* W, const float* x, uint32_t rows, uint32_t cols,
                      float* out, void* stream, bool want_tall) {
@@ -3519,22 +3257,6 @@ void expert_scatter_slots_summed_hip(const uint16_t* y, float* block, const uint
   hipLaunchKernelGGL(expert_scatter_slots_summed_kernel, dim3(dim), dim3(256), 0, (hipStream_t)stream,
                      y, block, ord, run, nb_tok, nb_stride, total, first_pass);
   AFF_HIP_CHECK(hipGetLastError());
-}
-
-void expert_scatter_tokens_summed_hip(const float* src, float* dst, const uint32_t* tok,
-                                      const float* w, uint32_t dim, uint32_t nb, uint32_t nt,
-                                      bool first_pass, void* stream) {
-  if (!dim || !nb || !nt) return;
-  const dim3 blk(64, 4);
-  constexpr uint32_t kMaxChunk = 65535u * 4u;
-  for (uint32_t off = 0; off < nt; off += kMaxChunk) {
-    const uint32_t cur_nt = std::min(nt - off, kMaxChunk);
-    const dim3 grd((dim + blk.x - 1) / blk.x, (cur_nt + blk.y - 1) / blk.y);
-    hipLaunchKernelGGL(expert_scatter_tokens_summed_kernel, grd, blk, 0, (hipStream_t)stream,
-                       src + (size_t)off * dim, dst, tok + off, w ? w + off : nullptr,
-                       dim, nb, cur_nt, first_pass && off == 0);
-    AFF_HIP_CHECK(hipGetLastError());
-  }
 }
 
 // ---- the device weight layout ----------------------------------------------------------------

@@ -396,7 +396,6 @@ struct DenseGpu::Impl {
     // logits, not their last bits, and the accumulator is f32 either way. Allocated on rank 0 only
     // by default (AFF_ROUTER_RANK0_ONLY=1) since batch_router_topk only executes on rank 0.
     std::vector<uint16_t*> router;
-    uint64_t router_rows = 0;    // legacy cached band; router()/batch_router() compute per-call bands
     uint64_t router_row0 = 0;
     float* d_rlog = nullptr;
     uint32_t d_rlog_cap = 0;
@@ -527,7 +526,6 @@ struct DenseGpu::Impl {
     // Its output IS b_allow, so the mask never crosses the bus in either direction.
     float* i_q = nullptr;   uint8_t* i_q8 = nullptr;  float* i_qs = nullptr;
     float* i_w = nullptr;
-    float* i_k = nullptr;   uint8_t* i_k8 = nullptr;  float* i_ks = nullptr;
     float* i_sc = nullptr;
     // The flash key split's partial (O, m, l) arena. Preallocated in reserve_runtime and never
     // grown: the split is only taken when the natural grid is small, so this holds a handful of
@@ -540,7 +538,6 @@ struct DenseGpu::Impl {
     // count a token, written by the same kernel, so nothing about it crosses the bus.
     uint32_t* a_adm = nullptr;   uint32_t* a_admn = nullptr;    // decode: one token
     uint32_t* b_adm = nullptr;   uint32_t* b_admn = nullptr;    // prefill: the chunk
-    float* hi_q = nullptr;  float* hi_k = nullptr;          // pinned staging
     uint32_t* i_nc = nullptr;                               // per-token key counts
     uint32_t i_cap_tok = 0, i_cap_key = 0;
     size_t i_q8_bytes = 0;
@@ -629,12 +626,6 @@ struct DenseGpu::Impl {
     }
     bool overlaps_bq_loan(const void* p, size_t bytes) const {
       return overlaps_loan_band(b_q, b_q_loan_lo, b_q_loan_hi, p, bytes);
-    }
-    bool overlaps_qtm_loan(const void* p, size_t bytes) const {
-      return overlaps_loan_band(b_qtm, b_qtm_loan_lo, b_qtm_loan_hi, p, bytes);
-    }
-    bool overlaps_by_loan(const void* p, size_t bytes) const {
-      return overlaps_loan_band(b_y, b_y_loan_lo, b_y_loan_hi, p, bytes);
     }
     void check_qtm_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
       abort_if_loan_overlap(op, "b_qtm", dev_idx, b_qtm, b_qtm_loan_lo, b_qtm_loan_hi, p, bytes);
@@ -2778,7 +2769,6 @@ int32_t DenseGpu::reg_router(const uint16_t* w, const float* bias, uint32_t n_ex
     if (r0_only && d != owner) {
       D.router.push_back(nullptr);
       D.router_row0 = r0;
-      D.router_rows = nr;
       continue;
     }
     const uint64_t nbytes = (uint64_t)n_expert * n_embd * sizeof(uint16_t);  // bf16, half of f32
@@ -2807,7 +2797,6 @@ int32_t DenseGpu::reg_router(const uint16_t* w, const float* bias, uint32_t n_ex
     }
     D.router.push_back(p);
     D.router_row0 = r0;
-    D.router_rows = nr;
     st_.bytes += nbytes;
   }
   impl_->router_owners.push_back(owner);
@@ -4020,16 +4009,6 @@ const uint16_t* DenseGpu::embed_dev_ptr() const {
   return impl_ ? impl_->d_embed_uva : nullptr;
 }
 
-const uint16_t* DenseGpu::embed_host_ptr() const {
-  return impl_ ? impl_->h_embed_pinned : nullptr;
-}
-
-void DenseGpu::embed_tokens_gather(const uint32_t* ids, uint32_t n, float* out_emb, void* stream) {
-  if (!impl_ || !impl_->d_embed_uva || !ids || !n || !out_emb) return;
-  const uint32_t ne = impl_->embed_n_embd ? impl_->embed_n_embd : b_norm_rows_;
-  embed_tokens_gather_hip(impl_->d_embed_uva, ids, out_emb, n, ne, stream);
-}
-
 void DenseGpu::hc_read(float* dst, uint32_t n_embd, uint32_t n_hc) {
   if (!hc_ok_) return;
   Impl::Dev& D = impl_->dev[0];                       // the two are identical
@@ -4455,20 +4434,6 @@ void DenseGpu::kv_autogrow_start(uint64_t margin) {
 void DenseGpu::kv_autogrow_stop() {
   if (!kv_grow_run_.exchange(false, std::memory_order_acq_rel)) return;
   if (kv_grow_.joinable()) kv_grow_.join();
-}
-
-uint64_t DenseGpu::kv_committed_bytes() const {
-  uint64_t t = 0;
-  if (impl_) {
-    for (const Impl::Dev& D : impl_->dev) {
-      for (const VirtualSpan& s : D.a_comp_span_s[slot_]) t += s.committed();
-      if (slot_ < D.a_idx8_span_s.size())
-        for (const VirtualSpan& s : D.a_idx8_span_s[slot_]) t += s.committed();
-      if (slot_ < D.a_idxs_span_s.size())
-        for (const VirtualSpan& s : D.a_idxs_span_s[slot_]) t += s.committed();
-    }
-  }
-  return t;
 }
 
 bool DenseGpu::attn_init(uint32_t n_layer, uint32_t n_head, uint32_t width, uint32_t n_rot,

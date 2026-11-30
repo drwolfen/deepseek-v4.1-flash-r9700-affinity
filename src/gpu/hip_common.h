@@ -451,10 +451,6 @@ template <int TH>
 __device__ __forceinline__ uint8_t buf_load_u8(gfx12_rsrc_t r, uint32_t off) {
   return static_cast<uint8_t>(__builtin_amdgcn_raw_buffer_load_b8(r, (int)off, 0, TH));
 }
-
-__device__ __forceinline__ void prefetch_l2_uniform(const void* p, int lines = 1) {
-  __builtin_amdgcn_s_prefetch_data(p, lines);
-}
 #else
 struct gfx12_rsrc_t {
   const uint8_t* ptr;
@@ -495,8 +491,6 @@ template <int TH>
 __device__ __forceinline__ uint8_t buf_load_u8(gfx12_rsrc_t r, uint32_t off) {
   return *(r.ptr + off);
 }
-
-__device__ __forceinline__ void prefetch_l2_uniform(const void*, int = 1) {}
 #endif
 
 // Read-once global weight/scale load helpers (`TH_LOAD_NT` on gfx1201) to avoid evicting

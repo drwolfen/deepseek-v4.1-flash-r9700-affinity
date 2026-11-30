@@ -344,34 +344,6 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_partial_tok_kernel(
 }
 
 template <bool BF16>
-__global__ void engram_gate_partial_kernel(
-    const void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ w,
-    float* __restrict__ part_out, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
-    uint32_t row_lo, uint32_t row_hi) {
-  const uint32_t c = blockIdx.x;
-  const uint32_t t = blockIdx.y * blockDim.x + threadIdx.x;
-  if (t >= nb || c >= n_hc) return;
-
-  const uint32_t key_hi = row_hi < n_hc * n_embd ? row_hi : n_hc * n_embd;
-  const uint32_t b_lo = c * n_embd;
-  const uint32_t b_hi = b_lo + n_embd;
-  const uint32_t lo = (row_lo > b_lo) ? (row_lo - b_lo) : 0u;
-  const uint32_t hi = (key_hi < b_hi) ? (key_hi > b_lo ? key_hi - b_lo : 0u) : n_embd;
-
-  float sh = 0.0f, sk = 0.0f, dot = 0.0f;
-  for (uint32_t i = lo; i < hi; ++i) {
-    const float h = ld_hc(hc, ((size_t)b_lo + i) * hs + t, BF16);
-    const float k = kv[((size_t)b_lo + i) * nb + t];
-    sh = fmaf(h, h, sh);
-    sk = fmaf(k, k, sk);
-    dot = fmaf(h * w[b_lo + i], k, dot);
-  }
-  part_out[(size_t)c * nb + t] = sh;
-  part_out[((size_t)n_hc + c) * nb + t] = sk;
-  part_out[((size_t)2u * n_hc + c) * nb + t] = dot;
-}
-
-template <bool BF16>
 __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_tok_kernel(
     void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ part_a,
     const float* __restrict__ part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
@@ -400,37 +372,6 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_tok_kernel(
     for (uint32_t c = 0; c < n_hc; ++c) {
       const size_t off = ((size_t)c * n_embd + i) * hs + t;
       st_hc(hc, off, ld_hc(hc, off, BF16) + s_gate[c] * val, BF16);
-    }
-  }
-}
-
-template <bool BF16>
-__global__ void engram_gate_apply_kernel(
-    void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ part_a,
-    const float* __restrict__ part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
-    float eps) {
-  const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= nb || n_hc > kEngMaxHc) return;
-
-  float gate[kEngMaxHc];
-  for (uint32_t c = 0; c < n_hc; ++c) {
-    const float fsh = part_a[(size_t)c * nb + t] + part_b[(size_t)c * nb + t];
-    const float fsk = part_a[((size_t)n_hc + c) * nb + t] +
-                      part_b[((size_t)n_hc + c) * nb + t];
-    const float fdot = part_a[((size_t)2u * n_hc + c) * nb + t] +
-                       part_b[((size_t)2u * n_hc + c) * nb + t];
-    const float rstd = rsqrtf(fsh / (float)n_embd + eps) * rsqrtf(fsk / (float)n_embd + eps);
-    const float d = fdot * rstd * rsqrtf((float)n_embd);
-    const float s = copysignf(sqrtf(fmaxf(fabsf(d), 1e-6f)), d);
-    gate[c] = 1.0f / (1.0f + __expf(-s));
-  }
-
-  const size_t vband = (size_t)n_hc * n_embd;
-  for (uint32_t i = 0; i < n_embd; ++i) {
-    const float val = kv[(vband + i) * nb + t];
-    for (uint32_t c = 0; c < n_hc; ++c) {
-      const size_t off = ((size_t)c * n_embd + i) * hs + t;
-      st_hc(hc, off, ld_hc(hc, off, BF16) + gate[c] * val, BF16);
     }
   }
 }
