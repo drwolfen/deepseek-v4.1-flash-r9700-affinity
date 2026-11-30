@@ -1,0 +1,14 @@
+[package]
+name = "aff-vision"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aff-core = { workspace = true }
+aff-quant = { workspace = true }
+aff-safetensors = { workspace = true }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+rayon = { workspace = true }
+thiserror = { workspace = true }

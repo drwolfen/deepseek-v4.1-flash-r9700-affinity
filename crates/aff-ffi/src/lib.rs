@@ -1,9 +1,15 @@
 #![allow(non_camel_case_types)]
 
 pub use aff_core;
+pub use aff_cpu_ops;
 pub use aff_format;
+pub use aff_quant;
 pub use aff_safetensors;
 pub use aff_ui;
+pub use aff_vision;
+
+pub mod quant_vis;
+pub use quant_vis::*;
 
 // Re-export all existing `aff_sam_*` C ABI symbols from `src/rust_accel/lib.rs`
 // until Wave 2 migrates `aff-draft`.
@@ -193,5 +199,10 @@ mod tests {
             aff_rust_compute_expert_layout(4096, 2048, 33, 33, 33, &mut g, &mut u, &mut d)
         };
         assert!(stride > 0 && stride % 4096 == 0);
+        assert!(aff_rust_quant_vis_smoke());
+        assert_eq!(aff_rust_e8m0_to_float(127), 1.0);
+        assert_eq!(aff_rust_fp8_e4m3_to_float(0x38), 1.0);
+        assert!(aff_rust_indexer_short_seq_skip(512, 512));
+        assert!(!aff_rust_indexer_short_seq_skip(513, 512));
     }
 }

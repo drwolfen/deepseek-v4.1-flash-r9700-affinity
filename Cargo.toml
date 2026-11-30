@@ -1,9 +1,12 @@
 [workspace]
 members = [
     "crates/aff-core",
+    "crates/aff-cpu-ops",
     "crates/aff-format",
+    "crates/aff-quant",
     "crates/aff-safetensors",
     "crates/aff-ui",
+    "crates/aff-vision",
     "crates/aff-ffi",
 ]
 resolver = "2"
@@ -24,9 +27,12 @@ memmap2 = "0.9"
 thiserror = "2.0"
 
 aff-core = { path = "crates/aff-core" }
+aff-cpu-ops = { path = "crates/aff-cpu-ops" }
 aff-format = { path = "crates/aff-format" }
+aff-quant = { path = "crates/aff-quant" }
 aff-safetensors = { path = "crates/aff-safetensors" }
 aff-ui = { path = "crates/aff-ui" }
+aff-vision = { path = "crates/aff-vision" }
 
 [profile.release]
 opt-level = 3

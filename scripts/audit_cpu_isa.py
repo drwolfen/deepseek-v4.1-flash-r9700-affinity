@@ -56,6 +56,9 @@ def classify_fn(fn_name: str) -> str:
         or "::avx2::" in low
         or "compiler_builtins::math::libm_math::arch::x86::fma::fma_with_fma" in low
         or "compiler_builtins::math::libm_math::arch::x86::fma::fmaf_with_fma" in low
+        # Verified runtime-dispatched via std::arch::is_x86_feature_detected!("avx2"/"avx"+"fma")
+        or "moxcms::conversions::avx::" in low
+        or ("pxfm::" in low and low.endswith("_fma_impl"))
     ):
         return "AVX2"
     if "_avx1" in low or "::avx1" in low:

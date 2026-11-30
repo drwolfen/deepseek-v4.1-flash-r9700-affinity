@@ -6,6 +6,15 @@
 #include <cstdlib>
 #include <vector>
 
+#ifdef AFF_WITH_RUST
+extern "C" {
+void aff_rust_randomized_hadamard_block32_rows(float* x, uint64_t rows, uint64_t cols,
+                                               uint32_t sign_mask);
+bool aff_rust_incoherence_stats(const float* x, uint64_t n, uint64_t block,
+                                aff::IncoherenceStats* out);
+}
+#endif
+
 int main() {
   // 1. Verify (W * H_32^T) * (H_32 * x) == W * x for non-power-of-two cols = 2304
   const uint64_t rows = 16, cols = 2304;
@@ -45,6 +54,38 @@ int main() {
       return 1;
     }
   }
+
+#ifdef AFF_WITH_RUST
+  {
+    std::vector<float> W_rust = W, x_rust = x;
+    aff_rust_randomized_hadamard_block32_rows(W_rust.data(), rows, cols, aff::kHadamardBlock32Mask);
+    aff_rust_randomized_hadamard_block32_rows(x_rust.data(), 1, cols, aff::kHadamardBlock32Mask);
+    for (size_t i = 0; i < W_rot.size(); ++i) {
+      if (std::fabs(W_rust[i] - W_rot[i]) > 1e-5f) {
+        std::fprintf(stderr, "FAIL: Rust W_rot mismatch at %zu: %g vs %g\n", i, W_rust[i], W_rot[i]);
+        return 1;
+      }
+    }
+    for (size_t i = 0; i < x_rot.size(); ++i) {
+      if (std::fabs(x_rust[i] - x_rot[i]) > 1e-5f) {
+        std::fprintf(stderr, "FAIL: Rust x_rot mismatch at %zu: %g vs %g\n", i, x_rust[i], x_rot[i]);
+        return 1;
+      }
+    }
+    aff::IncoherenceStats st_rust{};
+    if (!aff_rust_incoherence_stats(W_rust.data(), W_rust.size(), 32, &st_rust)) {
+      std::fprintf(stderr, "FAIL: aff_rust_incoherence_stats failed\n");
+      return 1;
+    }
+    if (std::fabs(st_rust.rms - st_after.rms) > 1e-9 ||
+        std::fabs(st_rust.amax - st_after.amax) > 1e-9 ||
+        std::fabs(st_rust.kurtosis - st_after.kurtosis) > 1e-7 ||
+        std::fabs(st_rust.mean_block_max_over_rms - st_after.mean_block_max_over_rms) > 1e-7) {
+      std::fprintf(stderr, "FAIL: Rust incoherence_stats mismatch\n");
+      return 1;
+    }
+  }
+#endif
 
   std::printf("PASS: test_hadamard_block32 (block max/rms %.2f -> %.2f)\n",
               st_before.mean_block_max_over_rms, st_after.mean_block_max_over_rms);

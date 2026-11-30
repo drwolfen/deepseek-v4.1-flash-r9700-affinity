@@ -5,6 +5,12 @@
 #include <cstring>
 #include <vector>
 
+#ifdef AFF_WITH_RUST
+extern "C" {
+void aff_rust_o_fp8_qdq_block32(uint16_t* x, uint32_t dim, uint32_t nb);
+}
+#endif
+
 static uint16_t f32_to_bf16(float f) {
   uint32_t u;
   std::memcpy(&u, &f, 4);
@@ -80,6 +86,19 @@ int main() {
       return 1;
     }
   }
+#ifdef AFF_WITH_RUST
+  {
+    std::vector<uint16_t> rust_buf = buf;
+    aff_rust_o_fp8_qdq_block32(rust_buf.data(), 64, 2);
+    for (size_t i = 0; i < ref.size(); ++i) {
+      if (rust_buf[i] != ref[i]) {
+        std::fprintf(stderr, "FAIL: Rust QDQ mismatch at %zu: got %04x ref %04x\n",
+                     i, rust_buf[i], ref[i]);
+        return 1;
+      }
+    }
+  }
+#endif
   std::printf("PASS: test_o_fp8_qdq\n");
   return 0;
 }
