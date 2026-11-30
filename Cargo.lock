@@ -17,6 +17,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "aff-cli"
+version = "0.6.0"
+dependencies = [
+ "aff-chat",
+ "aff-core",
+ "aff-cpu-ops",
+ "aff-draft",
+ "aff-engine",
+ "aff-engram",
+ "aff-ffi",
+ "aff-format",
+ "aff-gpu",
+ "aff-pcache",
+ "aff-placement",
+ "aff-quant",
+ "aff-server",
+ "aff-tokenizer",
+ "aff-ui",
+ "aff-vision",
+ "libc",
+ "parking_lot",
+]
+
+[[package]]
 name = "aff-core"
 version = "0.6.0"
 dependencies = [
@@ -42,6 +66,25 @@ version = "0.6.0"
 dependencies = [
  "crossbeam-channel",
  "parking_lot",
+]
+
+[[package]]
+name = "aff-engine"
+version = "0.6.0"
+dependencies = [
+ "aff-core",
+ "aff-cpu-ops",
+ "aff-draft",
+ "aff-engram",
+ "aff-format",
+ "aff-gpu",
+ "aff-placement",
+ "aff-quant",
+ "aff-ui",
+ "libc",
+ "parking_lot",
+ "rayon",
+ "thiserror",
 ]
 
 [[package]]

@@ -1,0 +1,1529 @@
+//! OpenAI-compatible HTTP/SSE serving mode for `affinity`.
+
+use crate::cli::{gcd_u64, AFF_BUILD_STAMP, AFF_GIT_SHA, AFF_VERSION};
+use crate::runtime::{kv_part_from_u8, EngineRuntime, RunView};
+use aff_chat::{
+    encode_messages, parse_completion, split_thinking_fallback, ChatMsg, EncodeOpts,
+    ReasoningEffort, ThinkingMode, ToolBlockScanState, ToolCall, ToolDef, K_EOS_STR, K_THINK_END,
+};
+use aff_core::SamplerConfig;
+use aff_draft::{reply_reserve_within, BudgetHook, ThinkingBudget};
+use aff_engine::{launch_suffix_acquire, spec_decode, BlockOut, PrefillVision, SeqState};
+use aff_gpu::{
+    free_vram_checked, gfx12_devices, pci_bus_id, AffKvPart, AFF_GPU_MAX_DEVICES,
+};
+use aff_server::{
+    sanitize_utf8, utf8_safe_end, CompletionRequest, Delta, GenResult, GenerateFn, Server,
+    ServerContext, ToolCallIO,
+};
+use aff_ui::{Dashboard, Stage};
+use std::borrow::Cow;
+use std::ffi::c_void;
+use std::fs;
+use std::io::{self, BufRead};
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+static G_STOP: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_signal(_sig: libc::c_int) {
+    G_STOP.store(true, Ordering::Release);
+}
+
+fn read_sysfs_u64(path: &str) -> Option<u64> {
+    fs::read_to_string(path).ok()?.trim().parse::<u64>().ok()
+}
+
+fn env_int(k: &str, def: i32) -> i32 {
+    std::env::var(k)
+        .ok()
+        .and_then(|s| s.trim().parse::<i32>().ok())
+        .unwrap_or(def)
+}
+
+fn env_f32(k: &str, def: f32) -> f32 {
+    std::env::var(k)
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .unwrap_or(def)
+}
+
+fn env_bool_default_on(k: &str) -> bool {
+    match std::env::var(k) {
+        Ok(v) if !v.is_empty() && v == "0" => false,
+        _ => true,
+    }
+}
+
+fn env_bool_default_off(k: &str) -> bool {
+    match std::env::var(k) {
+        Ok(v) if !v.is_empty() && v != "0" => true,
+        _ => false,
+    }
+}
+
+fn random_seed_u64() -> u64 {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut buf = [0u8; 8];
+    if let Ok(mut f) = fs::File::open("/dev/urandom") {
+        use std::io::Read;
+        if f.read_exact(&mut buf).is_ok() {
+            let v = u64::from_le_bytes(buf);
+            if v != 0 {
+                return v;
+            }
+        }
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut x = nanos ^ c.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+fn compute_effort_budget(effort: &str, default_effort: i32) -> i32 {
+    match effort {
+        "none" | "off" | "0" => default_effort,
+        "low" => 50,
+        "medium" => 60,
+        "high" => 75,
+        "xhigh" => 90,
+        "max" => 100,
+        s if !s.is_empty() && s.len() <= 3 && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse::<i32>().unwrap_or(default_effort).clamp(1, 100)
+        }
+        _ => default_effort,
+    }
+}
+
+fn build_encode_opts(req: &CompletionRequest, v41: bool, default_effort: i32) -> EncodeOpts {
+    let thinking_mode = if req.thinking_mode == "chat" {
+        ThinkingMode::Chat
+    } else {
+        ThinkingMode::Thinking
+    };
+    let suppress_final_think = req.suppress_final_think && thinking_mode == ThinkingMode::Thinking;
+    let reasoning_effort = match req.reasoning_effort.as_str() {
+        "low" => ReasoningEffort::Low,
+        "high" => ReasoningEffort::High,
+        _ => ReasoningEffort::Max,
+    };
+    let effort_budget = if v41 {
+        compute_effort_budget(&req.reasoning_effort, default_effort)
+    } else {
+        default_effort
+    };
+    EncodeOpts {
+        thinking_mode,
+        suppress_final_think,
+        reasoning_effort,
+        v41,
+        effort_budget,
+        ..EncodeOpts::default()
+    }
+}
+
+struct PrefillAliveGuard<'a> {
+    model: &'a aff_engine::Model,
+}
+
+impl<'a> PrefillAliveGuard<'a> {
+    unsafe fn new(model: &'a aff_engine::Model, cb: *mut c_void) -> Self {
+        unsafe extern "C" fn tramp(ctx: *mut c_void) -> bool {
+            let f = &mut *(ctx as *mut &mut dyn FnMut() -> bool);
+            f()
+        }
+        model.set_prefill_alive(Some(tramp), cb);
+        Self { model }
+    }
+}
+
+impl Drop for PrefillAliveGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.model.set_prefill_alive(None, ptr::null_mut());
+        }
+    }
+}
+
+const K_TOOL_SENTINELS: [&str; 7] = [
+    "\n\n<\u{FF5C}DSML\u{FF5C}tool_calls",
+    "\n\n<\u{FF5C}DSML\u{FF5C} calls",
+    "\n\n<\u{FF5C}DSML\u{FF5C}",
+    "<\u{FF5C}DSML\u{FF5C} calls",
+    "<\u{FF5C}DSML\u{FF5C}tool_calls",
+    "<\u{FF5C}DSML\u{FF5C}",
+    "<invoke",
+];
+
+fn trailing_overlap_holdback(raw: &str, streamed: usize, end: usize, needle: &str) -> usize {
+    if needle.is_empty() || end <= streamed {
+        return end;
+    }
+    let max_back = (needle.len() - 1).min(end - streamed);
+    let rb = raw.as_bytes();
+    let nb = needle.as_bytes();
+    for back in (1..=max_back).rev() {
+        if rb[end - back..end] == nb[..back] {
+            return end - back;
+        }
+    }
+    end
+}
+
+pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
+    let mut srv = Server::new();
+    srv.set_model_name(if rt.model.config().v41 {
+        "DeepSeek-V4.1-Flash"
+    } else {
+        "DeepSeek-V4-Flash"
+    });
+    srv.set_slots(rt.args.slots);
+
+    // Pre-resolve sysfs VRAM paths for /health.
+    struct SysfsVramPath {
+        dev: i32,
+        total_path: String,
+        used_path: String,
+    }
+    let devs = {
+        let pd = rt.placement_ref().devices();
+        if !pd.is_empty() {
+            pd
+        } else {
+            gfx12_devices().unwrap_or_default()
+        }
+    };
+    let mut vram_paths = Vec::with_capacity(devs.len());
+    for d in devs {
+        let mut sp = SysfsVramPath {
+            dev: d,
+            total_path: String::new(),
+            used_path: String::new(),
+        };
+        if let Ok(bus) = pci_bus_id(d) {
+            let low = bus.to_ascii_lowercase();
+            let base = format!("/sys/bus/pci/devices/{low}");
+            let tp = format!("{base}/mem_info_vram_total");
+            let up = format!("{base}/mem_info_vram_used");
+            if read_sysfs_u64(&tp).is_some() && read_sysfs_u64(&up).is_some() {
+                sp.total_path = tp;
+                sp.used_path = up;
+            }
+        }
+        vram_paths.push(sp);
+    }
+    let vram_paths = Arc::new(vram_paths);
+
+    let rt_res = Arc::clone(&rt);
+    let rt_vram = Arc::clone(&rt);
+    let rt_vram_st = Arc::clone(&rt);
+    let rt_pre = Arc::clone(&rt);
+    let vp_clone = Arc::clone(&vram_paths);
+
+    let vram_wait_ms = std::env::var("AFF_VRAM_WAIT_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0);
+
+    let srv_ctx = ServerContext {
+        status: "ok".into(),
+        version: AFF_VERSION.into(),
+        git_sha: AFF_GIT_SHA.into(),
+        build_stamp: AFF_BUILD_STAMP.into(),
+        get_resident_experts: Some(Arc::new(move || {
+            let p = rt_res.placement_ref();
+            (p.stats().resident_experts + p.bonus_shards()) as i64
+        })),
+        get_free_vram_mib: Some(Arc::new(move || {
+            let mut out = Vec::with_capacity(vp_clone.len());
+            for sp in vp_clone.iter() {
+                if !sp.total_path.is_empty() {
+                    if let (Some(tot), Some(used)) =
+                        (read_sysfs_u64(&sp.total_path), read_sysfs_u64(&sp.used_path))
+                    {
+                        if used <= tot {
+                            out.push((tot - used) / 1_048_576);
+                            continue;
+                        }
+                    }
+                    out.push(0);
+                } else if let Ok((fb, _)) = free_vram_checked(sp.dev) {
+                    out.push(fb / 1_048_576);
+                } else {
+                    out.push(0);
+                }
+            }
+            out
+        })),
+        preflight_check: Some(Arc::new(move |req: &mut CompletionRequest| -> String {
+            if req.n > 1 {
+                return "n > 1 is not supported: this engine decodes one sequence per request"
+                    .into();
+            }
+            let tc = req.tool_choice.as_str();
+            if !tc.is_empty() && tc != "auto" && tc != "none" {
+                return format!(
+                    "tool_choice \"{tc}\" requires constrained decoding, which this engine does not implement. Send \"auto\" or \"none\"."
+                );
+            }
+            let mut msgs: Vec<ChatMsg<'_>> = Vec::new();
+            let mut has_image = false;
+            if req.messages.is_empty() {
+                msgs.push(ChatMsg::new("user", req.prompt.as_str()));
+            } else {
+                msgs.reserve(req.messages.len());
+                for m_in in &req.messages {
+                    if !matches!(
+                        m_in.role.as_str(),
+                        "system" | "user" | "assistant" | "tool" | "latest_reminder"
+                    ) {
+                        return format!("unsupported message role \"{}\"", m_in.role);
+                    }
+                    if m_in.role == "user" && m_in.has_image && !m_in.image_data.is_empty() {
+                        has_image = true;
+                    }
+                    let mut m = ChatMsg {
+                        role: Cow::Borrowed(m_in.role.as_str()),
+                        content: Cow::Borrowed(m_in.content.as_str()),
+                        reasoning_content: Cow::Borrowed(m_in.reasoning_content.as_str()),
+                        tool_call_id: Cow::Borrowed(m_in.tool_call_id.as_str()),
+                        ..ChatMsg::default()
+                    };
+                    for t in &m_in.tool_calls {
+                        m.tool_calls.push(ToolCall {
+                            id: Cow::Borrowed(t.id.as_str()),
+                            name: Cow::Borrowed(t.name.as_str()),
+                            arguments: Cow::Borrowed(t.arguments.as_str()),
+                            ns: Cow::Borrowed(t.ns.as_str()),
+                        });
+                    }
+                    msgs.push(m);
+                }
+            }
+            let want_tools = !req.tools.is_empty() && tc != "none";
+            if want_tools || !req.response_format.is_empty() {
+                if msgs.is_empty() || msgs[0].role != "system" {
+                    msgs.insert(0, ChatMsg::new("system", ""));
+                }
+                if want_tools {
+                    for t in &req.tools {
+                        msgs[0].tools.push(ToolDef::borrowed(t.as_str(), "", ""));
+                    }
+                }
+                msgs[0].response_format = Cow::Borrowed(req.response_format.as_str());
+            }
+            let any_text = msgs
+                .iter()
+                .any(|m| !m.content.is_empty() || !m.tool_calls.is_empty() || !m.tools.is_empty());
+            if !any_text {
+                return "every message is empty — if the client sends content as typed blocks, this build reads only the \"text\" type".into();
+            }
+            if !has_image {
+                if let Some(ref tok) = rt_pre.tok {
+                    if tok.vocab_size() > 0 {
+                        let eo = build_encode_opts(
+                            req,
+                            rt_pre.model.config().v41,
+                            rt_pre.args.default_effort,
+                        );
+                        let raw_mode = rt_pre.args.raw_completions && req.raw_prompt;
+                        let prompt = if raw_mode {
+                            req.prompt.clone()
+                        } else {
+                            encode_messages(&msgs, &eo)
+                        };
+                        let ids = tok.encode(&prompt, false);
+                        let max_kv = rt_pre.args.max_kv_positions;
+                        if (ids.len() as u64) + 32 >= max_kv {
+                            return format!(
+                                "context_length_exceeded: the prompt is {} tokens and this engine serves at most {} (--kv-size {max_kv})",
+                                ids.len(),
+                                max_kv.saturating_sub(32)
+                            );
+                        }
+                        req.preencoded_ids = ids;
+                        req.has_preencoded_ids = true;
+                    }
+                }
+            }
+            String::new()
+        })),
+        resize_vram: Some(Arc::new(move |reserve_mib: i64, device: i32| {
+            let _step = rt_vram.engine_mu.lock();
+            unsafe {
+                rt_vram.dense_mut().sync_devices();
+            }
+            {
+                let pc = rt_vram.prefix_cache.lock();
+                if pc.ready() {
+                    pc.drain();
+                }
+            }
+            // SAFETY: serialized under `engine_mu`.
+            let plc_mut = unsafe { rt_vram.placement_mut() };
+            plc_mut
+                .vram_elastic_resize(reserve_mib, device)
+                .map_err(|e| e.to_string())
+        })),
+        get_vram_elastic_status: Some(Arc::new(move || {
+            rt_vram_st.placement_ref().vram_elastic_status()
+        })),
+        vram_wait_ms,
+    };
+    srv.set_context(srv_ctx);
+
+    let rt_gen = Arc::clone(&rt);
+    let gen: GenerateFn = Arc::new(move |req, sink, slot| handle_request(&rt_gen, req, sink, slot));
+
+    if let Err(e) = srv.start(&rt.args.host, rt.args.port, gen) {
+        aff_ui::log::err(&format!("server: {e}\n"));
+        return 1;
+    }
+
+    let bound_port = srv.port();
+    aff_ui::log::out(&format!(
+        "listening on http://{}:{bound_port}  (hit rate will be reported on exit)\n",
+        rt.args.host
+    ));
+    let addr = format!("http://{}:{bound_port}", rt.args.host);
+    *rt.serve_addr.lock() = addr.clone();
+    Dashboard::global().stage(Stage::Serve, &addr, -1.0);
+
+    if Dashboard::global().running() {
+        while !Dashboard::global().quit_requested() && !G_STOP.load(Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    } else if unsafe { libc::isatty(libc::STDIN_FILENO) } != 0 {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(l) if l.starts_with('q') => break,
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+    } else {
+        unsafe {
+            libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+            libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
+        }
+        while !G_STOP.load(Ordering::Acquire) {
+            unsafe {
+                libc::pause();
+            }
+        }
+    }
+
+    srv.stop();
+    {
+        let pc = rt.prefix_cache.lock();
+        if pc.ready() {
+            let p = pc.stats();
+            aff_ui::log::out(&format!(
+                "prefix cache: {}/{} requests resumed, {} tokens restored, {} blocks written ({} evicted), {} checkpoints, {:.1} GiB read / {:.1} GiB written\n",
+                p.hits,
+                p.lookups,
+                p.tokens_restored,
+                p.blocks_written,
+                p.blocks_evicted,
+                p.ckpts_written,
+                (p.bytes_read as f64) / 1_073_741_824.0,
+                (p.bytes_written as f64) / 1_073_741_824.0
+            ));
+            if p.verify_misses != 0 {
+                aff_ui::log::out(&format!(
+                    "prefix cache: {} entries failed verification and were not used\n",
+                    p.verify_misses
+                ));
+            }
+        }
+    }
+    0
+}
+
+fn handle_request(
+    rt: &Arc<EngineRuntime>,
+    req: &CompletionRequest,
+    sink: &mut dyn FnMut(&str, Delta, bool) -> bool,
+    slot: u32,
+) -> GenResult {
+    let mut res = GenResult::new();
+    let c = rt.model.config();
+
+    let mut req_image_b64 = String::new();
+    for m_in in &req.messages {
+        if m_in.role == "user" && m_in.has_image && !m_in.image_data.is_empty() {
+            req_image_b64 = m_in.image_data.clone();
+            break;
+        }
+    }
+    let mut vision_embeddings: Vec<f32> = Vec::new();
+    let mut n_vision_tokens = 0u32;
+    if !req_image_b64.is_empty() {
+        if let Some(ref vit) = rt.vit {
+            match vit.process_base64_image(&req_image_b64) {
+                Ok((embs, ntok)) => {
+                    vision_embeddings = embs;
+                    n_vision_tokens = ntok;
+                }
+                Err(e) => {
+                    aff_ui::log::err(&format!(
+                        "warning: vision processing failed ({e}) — continuing as text-only\n"
+                    ));
+                    req_image_b64.clear();
+                }
+            }
+        }
+    }
+
+    let mut msgs: Vec<ChatMsg<'_>> = Vec::new();
+    if req.messages.is_empty() {
+        msgs.push(ChatMsg::new("user", req.prompt.as_str()));
+    } else {
+        for m_in in &req.messages {
+            let content: Cow<'_, str> = if m_in.role == "user"
+                && m_in.has_image
+                && !req_image_b64.is_empty()
+                && n_vision_tokens > 0
+                && !m_in.content.contains("<\u{FF5C}deepseek_image\u{FF5C}>")
+            {
+                Cow::Owned(format!("<\u{FF5C}deepseek_image\u{FF5C}>\n{}", m_in.content))
+            } else {
+                Cow::Borrowed(m_in.content.as_str())
+            };
+            let mut m = ChatMsg {
+                role: Cow::Borrowed(m_in.role.as_str()),
+                content,
+                reasoning_content: Cow::Borrowed(m_in.reasoning_content.as_str()),
+                tool_call_id: Cow::Borrowed(m_in.tool_call_id.as_str()),
+                ..ChatMsg::default()
+            };
+            for t in &m_in.tool_calls {
+                m.tool_calls.push(ToolCall {
+                    id: Cow::Borrowed(t.id.as_str()),
+                    name: Cow::Borrowed(t.name.as_str()),
+                    arguments: Cow::Borrowed(t.arguments.as_str()),
+                    ns: Cow::Borrowed(t.ns.as_str()),
+                });
+            }
+            msgs.push(m);
+        }
+    }
+
+    for m in &msgs {
+        if !matches!(
+            m.role.as_ref(),
+            "system" | "user" | "assistant" | "tool" | "latest_reminder"
+        ) {
+            res.error = format!("unsupported message role \"{}\"", m.role);
+            return res;
+        }
+    }
+    if req.n > 1 {
+        res.error = "n > 1 is not supported: this engine decodes one sequence per request".into();
+        return res;
+    }
+    let tc = req.tool_choice.as_str();
+    if !tc.is_empty() && tc != "auto" && tc != "none" {
+        res.error = format!(
+            "tool_choice \"{tc}\" requires constrained decoding, which this engine does not implement. Send \"auto\" or \"none\"."
+        );
+        return res;
+    }
+
+    let want_tools = !req.tools.is_empty() && tc != "none";
+    if want_tools || !req.response_format.is_empty() {
+        if msgs.is_empty() || msgs[0].role != "system" {
+            msgs.insert(0, ChatMsg::new("system", ""));
+        }
+        if want_tools {
+            for t in &req.tools {
+                msgs[0].tools.push(ToolDef::borrowed(t.as_str(), "", ""));
+            }
+        }
+        msgs[0].response_format = Cow::Borrowed(req.response_format.as_str());
+    }
+
+    let eo = build_encode_opts(req, c.v41, rt.args.default_effort);
+    let any_text = msgs
+        .iter()
+        .any(|m| !m.content.is_empty() || !m.tool_calls.is_empty() || !m.tools.is_empty());
+    if !any_text {
+        res.error = "every message is empty — if the client sends content as typed blocks, this build reads only the \"text\" type".into();
+        return res;
+    }
+
+    let raw_mode = rt.args.raw_completions && req.raw_prompt;
+    let mut ids = if req_image_b64.is_empty() && req.has_preencoded_ids {
+        req.preencoded_ids.clone()
+    } else {
+        let prompt = if raw_mode {
+            req.prompt.clone()
+        } else {
+            encode_messages(&msgs, &eo)
+        };
+        if let Some(ref tok) = rt.tok {
+            if tok.vocab_size() > 0 {
+                tok.encode(&prompt, false)
+            } else {
+                vec![1]
+            }
+        } else {
+            vec![1]
+        }
+    };
+
+    let mut pv_start = 0u32;
+    let mut pv_count = 0u32;
+    if !req_image_b64.is_empty() && n_vision_tokens > 0 && rt.vit.is_some() {
+        if let Some(img_idx) = ids.iter().position(|&id| id == 129264) {
+            let mut new_ids = Vec::with_capacity(ids.len() + (n_vision_tokens as usize) - 1);
+            new_ids.extend_from_slice(&ids[..img_idx]);
+            new_ids.resize(new_ids.len() + (n_vision_tokens as usize), 129264);
+            new_ids.extend_from_slice(&ids[img_idx + 1..]);
+            ids = new_ids;
+            pv_start = img_idx as u32;
+            pv_count = n_vision_tokens;
+        }
+    }
+    let pv_opt = if pv_count > 0 {
+        Some(PrefillVision {
+            embeddings: &vision_embeddings,
+            start: pv_start,
+            count: pv_count,
+        })
+    } else {
+        None
+    };
+
+    let max_kv = rt.args.max_kv_positions;
+    if (ids.len() as u64) + 32 >= max_kv {
+        res.error = format!(
+            "context_length_exceeded: the prompt is {} tokens and this engine serves at most {} (--kv-size {max_kv})",
+            ids.len(),
+            max_kv.saturating_sub(32)
+        );
+        return res;
+    }
+
+    let ctx_room = max_kv.saturating_sub((ids.len() as u64) + 32);
+    let no_budget = std::env::var("AFF_NOBUDGET_MAX_TOKENS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|&v| v > 0)
+        .map_or(ctx_room, |v| ctx_room.min(v));
+    let asked = if req.has_max_tokens {
+        req.max_tokens as u64
+    } else {
+        no_budget
+    };
+    let floored = req.has_max_tokens && asked < (rt.args.max_tokens_floor as u64);
+    let total_budget = ctx_room.min(asked.max(rt.args.max_tokens_floor as u64)) as u32;
+
+    let mut st = SeqState::default();
+    rt.weight_verify("pre-request");
+    rt.model
+        .init_state(&mut st, (ids.len() as u64) + (total_budget as u64) + 8);
+    let mut hist = ids.clone();
+
+    let mut blk = BlockOut {
+        per_position_head: false,
+        tap_keep: c.sliding,
+        ..BlockOut::default()
+    };
+
+    let n_pre = if ids.is_empty() {
+        0u32
+    } else {
+        (ids.len() - 1) as u32
+    };
+    let mut from = 0u32;
+    let mut matched_blocks = 0u32;
+    let mut last_ckpt_pos = 0u32;
+
+    let pcache_ready = rt.prefix_cache.lock().ready();
+    let pcache_block_tokens = rt.prefix_cache.lock().block_tokens();
+    if pcache_ready && n_pre != 0 && pv_count == 0 {
+        let mut rerr = String::new();
+        let hit;
+        {
+            let _step = rt.engine_mu.lock();
+            unsafe {
+                rt.dense_mut().set_slot(slot);
+            }
+            let mut pc = rt.prefix_cache.lock();
+            hit = pc.lookup(&ids[..n_pre as usize], Some(&mut matched_blocks));
+            if hit != 0 {
+                rt.kv_reserve_for((hit as u64) + 2);
+                match pc.restore(&ids[..n_pre as usize], hit) {
+                    Ok(()) => {
+                        rt.model.restore_state(&mut st, hit, Some(&ids));
+                        from = hit;
+                        last_ckpt_pos = hit;
+                    }
+                    Err(e) => rerr = e.to_string(),
+                }
+            }
+        }
+        let mut idh = 1469598103934665603u64;
+        let nlead = n_pre.min(pcache_block_tokens);
+        for &tok_id in &ids[..nlead as usize] {
+            for b in tok_id.to_le_bytes() {
+                idh ^= b as u64;
+                idh = idh.wrapping_mul(1099511628211u64);
+            }
+        }
+        aff_ui::log::err(&format!(
+            "prefix cache: {from}/{n_pre} prompt tokens restored, {} to prefill ({matched_blocks} blocks of {} matched, lead {nlead} tok {idh:016x})\n",
+            n_pre - from,
+            if pcache_block_tokens > 0 { n_pre / pcache_block_tokens } else { 0 }
+        ));
+        if hit != 0 && from == 0 {
+            aff_ui::log::err(&format!(
+                "prefix cache: {rerr} — prefilling {n_pre} tokens from scratch\n"
+            ));
+        }
+    }
+    res.cached_tokens = from;
+
+    let dry_requested = if req.dry_delta < 0.0 {
+        false
+    } else {
+        req.dry_delta > 0.0 || rt.args.sample_cfg.dry_delta > 0.0
+    };
+    let sfx_handle = if n_pre != 0 || !ids.is_empty() {
+        let mut dry_hint = SamplerConfig::default();
+        dry_hint.dry_delta = if dry_requested { 1.0 } else { 0.0 };
+        dry_hint.dry_ngram = rt.args.sample_cfg.dry_ngram;
+        launch_suffix_acquire(&rt.suffix_pool, &ids, Some(&dry_hint))
+    } else {
+        None
+    };
+
+    let promote_min_rem: u32 = std::env::var("AFF_PCACHE_PROMOTE_MIN_REM")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(512);
+    let mut promote = 0u32;
+    if pcache_ready && pv_count == 0 {
+        let b = (matched_blocks as u64) * (pcache_block_tokens as u64);
+        if b > (from as u64) && b + (c.sliding.max(promote_min_rem) as u64) <= (n_pre as u64) {
+            promote = b as u32;
+        }
+    }
+
+    if promote != 0 {
+        if !sink("", Delta::Content, false) {
+            res.finish_reason = "stop".into();
+            let _ = sink("", Delta::Content, true);
+            return res;
+        }
+        let pre_ok = {
+            let _step = rt.engine_mu.lock();
+            unsafe {
+                rt.dense_mut().set_slot(slot);
+            }
+            rt.kv_reserve_for((promote as u64) + 2);
+            rt.watch_prefill(true);
+            let mut hb_closure = || sink("", Delta::Content, false);
+            let mut hb_trait: &mut dyn FnMut() -> bool = &mut hb_closure;
+            let ok = {
+                let _guard = unsafe {
+                    PrefillAliveGuard::new(&rt.model, &mut hb_trait as *mut _ as *mut c_void)
+                };
+                rt.model.forward_prefill_simple(
+                    &ids[from as usize..promote as usize],
+                    &mut st,
+                    None,
+                    true,
+                    Some(&mut blk),
+                    None,
+                )
+            };
+            unsafe {
+                rt.dense_mut().sync_devices();
+                if rt.dense_ref().n_slots() > 1 {
+                    rt.dense_mut().tp_reset_seq();
+                }
+            }
+            rt.watch_prefill(false);
+            if ok {
+                let mut pc = rt.prefix_cache.lock();
+                if let Err(e) = pc.publish(&ids[..promote as usize]) {
+                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                } else {
+                    last_ckpt_pos = promote;
+                    aff_ui::log::err(&format!(
+                        "prefix cache: promoted a resume point at {promote} ({matched_blocks} blocks held)\n"
+                    ));
+                }
+            }
+            ok
+        };
+        if !pre_ok || !sink("", Delta::Content, false) {
+            Dashboard::global().stage(Stage::Serve, &rt.serve_addr.lock(), -1.0);
+            res.finish_reason = "stop".into();
+            let _ = sink("", Delta::Content, true);
+            return res;
+        }
+        from = promote;
+    }
+
+    let stride_blocks: u32 = std::env::var("AFF_PCACHE_STRIDE_BLOCKS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(64);
+    let prefill_ckpt_on = env_bool_default_off("AFF_PCACHE_PREFILL_CKPT");
+    let prefill_ckpt_pos = if prefill_ckpt_on && pcache_ready && pv_count == 0 {
+        if rt.args.dspark_on {
+            n_pre.saturating_sub(c.sliding)
+        } else {
+            n_pre
+        }
+    } else {
+        0
+    };
+
+    while n_pre > from {
+        let mut target = n_pre;
+        if pcache_ready && pv_count == 0 && stride_blocks > 0 {
+            let b_tok = pcache_block_tokens as u64;
+            let raw_stride = (stride_blocks as u64) * b_tok;
+            let mut step = raw_stride;
+            let pc_chunk = rt.args.prefill_chunk as u64;
+            if pc_chunk > 0 && b_tok > 0 {
+                let g = gcd_u64(pc_chunk, b_tok);
+                let unit = (pc_chunk / g) * b_tok;
+                if unit > 0 && unit <= raw_stride * 2 {
+                    step = raw_stride.div_ceil(unit) * unit;
+                } else {
+                    step = raw_stride.div_ceil(pc_chunk) * pc_chunk;
+                }
+            }
+            let next_ckpt = (from as u64) + step;
+            if next_ckpt > (from as u64)
+                && next_ckpt < (n_pre as u64)
+                && next_ckpt + (c.sliding as u64) <= (n_pre as u64)
+            {
+                target = next_ckpt as u32;
+            }
+        }
+        if prefill_ckpt_pos > from
+            && prefill_ckpt_pos < target
+            && prefill_ckpt_pos >= last_ckpt_pos + pcache_block_tokens
+        {
+            target = prefill_ckpt_pos;
+        }
+        if !sink("", Delta::Content, false) {
+            res.finish_reason = "stop".into();
+            let _ = sink("", Delta::Content, true);
+            return res;
+        }
+        let pre_ok = {
+            let _step = rt.engine_mu.lock();
+            unsafe {
+                rt.dense_mut().set_slot(slot);
+            }
+            rt.kv_reserve_for(if target == n_pre {
+                (ids.len() as u64) + 2
+            } else {
+                (target as u64) + 2
+            });
+            rt.watch_prefill(true);
+            let mut hb_closure = || sink("", Delta::Content, false);
+            let mut hb_trait: &mut dyn FnMut() -> bool = &mut hb_closure;
+            let ok = {
+                let _guard = unsafe {
+                    PrefillAliveGuard::new(&rt.model, &mut hb_trait as *mut _ as *mut c_void)
+                };
+                rt.model.forward_prefill_simple(
+                    &ids[from as usize..target as usize],
+                    &mut st,
+                    None,
+                    true,
+                    Some(&mut blk),
+                    pv_opt.as_ref(),
+                )
+            };
+            unsafe {
+                rt.dense_mut().sync_devices();
+                if rt.dense_ref().n_slots() > 1 {
+                    rt.dense_mut().tp_reset_seq();
+                }
+            }
+            rt.watch_prefill(false);
+            if ok && target < n_pre && pcache_ready {
+                let mut pc = rt.prefix_cache.lock();
+                if let Err(e) = pc.publish(&ids[..target as usize]) {
+                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                } else {
+                    last_ckpt_pos = target;
+                    if target == prefill_ckpt_pos {
+                        aff_ui::log::err(&format!(
+                            "prefix cache: prefill checkpoint at {target}/{n_pre} tokens\n"
+                        ));
+                    } else {
+                        aff_ui::log::err(&format!(
+                            "prefix cache: stride checkpoint at {target}/{n_pre} tokens\n"
+                        ));
+                    }
+                }
+            }
+            ok
+        };
+        if !pre_ok || !sink("", Delta::Content, false) {
+            Dashboard::global().stage(Stage::Serve, &rt.serve_addr.lock(), -1.0);
+            res.finish_reason = "stop".into();
+            let _ = sink("", Delta::Content, true);
+            return res;
+        }
+        from = target;
+    }
+
+    if prefill_ckpt_pos == n_pre
+        && pcache_ready
+        && pv_count == 0
+        && n_pre >= last_ckpt_pos + pcache_block_tokens
+    {
+        let _step = rt.engine_mu.lock();
+        unsafe {
+            rt.dense_mut().set_slot(slot);
+        }
+        let mut pc = rt.prefix_cache.lock();
+        if let Err(e) = pc.publish(&ids[..n_pre as usize]) {
+            aff_ui::log::err(&format!("prefix cache: {e}\n"));
+        } else {
+            last_ckpt_pos = n_pre;
+            aff_ui::log::err(&format!(
+                "prefix cache: prefill checkpoint at {n_pre} tokens\n"
+            ));
+        }
+    }
+
+    if rt.args.pcache_verify && n_pre != 0 {
+        let _step = rt.engine_mu.lock();
+        unsafe {
+            rt.dense_mut().set_slot(slot);
+        }
+        const PART_NAMES: [&str; 6] = ["raw", "comp", "idx8", "idxscale", "hist", "idxhist"];
+        let nrank = rt.dense_ref().ranks().min(AFF_GPU_MAX_DEVICES);
+        let mut h = [1469598103934665603u64; AFF_GPU_MAX_DEVICES];
+        let mut split = 0u32;
+        let mut first_split = String::new();
+        for r in &rt.pcache_regions {
+            let Some(part) = kv_part_from_u8(r.part) else {
+                continue;
+            };
+            let is_raw = part == AffKvPart::Raw;
+            let rows = if r.ratio != 0 {
+                (n_pre / r.ratio) as u64
+            } else if is_raw {
+                (n_pre as u64).min(c.sliding as u64)
+            } else {
+                r.rows
+            };
+            if rows == 0 {
+                continue;
+            }
+            let lo = if is_raw {
+                ((n_pre as u64) - rows) % r.rows
+            } else {
+                0
+            };
+            let n0 = rows.min(r.rows - lo);
+            let n1 = rows - n0;
+            let mut rh = [1469598103934665603u64; AFF_GPU_MAX_DEVICES];
+            for rank in 0..nrank {
+                if let Some(v) = rt
+                    .dense_ref()
+                    .kv_part_hash(part, r.layer, lo, n0, rank, rh[rank])
+                {
+                    rh[rank] = v;
+                }
+                if n1 != 0 {
+                    if let Some(v) = rt
+                        .dense_ref()
+                        .kv_part_hash(part, r.layer, 0, n1, rank, rh[rank])
+                    {
+                        rh[rank] = v;
+                    }
+                }
+                if let Some(v) = rt
+                    .dense_ref()
+                    .kv_part_hash(part, r.layer, lo, n0, rank, h[rank])
+                {
+                    h[rank] = v;
+                }
+                if n1 != 0 {
+                    if let Some(v) = rt
+                        .dense_ref()
+                        .kv_part_hash(part, r.layer, 0, n1, rank, h[rank])
+                    {
+                        h[rank] = v;
+                    }
+                }
+            }
+            let region_split = (1..nrank).any(|rk| rh[rk] != rh[0]);
+            if region_split {
+                if split == 0 {
+                    first_split = format!(
+                        "{} layer {}",
+                        PART_NAMES[(r.part as usize).min(5)],
+                        r.layer
+                    );
+                }
+                split += 1;
+            }
+            let mut cols = String::new();
+            for &hv in &rh[..nrank] {
+                cols.push_str(&format!(" {hv:016x}"));
+            }
+            aff_ui::log::err(&format!(
+                "kv-region pos {n_pre} {:<8} L{:<2} rows {:<7}{cols}\n",
+                PART_NAMES[(r.part as usize).min(5)],
+                r.layer,
+                rows
+            ));
+            if r.ratio != 0 {
+                for q in 1..=4u64 {
+                    let qn = rows * q / 4;
+                    if qn == 0 {
+                        continue;
+                    }
+                    let qh = rt
+                        .dense_ref()
+                        .kv_part_hash(part, r.layer, 0, qn, 0, 1469598103934665603u64)
+                        .unwrap_or(0);
+                    aff_ui::log::err(&format!(
+                        "kv-quart pos {n_pre} {:<8} L{:<2} q{q} rows {:<7} {qh:016x}\n",
+                        PART_NAMES[(r.part as usize).min(5)],
+                        r.layer,
+                        qn
+                    ));
+                }
+            }
+        }
+        let mut totals = String::new();
+        for (rank, &hv) in h[..nrank].iter().enumerate() {
+            totals.push_str(&format!(" rank{rank} {hv:016x}"));
+        }
+        aff_ui::log::err(&format!(
+            "kv-hash: pos {n_pre} restored {from} prefilled {} {totals}  cross-rank splits {split}/{}{}{}\n",
+            n_pre - from,
+            rt.pcache_regions.len(),
+            if split != 0 { " first at " } else { "" },
+            first_split
+        ));
+    }
+
+    // Sampling config for this request.
+    let mut sc = SamplerConfig {
+        temperature: if req.has_temperature {
+            req.temperature
+        } else {
+            1.0
+        },
+        top_p: if req.has_top_p { req.top_p } else { 0.95 },
+        top_k: req.top_k,
+        min_p: req.min_p,
+        repeat_penalty: if req.repeat_penalty > 0.0 && req.repeat_penalty != 1.0 {
+            req.repeat_penalty
+        } else {
+            rt.args.sample_cfg.repeat_penalty
+        },
+        repeat_last_n: if req.repeat_last_n != 0 {
+            req.repeat_last_n
+        } else {
+            rt.args.sample_cfg.repeat_last_n
+        },
+        dry_delta: if req.dry_delta < 0.0 {
+            0.0
+        } else if req.dry_delta > 0.0 {
+            req.dry_delta
+        } else {
+            rt.args.sample_cfg.dry_delta
+        },
+        dry_ngram: rt.args.sample_cfg.dry_ngram,
+        dry_window: rt.args.sample_cfg.dry_window,
+        dry_min_repeats: rt.args.sample_cfg.dry_min_repeats,
+        seed: if req.seed != 0 {
+            req.seed
+        } else {
+            random_seed_u64()
+        },
+    };
+    let _ = &mut sc;
+
+    let arm_budget = !raw_mode
+        && eo.thinking_mode == ThinkingMode::Thinking
+        && !eo.suppress_final_think
+        && !rt.think_close_ids.is_empty()
+        && (total_budget as usize) > rt.think_close_ids.len() + 1
+        && rt.args.think_reply_reserve > 0;
+    let mut budget_opt = if arm_budget {
+        let hook = BudgetHook {
+            close_token_ids: rt.think_close_ids.clone(),
+            marker_token_ids: rt.think_marker_ids.clone(),
+            hard_limit_remaining: reply_reserve_within(
+                rt.args.think_reply_reserve,
+                total_budget as i32,
+            ),
+            loop_span: 64,
+            loop_repeats: rt.args.think_loop_repeats,
+            freeze_enabled: rt.args.think_freeze_breaker,
+            freeze_min_tokens: 512,
+            freeze_window: 256,
+            freeze_nl_thresh: 64,
+            freeze_distinct_max: env_int("AFF_THINK_FREEZE_DISTINCT", 56).max(1),
+            freeze_nl_token_ids: rt.think_nl_ids.clone(),
+            freeze_nl_is_sorted: true,
+            short_loop_span: env_int("AFF_THINK_SHORT_LOOP_SPAN", 16).max(0),
+            short_loop_repeats: env_int("AFF_THINK_SHORT_LOOP_REPEATS", 3).max(0),
+            short_loop_window: env_int("AFF_THINK_SHORT_LOOP_WINDOW", 1024).max(1),
+            novelty_window: env_int("AFF_THINK_NOVELTY_WINDOW", 512).max(0),
+            novelty_min_ratio: env_f32("AFF_THINK_NOVELTY_MIN", 0.28).clamp(0.0, 1.0),
+            novelty_min_tokens: env_int("AFF_THINK_NOVELTY_MIN_TOKENS", 1024).max(0),
+            short_novelty_window: env_int("AFF_THINK_SHORT_NOVELTY_WINDOW", 128).max(0),
+            short_novelty_min_tokens: env_int("AFF_THINK_SHORT_NOVELTY_MIN_TOKENS", 160).max(0),
+            short_novelty_min_ratio: env_f32("AFF_THINK_SHORT_NOVELTY_MIN", 0.20).clamp(0.0, 1.0),
+        };
+        Some(ThinkingBudget::new(Some(hook), total_budget as i32))
+    } else {
+        None
+    };
+
+    let gen_tm = if eo.thinking_mode == ThinkingMode::Thinking && !eo.suppress_final_think {
+        ThinkingMode::Thinking
+    } else {
+        ThinkingMode::Chat
+    };
+    let think_ckpt_on = env_bool_default_on("AFF_PCACHE_THINK_CKPT");
+    let mut think_ckpt_armed =
+        think_ckpt_on && pcache_ready && !raw_mode && gen_tm == ThinkingMode::Thinking && pv_count == 0;
+    let think_ckpt_pending = Arc::new(AtomicBool::new(false));
+    let think_ckpt_pending_chk = Arc::clone(&think_ckpt_pending);
+    let dry_reset_on_think_close = env_bool_default_on("AFF_DRY_RESET_ON_THINK_CLOSE");
+    let dry_floor_val = Arc::new(AtomicU64::new(hist.len() as u64));
+    let dry_floor_emit = Arc::clone(&dry_floor_val);
+    let hist_len_tracker = Arc::new(AtomicU64::new(hist.len() as u64));
+    let hist_len_emit = Arc::clone(&hist_len_tracker);
+
+    let mut raw = String::new();
+    let mut streamed = 0usize;
+    let mut saw_marker = false;
+    let mut marker_at: Option<usize> = None;
+    let mut tool_scan = ToolBlockScanState::default();
+    let mut open_think = !raw_mode && gen_tm == ThinkingMode::Thinking;
+    let mut think_streamed = 0usize;
+    let mut counted_think_tokens = 0u32;
+
+    *rt.run_view.lock() = RunView {
+        prompt_tokens: ids.len() as u64,
+        target: total_budget as u64,
+        base_hist: hist.len(),
+        prefill_rate: 0.0,
+        t0: Instant::now(),
+    };
+    let p_before = rt.model.profile();
+    let t_dec0 = Instant::now();
+
+    let eos_id = rt.tok.as_ref().map_or(-1, |t| t.eos());
+    let first_tok = ids.last().copied().unwrap_or(1);
+
+    let last_ckpt_shared = Arc::new(AtomicU64::new(last_ckpt_pos as u64));
+    let last_ckpt_cb = Arc::clone(&last_ckpt_shared);
+    let hist_for_ckpt: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let hist_for_ckpt_emit = Arc::clone(&hist_for_ckpt);
+    let rt_ckpt = Arc::clone(rt);
+    let base_ids_for_ckpt = ids.clone();
+
+    let made = spec_decode(
+        &rt.model,
+        rt.as_ref(),
+        &rt.ema_buckets,
+        &rt.suffix_pool,
+        rt.args.dspark_on,
+        rt.args.no_routed,
+        slot,
+        &mut st,
+        &blk,
+        first_tok,
+        &mut hist,
+        total_budget,
+        req.ignore_eos,
+        |id| {
+            let cur_hist_len = hist_len_emit.fetch_add(1, Ordering::Relaxed) + 1;
+            hist_for_ckpt_emit.lock().push(id);
+            if eos_id >= 0 && id == eos_id as u32 && !req.ignore_eos {
+                return false;
+            }
+            if let Some(ref tok) = rt.tok {
+                if tok.vocab_size() > 0 {
+                    raw.push_str(&String::from_utf8_lossy(tok.decode_one(id)));
+                }
+            }
+            if raw_mode {
+                let mut safe = raw.len();
+                let mut stopped = false;
+                for stop in &req.stop {
+                    if stop.is_empty() {
+                        continue;
+                    }
+                    if let Some(rel) = raw[streamed..].find(stop.as_str()) {
+                        let at = streamed + rel;
+                        if at < safe {
+                            safe = at;
+                            stopped = true;
+                        }
+                    }
+                }
+                if !stopped {
+                    let orig_safe = safe;
+                    let mut min_safe = orig_safe;
+                    for stop in &req.stop {
+                        min_safe = min_safe.min(trailing_overlap_holdback(
+                            &raw, streamed, orig_safe, stop,
+                        ));
+                    }
+                    safe = streamed.max(utf8_safe_end(raw.as_bytes(), min_safe));
+                }
+                if safe > streamed {
+                    let piece = sanitize_utf8(&raw.as_bytes()[streamed..safe]);
+                    streamed = safe;
+                    if !sink(&piece, Delta::Content, false) {
+                        return false;
+                    }
+                }
+                if stopped {
+                    raw.truncate(safe);
+                }
+                return !stopped;
+            }
+
+            if open_think {
+                let te = raw[think_streamed..].find(K_THINK_END).map(|r| think_streamed + r);
+                let mut safe_r = te.unwrap_or(raw.len());
+                if te.is_none() {
+                    safe_r = trailing_overlap_holdback(&raw, think_streamed, safe_r, K_THINK_END);
+                    safe_r = think_streamed.max(utf8_safe_end(raw.as_bytes(), safe_r));
+                }
+                if safe_r > think_streamed {
+                    let piece = sanitize_utf8(&raw.as_bytes()[think_streamed..safe_r]);
+                    think_streamed = safe_r;
+                    if !sink(&piece, Delta::Reasoning, false) {
+                        return false;
+                    }
+                }
+                let Some(te_pos) = te else {
+                    counted_think_tokens += 1;
+                    return true;
+                };
+                open_think = false;
+                if dry_reset_on_think_close {
+                    dry_floor_emit.store(cur_hist_len, Ordering::Relaxed);
+                }
+                streamed = te_pos + K_THINK_END.len();
+                if think_ckpt_armed {
+                    think_ckpt_armed = false;
+                    let lcp = last_ckpt_shared.load(Ordering::Relaxed);
+                    if cur_hist_len >= lcp + (pcache_block_tokens as u64) {
+                        think_ckpt_pending.store(true, Ordering::Release);
+                    }
+                }
+            }
+
+            if saw_marker {
+                if let Some(ma) = marker_at {
+                    if let Some(ce) = tool_scan.scan(&raw, ma) {
+                        raw.truncate(ce);
+                        return false;
+                    }
+                }
+                return sink("", Delta::Content, false);
+            }
+
+            let mut at: Option<usize> = None;
+            for m in K_TOOL_SENTINELS {
+                if let Some(rel) = raw[streamed..].find(m) {
+                    let pos = streamed + rel;
+                    at = Some(at.map_or(pos, |prev| prev.min(pos)));
+                }
+            }
+            if let Some(pos) = at {
+                saw_marker = true;
+                if marker_at.is_none() {
+                    marker_at = Some(pos);
+                }
+            }
+            let mut safe = at.unwrap_or(raw.len());
+
+            let mut stop_at: Option<usize> = None;
+            for sp in &req.stop {
+                if sp.is_empty() {
+                    continue;
+                }
+                if let Some(rel) = raw[streamed..].find(sp.as_str()) {
+                    let s = streamed + rel;
+                    stop_at = Some(stop_at.map_or(s, |prev| prev.min(s)));
+                }
+            }
+            let hit_stop = stop_at.is_some_and(|s| s <= safe);
+            if hit_stop {
+                safe = stop_at.unwrap();
+            }
+
+            if !saw_marker && !hit_stop {
+                let orig_safe = safe;
+                let mut min_safe = orig_safe;
+                for sen in K_TOOL_SENTINELS {
+                    min_safe = min_safe.min(trailing_overlap_holdback(
+                        &raw, streamed, orig_safe, sen,
+                    ));
+                }
+                for sen in &req.stop {
+                    min_safe = min_safe.min(trailing_overlap_holdback(
+                        &raw, streamed, orig_safe, sen,
+                    ));
+                }
+                safe = streamed.max(utf8_safe_end(raw.as_bytes(), min_safe));
+            }
+            if safe > streamed {
+                let piece = sanitize_utf8(&raw.as_bytes()[streamed..safe]);
+                streamed = safe;
+                if !sink(&piece, Delta::Content, false) {
+                    return false;
+                }
+            }
+            if hit_stop {
+                raw.truncate(stop_at.unwrap());
+                return false;
+            }
+            true
+        },
+        Some(&sc),
+        None,
+        budget_opt.as_mut(),
+        Some(move || think_ckpt_pending_chk.swap(false, Ordering::AcqRel)),
+        Some(move |pub_pos: u32| {
+            if pub_pos == 0 {
+                return;
+            }
+            let mut full = base_ids_for_ckpt.clone();
+            full.extend_from_slice(&hist_for_ckpt.lock());
+            let len = (pub_pos as usize).min(full.len());
+            if len == 0 {
+                return;
+            }
+            let mut pc = rt_ckpt.prefix_cache.lock();
+            if let Err(e) = pc.publish(&full[..len]) {
+                aff_ui::log::err(&format!("prefix cache: {e}\n"));
+            } else {
+                last_ckpt_cb.store(len as u64, Ordering::Relaxed);
+                aff_ui::log::err(&format!(
+                    "prefix cache: think-close checkpoint at {len} tokens\n"
+                ));
+            }
+        }),
+        Some(dry_floor_val.as_ref()),
+        sfx_handle,
+    );
+
+    let t_dec_end = Instant::now();
+    if let Some(ref b) = budget_opt {
+        if b.force_closed() {
+            aff_ui::log::err(&format!(
+                "server: thinking budget force-closed </think> at {}/{total_budget} tokens (reason={})\n",
+                b.thought_tokens(),
+                b.close_reason()
+            ));
+        }
+    }
+    res.prompt_tokens = ids.len() as u32;
+    res.completion_tokens = made;
+    res.reasoning_tokens = budget_opt
+        .as_ref()
+        .map_or(counted_think_tokens, |b| b.thought_tokens() as u32);
+    Dashboard::global().stage(Stage::Serve, &rt.serve_addr.lock(), -1.0);
+
+    // Prefix cache post-turn publish (or deferred post_send after SSE flush).
+    if pcache_ready && !hist.is_empty() {
+        let post_sse = env_bool_default_on("AFF_PCACHE_POST_SSE");
+        let cache_end = if raw_mode && total_budget == 1 {
+            ids.len()
+        } else {
+            hist.len()
+        };
+        let upto = (st.pos as usize).min(cache_end) as u32;
+        {
+            let _step = rt.engine_mu.lock();
+            unsafe {
+                rt.dense_mut().set_slot(slot);
+            }
+            if st.pos > upto {
+                rt.model.rollback(&mut st, upto);
+            }
+            if !post_sse && upto != 0 {
+                let t_pub0 = Instant::now();
+                let mut pc = rt.prefix_cache.lock();
+                if let Err(e) = pc.publish(&hist[..upto as usize]) {
+                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                }
+                let pub_ms = t_pub0.elapsed().as_secs_f64() * 1000.0;
+                if pub_ms > 10.0 {
+                    aff_ui::log::err(&format!(
+                        "prefix cache: published {upto} tokens in {pub_ms:.1} ms\n"
+                    ));
+                }
+            }
+        }
+        if post_sse && upto != 0 {
+            let rt_pub = Arc::clone(rt);
+            let pub_ids = hist;
+            res.post_send = Some(Box::new(move || {
+                let _step = rt_pub.engine_mu.lock();
+                unsafe {
+                    rt_pub.dense_mut().set_slot(slot);
+                }
+                let t_pub0 = Instant::now();
+                let mut pc = rt_pub.prefix_cache.lock();
+                if let Err(e) = pc.publish(&pub_ids[..upto as usize]) {
+                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                }
+                let pub_ms = t_pub0.elapsed().as_secs_f64() * 1000.0;
+                if pub_ms > 10.0 {
+                    aff_ui::log::err(&format!(
+                        "prefix cache: published {upto} tokens in {pub_ms:.1} ms\n"
+                    ));
+                }
+            }));
+        }
+    }
+
+    {
+        let pa = rt.model.profile();
+        let nb = pa.blocks - p_before.blocks;
+        let nd = pa.drafted - p_before.drafted;
+        let na = pa.accepted - p_before.accepted;
+        let el = t_dec_end.duration_since(t_dec0).as_secs_f64();
+        aff_ui::log::err(&format!(
+            "slot {slot}: {made} tok in {el:.2}s ({:.1} t/s), {nb} blocks, {nd} drafted, {na} accepted ({:.1}%, {:.2} tok/block)\n",
+            if el > 0.0 { (made as f64) / el } else { 0.0 },
+            if nd != 0 { 100.0 * (na as f64) / (nd as f64) } else { 0.0 },
+            if nb != 0 { (made as f64) / (nb as f64) } else { 0.0 }
+        ));
+    }
+
+    let hit_budget = total_budget != 0 && made >= total_budget;
+    if open_think {
+        if think_streamed < raw.len() {
+            let _ = sink(
+                &sanitize_utf8(&raw.as_bytes()[think_streamed..]),
+                Delta::Reasoning,
+                false,
+            );
+        }
+    } else if !saw_marker && streamed < raw.len() {
+        let _ = sink(
+            &sanitize_utf8(&raw.as_bytes()[streamed..]),
+            Delta::Content,
+            false,
+        );
+    }
+
+    let clean_raw = sanitize_utf8(raw.as_bytes());
+    if raw_mode {
+        res.content = clean_raw;
+        res.finish_reason = if hit_budget { "length" } else { "stop" }.into();
+        let _ = sink("", Delta::Content, true);
+        return res;
+    }
+
+    let with_eos = format!("{clean_raw}{K_EOS_STR}");
+    let pm = parse_completion(&with_eos, gen_tm);
+    if gen_tm == ThinkingMode::Thinking && !clean_raw.contains(K_THINK_END) {
+        let recovered = parse_completion(&with_eos, ThinkingMode::Chat);
+        if recovered.ok && !recovered.tool_calls.is_empty() {
+            res.reasoning_content = recovered.content;
+            static TC_SEQ: AtomicU64 = AtomicU64::new(0);
+            let tseq = TC_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+            for (i, tc) in recovered.tool_calls.into_iter().enumerate() {
+                res.tool_calls.push(ToolCallIO {
+                    id: format!("call_{tseq}_{i}"),
+                    name: tc.name.into_owned(),
+                    arguments: tc.arguments.into_owned(),
+                    ns: tc.ns.into_owned(),
+                });
+            }
+            res.finish_reason = "tool_calls".into();
+        } else if hit_budget {
+            res.reasoning_content = clean_raw;
+            res.finish_reason = "length".into();
+            let why = if floored {
+                "--max-tokens-floor"
+            } else if req.has_max_tokens {
+                "max_tokens"
+            } else {
+                "the context left after the prompt"
+            };
+            aff_ui::log::err(&format!(
+                "server: the reasoning block did not close within the {total_budget} token budget ({why}), so there is no answer to return. Raise it with --max-tokens-floor, or send thinking_mode \"chat\" to spend the whole budget on the answer.\n"
+            ));
+        } else {
+            res.reasoning_content = clean_raw;
+            res.finish_reason = "stop".into();
+            aff_ui::log::err(&format!(
+                "server: the reasoning block ended early at {made}/{total_budget} tokens before </think>; returning finish_reason \"stop\" with reasoning_content only.\n"
+            ));
+        }
+    } else if !pm.ok {
+        let (rc, ct) = split_thinking_fallback(&clean_raw, gen_tm);
+        res.reasoning_content = rc.to_string();
+        res.content = ct.to_string();
+        aff_ui::log::err(&format!(
+            "server: unframed completion ({}); preserved {} split\n",
+            pm.error,
+            if res.reasoning_content.is_empty() {
+                "raw"
+            } else {
+                "thinking"
+            }
+        ));
+        res.finish_reason = "stop".into();
+    } else {
+        res.content = pm.content;
+        res.reasoning_content = pm.reasoning_content;
+        static TC_SEQ_OK: AtomicU64 = AtomicU64::new(0);
+        let tseq = if pm.tool_calls.is_empty() {
+            0
+        } else {
+            TC_SEQ_OK.fetch_add(1, Ordering::Relaxed) + 1
+        };
+        for (i, tc) in pm.tool_calls.into_iter().enumerate() {
+            res.tool_calls.push(ToolCallIO {
+                id: format!("call_{tseq}_{i}"),
+                name: tc.name.into_owned(),
+                arguments: tc.arguments.into_owned(),
+                ns: tc.ns.into_owned(),
+            });
+        }
+        res.finish_reason = if res.tool_calls.is_empty() {
+            "stop"
+        } else {
+            "tool_calls"
+        }
+        .into();
+    }
+    if hit_budget && res.finish_reason == "stop" {
+        res.finish_reason = "length".into();
+    }
+    let _ = sink("", Delta::Content, true);
+    res
+}

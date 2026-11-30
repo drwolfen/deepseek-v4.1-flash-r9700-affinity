@@ -1,0 +1,20 @@
+[package]
+name = "aff-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aff-core = { workspace = true }
+aff-cpu-ops = { workspace = true }
+aff-draft = { workspace = true }
+aff-engram = { workspace = true }
+aff-format = { workspace = true }
+aff-gpu = { workspace = true }
+aff-placement = { workspace = true }
+aff-quant = { workspace = true }
+aff-ui = { workspace = true }
+libc = { workspace = true }
+parking_lot = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }

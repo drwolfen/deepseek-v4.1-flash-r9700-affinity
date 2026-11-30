@@ -20,6 +20,36 @@ pub struct AffVirtualSpan {
     _private: [u8; 0],
 }
 
+#[repr(C)]
+pub struct AffCppReader {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct AffCppCodebook {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+pub struct AffCppHostPool {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AffHostPoolStats {
+    pub pooled: u64,
+    pub ssd: u64,
+    pub bytes: u64,
+    pub ssd_reads: u64,
+    pub thp_bytes: u64,
+    pub load_seconds: f64,
+    pub load_gbps: f64,
+}
+
+pub type AffUiSinkFn = unsafe extern "C" fn(u8, *const c_char, usize);
+pub type AffUiTeardownFn = unsafe extern "C" fn();
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AffKvDtype {
@@ -614,6 +644,59 @@ pub struct GpuApi {
     pub vram_sample: unsafe extern "C" fn(*mut AffVramSample, usize) -> usize,
     pub pin_host: unsafe extern "C" fn(*mut c_void, usize) -> bool,
     pub unpin_host: unsafe extern "C" fn(*mut c_void),
+
+    // Wave 5 bridge shims
+    pub ops_layout_sizes:
+        unsafe extern "C" fn(*mut usize, *mut usize, *mut usize, *mut usize, *mut usize),
+    pub xrank_compared: unsafe extern "C" fn() -> u64,
+    pub dense_embed_init:
+        unsafe extern "C" fn(*mut AffDenseGpu, u64, u64, *const c_void, *mut c_char, usize) -> bool,
+    pub dense_embed_uva_ptr: unsafe extern "C" fn(*const AffDenseGpu) -> *const u16,
+    pub reader_open: unsafe extern "C" fn(*const c_char, *mut c_char, usize) -> *mut AffCppReader,
+    pub reader_free: unsafe extern "C" fn(*mut AffCppReader),
+    pub reader_set_profile_override:
+        unsafe extern "C" fn(*mut AffCppReader, *const f32, u64, *mut c_char, usize) -> bool,
+    pub reader_release_cache: unsafe extern "C" fn(*const AffCppReader) -> u64,
+    pub reader_as_cpp: unsafe extern "C" fn(*const AffCppReader) -> *const c_void,
+    pub codebook_new:
+        unsafe extern "C" fn(u32, u32, u32, *const f32, usize) -> *mut AffCppCodebook,
+    pub codebook_free: unsafe extern "C" fn(*mut AffCppCodebook),
+    pub codebook_as_cpp: unsafe extern "C" fn(*const AffCppCodebook) -> *const c_void,
+    pub host_pool_new: unsafe extern "C" fn() -> *mut AffCppHostPool,
+    pub host_pool_free: unsafe extern "C" fn(*mut AffCppHostPool),
+    pub host_pool_init: unsafe extern "C" fn(
+        *mut AffCppHostPool,
+        *const AffCppReader,
+        u64,
+        Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> bool>,
+        *mut c_void,
+        u32,
+        u32,
+        Option<unsafe extern "C" fn(*mut c_void, u32, *const u8, *mut u8)>,
+        *mut c_void,
+        u64,
+        u64,
+        u64,
+        *mut c_char,
+        usize,
+    ) -> bool,
+    pub host_pool_enabled: unsafe extern "C" fn(*const AffCppHostPool) -> bool,
+    pub host_pool_stats: unsafe extern "C" fn(*const AffCppHostPool, *mut AffHostPoolStats) -> bool,
+    pub host_pool_as_cpp: unsafe extern "C" fn(*const AffCppHostPool) -> *const c_void,
+    pub host_pool_as_cpp_mut: unsafe extern "C" fn(*mut AffCppHostPool) -> *mut c_void,
+    pub block_timed: unsafe extern "C" fn() -> bool,
+    pub drain_ns_now: unsafe extern "C" fn() -> u64,
+    pub drain_count: unsafe extern "C" fn() -> u64,
+    pub drain_max_ns: unsafe extern "C" fn() -> u64,
+    pub drain_slow: unsafe extern "C" fn() -> u64,
+    pub drain_max_at: unsafe extern "C" fn() -> u64,
+    pub drain_reset_peaks: unsafe extern "C" fn(),
+    pub block_site_count: unsafe extern "C" fn() -> usize,
+    pub block_site_read:
+        unsafe extern "C" fn(usize, *mut u64, *mut u64, *mut u64, bool) -> *const c_char,
+    pub route_trace_open: unsafe extern "C" fn(*const c_char, u32, u32, u32) -> bool,
+    pub route_trace_resident: unsafe extern "C" fn(u32, *const u32, u32),
+    pub ui_set_bridge: unsafe extern "C" fn(Option<AffUiSinkFn>, Option<AffUiTeardownFn>),
 }
 
 static GLOBAL_API: OnceLock<&'static GpuApi> = OnceLock::new();
@@ -755,6 +838,38 @@ mod linked {
         fn aff_gpu_vram_sample(out: *mut AffVramSample, cap: usize) -> usize;
         fn aff_gpu_pin_host(ptr: *mut c_void, bytes: usize) -> bool;
         fn aff_gpu_unpin_host(ptr: *mut c_void);
+
+        fn aff_gpu_ops_layout_sizes(dense_ops_sz: *mut usize, batch_ops_sz: *mut usize, compress_args_sz: *mut usize, index_args_sz: *mut usize, pos_draw_sz: *mut usize);
+        fn aff_gpu_xrank_compared() -> u64;
+        fn aff_gpu_dense_embed_init(g: *mut AffDenseGpu, vocab: u64, n_embd: u64, src: *const c_void, err: *mut c_char, err_cap: usize) -> bool;
+        fn aff_gpu_dense_embed_uva_ptr(g: *const AffDenseGpu) -> *const u16;
+        fn aff_gpu_reader_open(path: *const c_char, err: *mut c_char, err_cap: usize) -> *mut AffCppReader;
+        fn aff_gpu_reader_free(r: *mut AffCppReader);
+        fn aff_gpu_reader_set_profile_override(r: *mut AffCppReader, prof: *const f32, count: u64, err: *mut c_char, err_cap: usize) -> bool;
+        fn aff_gpu_reader_release_cache(r: *const AffCppReader) -> u64;
+        fn aff_gpu_reader_as_cpp(r: *const AffCppReader) -> *const c_void;
+        fn aff_gpu_codebook_new(variants: u32, k: u32, pair: u32, values: *const f32, n: usize) -> *mut AffCppCodebook;
+        fn aff_gpu_codebook_free(cb: *mut AffCppCodebook);
+        fn aff_gpu_codebook_as_cpp(cb: *const AffCppCodebook) -> *const c_void;
+        fn aff_gpu_host_pool_new() -> *mut AffCppHostPool;
+        fn aff_gpu_host_pool_free(p: *mut AffCppHostPool);
+        fn aff_gpu_host_pool_init(p: *mut AffCppHostPool, reader: *const AffCppReader, budget_bytes: u64, wanted: Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> bool>, wanted_ctx: *mut c_void, n_layer: u32, n_expert: u32, tf: Option<unsafe extern "C" fn(*mut c_void, u32, *const u8, *mut u8)>, tf_ctx: *mut c_void, out_stride: u64, n_stage: u64, reserve_bytes: u64, err: *mut c_char, err_cap: usize) -> bool;
+        fn aff_gpu_host_pool_enabled(p: *const AffCppHostPool) -> bool;
+        fn aff_gpu_host_pool_stats(p: *const AffCppHostPool, out: *mut AffHostPoolStats) -> bool;
+        fn aff_gpu_host_pool_as_cpp(p: *const AffCppHostPool) -> *const c_void;
+        fn aff_gpu_host_pool_as_cpp_mut(p: *mut AffCppHostPool) -> *mut c_void;
+        fn aff_gpu_block_timed() -> bool;
+        fn aff_gpu_drain_ns_now() -> u64;
+        fn aff_gpu_drain_count() -> u64;
+        fn aff_gpu_drain_max_ns() -> u64;
+        fn aff_gpu_drain_slow() -> u64;
+        fn aff_gpu_drain_max_at() -> u64;
+        fn aff_gpu_drain_reset_peaks();
+        fn aff_gpu_block_site_count() -> usize;
+        fn aff_gpu_block_site_read(idx: usize, count_out: *mut u64, ns_out: *mut u64, max_ns_out: *mut u64, reset_max: bool) -> *const c_char;
+        fn aff_gpu_route_trace_open(path: *const c_char, n_layer: u32, n_expert: u32, k: u32) -> bool;
+        fn aff_gpu_route_trace_resident(layer: u32, experts: *const u32, n: u32);
+        fn aff_gpu_ui_set_bridge(sink: Option<AffUiSinkFn>, teardown: Option<AffUiTeardownFn>);
     }
 
     pub static LINKED_API: GpuApi = GpuApi {
@@ -875,6 +990,38 @@ mod linked {
         vram_sample: aff_gpu_vram_sample,
         pin_host: aff_gpu_pin_host,
         unpin_host: aff_gpu_unpin_host,
+
+        ops_layout_sizes: aff_gpu_ops_layout_sizes,
+        xrank_compared: aff_gpu_xrank_compared,
+        dense_embed_init: aff_gpu_dense_embed_init,
+        dense_embed_uva_ptr: aff_gpu_dense_embed_uva_ptr,
+        reader_open: aff_gpu_reader_open,
+        reader_free: aff_gpu_reader_free,
+        reader_set_profile_override: aff_gpu_reader_set_profile_override,
+        reader_release_cache: aff_gpu_reader_release_cache,
+        reader_as_cpp: aff_gpu_reader_as_cpp,
+        codebook_new: aff_gpu_codebook_new,
+        codebook_free: aff_gpu_codebook_free,
+        codebook_as_cpp: aff_gpu_codebook_as_cpp,
+        host_pool_new: aff_gpu_host_pool_new,
+        host_pool_free: aff_gpu_host_pool_free,
+        host_pool_init: aff_gpu_host_pool_init,
+        host_pool_enabled: aff_gpu_host_pool_enabled,
+        host_pool_stats: aff_gpu_host_pool_stats,
+        host_pool_as_cpp: aff_gpu_host_pool_as_cpp,
+        host_pool_as_cpp_mut: aff_gpu_host_pool_as_cpp_mut,
+        block_timed: aff_gpu_block_timed,
+        drain_ns_now: aff_gpu_drain_ns_now,
+        drain_count: aff_gpu_drain_count,
+        drain_max_ns: aff_gpu_drain_max_ns,
+        drain_slow: aff_gpu_drain_slow,
+        drain_max_at: aff_gpu_drain_max_at,
+        drain_reset_peaks: aff_gpu_drain_reset_peaks,
+        block_site_count: aff_gpu_block_site_count,
+        block_site_read: aff_gpu_block_site_read,
+        route_trace_open: aff_gpu_route_trace_open,
+        route_trace_resident: aff_gpu_route_trace_resident,
+        ui_set_bridge: aff_gpu_ui_set_bridge,
     };
 }
 

@@ -214,7 +214,9 @@ if(AFF_RUST AND EXISTS "${CMAKE_SOURCE_DIR}/Cargo.toml")
     file(GLOB_RECURSE AFF_RUST_SOURCES CONFIGURE_DEPENDS
       "${CMAKE_SOURCE_DIR}/Cargo.toml"
       "${CMAKE_SOURCE_DIR}/crates/*/Cargo.toml"
+      "${CMAKE_SOURCE_DIR}/crates/*/build.rs"
       "${CMAKE_SOURCE_DIR}/crates/*/src/*.rs"
+      "${CMAKE_SOURCE_DIR}/crates/*/src/**/*.rs"
       "${CMAKE_SOURCE_DIR}/src/rust_accel/lib.rs"
     )
     add_custom_command(
@@ -402,8 +404,35 @@ target_link_libraries(aff-quantize PRIVATE aff_format)
 # lives on the cards; without them there is no model resident anywhere and the first forward aborts.
 # A CPU-only configure still builds the library, every test, and aff-verify's host reference path.
 if(AFF_HIP)
-  add_executable(affinity tools/affinity.cpp)
-  target_link_libraries(affinity PRIVATE aff_format)
+  if(AFF_RUST AND AFF_CARGO)
+    set(AFF_CLI_CARGO_BIN "${CMAKE_BINARY_DIR}/rust-target/release/affinity")
+    set(AFF_CLI_BIN "${CMAKE_BINARY_DIR}/affinity")
+    set(AFF_CLI_STAMP "${CMAKE_BINARY_DIR}/rust-target/affinity.stamp")
+    add_custom_command(
+      OUTPUT "${AFF_CLI_STAMP}"
+      BYPRODUCTS "${AFF_CLI_BIN}"
+      COMMAND ${CMAKE_COMMAND} -E env
+              "RUSTFLAGS=${AFF_RUST_CPU_FLAG_STR}"
+              "AFF_GPU_LIB_DIR=${CMAKE_BINARY_DIR}"
+              "AFF_ROCM_LIB_DIR=${AFF_ROCM_ROOT}/lib"
+              "AFF_VERSION=${AFF_VERSION_STR}"
+              "AFF_GIT_SHA=${AFF_GIT_SHA_STR}"
+              "AFF_BUILD_STAMP=${AFF_BUILD_STAMP_STR}"
+              "AFF_BUILD_ID=${AFF_GIT_ID}"
+              "${AFF_CARGO}" build --offline --release
+              --manifest-path "${CMAKE_SOURCE_DIR}/Cargo.toml"
+              --target-dir "${CMAKE_BINARY_DIR}/rust-target"
+              -p aff-cli --bin affinity --features hip-link
+      COMMAND ${CMAKE_COMMAND} -E copy_if_different
+              "${AFF_CLI_CARGO_BIN}" "${AFF_CLI_BIN}"
+      COMMAND ${CMAKE_COMMAND} -E touch "${AFF_CLI_STAMP}"
+      DEPENDS aff_gpu aff_format aff_ui aff_rust_accel ${AFF_RUST_SOURCES}
+      COMMENT "Building native Rust affinity binary (${AFF_CPU_ARCH} + ${AFF_GPU_ARCH})"
+    )
+    add_custom_target(affinity ALL DEPENDS "${AFF_CLI_STAMP}")
+  else()
+    message(FATAL_ERROR "Native Rust affinity binary requires AFF_RUST=ON and cargo")
+  endif()
 endif()
 
 # ---------------------------------------------------------------------------------------------
@@ -415,7 +444,7 @@ endif()
 # the GPU path compiled out that still looks like it was linked against it.
 # ---------------------------------------------------------------------------------------------
 if(AFF_HIP)
-  foreach(t aff-verify affinity)
+  foreach(t aff-verify)
     if(TARGET ${t})
       target_link_libraries(${t} PRIVATE aff_gpu)
       target_compile_definitions(${t} PRIVATE AFF_WITH_HIP __HIP_PLATFORM_AMD__)

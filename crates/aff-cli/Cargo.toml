@@ -1,0 +1,33 @@
+[package]
+name = "aff-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "affinity"
+path = "src/bin/affinity.rs"
+
+[features]
+default = []
+hip-link = ["aff-gpu/hip-link"]
+
+[dependencies]
+aff-chat = { workspace = true }
+aff-core = { workspace = true }
+aff-cpu-ops = { workspace = true }
+aff-draft = { workspace = true }
+aff-engine = { workspace = true }
+aff-engram = { workspace = true }
+aff-ffi = { workspace = true }
+aff-format = { workspace = true }
+aff-gpu = { workspace = true }
+aff-pcache = { workspace = true }
+aff-placement = { workspace = true }
+aff-quant = { workspace = true }
+aff-server = { workspace = true }
+aff-tokenizer = { workspace = true }
+aff-ui = { workspace = true }
+aff-vision = { workspace = true }
+libc = { workspace = true }
+parking_lot = { workspace = true }

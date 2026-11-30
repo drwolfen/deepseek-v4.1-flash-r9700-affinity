@@ -1,0 +1,2281 @@
+//! Batched prefill, block verification, Engram async overlap worker, and KL-eval.
+
+use crate::model::{
+    begin_bf16_enabled, engram_async_dec_enabled, engram_raw_h2d_enabled, ensure_vec_len,
+    env_bool_default_on, is_v41_protected_expert, profiling, sigmoid_f32, sparse_indexer_enabled,
+    BlockOut, Model, PhaseTimer, PrefillVision, SeqState, K_COMPRESSOR_ROT,
+};
+use crate::ops_abi::{CompressArgs, IndexArgs, PosDraw};
+use aff_core::{pin_thread_numa0, rope_derive, AffQuant, K_ATTN_BATCH, K_SPEC_TOK};
+use aff_cpu_ops::{
+    build_indexer_chunk_metadata, expert_gemv_scaled_mt, hc_reduce, indexer_short_seq_skip,
+    matvec_bf16, rms_norm, rms_norm_noweight, route_topk, slice_indexer_subchunk, sqrtsoftplus,
+    swiglu, ExpertMatrixView,
+};
+use aff_quant::{bf16_dequant, bf16_to_float};
+use parking_lot::{Condvar, Mutex};
+use rayon::prelude::*;
+use std::fs::File;
+use std::io::Write;
+use std::path::Path;
+use std::ptr;
+use std::sync::{Arc, OnceLock};
+use std::thread::{self, JoinHandle};
+
+type EngramTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct EngramBgState {
+    task: Option<EngramTask>,
+    busy: bool,
+    stop: bool,
+}
+
+/// Persistent background worker overlapping Engram mmap gathers with GPU layer compute.
+pub(crate) struct EngramBgWorker {
+    pool: rayon::ThreadPool,
+    st: Arc<(Mutex<EngramBgState>, Condvar)>,
+    th: Option<JoinHandle<()>>,
+}
+
+impl EngramBgWorker {
+    pub(crate) fn new() -> Self {
+        let hc = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let mut nthr = (hc / 2).clamp(2, 8);
+        if let Ok(s) = std::env::var("AFF_ENGRAM_THREADS") {
+            if let Ok(v) = s.trim().parse::<usize>() {
+                if v > 0 {
+                    nthr = v.min(64);
+                }
+            }
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(nthr)
+            .thread_name(|i| format!("aff-engram-{i}"))
+            .build()
+            .unwrap_or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+        let st = Arc::new((
+            Mutex::new(EngramBgState {
+                task: None,
+                busy: false,
+                stop: false,
+            }),
+            Condvar::new(),
+        ));
+        let st_bg = Arc::clone(&st);
+        let th = thread::Builder::new()
+            .name("aff-engram-bg".into())
+            .spawn(move || {
+                let _ = pin_thread_numa0();
+                loop {
+                    let task = {
+                        let (mu, cv) = &*st_bg;
+                        let mut g = mu.lock();
+                        while !g.stop && !g.busy {
+                            cv.wait(&mut g);
+                        }
+                        if g.stop && !g.busy {
+                            return;
+                        }
+                        g.task.take()
+                    };
+                    if let Some(f) = task {
+                        f();
+                    }
+                    let (mu, cv) = &*st_bg;
+                    let mut g = mu.lock();
+                    g.busy = false;
+                    cv.notify_all();
+                }
+            })
+            .ok();
+        Self { pool, st, th }
+    }
+
+    pub(crate) fn launch<F: FnOnce(&rayon::ThreadPool) + Send + 'static>(&self, f: F) {
+        self.wait();
+        let pool_ptr = &self.pool as *const rayon::ThreadPool as usize;
+        let boxed: EngramTask = Box::new(move || {
+            // SAFETY: `wait()` completes before `EngramBgWorker` drops.
+            let pool = unsafe { &*(pool_ptr as *const rayon::ThreadPool) };
+            f(pool);
+        });
+        let (mu, cv) = &*self.st;
+        let mut g = mu.lock();
+        g.task = Some(boxed);
+        g.busy = true;
+        cv.notify_one();
+    }
+
+    pub(crate) fn wait(&self) {
+        let (mu, cv) = &*self.st;
+        let mut g = mu.lock();
+        while g.busy {
+            cv.wait(&mut g);
+        }
+    }
+}
+
+impl Drop for EngramBgWorker {
+    fn drop(&mut self) {
+        {
+            let (mu, cv) = &*self.st;
+            let mut g = mu.lock();
+            g.stop = true;
+            cv.notify_one();
+        }
+        if let Some(h) = self.th.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct EngramWaitGuard<'a> {
+    w: Option<&'a EngramBgWorker>,
+}
+
+impl<'a> EngramWaitGuard<'a> {
+    fn new() -> Self {
+        Self { w: None }
+    }
+    fn arm(&mut self, worker: &'a EngramBgWorker) {
+        self.w = Some(worker);
+    }
+    fn sync(&mut self) {
+        if let Some(w) = self.w.take() {
+            w.wait();
+        }
+    }
+}
+
+impl Drop for EngramWaitGuard<'_> {
+    fn drop(&mut self) {
+        self.sync();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+unsafe impl<T> Sync for SendPtr<T> {}
+impl<T> SendPtr<T> {
+    #[inline]
+    fn get(self) -> *mut T {
+        self.0
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SendConstPtr<T>(*const T);
+unsafe impl<T> Send for SendConstPtr<T> {}
+unsafe impl<T> Sync for SendConstPtr<T> {}
+impl<T> SendConstPtr<T> {
+    #[inline]
+    fn get(self) -> *const T {
+        self.0
+    }
+}
+
+fn bounded_replay_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_BOUNDED_REPLAY"))
+}
+
+fn equal_ubatch_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_EQUAL_UBATCH"))
+}
+
+fn skip_dead_replay_cut_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_SKIP_DEAD_REPLAY_CUT"))
+}
+
+fn fold_replay_tail_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_FOLD_REPLAY_TAIL"))
+}
+
+fn fuse_hc_tap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_FUSE_HC_TAP"))
+}
+
+fn soft_resident_bias_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("AFF_RESIDENT_BIAS")
+            .ok()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .is_some_and(|x| x > 0.0)
+    })
+}
+
+impl Model {
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward_prefill<'a, F>(
+        &'a self,
+        ids: &[u32],
+        s: &mut SeqState,
+        fetch: Option<&F>,
+        logits: Option<&mut Vec<f32>>,
+        routed_experts: bool,
+        mut blk: Option<&mut BlockOut>,
+        vision: Option<&PrefillVision<'_>>,
+    ) -> bool
+    where
+        F: Fn(u32, u32, usize) -> ExpertMatrixView<'a>,
+    {
+        let n = ids.len() as u32;
+        let (Some(cap_fn), Some(begin_fn)) = (self.bops.cap, self.bops.begin) else {
+            return false;
+        };
+        if self.embed.is_null() || n == 0 {
+            return false;
+        }
+        let cap = unsafe { cap_fn(self.bops.ctx) };
+        if cap < 2 {
+            return false;
+        }
+        if let Some(ref b) = blk {
+            if self.bops.hc_tap.is_none() {
+                return false;
+            }
+            if b.per_position_head && (n > cap || self.bops.head.is_none() || self.head.gpu < 0) {
+                return false;
+            }
+        }
+        for l in 0..self.cfg.n_layer {
+            let w = &self.layers[l as usize];
+            if !w.wq_a.is_present()
+                || !w.wq_b.is_present()
+                || !w.wkv.is_present()
+                || !w.wo_a.is_present()
+                || !w.wo_b.is_present()
+                || w.attn_sinks.is_null()
+            {
+                return false;
+            }
+            if w.wq_a.gpu < 0 || w.wq_b.gpu < 0 || w.wkv.gpu < 0 || w.wo_a.gpu < 0 || w.wo_b.gpu < 0
+            {
+                return false;
+            }
+        }
+
+        let prof_on = profiling();
+        let mut pt = PhaseTimer::begin(prof_on);
+        let e = self.cfg.n_embd;
+        let nh = self.cfg.n_head;
+        let hc = self.cfg.hc_mult;
+        let ac = self.cfg.attn();
+        let w_qk = ac.qk_width();
+        let rot = self.cfg.rope_dim;
+        let qr = self.cfg.q_lora_rank;
+        let or = self.cfg.o_lora_rank;
+        let ihd = self.cfg.index_head_dim;
+        let inh = self.cfg.index_n_heads;
+        let ne = self.cfg.n_expert;
+
+        let chunk = cap.min(n);
+        if chunk < 2 && n > 1 {
+            return false;
+        }
+
+        let mut sc_guard = self.scratch.lock();
+        let sc = &mut *sc_guard;
+        ensure_vec_len(&mut sc.emb, (chunk as usize) * (e as usize));
+        ensure_vec_len(&mut sc.sel, self.cfg.n_expert_used as usize);
+        ensure_vec_len(&mut sc.sw, self.cfg.n_expert_used as usize);
+
+        let nt = self.cfg.dspark_taps.len() as u32;
+        sc.tap_at.clear();
+        let mut tap_rows = 0u32;
+        if let Some(ref mut b) = blk {
+            b.greedy
+                .resize(if b.per_position_head { n as usize } else { 0 }, 0);
+            b.greedy.fill(0);
+            if b.sample {
+                b.draws.clear();
+                b.draws.resize(n as usize, PosDraw::default());
+                if b.query.len() < n as usize {
+                    b.query.resize(n as usize, 0xFFFF_FFFF);
+                }
+                if b.uniforms.len() < 2 * (n as usize) {
+                    b.uniforms.resize(2 * (n as usize), 0.5);
+                }
+            }
+            b.tap_rows = 0;
+            if nt != 0 && self.dspark.ready() {
+                sc.tap_at.resize(self.cfg.n_layer as usize, -1);
+                sc.tap_at.fill(-1);
+                for i in 0..nt as usize {
+                    let t = self.cfg.dspark_taps[i];
+                    let at = if self.cfg.v41 { t - 1 } else { t };
+                    if at >= 0 && (at as u32) < self.cfg.n_layer {
+                        sc.tap_at[at as usize] = i as i32;
+                    }
+                }
+                tap_rows = if b.tap_keep != 0 && b.tap_keep < n {
+                    b.tap_keep
+                } else {
+                    n
+                };
+                b.tap_pos0 = s.pos + (n - tap_rows);
+                b.tap_rows = tap_rows;
+            }
+        }
+        let tap_first = if tap_rows != 0 { n - tap_rows } else { n };
+
+        // V4.1 Decoder SWA Bounded Replay.
+        let mut replay_cut = self.cfg.n_layer;
+        let mut replay_from = 0u32;
+        let mut replay_floor_pos = 0u32;
+        let has_vision = vision.is_some_and(|v| v.count > 0 && !v.embeddings.is_empty());
+        let per_pos_head = blk.as_ref().is_some_and(|b| b.per_position_head);
+        if bounded_replay_enabled()
+            && self.cfg.v41
+            && !per_pos_head
+            && !has_vision
+            && self.cfg.sliding > 0
+            && n > self.cfg.sliding + 128
+        {
+            let mut cut: i32 = -1;
+            for l in 0..self.cfg.n_layer {
+                if self.cfg.is_kv_source(l) {
+                    cut = l as i32;
+                }
+            }
+            if cut >= 0 {
+                for l in (cut as u32 + 1)..self.cfg.n_layer {
+                    if self.eng_on
+                        && (l as usize) < self.eng_slot.len()
+                        && self.eng_slot[l as usize] >= 0
+                    {
+                        cut = -1;
+                        break;
+                    }
+                }
+            }
+            if cut >= 0 {
+                for &t in &self.cfg.dspark_taps {
+                    let at = if self.cfg.v41 { t - 1 } else { t };
+                    if at <= cut {
+                        cut = -1;
+                        break;
+                    }
+                }
+            }
+            if cut >= 0 && ((cut as u32) + 1) < self.cfg.n_layer {
+                replay_cut = cut as u32;
+                replay_from = n - self.cfg.sliding;
+                replay_floor_pos = s.pos + replay_from;
+            }
+        }
+
+        let equal_ubatch = equal_ubatch_enabled();
+        let skip_dead_replay_cut = skip_dead_replay_cut_enabled();
+        let fold_replay_tail = fold_replay_tail_enabled();
+        let can_fold_tail = fold_replay_tail
+            && replay_cut < self.cfg.n_layer
+            && self.bops.slice_tail.is_some()
+            && !has_vision
+            && (blk.is_none() || tap_rows <= self.cfg.sliding);
+
+        let sparse_indexer_on = sparse_indexer_enabled();
+        let fuse_tap = fuse_hc_tap_enabled();
+        let soft_res_bias_cfg = soft_resident_bias_enabled();
+
+        let mut logits_opt = logits;
+        let mut base = 0u32;
+        while base < n {
+            let mut limit = n;
+            if replay_cut < self.cfg.n_layer && base < replay_from && !can_fold_tail {
+                limit = limit.min(replay_from);
+            }
+            if let Some(vis) = vision {
+                if vis.count > 0 && !vis.embeddings.is_empty() {
+                    let v_start = vis.start;
+                    let v_end = vis.start + vis.count;
+                    if base < v_start {
+                        limit = limit.min(v_start);
+                    } else if base < v_end {
+                        limit = limit.min(v_end);
+                    }
+                }
+            }
+            let compute_live = |lim: u32| -> u32 {
+                if equal_ubatch {
+                    let seg = lim - base;
+                    let n_chunks = seg.div_ceil(chunk);
+                    seg.div_ceil(n_chunks)
+                } else {
+                    chunk.min(lim - base)
+                }
+            };
+            let mut live = compute_live(limit);
+            if replay_cut < self.cfg.n_layer
+                && base < replay_from
+                && base + live > replay_from
+                && base + live < n
+            {
+                limit = limit.min(replay_from);
+                live = compute_live(limit);
+            }
+            let folded_tail =
+                can_fold_tail && base < replay_from && base + live == n && limit == n;
+            let tail_keep = if folded_tail { n - replay_from } else { 0 };
+            let tail_off = if folded_tail { live - tail_keep } else { 0 };
+            let live_orig = live;
+            let mut base_cur = base;
+            let is_image_chunk = vision.is_some_and(|vis| {
+                vis.count > 0 && base >= vis.start && base < vis.start + vis.count
+            });
+
+            {
+                let (pp_fn, pp_ctx) = *self.pp.lock();
+                if let Some(pp) = pp_fn {
+                    unsafe { pp(pp_ctx, base, n) };
+                }
+            }
+            {
+                let (pa_fn, pa_ctx) = *self.pa.lock();
+                if let Some(pa) = pa_fn {
+                    if !unsafe { pa(pa_ctx) } {
+                        self.rollback(s, s.pos);
+                        if let Some(ref mut b) = blk {
+                            b.tap_rows = 0;
+                        }
+                        return false;
+                    }
+                }
+            }
+
+            let mut pos0 = s.pos;
+            let chunk_has_vision = vision.is_some_and(|vis| {
+                vis.count > 0
+                    && !vis.embeddings.is_empty()
+                    && base < vis.start + vis.count
+                    && base + live > vis.start
+            });
+            let src_emb = if !self.embed_uva.is_null() {
+                self.embed_uva
+            } else {
+                self.embed
+            };
+            let eu = e as usize;
+
+            if !chunk_has_vision && self.bops.begin_bf16.is_some() && begin_bf16_enabled() {
+                ensure_vec_len(&mut sc.emb_bf16, (live as usize) * eu);
+                let src_p = SendConstPtr(src_emb);
+                let chunk_ids = &ids[base as usize..(base + live) as usize];
+                if live >= 64 {
+                    sc.emb_bf16[..(live as usize) * eu]
+                        .par_chunks_exact_mut(eu)
+                        .enumerate()
+                        .for_each(|(b, dst)| {
+                            let row = unsafe {
+                                std::slice::from_raw_parts(
+                                    src_p.get().add((chunk_ids[b] as usize) * eu),
+                                    eu,
+                                )
+                            };
+                            dst.copy_from_slice(row);
+                        });
+                } else {
+                    for (b, &tid) in chunk_ids.iter().enumerate() {
+                        let row = unsafe {
+                            std::slice::from_raw_parts(src_emb.add((tid as usize) * eu), eu)
+                        };
+                        sc.emb_bf16[b * eu..(b + 1) * eu].copy_from_slice(row);
+                    }
+                }
+                if !unsafe {
+                    self.bops.begin_bf16.unwrap()(
+                        self.bops.ctx,
+                        live,
+                        pos0,
+                        sc.emb_bf16.as_ptr(),
+                        e,
+                        hc,
+                    )
+                } {
+                    aff_ui::log::fatal(&format!(
+                        "fatal: batched prefill refused {live} bf16 tokens at position {pos0}\n"
+                    ));
+                    std::process::abort();
+                }
+            } else {
+                let src_p = SendConstPtr(src_emb);
+                let chunk_ids = &ids[base as usize..(base + live) as usize];
+                let vis_copy = vision.copied();
+                let gather_row = |b: usize, dst: &mut [f32]| {
+                    let g = base + (b as u32);
+                    if let Some(vis) = vis_copy {
+                        if vis.count > 0
+                            && !vis.embeddings.is_empty()
+                            && g >= vis.start
+                            && g < vis.start + vis.count
+                        {
+                            let off = ((g - vis.start) as usize) * eu;
+                            dst.copy_from_slice(&vis.embeddings[off..off + eu]);
+                            return;
+                        }
+                    }
+                    let row = unsafe {
+                        std::slice::from_raw_parts(src_p.get().add((chunk_ids[b] as usize) * eu), eu)
+                    };
+                    bf16_dequant(row, dst);
+                };
+                if live >= 64 {
+                    sc.emb[..(live as usize) * eu]
+                        .par_chunks_exact_mut(eu)
+                        .enumerate()
+                        .for_each(|(b, dst)| gather_row(b, dst));
+                } else {
+                    for (b, dst) in sc.emb[..(live as usize) * eu]
+                        .chunks_exact_mut(eu)
+                        .enumerate()
+                    {
+                        gather_row(b, dst);
+                    }
+                }
+                if !unsafe { begin_fn(self.bops.ctx, live, pos0, sc.emb.as_ptr(), e, hc) } {
+                    aff_ui::log::fatal(&format!(
+                        "fatal: batched prefill refused {live} tokens at position {pos0}\n"
+                    ));
+                    std::process::abort();
+                }
+            }
+            if prof_on {
+                pt.record(&mut self.prof.lock().hyper);
+            }
+
+            // Engram hashing + async background gather overlap.
+            let eng_n_layer = self.eng_c.as_ref().map_or(0, |c| c.n_layer);
+            let eng_n_cols = self.eng_c.as_ref().map_or(0, |c| c.n_cols);
+            let eng_head_dim = self.eng_c.as_ref().map_or(0, |c| c.head_dim);
+            let eng_in_dim = eng_n_cols * eng_head_dim;
+            let eng_raw_stride = self.eng_t.as_ref().map_or(0, |t| t.raw_mxfp8_stride());
+            let mut use_raw_eng = self.eng_on
+                && eng_n_layer > 0
+                && self.bops.engram_mxfp8.is_some()
+                && engram_raw_h2d_enabled()
+                && eng_raw_stride > 0
+                && eng_in_dim.is_multiple_of(128);
+            if use_raw_eng {
+                let eng_t = self.eng_t.as_ref().unwrap();
+                for i in 0..eng_n_layer as usize {
+                    let el = self.cfg.engram_layers[i] as u32;
+                    if !eng_t.has_mxfp8(i as u32)
+                        || el >= self.cfg.n_layer
+                        || self.layers[el as usize].engram_wkv.quant != AffQuant::Fp8E4M3 as u32
+                    {
+                        use_raw_eng = false;
+                        break;
+                    }
+                }
+            }
+            let async_min_live = if engram_async_dec_enabled() { 1 } else { 64 };
+            let async_eng = self.eng_on && eng_n_layer > 0 && live_orig >= async_min_live;
+            let mut eng_wait = EngramWaitGuard::new();
+
+            if self.eng_on && eng_n_layer > 0 {
+                let eng_c = self.eng_c.as_ref().unwrap();
+                let eng_t = self.eng_t.as_ref().unwrap();
+                if !sc.eng_h.ready() {
+                    sc.eng_h.init(Arc::clone(eng_c), 0);
+                }
+                let ids_need = (live_orig as usize) * (eng_n_layer as usize) * (eng_n_cols as usize);
+                sc.eng_ids.resize(ids_need, 0);
+                if use_raw_eng {
+                    sc.eng_raw.resize(
+                        (eng_n_layer as usize) * (live_orig as usize) * (eng_raw_stride as usize),
+                        0,
+                    );
+                } else {
+                    sc.eng_rows.resize(
+                        (eng_n_layer as usize) * (live_orig as usize) * (eng_in_dim as usize),
+                        0.0,
+                    );
+                }
+                let alive_opt = if is_image_chunk {
+                    ensure_vec_len(&mut sc.eng_alive, live_orig as usize);
+                    sc.eng_alive[..live_orig as usize].fill(0);
+                    Some(&sc.eng_alive[..live_orig as usize])
+                } else {
+                    None
+                };
+                // Split borrow via temporary vec avoided by swapping or direct field borrow.
+                let mut tmp_ids = std::mem::take(&mut sc.eng_ids);
+                sc.eng_h.push(
+                    &ids[base as usize..(base + live_orig) as usize],
+                    pos0 as u64,
+                    &mut tmp_ids,
+                    alive_opt,
+                );
+                sc.eng_ids = tmp_ids;
+
+                if !async_eng {
+                    for i in 0..eng_n_layer as usize {
+                        for t in 0..live_orig as usize {
+                            let id_off = (t * (eng_n_layer as usize) + i) * (eng_n_cols as usize);
+                            let idp = &sc.eng_ids[id_off..id_off + (eng_n_cols as usize)];
+                            if use_raw_eng {
+                                let dst_off =
+                                    (i * (live_orig as usize) + t) * (eng_raw_stride as usize);
+                                eng_t.gather_mxfp8(
+                                    i as u32,
+                                    idp,
+                                    &mut sc.eng_raw[dst_off..dst_off + (eng_raw_stride as usize)],
+                                );
+                            } else {
+                                let dst_off =
+                                    (i * (live_orig as usize) + t) * (eng_in_dim as usize);
+                                eng_t.gather(
+                                    i as u32,
+                                    idp,
+                                    &mut sc.eng_rows[dst_off..dst_off + (eng_in_dim as usize)],
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
+                    let eng_t_arc = Arc::clone(eng_t);
+                    let ids_ptr = SendConstPtr(sc.eng_ids.as_ptr());
+                    let raw_ptr = SendPtr(sc.eng_raw.as_mut_ptr());
+                    let rows_ptr = SendPtr(sc.eng_rows.as_mut_ptr());
+                    let nl = eng_n_layer as usize;
+                    let nc = eng_n_cols as usize;
+                    let lo = live_orig as usize;
+                    let rstride = eng_raw_stride as usize;
+                    let idim = eng_in_dim as usize;
+                    bg.launch(move |pool| {
+                        pool.install(|| {
+                            (0..lo).into_par_iter().for_each(|t| unsafe {
+                                let idp =
+                                    std::slice::from_raw_parts(ids_ptr.get().add(t * nl * nc), nc);
+                                if use_raw_eng {
+                                    let dst = std::slice::from_raw_parts_mut(
+                                        raw_ptr.get().add(t * rstride),
+                                        rstride,
+                                    );
+                                    eng_t_arc.gather_mxfp8(0, idp, dst);
+                                } else {
+                                    let dst = std::slice::from_raw_parts_mut(
+                                        rows_ptr.get().add(t * idim),
+                                        idim,
+                                    );
+                                    eng_t_arc.gather(0, idp, dst);
+                                }
+                            });
+                        });
+                    });
+                    eng_wait.arm(bg);
+                }
+            }
+
+            let early_replay_chunk =
+                !folded_tail && (replay_cut < self.cfg.n_layer && base + live <= replay_from);
+            let layer_limit = if early_replay_chunk {
+                replay_cut + 1
+            } else {
+                self.cfg.n_layer
+            };
+
+            for l in 0..layer_limit {
+                let w = &self.layers[l as usize];
+
+                // Engram before block.
+                if self.eng_on && self.eng_slot[l as usize] >= 0 && self.bops.engram.is_some() {
+                    let i = self.eng_slot[l as usize] as u32;
+                    if async_eng {
+                        eng_wait.sync();
+                        if i == 0 && eng_n_layer > 1 {
+                            let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
+                            let eng_t_arc = Arc::clone(self.eng_t.as_ref().unwrap());
+                            let ids_ptr = SendConstPtr(sc.eng_ids.as_ptr());
+                            let raw_ptr = SendPtr(sc.eng_raw.as_mut_ptr());
+                            let rows_ptr = SendPtr(sc.eng_rows.as_mut_ptr());
+                            let nl = eng_n_layer as usize;
+                            let nc = eng_n_cols as usize;
+                            let lo = live_orig as usize;
+                            let rstride = eng_raw_stride as usize;
+                            let idim = eng_in_dim as usize;
+                            let tail_jobs = (nl - 1) * lo;
+                            bg.launch(move |pool| {
+                                pool.install(|| {
+                                    (0..tail_jobs).into_par_iter().for_each(|j| unsafe {
+                                        let si = 1 + j / lo;
+                                        let t = j % lo;
+                                        let idp = std::slice::from_raw_parts(
+                                            ids_ptr.get().add((t * nl + si) * nc),
+                                            nc,
+                                        );
+                                        if use_raw_eng {
+                                            let dst = std::slice::from_raw_parts_mut(
+                                                raw_ptr.get().add((si * lo + t) * rstride),
+                                                rstride,
+                                            );
+                                            eng_t_arc.gather_mxfp8(si as u32, idp, dst);
+                                        } else {
+                                            let dst = std::slice::from_raw_parts_mut(
+                                                rows_ptr.get().add((si * lo + t) * idim),
+                                                idim,
+                                            );
+                                            eng_t_arc.gather(si as u32, idp, dst);
+                                        }
+                                    });
+                                });
+                            });
+                            eng_wait.arm(bg);
+                        }
+                    }
+                    let eng_tok_off = (i as usize) * (live_orig as usize)
+                        + ((live_orig - live) as usize);
+                    let eng_ok = if use_raw_eng {
+                        let ptr_raw = unsafe {
+                            sc.eng_raw
+                                .as_ptr()
+                                .add(eng_tok_off * (eng_raw_stride as usize))
+                        };
+                        unsafe {
+                            self.bops.engram_mxfp8.unwrap()(
+                                self.bops.ctx,
+                                w.engram_wkv.gpu,
+                                self.eng_qk[l as usize],
+                                ptr_raw,
+                                live,
+                                eng_in_dim,
+                                e,
+                                hc,
+                                self.cfg.rms_eps,
+                            )
+                        }
+                    } else {
+                        let ptr_rows = unsafe {
+                            sc.eng_rows
+                                .as_ptr()
+                                .add(eng_tok_off * (eng_in_dim as usize))
+                        };
+                        unsafe {
+                            self.bops.engram.unwrap()(
+                                self.bops.ctx,
+                                w.engram_wkv.gpu,
+                                self.eng_qk[l as usize],
+                                ptr_rows,
+                                live,
+                                eng_in_dim,
+                                e,
+                                hc,
+                                self.cfg.rms_eps,
+                            )
+                        }
+                    };
+                    if !eng_ok {
+                        aff_ui::log::fatal(&format!(
+                            "fatal: engram refused at layer {l} in batched prefill — this write is part of the model, not an optimisation\n"
+                        ));
+                        std::process::abort();
+                    }
+                }
+
+                let st_n_comp_init = s.layer[l as usize].n_comp;
+                let st_n_idx_init = s.layer[l as usize].n_idx_comp;
+                let st_comp_rows = s.layer[l as usize].comp_rows;
+
+                let skip_short_seq = sparse_indexer_on
+                    && indexer_short_seq_skip(pos0 + live, self.cfg.index_topk);
+                let idx_may_run = !skip_short_seq
+                    && w.ratio != 0
+                    && self.cfg.is_index_source(l)
+                    && w.idx_wq_b.is_present()
+                    && self.cfg.index_topk < st_n_comp_init + live / w.ratio + 1;
+
+                if skip_dead_replay_cut && early_replay_chunk && l == replay_cut {
+                    if !unsafe {
+                        self.bops.hc_pre.unwrap()(
+                            self.bops.ctx,
+                            w.hc_attn_fn.gpu,
+                            w.hc_attn_scale_gpu,
+                            w.hc_attn_base_gpu,
+                            w.attn_norm_gpu,
+                            e,
+                            hc,
+                            self.cfg.hc_sinkhorn_iters,
+                            self.cfg.hc_eps,
+                            self.cfg.rms_eps,
+                            ptr::null_mut(),
+                        )
+                    } {
+                        return false;
+                    }
+                    if prof_on {
+                        pt.record(&mut self.prof.lock().hyper);
+                    }
+
+                    let need_raw_kv = (base as u64) + (live as u64) + (self.cfg.sliding as u64)
+                        > (replay_from as u64);
+                    if need_raw_kv {
+                        let rd = rope_derive(&w.rope, rot);
+                        if !unsafe {
+                            self.bops.attn_qkv.unwrap()(
+                                self.bops.ctx,
+                                w.wq_a.gpu,
+                                w.wq_b.gpu,
+                                w.q_norm_gpu,
+                                w.wkv.gpu,
+                                w.kv_norm_gpu,
+                                e as u64,
+                                qr as u64,
+                                nh,
+                                w_qk,
+                                rot,
+                                rd,
+                                self.cfg.rms_eps,
+                                ptr::null_mut(),
+                                true,
+                            )
+                        } {
+                            return false;
+                        }
+                        if prof_on {
+                            pt.record(&mut self.prof.lock().attn_proj);
+                        }
+                    }
+
+                    let has_idx = if self.cfg.v41 {
+                        self.cfg.is_kv_source(l) && w.idx_wk.is_present() && !w.idx_k_norm.is_null()
+                    } else {
+                        w.ratio == 4 && w.idx_comp_wkv.is_present() && w.idx_comp_wgate.is_present()
+                    };
+                    let dev_comp = self.bops.compress.is_some()
+                        && w.ratio != 0
+                        && w.comp_wkv.is_present()
+                        && (w.comp_wgate.is_present() || self.cfg.v41)
+                        && self.cfg.is_kv_source(l);
+                    let mut n_out = 0u32;
+                    if w.ratio != 0 {
+                        for b in 0..live {
+                            if (pos0 + b + 1).is_multiple_of(w.ratio)
+                                && (st_n_comp_init as u64) + (n_out as u64) + 1 <= st_comp_rows
+                            {
+                                n_out += 1;
+                            }
+                        }
+                    }
+                    if dev_comp {
+                        let mut ca = CompressArgs {
+                            layer: l,
+                            n: live,
+                            pos0,
+                            ratio: w.ratio,
+                            n_out,
+                            h_kv: w.comp_wkv.gpu,
+                            h_sc: w.comp_wgate.gpu,
+                            h_iproj: -1,
+                            ape: w.comp_ape,
+                            norm: w.comp_norm,
+                            iape: w.idx_comp_ape,
+                            inorm: w.idx_comp_norm,
+                            width: w_qk,
+                            idx_dim: ihd,
+                            n_embd: e,
+                            n_rot: K_COMPRESSOR_ROT,
+                            rope: rope_derive(&w.rope, K_COMPRESSOR_ROT),
+                            slot0: st_n_comp_init,
+                            idx_slot0: st_n_idx_init,
+                            idx_heads: 0,
+                            iscale: 1.0 / ((ihd * inh) as f32).sqrt(),
+                            eps: self.cfg.rms_eps,
+                            ..CompressArgs::default()
+                        };
+                        if has_idx && self.cfg.v41 {
+                            ca.h_idx_wk = w.idx_wk.gpu;
+                            ca.idx_k_norm = w.idx_k_norm;
+                        } else if has_idx {
+                            ca.h_ikv = w.idx_comp_wkv.gpu;
+                            ca.h_isc = w.idx_comp_wgate.gpu;
+                        }
+                        if !unsafe { self.bops.compress.unwrap()(self.bops.ctx, &ca) } {
+                            return false;
+                        }
+                    } else if w.ratio != 0 && self.cfg.is_kv_source(l) {
+                        aff_ui::log::fatal(&format!(
+                            "fatal: layer {l} has a compressor and the device cannot run it\n"
+                        ));
+                        std::process::abort();
+                    }
+                    if prof_on {
+                        pt.record(&mut self.prof.lock().compressor);
+                    }
+
+                    if need_raw_kv {
+                        let mut g0 = 0u32;
+                        while g0 < live {
+                            let gn = K_ATTN_BATCH.min(live - g0);
+                            if !unsafe {
+                                self.bops.kv_commit.unwrap()(
+                                    self.bops.ctx,
+                                    l,
+                                    g0,
+                                    gn,
+                                    pos0 + g0,
+                                    w_qk,
+                                    rot,
+                                )
+                            } {
+                                return false;
+                            }
+                            g0 += K_ATTN_BATCH;
+                        }
+                        if prof_on {
+                            pt.record(&mut self.prof.lock().attention);
+                        }
+                    }
+
+                    let n_comp_end = st_n_comp_init + n_out;
+                    let shares_kv = w.ratio != 0 && w.kv_owner != l;
+                    let owner_n_comp = s.layer[w.kv_owner as usize].n_comp;
+                    let st = &mut s.layer[l as usize];
+                    for b in 0..live {
+                        let pos = pos0 + b;
+                        st.raw_head = (st.raw_head + 1) % self.cfg.sliding;
+                        if st.n_raw < self.cfg.sliding {
+                            st.n_raw += 1;
+                        }
+                        if dev_comp {
+                            if (pos + 1).is_multiple_of(w.ratio) && st.n_comp < n_comp_end {
+                                st.n_comp += 1;
+                                if has_idx {
+                                    st.n_idx_comp += 1;
+                                }
+                            }
+                        } else if shares_kv
+                            && (pos + 1).is_multiple_of(w.ratio)
+                            && st.n_comp < owner_n_comp
+                        {
+                            if self.cfg.v41 {
+                                st.n_idx_comp += 1;
+                            }
+                            st.n_comp += 1;
+                        }
+                    }
+                    break;
+                }
+
+                if !unsafe {
+                    self.bops.hc_pre.unwrap()(
+                        self.bops.ctx,
+                        w.hc_attn_fn.gpu,
+                        w.hc_attn_scale_gpu,
+                        w.hc_attn_base_gpu,
+                        w.attn_norm_gpu,
+                        e,
+                        hc,
+                        self.cfg.hc_sinkhorn_iters,
+                        self.cfg.hc_eps,
+                        self.cfg.rms_eps,
+                        ptr::null_mut(),
+                    )
+                } {
+                    return false;
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().hyper);
+                }
+
+                let rd = rope_derive(&w.rope, rot);
+                if !unsafe {
+                    self.bops.attn_qkv.unwrap()(
+                        self.bops.ctx,
+                        w.wq_a.gpu,
+                        w.wq_b.gpu,
+                        w.q_norm_gpu,
+                        w.wkv.gpu,
+                        w.kv_norm_gpu,
+                        e as u64,
+                        qr as u64,
+                        nh,
+                        w_qk,
+                        rot,
+                        rd,
+                        self.cfg.rms_eps,
+                        ptr::null_mut(),
+                        true,
+                    )
+                } {
+                    return false;
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().attn_proj);
+                }
+
+                let has_idx = if self.cfg.v41 {
+                    self.cfg.is_kv_source(l) && w.idx_wk.is_present() && !w.idx_k_norm.is_null()
+                } else {
+                    w.ratio == 4 && w.idx_comp_wkv.is_present() && w.idx_comp_wgate.is_present()
+                };
+                let dev_comp = self.bops.compress.is_some()
+                    && w.ratio != 0
+                    && w.comp_wkv.is_present()
+                    && (w.comp_wgate.is_present() || self.cfg.v41)
+                    && self.cfg.is_kv_source(l);
+                let mut n_out = 0u32;
+                if w.ratio != 0 {
+                    for b in 0..live {
+                        if (pos0 + b + 1).is_multiple_of(w.ratio)
+                            && (st_n_comp_init as u64) + (n_out as u64) + 1 <= st_comp_rows
+                        {
+                            n_out += 1;
+                        }
+                    }
+                }
+                if dev_comp {
+                    let h_iproj = if !self.cfg.v41 && has_idx && idx_may_run && w.idx_proj.is_present()
+                    {
+                        w.idx_proj.gpu
+                    } else {
+                        -1
+                    };
+                    let mut ca = CompressArgs {
+                        layer: l,
+                        n: live,
+                        pos0,
+                        ratio: w.ratio,
+                        n_out,
+                        h_kv: w.comp_wkv.gpu,
+                        h_sc: w.comp_wgate.gpu,
+                        h_iproj,
+                        ape: w.comp_ape,
+                        norm: w.comp_norm,
+                        iape: w.idx_comp_ape,
+                        inorm: w.idx_comp_norm,
+                        width: w_qk,
+                        idx_dim: ihd,
+                        n_embd: e,
+                        n_rot: K_COMPRESSOR_ROT,
+                        rope: rope_derive(&w.rope, K_COMPRESSOR_ROT),
+                        slot0: st_n_comp_init,
+                        idx_slot0: st_n_idx_init,
+                        idx_heads: if h_iproj >= 0 { inh } else { 0 },
+                        iscale: 1.0 / ((ihd * inh) as f32).sqrt(),
+                        eps: self.cfg.rms_eps,
+                        ..CompressArgs::default()
+                    };
+                    if has_idx && self.cfg.v41 {
+                        ca.h_idx_wk = w.idx_wk.gpu;
+                        ca.idx_k_norm = w.idx_k_norm;
+                    } else if has_idx {
+                        ca.h_ikv = w.idx_comp_wkv.gpu;
+                        ca.h_isc = w.idx_comp_wgate.gpu;
+                    }
+                    if !unsafe { self.bops.compress.unwrap()(self.bops.ctx, &ca) } {
+                        return false;
+                    }
+                } else if w.ratio != 0 && self.cfg.is_kv_source(l) {
+                    aff_ui::log::fatal(&format!(
+                        "fatal: layer {l} has a compressor and the device cannot run it\n"
+                    ));
+                    std::process::abort();
+                }
+
+                let n_comp_end = st_n_comp_init + n_out;
+                let shares_kv = w.ratio != 0 && w.kv_owner != l;
+                let mut sliced_here = false;
+                if folded_tail && l == replay_cut {
+                    let mut g0 = 0u32;
+                    while g0 < live_orig {
+                        let gn = K_ATTN_BATCH.min(live_orig - g0);
+                        if !unsafe {
+                            self.bops.kv_commit.unwrap()(
+                                self.bops.ctx,
+                                l,
+                                g0,
+                                gn,
+                                pos0 + g0,
+                                w_qk,
+                                rot,
+                            )
+                        } {
+                            return false;
+                        }
+                        g0 += K_ATTN_BATCH;
+                    }
+                    let owner_nc = s.layer[w.kv_owner as usize].n_comp;
+                    {
+                        let st = &mut s.layer[l as usize];
+                        for b in 0..tail_off {
+                            let pos = pos0 + b;
+                            st.raw_head = (st.raw_head + 1) % self.cfg.sliding;
+                            if st.n_raw < self.cfg.sliding {
+                                st.n_raw += 1;
+                            }
+                            if dev_comp {
+                                if (pos + 1).is_multiple_of(w.ratio) && st.n_comp < n_comp_end {
+                                    st.n_comp += 1;
+                                    if has_idx {
+                                        st.n_idx_comp += 1;
+                                    }
+                                }
+                            } else if shares_kv
+                                && (pos + 1).is_multiple_of(w.ratio)
+                                && st.n_comp < owner_nc
+                            {
+                                if self.cfg.v41 {
+                                    st.n_idx_comp += 1;
+                                }
+                                st.n_comp += 1;
+                            }
+                        }
+                    }
+                    for ls in (replay_cut + 1)..self.cfg.n_layer {
+                        let r_skip = self.layers[ls as usize].ratio;
+                        let kw_skip = self.layers[ls as usize].kv_owner;
+                        let owner_nc_s = s.layer[kw_skip as usize].n_comp;
+                        let st_skip = &mut s.layer[ls as usize];
+                        for b in 0..tail_off {
+                            let pos = pos0 + b;
+                            st_skip.raw_head = (st_skip.raw_head + 1) % self.cfg.sliding;
+                            if st_skip.n_raw < self.cfg.sliding {
+                                st_skip.n_raw += 1;
+                            }
+                            if r_skip != 0
+                                && kw_skip != ls
+                                && (pos + 1).is_multiple_of(r_skip)
+                                && st_skip.n_comp < owner_nc_s
+                            {
+                                if self.cfg.v41 {
+                                    st_skip.n_idx_comp += 1;
+                                }
+                                st_skip.n_comp += 1;
+                            }
+                        }
+                    }
+                    if !unsafe {
+                        self.bops.slice_tail.unwrap()(
+                            self.bops.ctx,
+                            tail_off,
+                            tail_keep,
+                            e,
+                            hc,
+                            nh,
+                            w_qk,
+                            qr,
+                        )
+                    } {
+                        return false;
+                    }
+                    live = tail_keep;
+                    pos0 += tail_off;
+                    base_cur += tail_off;
+                    sliced_here = true;
+                    if !unsafe {
+                        self.bops.attn_qkv.unwrap()(
+                            self.bops.ctx,
+                            w.wq_a.gpu,
+                            w.wq_b.gpu,
+                            w.q_norm_gpu,
+                            w.wkv.gpu,
+                            w.kv_norm_gpu,
+                            e as u64,
+                            qr as u64,
+                            nh,
+                            w_qk,
+                            rot,
+                            rd,
+                            self.cfg.rms_eps,
+                            ptr::null_mut(),
+                            true,
+                        )
+                    } {
+                        return false;
+                    }
+                }
+
+                if idx_may_run {
+                    let h = w.idx_wq_b.gpu;
+                    let r = (inh as u64) * (ihd as u64);
+                    if let Some(iq) = self.bops.indexer_q {
+                        let hp = if self.cfg.v41 && w.idx_proj.is_present() {
+                            w.idx_proj.gpu
+                        } else {
+                            -1
+                        };
+                        if !unsafe {
+                            iq(
+                                self.bops.ctx,
+                                h,
+                                r,
+                                qr as u64,
+                                inh,
+                                ihd,
+                                hp,
+                                e as u64,
+                                1.0 / ((ihd * inh) as f32).sqrt(),
+                            )
+                        } {
+                            return false;
+                        }
+                    } else if let Some(mv_host) = self.bops.mv_host {
+                        ensure_vec_len(&mut sc.iqb, (live as usize) * (inh as usize) * (ihd as usize));
+                        let mut y = sc.iqb.as_mut_ptr();
+                        if !unsafe { mv_host(self.bops.ctx, 1, &h, &r, qr as u64, 1, &mut y) } {
+                            return false;
+                        }
+                    }
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().compressor);
+                }
+
+                let kq = 1.0 / (w_qk as f32).sqrt();
+                let mstride = st_comp_rows as u32;
+                ensure_vec_len(&mut sc.ncompb, live as usize);
+                sc.ncompb[..live as usize].fill(0);
+                let mut idx_run = false;
+                let mut idx_keys = 0u32;
+
+                let chunk_meta = build_indexer_chunk_metadata(
+                    pos0,
+                    live,
+                    w.ratio,
+                    s.layer[l as usize].n_comp,
+                    n_comp_end,
+                    w.kv_owner,
+                    self.idx_owner[l as usize],
+                    K_ATTN_BATCH,
+                    sparse_indexer_on,
+                    self.cfg.index_topk,
+                );
+                let owner_nc_after = s.layer[w.kv_owner as usize].n_comp;
+                {
+                    let st = &mut s.layer[l as usize];
+                    for b in 0..live {
+                        let pos = pos0 + b;
+                        st.raw_head = (st.raw_head + 1) % self.cfg.sliding;
+                        if st.n_raw < self.cfg.sliding {
+                            st.n_raw += 1;
+                        }
+                        if dev_comp {
+                            if (pos + 1).is_multiple_of(w.ratio) && st.n_comp < n_comp_end {
+                                st.n_comp += 1;
+                                if has_idx {
+                                    st.n_idx_comp += 1;
+                                }
+                            }
+                        } else if shares_kv
+                            && (pos + 1).is_multiple_of(w.ratio)
+                            && st.n_comp < owner_nc_after
+                        {
+                            if self.cfg.v41 {
+                                st.n_idx_comp += 1;
+                            }
+                            st.n_comp += 1;
+                        }
+                        sc.ncompb[b as usize] = st.n_comp;
+                        if idx_may_run && st.n_comp != 0 {
+                            if st.n_comp > mstride {
+                                return false;
+                            }
+                            idx_keys = st.n_idx_comp.min(st.n_comp);
+                            idx_run = true;
+                        }
+                    }
+                }
+                if idx_run {
+                    let mut ia = IndexArgs {
+                        layer: l,
+                        n: live,
+                        n_comp: sc.ncompb.as_ptr(),
+                        h_wq_b: w.idx_wq_b.gpu,
+                        qr: qr as u64,
+                        n_head: inh,
+                        dim: ihd,
+                        n_keys: idx_keys,
+                        topk: self.cfg.index_topk,
+                        pos0,
+                        n_rot: rot,
+                        rope: rope_derive(&w.rope, rot),
+                        hadamard: !self.cfg.v41,
+                        ..IndexArgs::default()
+                    };
+                    if self.cfg.v41 {
+                        ia.cand_source = self.cfg.candidate_source_layer;
+                        ia.cand_topk_blocks = self.cfg.candidate_topk_blocks;
+                        ia.cand_block = self.cfg.candidate_block;
+                    }
+                    if !unsafe { self.bops.indexer.unwrap()(self.bops.ctx, &ia) } {
+                        return false;
+                    }
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().indexer);
+                }
+
+                let raw_floor = if replay_cut < self.cfg.n_layer && l > replay_cut {
+                    replay_floor_pos
+                } else {
+                    0
+                };
+                for sub_idx in 0..chunk_meta.sub_starts.len() {
+                    let sub = slice_indexer_subchunk(&chunk_meta, sub_idx as u32);
+                    let g0 = sub.token_start;
+                    let gn = sub.token_len;
+                    if !sliced_here
+                        && !unsafe {
+                            self.bops.kv_commit.unwrap()(
+                                self.bops.ctx,
+                                l,
+                                g0,
+                                gn,
+                                pos0 + g0,
+                                w_qk,
+                                rot,
+                            )
+                        }
+                    {
+                        return false;
+                    }
+                    if !unsafe {
+                        self.bops.attend.unwrap()(
+                            self.bops.ctx,
+                            l,
+                            g0,
+                            gn,
+                            pos0 + g0,
+                            ptr::null(),
+                            mstride,
+                            sc.ncompb.as_ptr().add(g0 as usize),
+                            kq,
+                            raw_floor,
+                        )
+                    } {
+                        return false;
+                    }
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().attention);
+                }
+
+                if !unsafe {
+                    self.bops.attn_out.unwrap()(
+                        self.bops.ctx,
+                        w.wo_a.gpu,
+                        w.wo_b.gpu,
+                        nh,
+                        w_qk,
+                        rot,
+                        rd,
+                        8,
+                        or as u64,
+                        e as u64,
+                    )
+                } {
+                    return false;
+                }
+                if let Some(br) = self.bops.block_reduce {
+                    if !unsafe { br(self.bops.ctx, e) } {
+                        return false;
+                    }
+                }
+                if let Some(ph) = self.bops.prefetch_hint {
+                    unsafe { ph(self.bops.ctx, w.shexp_gate.gpu, w.shexp_up.gpu) };
+                }
+                if !unsafe { self.bops.hc_post.unwrap()(self.bops.ctx, w.hc_attn_fn.is_present(), e, hc) } {
+                    return false;
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().attn_out);
+                }
+
+                // FFN sublayer.
+                let hashed = self.cfg.uses_hash_routing(l) && !w.hash_table.is_empty();
+                let dev_route = !hashed
+                    && !w.router_w.is_null()
+                    && w.router_gpu >= 0
+                    && self.bops.router_topk.is_some()
+                    && self.bops.norm_fetch.is_some();
+                let dev_hash = hashed
+                    && routed_experts
+                    && !w.router_w.is_null()
+                    && w.router_gpu >= 0
+                    && self.bops.router_hash.is_some()
+                    && self.bops.norm_fetch.is_some();
+                let norm_live = !dev_route && !dev_hash;
+                if norm_live {
+                    ensure_vec_len(&mut sc.normb, (live as usize) * eu);
+                }
+                if !unsafe {
+                    self.bops.hc_pre.unwrap()(
+                        self.bops.ctx,
+                        w.hc_ffn_fn.gpu,
+                        w.hc_ffn_scale_gpu,
+                        w.hc_ffn_base_gpu,
+                        w.ffn_norm_gpu,
+                        e,
+                        hc,
+                        self.cfg.hc_sinkhorn_iters,
+                        self.cfg.hc_eps,
+                        self.cfg.rms_eps,
+                        if norm_live {
+                            sc.normb.as_mut_ptr()
+                        } else {
+                            ptr::null_mut()
+                        },
+                    )
+                } {
+                    return false;
+                }
+                if !dev_route && !hashed && !w.router_w.is_null() && w.router_gpu >= 0 {
+                    ensure_vec_len(&mut sc.rlogb, (live as usize) * (ne as usize));
+                    if !unsafe {
+                        self.bops.router.unwrap()(
+                            self.bops.ctx,
+                            w.router_gpu,
+                            ne,
+                            e as u64,
+                            sc.rlogb.as_mut_ptr(),
+                        )
+                    } {
+                        return false;
+                    }
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().router);
+                }
+
+                let ks = self.cfg.n_expert_used;
+                let lks = (live as usize) * (ks as usize);
+                ensure_vec_len(&mut sc.selb, lks);
+                ensure_vec_len(&mut sc.swb, lks);
+                ensure_vec_len(&mut sc.handled, lks);
+                ensure_vec_len(&mut sc.nselb, live as usize);
+                sc.nselb[..live as usize].fill(0);
+
+                let dev_plan = self.ddp.is_some_and(|f| unsafe { f(self.ddp_ctx, l) }) && !prof_on;
+                if dev_route && routed_experts {
+                    let soft_res_bias = soft_res_bias_cfg && live > K_SPEC_TOK;
+                    let res_ptr = if (Self::force_resident_routing() || soft_res_bias)
+                        && self.res.is_some()
+                    {
+                        let res_fn = self.res.unwrap();
+                        if sc.residentb.len() < ne as usize {
+                            sc.residentb.resize(ne as usize, 0);
+                        }
+                        for exp in 0..ne {
+                            let mut m = if unsafe { res_fn(self.res_ctx, l, exp) } {
+                                1u8
+                            } else {
+                                0u8
+                            };
+                            if soft_res_bias
+                                && is_v41_protected_expert(self.cfg.n_layer, ne, l, exp)
+                            {
+                                m |= 2u8;
+                            }
+                            sc.residentb[exp as usize] = m;
+                        }
+                        sc.residentb.as_ptr()
+                    } else {
+                        ptr::null()
+                    };
+                    let cur_bias = if is_image_chunk && !w.router_b_vl.is_null() {
+                        w.router_b_vl
+                    } else {
+                        w.router_b
+                    };
+                    if !unsafe {
+                        self.bops.router_topk.unwrap()(
+                            self.bops.ctx,
+                            w.router_gpu,
+                            ne,
+                            e as u64,
+                            ks,
+                            cur_bias,
+                            res_ptr,
+                            if self.cfg.norm_topk_prob { 1 } else { 0 },
+                            self.cfg.routed_scaling,
+                            if dev_plan {
+                                ptr::null_mut()
+                            } else {
+                                sc.selb.as_mut_ptr()
+                            },
+                            if dev_plan {
+                                ptr::null_mut()
+                            } else {
+                                sc.swb.as_mut_ptr()
+                            },
+                            if dev_plan {
+                                ptr::null_mut()
+                            } else {
+                                sc.nselb.as_mut_ptr()
+                            },
+                        )
+                    } {
+                        return false;
+                    }
+                    if dev_plan {
+                        sc.nselb[..live as usize].fill(0);
+                    }
+                }
+                if dev_hash {
+                    for b in 0..live as usize {
+                        let tid = ids[(base_cur as usize) + b] as usize;
+                        let row_off = tid * (ks as usize);
+                        let mut n_sel = ks;
+                        for k in 0..n_sel as usize {
+                            sc.sel[k] = w.hash_table[row_off + k] as u32;
+                            sc.sw[k] = 1.0;
+                        }
+                        let mut tmp_sel = std::mem::take(&mut sc.sel);
+                        let mut tmp_sw = std::mem::take(&mut sc.sw);
+                        self.force_resident(l, None, &mut tmp_sel, &mut tmp_sw, &mut n_sel);
+                        sc.nselb[b] = n_sel;
+                        for j in 0..n_sel as usize {
+                            sc.selb[b * (ks as usize) + j] = tmp_sel[j];
+                        }
+                        sc.sel = tmp_sel;
+                        sc.sw = tmp_sw;
+                    }
+                    if !unsafe {
+                        self.bops.router_hash.unwrap()(
+                            self.bops.ctx,
+                            w.router_gpu,
+                            ne,
+                            e as u64,
+                            ks,
+                            sc.selb.as_ptr(),
+                            sc.nselb.as_ptr(),
+                            if self.cfg.norm_topk_prob { 1 } else { 0 },
+                            self.cfg.routed_scaling,
+                            if dev_plan {
+                                ptr::null_mut()
+                            } else {
+                                sc.swb.as_mut_ptr()
+                            },
+                        )
+                    } {
+                        return false;
+                    }
+                }
+                if routed_experts && !dev_route && !dev_hash {
+                    let mut tmp_sel = std::mem::take(&mut sc.sel);
+                    let mut tmp_sw = std::mem::take(&mut sc.sw);
+                    for b in 0..live as usize {
+                        let xb = &sc.normb[b * eu..(b + 1) * eu];
+                        let mut n_sel = 0u32;
+                        if hashed {
+                            let tid = ids[(base_cur as usize) + b] as usize;
+                            let row_off = tid * (ks as usize);
+                            for k in 0..ks as usize {
+                                tmp_sel[k] = w.hash_table[row_off + k] as u32;
+                                tmp_sw[k] = 1.0;
+                            }
+                            n_sel = ks;
+                            self.force_resident(l, None, &mut tmp_sel, &mut tmp_sw, &mut n_sel);
+                            if !w.router_w.is_null() {
+                                let mut sum = 0.0f32;
+                                for k in 0..n_sel as usize {
+                                    let rw = unsafe {
+                                        std::slice::from_raw_parts(
+                                            w.router_w.add((tmp_sel[k] as usize) * eu),
+                                            eu,
+                                        )
+                                    };
+                                    let mut acc = 0.0f32;
+                                    for d in 0..eu {
+                                        acc += bf16_to_float(rw[d]) * xb[d];
+                                    }
+                                    tmp_sw[k] = sqrtsoftplus(acc);
+                                    sum += tmp_sw[k];
+                                }
+                                if sum < 6.103515625e-5 {
+                                    sum = 6.103515625e-5;
+                                }
+                                if self.cfg.norm_topk_prob {
+                                    for k in 0..n_sel as usize {
+                                        tmp_sw[k] /= sum;
+                                    }
+                                }
+                                for k in 0..n_sel as usize {
+                                    tmp_sw[k] *= self.cfg.routed_scaling;
+                                }
+                            }
+                        } else if !w.router_w.is_null() {
+                            let cur_bias = if is_image_chunk && !w.router_b_vl.is_null() {
+                                w.router_b_vl
+                            } else {
+                                w.router_b
+                            };
+                            let bias_opt = if cur_bias.is_null() {
+                                None
+                            } else {
+                                Some(unsafe { std::slice::from_raw_parts(cur_bias, ne as usize) })
+                            };
+                            let rlog_slice = &sc.rlogb[b * (ne as usize)..(b + 1) * (ne as usize)];
+                            if let Ok(ro) = route_topk(
+                                rlog_slice,
+                                bias_opt,
+                                ne,
+                                ks,
+                                self.cfg.norm_topk_prob,
+                                self.cfg.routed_scaling,
+                            ) {
+                                n_sel = ro.n;
+                                for k in 0..n_sel as usize {
+                                    tmp_sel[k] = ro.expert[k];
+                                    tmp_sw[k] = ro.weight[k];
+                                }
+                                self.force_resident(
+                                    l,
+                                    Some(rlog_slice),
+                                    &mut tmp_sel,
+                                    &mut tmp_sw,
+                                    &mut n_sel,
+                                );
+                            }
+                        }
+                        sc.nselb[b] = n_sel;
+                        for j in 0..n_sel as usize {
+                            sc.selb[b * (ks as usize) + j] = tmp_sel[j];
+                            sc.swb[b * (ks as usize) + j] = tmp_sw[j];
+                        }
+                    }
+                    sc.sel = tmp_sel;
+                    sc.sw = tmp_sw;
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().route);
+                }
+
+                if w.shexp_gate.is_present()
+                    && !unsafe {
+                        self.bops.shexp.unwrap()(
+                            self.bops.ctx,
+                            w.shexp_gate.gpu,
+                            w.shexp_up.gpu,
+                            w.shexp_down.gpu,
+                            e as u64,
+                            self.cfg.moe_inter as u64,
+                            self.cfg.swiglu_limit,
+                        )
+                    }
+                {
+                    return false;
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().ffn_dense);
+                }
+
+                sc.handled[..lks].fill(0);
+                if routed_experts {
+                    if let Some(ffnb) = self.ffnb {
+                        unsafe {
+                            ffnb(
+                                self.ffnb_ctx,
+                                l,
+                                sc.selb.as_ptr(),
+                                sc.swb.as_ptr(),
+                                live,
+                                ks,
+                                sc.handled.as_mut_ptr(),
+                            );
+                        }
+                    }
+                }
+                if prof_on && routed_experts && self.ffnb.is_some() && self.res.is_some() {
+                    let res_fn = self.res.unwrap();
+                    let mut c = self.census.lock();
+                    if sc.census_seen.len() != ne as usize {
+                        sc.census_seen.resize(ne as usize, 0);
+                        sc.census_seenm.resize(ne as usize, 0);
+                    }
+                    let mut nd = 0u32;
+                    let mut ndm = 0u32;
+                    c.calls += 1;
+                    c.tokens += live as u64;
+                    for b in 0..live as usize {
+                        let mut h = 0usize;
+                        for j in 0..sc.nselb[b] as usize {
+                            let idx = b * (ks as usize) + j;
+                            let exp = sc.selb[idx];
+                            let is_res = exp < ne && unsafe { res_fn(self.res_ctx, l, exp) };
+                            c.slots += 1;
+                            if is_res {
+                                h += 1;
+                            } else {
+                                c.slots_miss += 1;
+                            }
+                            if exp < ne && sc.census_seen[exp as usize] == 0 {
+                                sc.census_seen[exp as usize] = 1;
+                                nd += 1;
+                            }
+                            if exp < ne && !is_res && sc.census_seenm[exp as usize] == 0 {
+                                sc.census_seenm[exp as usize] = 1;
+                                ndm += 1;
+                            }
+                        }
+                        c.hits[h.min(15)] += 1;
+                    }
+                    c.distinct += nd as u64;
+                    c.distinct_miss += ndm as u64;
+                    if (ndm as u64) > c.worst_miss {
+                        c.worst_miss = ndm as u64;
+                    }
+                    for b in 0..live as usize {
+                        for j in 0..sc.nselb[b] as usize {
+                            let exp = sc.selb[b * (ks as usize) + j];
+                            if exp < ne {
+                                sc.census_seen[exp as usize] = 0;
+                                sc.census_seenm[exp as usize] = 0;
+                            }
+                        }
+                    }
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().dispatch);
+                }
+
+                let mut any_host = false;
+                if routed_experts {
+                    for i in 0..lks {
+                        if (i % (ks as usize)) < (sc.nselb[i / (ks as usize)] as usize)
+                            && sc.handled[i] == 0
+                        {
+                            any_host = true;
+                            break;
+                        }
+                    }
+                }
+                if any_host && self.ffnb.is_some() {
+                    aff_ui::log::fatal(&format!(
+                        "fatal: layer {l} left routed (token, expert) pairs unhandled — they are on the ssd tier and the batched dispatch cannot stream from disk yet. Raise --host-pool-mib.\n"
+                    ));
+                    std::process::abort();
+                }
+                if any_host {
+                    if !norm_live {
+                        ensure_vec_len(&mut sc.normb, (live as usize) * eu);
+                        if !unsafe {
+                            self.bops.norm_fetch.unwrap()(self.bops.ctx, sc.normb.as_mut_ptr())
+                        } {
+                            return false;
+                        }
+                    }
+                    ensure_vec_len(&mut sc.blockh, (live as usize) * eu);
+                    sc.blockh[..(live as usize) * eu].fill(0.0);
+                    let mi = self.cfg.moe_inter as usize;
+                    ensure_vec_len(&mut sc.hg, mi);
+                    ensure_vec_len(&mut sc.hu, mi);
+                    ensure_vec_len(&mut sc.ha, mi);
+                    let mut hg = std::mem::take(&mut sc.hg);
+                    let mut hu = std::mem::take(&mut sc.hu);
+                    let mut ha = std::mem::take(&mut sc.ha);
+                    for b in 0..live as usize {
+                        let xb = &sc.normb[b * eu..(b + 1) * eu];
+                        let ob = &mut sc.blockh[b * eu..(b + 1) * eu];
+                        for j in 0..sc.nselb[b] as usize {
+                            let idx = b * (ks as usize) + j;
+                            if sc.handled[idx] != 0 {
+                                continue;
+                            }
+                            let exp = sc.selb[idx];
+                            let mg =
+                                fetch.map_or_else(|| self.expert_view(l, exp, 0), |f| f(l, exp, 0));
+                            let mu =
+                                fetch.map_or_else(|| self.expert_view(l, exp, 1), |f| f(l, exp, 1));
+                            let md =
+                                fetch.map_or_else(|| self.expert_view(l, exp, 2), |f| f(l, exp, 2));
+                            hg[..mi].fill(0.0);
+                            hu[..mi].fill(0.0);
+                            expert_gemv_scaled_mt(&mg, &self.cb, xb, 1.0, &mut hg[..mi]);
+                            expert_gemv_scaled_mt(&mu, &self.cb, xb, 1.0, &mut hu[..mi]);
+                            swiglu(&hg[..mi], &hu[..mi], self.cfg.swiglu_limit, &mut ha[..mi]);
+                            expert_gemv_scaled_mt(&md, &self.cb, &ha[..mi], sc.swb[idx], ob);
+                        }
+                    }
+                    sc.hg = hg;
+                    sc.hu = hu;
+                    sc.ha = ha;
+                    if !unsafe {
+                        self.bops.block_add.unwrap()(self.bops.ctx, sc.blockh.as_ptr(), e)
+                    } {
+                        return false;
+                    }
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().ffn_routed);
+                }
+
+                if let Some(br) = self.bops.block_reduce {
+                    if !unsafe { br(self.bops.ctx, e) } {
+                        return false;
+                    }
+                }
+
+                let do_tap = !sc.tap_at.is_empty()
+                    && sc.tap_at[l as usize] >= 0
+                    && base_cur + live > tap_first;
+                if let Some(ph) = self.bops.prefetch_hint {
+                    let (pf0, pf1) = if l + 1 < self.cfg.n_layer {
+                        let next_eng = self.eng_on
+                            && ((l + 1) as usize) < self.eng_slot.len()
+                            && self.eng_slot[(l + 1) as usize] >= 0;
+                        if next_eng {
+                            (self.layers[(l + 1) as usize].engram_wkv.gpu, -1)
+                        } else {
+                            (
+                                self.layers[(l + 1) as usize].wq_a.gpu,
+                                self.layers[(l + 1) as usize].wkv.gpu,
+                            )
+                        }
+                    } else {
+                        (self.head.gpu, -1)
+                    };
+                    unsafe { ph(self.bops.ctx, pf0, pf1) };
+                }
+
+                if do_tap && fuse_tap && w.hc_ffn_fn.is_present() && self.bops.hc_post_tap.is_some()
+                {
+                    let b_lo = if base_cur >= tap_first {
+                        0
+                    } else {
+                        tap_first - base_cur
+                    };
+                    if !unsafe {
+                        self.bops.hc_post_tap.unwrap()(
+                            self.bops.ctx,
+                            true,
+                            sc.tap_at[l as usize] as u32,
+                            nt,
+                            b_lo,
+                            live - b_lo,
+                            base_cur + b_lo - tap_first,
+                            tap_rows,
+                            e,
+                            hc,
+                        )
+                    } {
+                        return false;
+                    }
+                } else {
+                    if !unsafe {
+                        self.bops.hc_post.unwrap()(self.bops.ctx, w.hc_ffn_fn.is_present(), e, hc)
+                    } {
+                        return false;
+                    }
+                    if do_tap {
+                        let b_lo = if base_cur >= tap_first {
+                            0
+                        } else {
+                            tap_first - base_cur
+                        };
+                        if !unsafe {
+                            self.bops.hc_tap.unwrap()(
+                                self.bops.ctx,
+                                sc.tap_at[l as usize] as u32,
+                                nt,
+                                b_lo,
+                                live - b_lo,
+                                base_cur + b_lo - tap_first,
+                                tap_rows,
+                                e,
+                                hc,
+                            )
+                        } {
+                            return false;
+                        }
+                    }
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().hyper);
+                }
+            }
+
+            if early_replay_chunk {
+                for l in layer_limit..self.cfg.n_layer {
+                    let r_skip = self.layers[l as usize].ratio;
+                    let kw_skip = self.layers[l as usize].kv_owner;
+                    let owner_nc = s.layer[kw_skip as usize].n_comp;
+                    let st_skip = &mut s.layer[l as usize];
+                    for b in 0..live {
+                        let pos = pos0 + b;
+                        st_skip.raw_head = (st_skip.raw_head + 1) % self.cfg.sliding;
+                        if st_skip.n_raw < self.cfg.sliding {
+                            st_skip.n_raw += 1;
+                        }
+                        if r_skip != 0
+                            && kw_skip != l
+                            && (pos + 1).is_multiple_of(r_skip)
+                            && st_skip.n_comp < owner_nc
+                        {
+                            if self.cfg.v41 {
+                                st_skip.n_idx_comp += 1;
+                            }
+                            st_skip.n_comp += 1;
+                        }
+                    }
+                }
+            }
+
+            s.pos += live_orig;
+            if prof_on {
+                self.prof.lock().tokens += live_orig as u64;
+            }
+
+            if let Some(ref mut b) = blk {
+                if b.per_position_head {
+                    if self.cfg.v41 {
+                        if self.bops.collapse_pre.is_none() || self.out_norm_gpu < 0 {
+                            aff_ui::log::fatal(&format!(
+                                "fatal: the v4.1 head epilogue needs collapse_pre and the output norm on the card (norm handle {})\n",
+                                self.out_norm_gpu
+                            ));
+                            std::process::abort();
+                        }
+                        if !unsafe {
+                            self.bops.collapse_pre.unwrap()(
+                                self.bops.ctx,
+                                self.out_norm_gpu,
+                                e,
+                                hc,
+                                self.cfg.hc_eps,
+                                self.cfg.rms_eps,
+                            )
+                        } {
+                            aff_ui::log::err("block head: the v4.1 lane collapse refused\n");
+                            return false;
+                        }
+                        s.hc_host = false;
+                    } else {
+                        if self.bops.collapse.is_none()
+                            || self.hc_head_fn.gpu < 0
+                            || self.hc_head_scale_gpu < 0
+                            || self.hc_head_base_gpu < 0
+                            || self.out_norm_gpu < 0
+                        {
+                            aff_ui::log::fatal(&format!(
+                                "fatal: the block head's epilogue runs on the card and one of its four handles is missing (fn {}, scale {}, base {}, norm {}). Refusing rather than running the host copy: they round differently and 43 layers of argmax turn that into different text.\n",
+                                self.hc_head_fn.gpu,
+                                self.hc_head_scale_gpu,
+                                self.hc_head_base_gpu,
+                                self.out_norm_gpu
+                            ));
+                            std::process::abort();
+                        }
+                        if !unsafe {
+                            self.bops.collapse.unwrap()(
+                                self.bops.ctx,
+                                self.hc_head_fn.gpu,
+                                self.hc_head_scale_gpu,
+                                self.hc_head_base_gpu,
+                                self.out_norm_gpu,
+                                e,
+                                hc,
+                                self.cfg.hc_eps,
+                                self.cfg.rms_eps,
+                            )
+                        } {
+                            aff_ui::log::err("block head: the lane collapse refused\n");
+                            return false;
+                        }
+                        s.hc_host = false;
+                    }
+
+                    if b.sample {
+                        let Some(hs) = self.bops.head_sample else {
+                            aff_ui::log::err("block head: no sampling hook in this build\n");
+                            return false;
+                        };
+                        if !unsafe {
+                            hs(
+                                self.bops.ctx,
+                                self.head.gpu,
+                                self.cfg.vocab as u64,
+                                e as u64,
+                                live,
+                                ptr::null(),
+                                b.query.as_ptr().add(base as usize),
+                                b.uniforms.as_ptr().add(2 * (base as usize)),
+                                b.temperature,
+                                b.top_p,
+                                b.top_k,
+                                b.min_p,
+                                if b.penalty_ids.is_empty() {
+                                    ptr::null()
+                                } else {
+                                    b.penalty_ids.as_ptr()
+                                },
+                                b.penalty_ids.len() as u32,
+                                b.repeat_penalty,
+                                if b.dry_ids.is_empty() {
+                                    ptr::null()
+                                } else {
+                                    b.dry_ids.as_ptr()
+                                },
+                                b.dry_ids.len() as u32,
+                                b.dry_delta,
+                                b.draws.as_mut_ptr().add(base as usize),
+                            )
+                        } {
+                            aff_ui::log::err(&format!(
+                                "block head: the sampling head refused {live} positions at {base}\n"
+                            ));
+                            return false;
+                        }
+                    } else if !unsafe {
+                        self.bops.head.unwrap()(
+                            self.bops.ctx,
+                            self.head.gpu,
+                            self.cfg.vocab as u64,
+                            e as u64,
+                            live,
+                            ptr::null(),
+                            b.greedy.as_mut_ptr().add(base as usize),
+                        )
+                    } {
+                        aff_ui::log::err(&format!(
+                            "block head: the argmax head refused {live} positions at {base}\n"
+                        ));
+                        return false;
+                    }
+                    if prof_on {
+                        pt.record(&mut self.prof.lock().head);
+                    }
+                } else if base + live_orig >= n {
+                    if let Some(ref mut lg) = logits_opt {
+                        if !self.run_last_token_head(live, s, sc, lg) {
+                            return false;
+                        }
+                        if prof_on {
+                            pt.record(&mut self.prof.lock().head);
+                        }
+                    }
+                }
+            } else if base + live_orig >= n {
+                if let Some(ref mut lg) = logits_opt {
+                    if !self.run_last_token_head(live, s, sc, lg) {
+                        return false;
+                    }
+                    if prof_on {
+                        pt.record(&mut self.prof.lock().head);
+                    }
+                }
+            }
+
+            base += live_orig;
+        }
+        true
+    }
+
+    fn run_last_token_head(
+        &self,
+        live: u32,
+        s: &mut SeqState,
+        sc: &mut crate::model::ModelScratch,
+        logits: &mut Vec<f32>,
+    ) -> bool {
+        let e = self.cfg.n_embd;
+        let hc = self.cfg.hc_mult;
+        let eu = e as usize;
+        let Some(hc_read) = self.bops.hc_read else {
+            return false;
+        };
+        if !unsafe { hc_read(self.bops.ctx, live - 1, s.hc.as_mut_ptr(), e, hc) } {
+            return false;
+        }
+        ensure_vec_len(&mut sc.embd, eu);
+        ensure_vec_len(&mut sc.norm, eu);
+        if self.hc_head_fn.is_present()
+            && !self.hc_head_scale.is_null()
+            && !self.hc_head_base.is_null()
+        {
+            ensure_vec_len(&mut sc.flat, (hc as usize) * eu);
+            ensure_vec_len(&mut sc.pre, hc as usize);
+            rms_norm_noweight(&s.hc, self.cfg.rms_eps, &mut sc.flat[..(hc as usize) * eu]);
+            let fn_sl = unsafe {
+                std::slice::from_raw_parts(
+                    self.hc_head_fn.data as *const u16,
+                    self.hc_head_fn.data_bytes / 2,
+                )
+            };
+            matvec_bf16(
+                fn_sl,
+                &sc.flat[..(hc as usize) * eu],
+                hc as u64,
+                (hc as u64) * (e as u64),
+                &mut sc.pre[..hc as usize],
+            );
+            let sc0 = unsafe { *self.hc_head_scale };
+            let bs = unsafe { std::slice::from_raw_parts(self.hc_head_base, hc as usize) };
+            for i in 0..hc as usize {
+                sc.pre[i] = sigmoid_f32(sc.pre[i] * sc0 + bs[i]) + self.cfg.hc_eps;
+            }
+            hc_reduce(&s.hc, &sc.pre[..hc as usize], e, hc, &mut sc.embd[..eu]);
+        } else if self.cfg.v41 {
+            if let Some(hc_read_pre) = self.bops.hc_read_pre {
+                if !unsafe { hc_read_pre(self.bops.ctx, live - 1, s.last_ffn_pre.as_mut_ptr(), hc) }
+                {
+                    return false;
+                }
+                s.last_ffn_pre_valid = true;
+            }
+            if s.last_ffn_pre_valid {
+                hc_reduce(&s.hc, &s.last_ffn_pre, e, hc, &mut sc.embd[..eu]);
+            } else {
+                sc.embd[..eu].copy_from_slice(&s.hc[..eu]);
+            }
+        } else {
+            sc.embd[..eu].copy_from_slice(&s.hc[..eu]);
+        }
+        let out_norm_sl = unsafe { std::slice::from_raw_parts(self.out_norm, eu) };
+        rms_norm(&sc.embd[..eu], Some(out_norm_sl), self.cfg.rms_eps, &mut sc.norm[..eu]);
+        logits.clear();
+        logits.resize(self.cfg.vocab as usize, 0.0);
+        if self.head.is_present() {
+            self.dense_mv(
+                &self.head,
+                &sc.norm[..eu],
+                self.cfg.vocab as u64,
+                e as u64,
+                logits,
+            );
+        }
+        true
+    }
+
+    pub fn forward_prefill_simple<'a>(
+        &'a self,
+        ids: &[u32],
+        s: &mut SeqState,
+        logits: Option<&mut Vec<f32>>,
+        routed_experts: bool,
+        blk: Option<&mut BlockOut>,
+        vision: Option<&PrefillVision<'_>>,
+    ) -> bool {
+        let none: Option<&fn(u32, u32, usize) -> ExpertMatrixView<'a>> = None;
+        self.forward_prefill(ids, s, none, logits, routed_experts, blk, vision)
+    }
+
+    pub fn forward_kl_eval<P: AsRef<Path>>(&self, ids: &[u32], out_bin: P, top_k: u32) -> bool {
+        let n = ids.len() as u32;
+        if n < 2 {
+            return false;
+        }
+        let path_str = out_bin.as_ref().to_string_lossy().into_owned();
+        let Ok(mut f) = File::create(&out_bin) else {
+            aff_ui::log::err(&format!("kl-eval: cannot open output binary {path_str}\n"));
+            return false;
+        };
+
+        let version: u32 = 1;
+        let num_positions: u32 = n - 1;
+        let k: u32 = if top_k > 0 && top_k <= 256 { top_k } else { 64 };
+        let vocab_size: u32 = self.cfg.vocab;
+        let write_hdr = |f: &mut File, count: u32, mean_nll: f32| -> std::io::Result<()> {
+            use std::io::Seek;
+            f.seek(std::io::SeekFrom::Start(0))?;
+            f.write_all(b"KLEV")?;
+            f.write_all(&version.to_le_bytes())?;
+            f.write_all(&count.to_le_bytes())?;
+            f.write_all(&k.to_le_bytes())?;
+            f.write_all(&vocab_size.to_le_bytes())?;
+            f.write_all(&mean_nll.to_le_bytes())?;
+            f.write_all(&0.0f32.to_le_bytes())?;
+            f.write_all(&0.0f32.to_le_bytes())?;
+            Ok(())
+        };
+        if write_hdr(&mut f, num_positions, 0.0).is_err() {
+            return false;
+        }
+
+        let mut st = SeqState::default();
+        self.init_state(&mut st, (n as u64) + 64);
+        let mut logits = vec![0.0f32; self.cfg.vocab as usize];
+        let mut order: Vec<u32> = (0..self.cfg.vocab).collect();
+        let mut total_nll = 0.0f64;
+        let mut evaluated = 0u32;
+
+        for pos in 0..(n - 1) {
+            let tok_in = ids[pos as usize];
+            let target_tok = ids[(pos + 1) as usize];
+            if !self.forward_prefill_simple(&[tok_in], &mut st, Some(&mut logits), true, None, None)
+            {
+                aff_ui::log::err(&format!("fatal: forward_prefill failed at pos {pos}\n"));
+                return false;
+            }
+            let max_logit = logits
+                .iter()
+                .copied()
+                .fold(-1e30f32, f32::max);
+            let sum_exp: f64 = logits
+                .iter()
+                .map(|&v| ((v - max_logit) as f64).exp())
+                .sum();
+            let lse = max_logit + (sum_exp.ln() as f32);
+            let target_logit = if target_tok < self.cfg.vocab {
+                logits[target_tok as usize]
+            } else {
+                -1e30f32
+            };
+            let target_nll = lse - target_logit;
+            total_nll += target_nll as f64;
+            evaluated += 1;
+
+            let ku = (k as usize).min(order.len());
+            if ku > 0 && ku < order.len() {
+                order.select_nth_unstable_by(ku, |&a, &b| {
+                    logits[b as usize]
+                        .partial_cmp(&logits[a as usize])
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
+            }
+            order[..ku].sort_unstable_by(|&a, &b| {
+                logits[b as usize]
+                    .partial_cmp(&logits[a as usize])
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+
+            let mut rec = Vec::with_capacity(16 + ku * 8);
+            rec.extend_from_slice(&pos.to_le_bytes());
+            rec.extend_from_slice(&target_tok.to_le_bytes());
+            rec.extend_from_slice(&target_nll.to_le_bytes());
+            rec.extend_from_slice(&lse.to_le_bytes());
+            for &id in &order[..ku] {
+                rec.extend_from_slice(&id.to_le_bytes());
+            }
+            for &id in &order[..ku] {
+                rec.extend_from_slice(&logits[id as usize].to_le_bytes());
+            }
+            if f.write_all(&rec).is_err() {
+                return false;
+            }
+
+            if (pos + 1).is_multiple_of(1000) || pos + 2 == n {
+                aff_ui::log::err(&format!(
+                    "kl-eval: {}/{} tokens (current nll: {:.4}, mean nll: {:.4})\n",
+                    pos + 1,
+                    n - 1,
+                    target_nll,
+                    (total_nll / (evaluated as f64)) as f32
+                ));
+            }
+        }
+
+        let mean_nll = if evaluated > 0 {
+            (total_nll / (evaluated as f64)) as f32
+        } else {
+            0.0
+        };
+        let ppl = (mean_nll as f64).exp();
+        if write_hdr(&mut f, evaluated, mean_nll).is_err() {
+            return false;
+        }
+        aff_ui::log::out(&format!(
+            "kl-eval: evaluated {evaluated} tokens, mean_nll = {mean_nll:.6}, ppl = {ppl:.4} (saved to {path_str})\n"
+        ));
+        true
+    }
+}
