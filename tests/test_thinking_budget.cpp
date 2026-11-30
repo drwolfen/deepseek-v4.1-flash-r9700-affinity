@@ -10,6 +10,57 @@
 #include <vector>
 #include <unistd.h>
 
+#ifdef AFF_WITH_RUST
+extern "C" {
+struct AffBudgetHookC {
+  const int32_t* close_ptr;
+  size_t close_len;
+  const int32_t* marker_ptr;
+  size_t marker_len;
+  int32_t hard_limit_remaining;
+  int32_t loop_span;
+  int32_t loop_repeats;
+  bool freeze_enabled;
+  int32_t freeze_min_tokens;
+  int32_t freeze_window;
+  int32_t freeze_nl_thresh;
+  int32_t freeze_distinct_max;
+  const int32_t* freeze_nl_ptr;
+  size_t freeze_nl_len;
+  bool freeze_nl_is_sorted;
+  int32_t short_loop_span;
+  int32_t short_loop_repeats;
+  int32_t short_loop_window;
+  int32_t novelty_window;
+  int32_t novelty_min_tokens;
+  float novelty_min_ratio;
+  int32_t short_novelty_window;
+  int32_t short_novelty_min_tokens;
+  float short_novelty_min_ratio;
+};
+struct AffThinkDecision {
+  int32_t token;
+  bool cut;
+};
+struct AffRustThink;
+int32_t aff_rust_think_reply_reserve_within(int32_t reserve, int32_t output_cap);
+AffRustThink* aff_rust_think_new(const AffBudgetHookC* hook, int32_t n_gen);
+void aff_rust_think_free(AffRustThink* b);
+AffThinkDecision aff_rust_think_apply(AffRustThink* b, int32_t candidate);
+int32_t aff_rust_think_remaining(const AffRustThink* b);
+int32_t aff_rust_think_thought_tokens(const AffRustThink* b);
+bool aff_rust_think_naturally_closed(const AffRustThink* b);
+bool aff_rust_think_forced_close(const AffRustThink* b);
+bool aff_rust_think_freeze_triggered(const AffRustThink* b);
+bool aff_rust_think_short_loop_triggered(const AffRustThink* b);
+bool aff_rust_think_novelty_triggered(const AffRustThink* b);
+bool aff_rust_think_short_novelty_triggered(const AffRustThink* b);
+bool aff_rust_think_injecting(const AffRustThink* b);
+bool aff_rust_think_settled(const AffRustThink* b);
+const char* aff_rust_think_close_reason(const AffRustThink* b);
+}
+#endif
+
 #define REQUIRE(cond)                                                          \
   do {                                                                         \
     if (!(cond)) {                                                             \
@@ -758,6 +809,102 @@ int main() {
   test_short_mantra_loop_and_short_novelty();
   test_forced_close_prefix_cache_bpe_invariance();
   test_unframed_thinking_fallback_prefix_invariance();
+
+#ifdef AFF_WITH_RUST
+  // Differential parity: Rust aff-draft ThinkingBudget vs C++ ThinkingBudget across scenarios.
+  {
+    REQUIRE(aff_rust_think_reply_reserve_within(4096, 16384) == reply_reserve_within(4096, 16384));
+    REQUIRE(aff_rust_think_reply_reserve_within(4096, 64) == reply_reserve_within(4096, 64));
+
+    auto run_lockstep = [](const BudgetHook& h, int n_gen, const std::vector<int32_t>& stream) {
+      const auto* nl_vec = (h.freeze_nl_sorted && !h.freeze_nl_sorted->empty())
+                               ? h.freeze_nl_sorted
+                               : &h.freeze_nl_token_ids;
+      AffBudgetHookC ch{
+          h.close_token_ids.data(), h.close_token_ids.size(),
+          h.marker_token_ids.data(), h.marker_token_ids.size(),
+          h.hard_limit_remaining, h.loop_span, h.loop_repeats,
+          h.freeze_enabled, h.freeze_min_tokens, h.freeze_window,
+          h.freeze_nl_thresh, h.freeze_distinct_max,
+          nl_vec->data(), nl_vec->size(),
+          (h.freeze_nl_sorted && !h.freeze_nl_sorted->empty()),
+          h.short_loop_span, h.short_loop_repeats, h.short_loop_window,
+          h.novelty_window, h.novelty_min_tokens, h.novelty_min_ratio,
+          h.short_novelty_window, h.short_novelty_min_tokens, h.short_novelty_min_ratio,
+      };
+      ThinkingBudget cpp(&h, n_gen);
+      AffRustThink* rust = aff_rust_think_new(&ch, n_gen);
+      for (int32_t tok : stream) {
+        auto dc = cpp.apply(tok);
+        auto dr = aff_rust_think_apply(rust, tok);
+        REQUIRE(dc.token == dr.token);
+        REQUIRE(dc.cut == dr.cut);
+        REQUIRE(cpp.remaining() == aff_rust_think_remaining(rust));
+        REQUIRE(cpp.thought_tokens() == aff_rust_think_thought_tokens(rust));
+        REQUIRE(cpp.naturally_closed() == aff_rust_think_naturally_closed(rust));
+        REQUIRE(cpp.forced_close() == aff_rust_think_forced_close(rust));
+        REQUIRE(cpp.freeze_triggered() == aff_rust_think_freeze_triggered(rust));
+        REQUIRE(cpp.short_loop_triggered() == aff_rust_think_short_loop_triggered(rust));
+        REQUIRE(cpp.novelty_triggered() == aff_rust_think_novelty_triggered(rust));
+        REQUIRE(cpp.short_novelty_triggered() == aff_rust_think_short_novelty_triggered(rust));
+        REQUIRE(cpp.injecting() == aff_rust_think_injecting(rust));
+        REQUIRE(cpp.settled() == aff_rust_think_settled(rust));
+        REQUIRE(std::strcmp(cpp.close_reason(), aff_rust_think_close_reason(rust)) == 0);
+      }
+      aff_rust_think_free(rust);
+    };
+
+    // (a) Natural close
+    {
+      BudgetHook h = make_hook(4096, 3, true);
+      std::vector<int32_t> s;
+      for (int i = 0; i < 100; ++i) s.push_back(1000 + i);
+      s.push_back(128822);
+      s.push_back(5555);
+      run_lockstep(h, 16384, s);
+    }
+    // (b) Hard limit
+    {
+      BudgetHook h = make_hook(32, 0, false);
+      std::vector<int32_t> s;
+      for (int i = 0; i < 32; ++i) s.push_back(2000 + i);
+      s.push_back(2999);
+      s.push_back(128822);
+      s.push_back(777);
+      run_lockstep(h, 64, s);
+    }
+    // (c) Loop repeat
+    {
+      BudgetHook h = make_hook(4096, 3, true);
+      std::vector<int32_t> s;
+      for (int r = 0; r < 3; ++r)
+        for (int i = 0; i < 64; ++i) s.push_back(5000 + i);
+      s.push_back(128822);
+      s.push_back(271);
+      run_lockstep(h, 16384, s);
+    }
+    // (d) Freeze + short_loop + low_novelty + short_low_novelty
+    {
+      BudgetHook h = make_hook(4096, 3, true);
+      h.freeze_distinct_max = 56;
+      h.short_loop_span = 16;
+      h.short_loop_repeats = 3;
+      h.short_loop_window = 1024;
+      h.short_novelty_window = 128;
+      h.short_novelty_min_tokens = 160;
+      h.short_novelty_min_ratio = 0.20f;
+      const int32_t verbs[5] = {8001, 8002, 8003, 8004, 8005};
+      std::vector<int32_t> s;
+      for (int i = 0; i < 32; ++i) s.push_back(12000 + i);
+      for (int j = 0; j < 70; ++j) {
+        int32_t v = verbs[(j * 3 + (j / 5) + (j / 7) * 2 + (j * j) / 11) % 5];
+        s.push_back(9001); s.push_back(9002); s.push_back(v); s.push_back(9003);
+      }
+      run_lockstep(h, 16384, s);
+    }
+  }
+#endif
+
   std::printf("ALL thinking_budget tests passed\n");
   return 0;
 }

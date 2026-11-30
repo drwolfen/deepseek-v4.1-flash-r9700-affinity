@@ -1,0 +1,9 @@
+[package]
+name = "aff-chat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+memchr = { workspace = true }
+rayon = { workspace = true }

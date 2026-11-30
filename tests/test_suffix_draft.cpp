@@ -7,6 +7,29 @@
 #include <cstdlib>
 #include <vector>
 
+#ifdef AFF_WITH_RUST
+extern "C" {
+struct AffRustSuffixPool;
+struct AffRustSuffixHandle;
+struct AffRustSuffixLease;
+AffRustSuffixPool* aff_rust_suffix_pool_new();
+void aff_rust_suffix_pool_free(AffRustSuffixPool* pool);
+size_t aff_rust_suffix_pool_size(const AffRustSuffixPool* pool);
+AffRustSuffixHandle* aff_rust_suffix_pool_acquire_async(AffRustSuffixPool* pool,
+                                                         const uint32_t* seq_ptr,
+                                                         size_t seq_len, uint64_t owner);
+AffRustSuffixLease* aff_rust_suffix_handle_wait(AffRustSuffixHandle* h);
+size_t aff_rust_suffix_lease_lcp(const AffRustSuffixLease* l);
+AffSam* aff_rust_suffix_lease_sam(AffRustSuffixLease* l);
+void aff_rust_suffix_lease_release(AffRustSuffixLease* l, const uint32_t* final_ptr,
+                                   size_t final_len);
+uint32_t* aff_rust_dry_scan_window(const AffSam* sam, const uint32_t* hist_ptr,
+                                   size_t hist_len, size_t dry_ngram, size_t dry_window,
+                                   size_t dry_min_repeats, size_t* out_len);
+void aff_rust_u32_free(uint32_t* ptr, size_t len);
+}
+#endif
+
 #define REQUIRE(cond)                                                          \
   do {                                                                         \
     if (!(cond)) {                                                             \
@@ -743,6 +766,76 @@ int main() {
   test_suffix_gate_deadlock_recovery();
   test_suffix_gate_prose_unchanged();
   test_suffix_burst_depth_15();
+
+#ifdef AFF_WITH_RUST
+  // Differential parity: Rust SuffixSessionPool (async worker) + SAM/SIMD DRY scanner vs naive C++.
+  {
+    AffRustSuffixPool* rpool = aff_rust_suffix_pool_new();
+    std::vector<uint32_t> t1;
+    for (uint32_t i = 0; i < 64; ++i) t1.push_back(1000u + (i % 32u));
+    AffRustSuffixHandle* h1 = aff_rust_suffix_pool_acquire_async(rpool, t1.data(), t1.size(), 1ull);
+    AffRustSuffixLease* l1 = aff_rust_suffix_handle_wait(h1);
+    REQUIRE(aff_rust_suffix_lease_lcp(l1) == 0);
+    aff_rust_suffix_lease_release(l1, t1.data(), t1.size());
+    REQUIRE(aff_rust_suffix_pool_size(rpool) == 1);
+
+    std::vector<uint32_t> t2 = t1;
+    for (uint32_t i = 0; i < 16; ++i) t2.push_back(1000u + i);
+    AffRustSuffixHandle* h2 = aff_rust_suffix_pool_acquire_async(rpool, t2.data(), t2.size(), 1ull);
+    AffRustSuffixLease* l2 = aff_rust_suffix_handle_wait(h2);
+    REQUIRE(aff_rust_suffix_lease_lcp(l2) == t1.size());
+    AffSam* sam = aff_rust_suffix_lease_sam(l2);
+    REQUIRE(sam != nullptr);
+
+    // Build looping history for DRY differential check.
+    std::vector<uint32_t> dry_hist;
+    for (uint32_t rep = 0; rep < 12; ++rep) {
+      for (uint32_t k = 0; k < 8; ++k) dry_hist.push_back(500u + k);
+      dry_hist.push_back((rep % 3 == 0) ? 900u : 901u);
+      for (uint32_t k = 0; k < 5; ++k) dry_hist.push_back(700u + rep * 10u + k);
+    }
+    for (uint32_t k = 0; k < 8; ++k) dry_hist.push_back(500u + k);
+
+    AffSam* dry_sam = aff_sam_new();
+    aff_sam_push_slice(dry_sam, dry_hist.data(), dry_hist.size());
+
+    const size_t ng = 8, win = 512, need = 2;
+    const size_t end = dry_hist.size();
+    const size_t lo = end > win + ng ? end - win - ng : 0;
+    std::vector<std::pair<uint32_t, uint32_t>> cont;
+    uint32_t occ = 0;
+    for (size_t i = lo; i + ng < end; ++i) {
+      bool same = true;
+      for (size_t k = 0; k < ng; ++k) {
+        if (dry_hist[i + k] != dry_hist[end - ng + k]) { same = false; break; }
+      }
+      if (!same) continue;
+      ++occ;
+      uint32_t nx = dry_hist[i + ng];
+      bool f = false;
+      for (auto& c : cont) if (c.first == nx) { ++c.second; f = true; break; }
+      if (!f) cont.push_back({nx, 1u});
+    }
+    std::vector<uint32_t> expected_dry;
+    if (occ >= need) {
+      for (const auto& c : cont) if (c.second >= need) expected_dry.push_back(c.first);
+    }
+
+    size_t r_len = 0;
+    uint32_t* r_ptr = aff_rust_dry_scan_window(dry_sam, dry_hist.data(), dry_hist.size(),
+                                               ng, win, need, &r_len);
+    std::vector<uint32_t> rust_dry(r_ptr ? r_ptr : dry_hist.data(),
+                                   (r_ptr ? r_ptr : dry_hist.data()) + r_len);
+    aff_rust_u32_free(r_ptr, r_len);
+    REQUIRE(rust_dry == expected_dry);
+    REQUIRE((rust_dry == std::vector<uint32_t>{900u, 901u}));
+
+    aff_sam_free(dry_sam);
+    aff_rust_suffix_lease_release(l2, t2.data(), t2.size());
+    aff_rust_suffix_pool_free(rpool);
+  }
+#endif
+
   std::printf("ALL suffix_draft tests passed\n");
   return 0;
 }

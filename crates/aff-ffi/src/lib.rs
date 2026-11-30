@@ -1,15 +1,15 @@
 #![allow(non_camel_case_types)]
 
+pub use aff_chat;
 pub use aff_core;
+pub use aff_draft;
 pub use aff_format;
 pub use aff_safetensors;
+pub use aff_tokenizer;
 pub use aff_ui;
 
-// Re-export all existing `aff_sam_*` C ABI symbols from `src/rust_accel/lib.rs`
-// until Wave 2 migrates `aff-draft`.
-#[path = "../../../src/rust_accel/lib.rs"]
-pub mod rust_accel;
-pub use rust_accel::*;
+pub mod text_draft;
+pub use text_draft::*;
 
 // Re-export `aff_ui` C ABI log callbacks so they are guaranteed linked into `libaff_rust.a`.
 pub use aff_ui::{
@@ -193,5 +193,38 @@ mod tests {
             aff_rust_compute_expert_layout(4096, 2048, 33, 33, 33, &mut g, &mut u, &mut d)
         };
         assert!(stride > 0 && stride % 4096 == 0);
+    }
+
+    #[test]
+    fn text_draft_ffi_shims_sanity() {
+        let h = aff_rust_cactus_threshold(0.5, 0, 0.5, 0.5, 4096, 16384);
+        assert!((h - 0.75).abs() < 1e-12);
+        let a = aff_rust_cactus_accept_prob(0.6, 1.0, 0, 1.0, 0.0, 4096, 16384, 0.25);
+        assert!((a - 0.90).abs() < 1e-12);
+        assert_eq!(aff_rust_think_reply_reserve_within(4096, 64), 32);
+
+        let sam = aff_sam_new();
+        assert!(!sam.is_null());
+        let seq = [10u32, 11, 12, 13, 99, 10, 11, 12, 13, 99, 10, 11, 12, 13];
+        unsafe {
+            aff_sam_push_slice(sam, seq.as_ptr(), seq.len());
+            assert_eq!(aff_sam_len(sam), seq.len());
+            let mut out_len = 0usize;
+            let dry = aff_rust_dry_scan_window(sam, seq.as_ptr(), seq.len(), 4, 64, 2, &mut out_len);
+            assert_eq!(out_len, 1);
+            assert_eq!(*dry, 99);
+            aff_rust_u32_free(dry, out_len);
+            aff_sam_free(sam);
+        }
+
+        let sample = "ok</think>\n\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"f\">\n\
+            <｜DSML｜ parameter name=\"k\" string=\"true\">v</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        unsafe {
+            let pm = aff_rust_chat_parse_completion(sample.as_ptr(), sample.len(), 1);
+            assert!(aff_rust_chat_parsed_ok(pm));
+            assert_eq!(aff_rust_chat_parsed_tool_calls_len(pm), 1);
+            aff_rust_chat_parsed_free(pm);
+        }
     }
 }
