@@ -1,4 +1,5 @@
 #include "engine/prefix_cache.h"
+#include "engine/engram.h"
 #include "server/server.h"
 
 #include <cassert>
@@ -12,6 +13,65 @@
 #include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+#ifdef AFF_WITH_RUST
+extern "C" {
+struct AffRustEngramPrimeMul { uint64_t lo; uint64_t hi; };
+AffRustEngramPrimeMul aff_rust_engram_barrett_mul(uint64_t p);
+uint64_t aff_rust_engram_barrett_mod(uint64_t x, uint64_t p, AffRustEngramPrimeMul m);
+void* aff_rust_engram_consts_load(const char* path, char* err_buf, size_t err_cap);
+void aff_rust_engram_consts_free(void* c);
+uint32_t aff_rust_engram_consts_n_layer(const void* c);
+uint32_t aff_rust_engram_consts_n_cols(const void* c);
+void* aff_rust_engram_hash_new(const void* c, uint64_t hint);
+void aff_rust_engram_hash_free(void* h);
+void aff_rust_engram_hash_seed(void* h, const uint32_t* ids, uint32_t n, uint64_t pos0);
+void aff_rust_engram_hash_push(void* h, const uint32_t* ids, uint32_t n, uint64_t pos0,
+                               int64_t* out, size_t out_len, const uint8_t* alive);
+void* aff_rust_engram_tables_open(const void* c, const char* dir, char* err_buf, size_t err_cap);
+void aff_rust_engram_tables_free(void* t);
+uint32_t aff_rust_engram_tables_raw_mxfp8_stride(const void* t);
+void aff_rust_engram_tables_gather(const void* t, uint32_t layer, const int64_t* ids, size_t n_ids,
+                                   float* out, size_t out_len);
+void aff_rust_engram_tables_gather_mxfp8(const void* t, uint32_t layer, const int64_t* ids,
+                                         size_t n_ids, uint8_t* dst, size_t dst_len);
+
+struct AffRustPcacheOptions {
+  const char* dir;
+  uint64_t budget_bytes;
+  uint32_t block_tokens;
+  bool persistent;
+  uint32_t queue_depth;
+  uint32_t ckpt_percent;
+  uint32_t ranks;
+  bool delta;
+};
+size_t aff_rust_pcache_slot_size();
+size_t aff_rust_pcache_slot_header_size();
+size_t aff_rust_pcache_index_header_size();
+void aff_rust_pcache_block_key(uint64_t fp, const uint8_t* parent, const uint32_t* ids, uint32_t n,
+                               uint8_t* out);
+void* aff_rust_pcache_new();
+void aff_rust_pcache_free(void* p);
+bool aff_rust_pcache_open(void* p, const AffRustPcacheOptions* opt, const aff::KvRegion* regions,
+                          size_t n_regions, const aff::KvIo* io, uint64_t fingerprint,
+                          char* err_buf, size_t err_cap);
+void aff_rust_pcache_close(void* p);
+bool aff_rust_pcache_ready(const void* p);
+uint32_t aff_rust_pcache_lookup(const void* p, const uint32_t* ids, uint32_t n,
+                                uint32_t* blocks_matched);
+bool aff_rust_pcache_restore(void* p, const uint32_t* ids, uint32_t n_restore, char* err_buf,
+                             size_t err_cap);
+bool aff_rust_pcache_publish(void* p, const uint32_t* ids, uint32_t n, char* err_buf,
+                             size_t err_cap);
+void aff_rust_pcache_drain(const void* p);
+void aff_rust_pcache_stats(const void* p, aff::PrefixCacheStats* out);
+uint64_t aff_rust_pcache_block_bytes(const void* p);
+uint64_t aff_rust_pcache_ckpt_bytes(const void* p);
+uint32_t aff_rust_pcache_block_slots(const void* p);
+uint32_t aff_rust_pcache_ckpt_slots(const void* p);
+}
+#endif
 
 #define CHECK(cond)                                                               \
   do {                                                                            \
@@ -867,6 +927,227 @@ void test_prefix_cache_think_ckpt_simulation() {
   std::printf("PASS: test_prefix_cache_think_ckpt_simulation\n");
 }
 
+#ifdef AFF_WITH_RUST
+void test_rust_pcache_binary_compat_and_engram_diff() {
+  CHECK(aff_rust_pcache_slot_size() == 88);
+  CHECK(aff_rust_pcache_slot_header_size() == 96);
+  CHECK(aff_rust_pcache_index_header_size() == 56);
+
+  // 1. C++ <-> Rust persistent binary format parity (fingerprint 0x733de762fee543e6)
+  char temp_template[] = "/tmp/aff_pcache_rust_diff_XXXXXX";
+  char* temp_dir = ::mkdtemp(temp_template);
+  CHECK(temp_dir != nullptr);
+  std::string cache_dir(temp_dir);
+
+  SimContext sim;
+  sim.ring.assign(4096, 0x6B);
+  sim.app.resize(1024 * 1024);
+  for (size_t i = 0; i < sim.app.size(); ++i) sim.app[i] = (uint8_t)((i * 37 + 13) & 0xFF);
+  const std::vector<uint8_t> golden_app = sim.app;
+
+  std::vector<aff::KvRegion> regions = {
+      {0, 0, 4096, 1, 0},
+      {1, 0, 1024, 1024, 1},
+  };
+  aff::KvIo io{&sim_save, &sim_load, &sim};
+
+  aff::PrefixCache::Options opt;
+  opt.dir = cache_dir;
+  opt.block_tokens = 64;
+  opt.budget_bytes = 128ull << 20;
+  opt.ckpt_percent = 25;
+  opt.queue_depth = 4;
+  opt.ranks = 1;
+  opt.delta = true;
+  opt.persistent = true;
+
+  const uint64_t fp = 0x733de762fee543e6ull;
+  std::vector<uint32_t> ids(512);
+  for (uint32_t i = 0; i < ids.size(); ++i) ids[i] = 2000 + i * 5;
+
+  std::string err;
+  uint64_t cpp_blk_bytes = 0, cpp_ckpt_bytes = 0;
+  uint32_t cpp_blk_slots = 0, cpp_ckpt_slots = 0;
+  {
+    aff::PrefixCache cpp_cache;
+    CHECK(cpp_cache.open(opt, regions, io, fp, &err));
+    cpp_blk_bytes = cpp_cache.block_bytes();
+    cpp_ckpt_bytes = cpp_cache.ckpt_bytes();
+    cpp_blk_slots = cpp_cache.block_slots();
+    cpp_ckpt_slots = cpp_cache.ckpt_slots();
+    CHECK(cpp_cache.publish(ids.data(), 128, &err));
+    CHECK(cpp_cache.publish(ids.data(), 84, &err));
+    cpp_cache.drain();
+    cpp_cache.close();
+  }
+
+  // Open C++-written cache in Rust, verify layout & bit-exact delta restore, then write more in Rust.
+  {
+    void* rc = aff_rust_pcache_new();
+    CHECK(rc != nullptr);
+    AffRustPcacheOptions ropt{cache_dir.c_str(), opt.budget_bytes, opt.block_tokens, opt.persistent,
+                               opt.queue_depth, opt.ckpt_percent, opt.ranks, opt.delta};
+    char rerr[512] = {};
+    CHECK(aff_rust_pcache_open(rc, &ropt, regions.data(), regions.size(), &io, fp, rerr, sizeof(rerr)));
+    CHECK(aff_rust_pcache_ready(rc));
+    CHECK(aff_rust_pcache_block_bytes(rc) == cpp_blk_bytes);
+    CHECK(aff_rust_pcache_ckpt_bytes(rc) == cpp_ckpt_bytes);
+    CHECK(aff_rust_pcache_block_slots(rc) == cpp_blk_slots);
+    CHECK(aff_rust_pcache_ckpt_slots(rc) == cpp_ckpt_slots);
+
+    uint32_t matched = 0;
+    CHECK(aff_rust_pcache_lookup(rc, ids.data(), 84, &matched) == 84);
+    CHECK(matched == 1);
+    std::fill(sim.ring.begin(), sim.ring.end(), 0);
+    std::fill(sim.app.begin(), sim.app.end(), 0);
+    CHECK(aff_rust_pcache_restore(rc, ids.data(), 84, rerr, sizeof(rerr)));
+    for (size_t i = 0; i < 4096; ++i) CHECK(sim.ring[i] == 0x6B);
+    CHECK(std::memcmp(sim.app.data(), golden_app.data(), 84 * 1024) == 0);
+
+    sim.app = golden_app;
+    CHECK(aff_rust_pcache_publish(rc, ids.data(), 256, rerr, sizeof(rerr)));
+    CHECK(aff_rust_pcache_publish(rc, ids.data(), 148, rerr, sizeof(rerr)));
+    aff_rust_pcache_drain(rc);
+    aff::PrefixCacheStats rst{};
+    aff_rust_pcache_stats(rc, &rst);
+    CHECK(rst.delta_ckpts_restored == 1);
+    CHECK(rst.delta_ckpts_written == 1);
+    CHECK(rst.blocks_written == 2);
+    aff_rust_pcache_close(rc);
+    aff_rust_pcache_free(rc);
+  }
+
+  // Re-open Rust-written cache in C++ and verify bit-exact restore at 148 and 256.
+  {
+    aff::PrefixCache cpp_cache2;
+    CHECK(cpp_cache2.open(opt, regions, io, fp, &err));
+    CHECK(cpp_cache2.lookup(ids.data(), 148, nullptr) == 148);
+    std::fill(sim.ring.begin(), sim.ring.end(), 0);
+    std::fill(sim.app.begin(), sim.app.end(), 0);
+    CHECK(cpp_cache2.restore(ids.data(), 148, &err));
+    for (size_t i = 0; i < 4096; ++i) CHECK(sim.ring[i] == 0x6B);
+    CHECK(std::memcmp(sim.app.data(), golden_app.data(), 148 * 1024) == 0);
+    cpp_cache2.close();
+  }
+  rm_rf(cache_dir);
+
+  // 2. Engram C++ vs Rust differential parity (Barrett fastmod, hash push/seed, mmap gather_mxfp8)
+  for (uint64_t p : {7ull, 10007ull, 384000013ull}) {
+    auto cm = aff::make_barrett_mul(p);
+    auto rm = aff_rust_engram_barrett_mul(p);
+    CHECK(cm.lo == rm.lo && cm.hi == rm.hi);
+    const uint64_t xs[] = {0ull, 1ull, p - 1, p, p + 1, 0x7FFFFFFFFFFFFFFFull, 0xFFFFFFFFFFFFFFFFull};
+    for (uint64_t x : xs) {
+      CHECK(aff::barrett_mod(x, p, cm) == aff_rust_engram_barrett_mod(x, p, rm));
+    }
+  }
+
+  char eng_tpl[] = "/tmp/aff_eng_diff_XXXXXX";
+  char* eng_cdir = ::mkdtemp(eng_tpl);
+  CHECK(eng_cdir != nullptr);
+  std::string eng_dir(eng_cdir);
+  {
+    const uint32_t n_layer = 2, max_ngram = 4, n_heads = 4, head_dim = 64;
+    const uint32_t n_cols = (max_ngram - 1) * n_heads;
+    const uint32_t vocab = 32, cvocab = 16, pad = 2;
+    std::vector<uint64_t> rows = {120, 120};
+    std::vector<int64_t> mult(n_layer * max_ngram);
+    for (size_t i = 0; i < mult.size(); ++i) mult[i] = 10007 * (int64_t)(i + 1);
+    std::vector<int64_t> primes(n_layer * n_cols, 7);
+    std::vector<int64_t> offsets(n_layer * n_cols);
+    for (uint32_t l = 0; l < n_layer; ++l)
+      for (uint32_t c = 0; c < n_cols; ++c) offsets[l * n_cols + c] = (int64_t)c * 7;
+    std::vector<int32_t> tmap(vocab);
+    for (uint32_t i = 0; i < vocab; ++i) tmap[i] = (int32_t)(i % cvocab);
+
+    const std::string shard = "eng.bin";
+    std::vector<uint8_t> sbytes(100, 0x55);
+    uint64_t w_off[2], s_off[2], w_bytes[2], s_bytes[2];
+    for (uint32_t l = 0; l < n_layer; ++l) {
+      w_off[l] = sbytes.size();
+      w_bytes[l] = rows[l] * head_dim;
+      for (uint64_t i = 0; i < w_bytes[l]; ++i) {
+        uint8_t v = (uint8_t)((i * 19 + l * 7 + 3) & 0xFF);
+        sbytes.push_back((v & 0x7F) == 0x7F ? 0x38 : v);
+      }
+      s_off[l] = sbytes.size();
+      s_bytes[l] = rows[l] * (head_dim / 32);
+      for (uint64_t i = 0; i < s_bytes[l]; ++i) sbytes.push_back((uint8_t)(124 + (i % 6)));
+    }
+    FILE* sf = std::fopen((eng_dir + "/" + shard).c_str(), "wb");
+    CHECK(sf != nullptr);
+    CHECK(std::fwrite(sbytes.data(), 1, sbytes.size(), sf) == sbytes.size());
+    std::fclose(sf);
+
+    const std::string cpath = eng_dir + "/engram.bin";
+    FILE* cf = std::fopen(cpath.c_str(), "wb");
+    CHECK(cf != nullptr);
+    const char magic[8] = {'A', 'F', 'F', 'E', 'N', 'G', 'R', 'M'};
+    uint32_t hdr[9] = {2, n_layer, max_ngram, n_heads, head_dim, n_cols, vocab, cvocab, pad};
+    std::fwrite(magic, 1, 8, cf);
+    std::fwrite(hdr, sizeof(uint32_t), 9, cf);
+    std::fwrite(rows.data(), sizeof(uint64_t), rows.size(), cf);
+    std::fwrite(mult.data(), sizeof(int64_t), mult.size(), cf);
+    std::fwrite(primes.data(), sizeof(int64_t), primes.size(), cf);
+    std::fwrite(offsets.data(), sizeof(int64_t), offsets.size(), cf);
+    std::fwrite(tmap.data(), sizeof(int32_t), tmap.size(), cf);
+    uint32_t slen = (uint32_t)shard.size();
+    for (uint32_t l = 0; l < n_layer; ++l) {
+      std::fwrite(&slen, 4, 1, cf);
+      std::fwrite(shard.data(), 1, slen, cf);
+      uint64_t q[4] = {w_off[l], s_off[l], w_bytes[l], s_bytes[l]};
+      std::fwrite(q, sizeof(uint64_t), 4, cf);
+    }
+    std::fclose(cf);
+
+    aff::EngramConsts cc;
+    CHECK(cc.load(cpath, &err));
+    aff::EngramHash ch;
+    ch.init(&cc, 64);
+    aff::EngramTables ct;
+    CHECK(ct.open(&cc, eng_dir, &err));
+
+    char rerr[512] = {};
+    void* rc = aff_rust_engram_consts_load(cpath.c_str(), rerr, sizeof(rerr));
+    CHECK(rc != nullptr);
+    CHECK(aff_rust_engram_consts_n_layer(rc) == n_layer);
+    CHECK(aff_rust_engram_consts_n_cols(rc) == n_cols);
+    void* rh = aff_rust_engram_hash_new(rc, 64);
+    void* rt = aff_rust_engram_tables_open(rc, eng_dir.c_str(), rerr, sizeof(rerr));
+    CHECK(rh != nullptr && rt != nullptr);
+    CHECK(aff_rust_engram_tables_raw_mxfp8_stride(rt) == ct.raw_mxfp8_stride());
+
+    const uint32_t n_tok = 300;
+    std::vector<uint32_t> tids(n_tok);
+    std::vector<uint8_t> alive(n_tok, 1);
+    alive[13] = 0;
+    for (uint32_t i = 0; i < n_tok; ++i) tids[i] = (i * 11 + 3) % (vocab + 4);
+    std::vector<int64_t> c_out(n_tok * n_layer * n_cols);
+    std::vector<int64_t> r_out(n_tok * n_layer * n_cols);
+    ch.push(tids.data(), n_tok, 0, c_out.data(), alive.data());
+    aff_rust_engram_hash_push(rh, tids.data(), n_tok, 0, r_out.data(), r_out.size(), alive.data());
+    CHECK(c_out == r_out);
+
+    const uint32_t stride = ct.raw_mxfp8_stride();
+    std::vector<uint8_t> c_mxfp8(stride), r_mxfp8(stride);
+    ct.gather_mxfp8(0, c_out.data(), c_mxfp8.data());
+    aff_rust_engram_tables_gather_mxfp8(rt, 0, r_out.data(), n_cols, r_mxfp8.data(), r_mxfp8.size());
+    CHECK(c_mxfp8 == r_mxfp8);
+
+    std::vector<float> c_flt(n_cols * head_dim), r_flt(n_cols * head_dim);
+    ct.gather(1, c_out.data() + n_cols, c_flt.data());
+    aff_rust_engram_tables_gather(rt, 1, r_out.data() + n_cols, n_cols, r_flt.data(), r_flt.size());
+    CHECK(c_flt == r_flt);
+
+    aff_rust_engram_tables_free(rt);
+    aff_rust_engram_hash_free(rh);
+    aff_rust_engram_consts_free(rc);
+  }
+  rm_rf(eng_dir);
+  std::printf("PASS: test_rust_pcache_binary_compat_and_engram_diff\n");
+}
+#endif
+
 }  // namespace
 
 int main() {
@@ -877,6 +1158,9 @@ int main() {
   test_prefix_cache_large_block_and_atomic_index();
   test_prefix_cache_batched_pinned_io();
   test_prefix_cache_think_ckpt_simulation();
+#ifdef AFF_WITH_RUST
+  test_rust_pcache_binary_compat_and_engram_diff();
+#endif
   std::printf("PASS: all prefix cache and ignore_eos tests passed.\n");
   return 0;
 }

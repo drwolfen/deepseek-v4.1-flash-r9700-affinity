@@ -10,6 +10,9 @@ members = [
     "crates/aff-chat",
     "crates/aff-draft",
     "crates/aff-vision",
+    "crates/aff-engram",
+    "crates/aff-pcache",
+    "crates/aff-server",
     "crates/aff-ffi",
 ]
 resolver = "2"
@@ -41,6 +44,9 @@ aff-tokenizer = { path = "crates/aff-tokenizer" }
 aff-chat = { path = "crates/aff-chat" }
 aff-draft = { path = "crates/aff-draft" }
 aff-vision = { path = "crates/aff-vision" }
+aff-engram = { path = "crates/aff-engram" }
+aff-pcache = { path = "crates/aff-pcache" }
+aff-server = { path = "crates/aff-server" }
 
 [profile.release]
 opt-level = 3

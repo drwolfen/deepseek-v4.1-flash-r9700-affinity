@@ -10,12 +10,18 @@ pub use aff_safetensors;
 pub use aff_tokenizer;
 pub use aff_ui;
 pub use aff_vision;
+pub use aff_engram;
+pub use aff_pcache;
+pub use aff_server;
 
 pub mod quant_vis;
 pub use quant_vis::*;
 
 pub mod text_draft;
 pub use text_draft::*;
+
+pub mod io_net;
+pub use io_net::*;
 
 // Re-export `aff_ui` C ABI log callbacks so they are guaranteed linked into `libaff_rust.a`.
 pub use aff_ui::{

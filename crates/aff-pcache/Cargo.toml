@@ -1,0 +1,13 @@
+[package]
+name = "aff-pcache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+crossbeam-channel = { workspace = true }
+libc = { workspace = true }
+parking_lot = { workspace = true }
+rayon = { workspace = true }
+sha2 = "0.10"
+thiserror = { workspace = true }

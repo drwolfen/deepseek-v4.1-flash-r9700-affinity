@@ -1,0 +1,12 @@
+[package]
+name = "aff-engram"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aff-core = { workspace = true }
+aff-quant = { workspace = true }
+libc = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }

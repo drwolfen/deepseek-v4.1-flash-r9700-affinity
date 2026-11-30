@@ -19,4 +19,7 @@ aff-tokenizer = { workspace = true }
 aff-chat = { workspace = true }
 aff-draft = { workspace = true }
 aff-vision = { workspace = true }
+aff-engram = { workspace = true }
+aff-pcache = { workspace = true }
+aff-server = { workspace = true }
 libc = { workspace = true }
