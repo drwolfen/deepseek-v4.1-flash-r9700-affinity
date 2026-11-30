@@ -908,6 +908,11 @@ impl Model {
         self.scratch.lock().dspark_conf.clone()
     }
 
+    /// Borrows the current DSpark confidence slice directly from scratch without cloning.
+    pub fn dspark_confidence_slice(&self) -> parking_lot::MappedMutexGuard<'_, [f32]> {
+        parking_lot::MutexGuard::map(self.scratch.lock(), |sc| sc.dspark_conf.as_mut_slice())
+    }
+
     pub fn profile(&self) -> PhaseProfile {
         *self.prof.lock()
     }

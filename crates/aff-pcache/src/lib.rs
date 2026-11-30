@@ -2072,6 +2072,62 @@ impl PrefixCache {
         }
     }
 
+    fn commit_published_block(
+        &mut self,
+        blk_idx: usize,
+        slot: u32,
+        stage_idx: usize,
+        b: usize,
+        keys: &[[u8; 32]],
+        ids: &[u32],
+    ) {
+        let blk_parent = if blk_idx > 0 { keys[blk_idx - 1] } else { K_ROOT };
+        {
+            let imp = self.imp.as_mut().unwrap();
+            let sl = &mut self.blk[slot as usize];
+            sl.key = keys[blk_idx];
+            sl.parent = blk_parent;
+            sl.n_tokens = b as u32;
+            sl.pos = ((blk_idx + 1) * b) as u32;
+            let bucket_idx =
+                (u32::from_le_bytes(sl.key[..4].try_into().unwrap()) & imp.blk_mask) as usize;
+            sl.hnext = imp.blk_bucket[bucket_idx];
+            imp.blk_bucket[bucket_idx] = slot;
+            let pb_idx = pp_bucket_idx(&sl.parent, sl.pos, imp.blk_pp_mask) as usize;
+            imp.blk_pp_next[slot as usize] = imp.blk_pp_bucket[pb_idx];
+            imp.blk_pp_bucket[pb_idx] = slot;
+        }
+        self.touch(slot, false);
+        self.stats.blocks_written += 1;
+        self.enqueue_write(false, slot, stage_idx);
+
+        if self.opt.delta {
+            let imp = self.imp.as_ref().unwrap();
+            let pb = (u32::from_le_bytes(blk_parent[..4].try_into().unwrap()) & imp.ck_mask) as usize;
+            let mut cs_idx = imp.ck_bucket[pb];
+            while cs_idx != K_NO_SLOT {
+                let cslot = &mut self.ck[cs_idx as usize];
+                let next_idx = cslot.hnext;
+                if cslot.used != 0
+                    && cslot.parent == blk_parent
+                    && cslot.pos > (blk_idx * b) as u32
+                    && cslot.pos < ((blk_idx + 1) * b) as u32
+                    && cslot.n_tokens > 0
+                {
+                    let probe = block_key(
+                        self.fp,
+                        Some(&blk_parent),
+                        &ids[blk_idx * b..blk_idx * b + cslot.n_tokens as usize],
+                    );
+                    if probe == cslot.key {
+                        cslot.state_only = 1;
+                    }
+                }
+                cs_idx = next_idx;
+            }
+        }
+    }
+
     pub fn publish(&mut self, ids: &[u32]) -> Result<(), PcacheError> {
         if !self.ready || ids.is_empty() {
             return Ok(());
@@ -2086,6 +2142,46 @@ impl PrefixCache {
             K_ALIGN,
         ) as usize;
 
+        struct PendingBlock {
+            blk_idx: usize,
+            slot: u32,
+            stage_idx: usize,
+        }
+
+        let (use_async_save, stage_count) = {
+            let imp = self.imp.as_ref().unwrap();
+            (imp.use_async_save, imp.shared.stage.len())
+        };
+        let queue_depth = stage_count.clamp(1, self.blk.len().max(1));
+        let mut pending: Vec<PendingBlock> = Vec::with_capacity(queue_depth);
+        let mut async_in_batch = false;
+        let mut queued = 0usize;
+
+        let flush_pending = |cache: &mut Self,
+                             pending: &mut Vec<PendingBlock>,
+                             async_in_batch: &mut bool|
+         -> Result<(), PcacheError> {
+            if pending.is_empty() {
+                *async_in_batch = false;
+                return Ok(());
+            }
+            if *async_in_batch && !unsafe { cache.io.sync_all.unwrap()(cache.io.ctx) } {
+                *async_in_batch = false;
+                for pb in pending.drain(..) {
+                    cache.drop_slot(pb.slot, false);
+                    cache.release_stage(pb.stage_idx);
+                }
+                return Err(PcacheError::Msg(
+                    "prefix cache: async block save sync failed".into(),
+                ));
+            }
+            *async_in_batch = false;
+            for pb in pending.drain(..) {
+                cache.commit_published_block(pb.blk_idx, pb.slot, pb.stage_idx, b, &keys, ids);
+            }
+            Ok(())
+        };
+
         for i in 0..nfull {
             if self.find(&keys[i]).is_some() {
                 continue;
@@ -2093,11 +2189,10 @@ impl PrefixCache {
             let Some(s) = self.claim(false) else {
                 break;
             };
+            // Move claimed slot to LRU tail so up to `queue_depth` concurrent staged blocks get distinct slots.
+            self.touch(s, false);
             let bi = self.acquire_stage();
-            let (use_async_save, buf_ptr) = {
-                let imp = self.imp.as_ref().unwrap();
-                (imp.use_async_save, imp.shared.stage[bi].ptr)
-            };
+            let buf_ptr = self.imp.as_ref().unwrap().shared.stage[bi].ptr;
             unsafe {
                 let h = &mut *(buf_ptr as *mut SlotHeader);
                 *h = SlotHeader {
@@ -2117,7 +2212,6 @@ impl PrefixCache {
                 );
             }
 
-            let mut blk_async_queued = false;
             for ri in 0..self.app.len() {
                 let (off, row0, nrows) =
                     region_span(&self.app, K_SAVED_RANKS, (i * b) as u32, ((i + 1) * b) as u32, ri);
@@ -2149,71 +2243,41 @@ impl PrefixCache {
                         }
                     };
                     if !ok {
-                        if blk_async_queued {
+                        if async_in_batch || use_async_save {
                             let _ = unsafe { self.io.sync_all.unwrap()(self.io.ctx) };
                         }
+                        self.drop_slot(s, false);
                         self.release_stage(bi);
+                        for pb in pending.drain(..) {
+                            self.drop_slot(pb.slot, false);
+                            self.release_stage(pb.stage_idx);
+                        }
                         return Err(PcacheError::Msg(
                             "prefix cache: the engine refused to hand over a block".into(),
                         ));
                     }
                     if use_async_save {
-                        blk_async_queued = true;
+                        async_in_batch = true;
                     }
                 }
             }
-            if blk_async_queued && !unsafe { self.io.sync_all.unwrap()(self.io.ctx) } {
-                self.release_stage(bi);
-                return Err(PcacheError::Msg(
-                    "prefix cache: async block save sync failed".into(),
-                ));
-            }
 
-            let blk_parent = if i > 0 { keys[i - 1] } else { K_ROOT };
-            {
-                let imp = self.imp.as_mut().unwrap();
-                let sl = &mut self.blk[s as usize];
-                sl.key = keys[i];
-                sl.parent = blk_parent;
-                sl.n_tokens = b as u32;
-                sl.pos = ((i + 1) * b) as u32;
-                let bucket_idx = (u32::from_le_bytes(sl.key[..4].try_into().unwrap()) & imp.blk_mask) as usize;
-                sl.hnext = imp.blk_bucket[bucket_idx];
-                imp.blk_bucket[bucket_idx] = s;
-                let pb_idx = pp_bucket_idx(&sl.parent, sl.pos, imp.blk_pp_mask) as usize;
-                imp.blk_pp_next[s as usize] = imp.blk_pp_bucket[pb_idx];
-                imp.blk_pp_bucket[pb_idx] = s;
-            }
-            self.touch(s, false);
-            self.stats.blocks_written += 1;
-            self.enqueue_write(false, s, bi);
-
-            if self.opt.delta {
-                let imp = self.imp.as_ref().unwrap();
-                let pb = (u32::from_le_bytes(blk_parent[..4].try_into().unwrap()) & imp.ck_mask) as usize;
-                let mut cs_idx = imp.ck_bucket[pb];
-                while cs_idx != K_NO_SLOT {
-                    let cslot = &mut self.ck[cs_idx as usize];
-                    let next_idx = cslot.hnext;
-                    if cslot.used != 0
-                        && cslot.parent == blk_parent
-                        && cslot.pos > (i * b) as u32
-                        && cslot.pos < ((i + 1) * b) as u32
-                        && cslot.n_tokens > 0
-                    {
-                        let probe = block_key(
-                            self.fp,
-                            Some(&blk_parent),
-                            &ids[i * b..i * b + cslot.n_tokens as usize],
-                        );
-                        if probe == cslot.key {
-                            cslot.state_only = 1;
-                        }
-                    }
-                    cs_idx = next_idx;
+            if use_async_save {
+                pending.push(PendingBlock {
+                    blk_idx: i,
+                    slot: s,
+                    stage_idx: bi,
+                });
+                queued += 1;
+                let slot_idx = queued % queue_depth;
+                if slot_idx == 0 {
+                    flush_pending(self, &mut pending, &mut async_in_batch)?;
                 }
+            } else {
+                self.commit_published_block(i, s, bi, b, &keys, ids);
             }
         }
+        flush_pending(self, &mut pending, &mut async_in_batch)?;
 
         for i in (0..nfull).rev() {
             if let Some(s) = self.find(&keys[i]) {
@@ -2779,5 +2843,201 @@ mod tests {
         }
         cache2.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipelined_publish_matches_sync_blocks_and_roundtrips() {
+        struct AsyncSimCtx {
+            base: SimCtx,
+            pending_saves: Vec<(usize, *mut u8, usize)>,
+            sync_calls: usize,
+        }
+
+        unsafe extern "C" fn sim_save_async(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            dst: *mut c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut AsyncSimCtx);
+            if part == 0 {
+                if row0 + nrows > 1 {
+                    return false;
+                }
+                let off = (row0 * c.base.ring_row_bytes) as usize;
+                let len = (nrows * c.base.ring_row_bytes) as usize;
+                c.pending_saves.push((usize::MAX, dst as *mut u8, len));
+                let _ = off;
+            } else {
+                let end = ((row0 + nrows) * c.base.app_row_bytes) as usize;
+                if end > c.base.app.len() {
+                    return false;
+                }
+                let off = (row0 * c.base.app_row_bytes) as usize;
+                let len = (nrows * c.base.app_row_bytes) as usize;
+                c.pending_saves.push((off, dst as *mut u8, len));
+            }
+            true
+        }
+
+        unsafe extern "C" fn sim_load_async(
+            ctx: *mut c_void,
+            part: u8,
+            layer: u32,
+            rank: u32,
+            row0: u64,
+            nrows: u64,
+            src: *const c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut AsyncSimCtx);
+            sim_load(&mut c.base as *mut SimCtx as *mut c_void, part, layer, rank, row0, nrows, src)
+        }
+
+        unsafe extern "C" fn sim_sync_all(ctx: *mut c_void) -> bool {
+            let c = &mut *(ctx as *mut AsyncSimCtx);
+            c.sync_calls += 1;
+            for (off, dst, len) in c.pending_saves.drain(..) {
+                if off == usize::MAX {
+                    std::ptr::copy_nonoverlapping(c.base.ring.as_ptr(), dst, len);
+                } else {
+                    std::ptr::copy_nonoverlapping(c.base.app.as_ptr().add(off), dst, len);
+                }
+            }
+            true
+        }
+
+        let dir_sync = std::env::temp_dir().join(format!("aff_pcache_sync_{}", std::process::id()));
+        let dir_pipe = std::env::temp_dir().join(format!("aff_pcache_pipe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_sync);
+        let _ = std::fs::remove_dir_all(&dir_pipe);
+
+        let app_data: Vec<u8> = (0..1024 * 1024)
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let mut sim_sync = Box::new(SimCtx {
+            ring: vec![0x5Au8; 4096],
+            app: app_data.clone(),
+            ring_row_bytes: 4096,
+            app_row_bytes: 1024,
+        });
+        let mut sim_pipe = Box::new(AsyncSimCtx {
+            base: SimCtx {
+                ring: vec![0x5Au8; 4096],
+                app: app_data,
+                ring_row_bytes: 4096,
+                app_row_bytes: 1024,
+            },
+            pending_saves: Vec::new(),
+            sync_calls: 0,
+        });
+
+        let regions = [
+            KvRegion {
+                part: 0,
+                layer: 0,
+                row_bytes: 4096,
+                rows: 1,
+                ratio: 0,
+            },
+            KvRegion {
+                part: 1,
+                layer: 0,
+                row_bytes: 1024,
+                rows: 1024,
+                ratio: 1,
+            },
+        ];
+        let fp = 0x733d_e762_fee5_43e6u64;
+        let ids: Vec<u32> = (0..588).map(|i| 1000 + i * 3).collect(); // 9 * 64 + 12 tail
+
+        let mut cache_sync = PrefixCache::new();
+        let opt_sync = PrefixCacheOptions {
+            dir: dir_sync.to_string_lossy().into_owned(),
+            budget_bytes: 128 << 20,
+            block_tokens: 64,
+            persistent: true,
+            queue_depth: 4,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let io_sync = KvIo {
+            save: Some(sim_save),
+            load: Some(sim_load),
+            ctx: &mut *sim_sync as *mut SimCtx as *mut c_void,
+            ..KvIo::default()
+        };
+        cache_sync.open(opt_sync, &regions, io_sync, fp).unwrap();
+        cache_sync.publish(&ids).unwrap();
+        cache_sync.drain();
+        assert_eq!(cache_sync.stats().blocks_written, 9);
+        cache_sync.close();
+
+        let mut cache_pipe = PrefixCache::new();
+        let opt_pipe = PrefixCacheOptions {
+            dir: dir_pipe.to_string_lossy().into_owned(),
+            budget_bytes: 128 << 20,
+            block_tokens: 64,
+            persistent: true,
+            queue_depth: 4,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let io_pipe = KvIo {
+            save: Some(sim_save),
+            load: Some(sim_load),
+            save_async: Some(sim_save_async),
+            load_async: Some(sim_load_async),
+            sync_all: Some(sim_sync_all),
+            ctx: &mut *sim_pipe as *mut AsyncSimCtx as *mut c_void,
+            ..KvIo::default()
+        };
+        cache_pipe.open(opt_pipe.clone(), &regions, io_pipe, fp).unwrap();
+        cache_pipe.publish(&ids).unwrap();
+        cache_pipe.drain();
+        assert_eq!(cache_pipe.stats().blocks_written, 9);
+        // 9 full blocks pipelined at depth 4 = 3 syncs + 1 checkpoint sync = 4 sync_all calls (not 10).
+        assert_eq!(sim_pipe.sync_calls, 4);
+        assert!(sim_pipe.pending_saves.is_empty());
+        cache_pipe.close();
+
+        // Verify identical blocks.bin bytes & index.bin fingerprint/mode 0o644.
+        let blk_sync_bytes = std::fs::read(dir_sync.join("blocks.bin")).unwrap();
+        let blk_pipe_bytes = std::fs::read(dir_pipe.join("blocks.bin")).unwrap();
+        assert_eq!(blk_sync_bytes, blk_pipe_bytes);
+
+        let idx_bytes = std::fs::read(dir_pipe.join("index.bin")).unwrap();
+        let idx_hdr = unsafe { &*(idx_bytes.as_ptr() as *const IndexHeader) };
+        assert_eq!(idx_hdr.magic, K_INDEX_MAGIC);
+        // Effective fingerprint derives from fp=0x733de762fee543e6; verify identical header fp across both runs.
+        let idx_sync_bytes = std::fs::read(dir_sync.join("index.bin")).unwrap();
+        let idx_sync_hdr = unsafe { &*(idx_sync_bytes.as_ptr() as *const IndexHeader) };
+        assert_eq!(idx_hdr.fp, idx_sync_hdr.fp);
+        let expected_fp = fp
+            .wrapping_mul(1099511628211u64)
+            .wrapping_sub(0)
+            ^ cache_pipe.blk_payload;
+        let expected_fp = expected_fp.wrapping_mul(1099511628211u64) ^ cache_pipe.ck_payload;
+        assert_eq!(idx_hdr.fp, expected_fp);
+
+        // Round-trip restore from reopened pipelined cache.
+        let mut cache_reopen = PrefixCache::new();
+        cache_reopen.open(opt_pipe, &regions, io_pipe, fp).unwrap();
+        sim_pipe.base.ring.fill(0);
+        sim_pipe.base.app.fill(0);
+        assert_eq!(cache_reopen.lookup(&ids, None), ids.len() as u32);
+        cache_reopen.restore(&ids, ids.len() as u32).unwrap();
+        assert!(sim_pipe.base.ring.iter().all(|&b| b == 0x5A));
+        for i in 0..ids.len() * 1024 {
+            assert_eq!(sim_pipe.base.app[i], ((i * 31 + 7) & 0xFF) as u8);
+        }
+        cache_reopen.close();
+
+        let _ = std::fs::remove_dir_all(&dir_sync);
+        let _ = std::fs::remove_dir_all(&dir_pipe);
     }
 }

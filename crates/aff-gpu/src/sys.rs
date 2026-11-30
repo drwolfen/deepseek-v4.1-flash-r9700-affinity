@@ -110,6 +110,30 @@ impl Default for AffRouteDev {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AffPlacementBatchPtrs {
+    pub d_x: *const f32,
+    pub d_block: *mut f32,
+    pub stream: *mut c_void,
+    pub route: AffRouteDev,
+    pub block_wait_ev: *mut c_void,
+    pub has_route: bool,
+}
+
+impl Default for AffPlacementBatchPtrs {
+    fn default() -> Self {
+        Self {
+            d_x: std::ptr::null(),
+            d_block: std::ptr::null_mut(),
+            stream: std::ptr::null_mut(),
+            route: AffRouteDev::default(),
+            block_wait_ev: std::ptr::null_mut(),
+            has_route: false,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AffVramLoanRange {
     pub ptr: *mut c_void,
     pub bytes: usize,
@@ -482,6 +506,8 @@ pub struct GpuApi {
     pub dense_batch_block_dev: unsafe extern "C" fn(*const AffDenseGpu, usize) -> *mut f32,
     pub dense_batch_shexp_event: unsafe extern "C" fn(*const AffDenseGpu, usize) -> *mut c_void,
     pub dense_clear_batch_shexp_event: unsafe extern "C" fn(*mut AffDenseGpu, usize),
+    pub placement_batch_ptrs:
+        unsafe extern "C" fn(*const AffDenseGpu, usize) -> AffPlacementBatchPtrs,
 
     // StaticPlacement
     pub placement_new: unsafe extern "C" fn() -> *mut AffPlacement,
@@ -769,6 +795,7 @@ mod linked {
         fn aff_gpu_dense_batch_block_dev(g: *const AffDenseGpu, rank: usize) -> *mut f32;
         fn aff_gpu_dense_batch_shexp_event(g: *const AffDenseGpu, rank: usize) -> *mut c_void;
         fn aff_gpu_dense_clear_batch_shexp_event(g: *mut AffDenseGpu, rank: usize);
+        fn aff_gpu_placement_batch_ptrs(g: *const AffDenseGpu, rank: usize) -> AffPlacementBatchPtrs;
 
         fn aff_gpu_placement_new() -> *mut AffPlacement;
         fn aff_gpu_placement_free(p: *mut AffPlacement);
@@ -921,6 +948,7 @@ mod linked {
         dense_batch_block_dev: aff_gpu_dense_batch_block_dev,
         dense_batch_shexp_event: aff_gpu_dense_batch_shexp_event,
         dense_clear_batch_shexp_event: aff_gpu_dense_clear_batch_shexp_event,
+        placement_batch_ptrs: aff_gpu_placement_batch_ptrs,
 
         placement_new: aff_gpu_placement_new,
         placement_free: aff_gpu_placement_free,

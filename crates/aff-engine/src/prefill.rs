@@ -53,8 +53,20 @@ impl EngramBgWorker {
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(nthr)
             .thread_name(|i| format!("aff-engram-{i}"))
+            .start_handler(|_| {
+                let _ = pin_thread_numa0();
+            })
             .build()
-            .unwrap_or_else(|_| rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap());
+            .unwrap_or_else(|_| {
+                rayon::ThreadPoolBuilder::new()
+                    .num_threads(2)
+                    .thread_name(|i| format!("aff-engram-{i}"))
+                    .start_handler(|_| {
+                        let _ = pin_thread_numa0();
+                    })
+                    .build()
+                    .unwrap()
+            });
         let st = Arc::new((
             Mutex::new(EngramBgState {
                 task: None,
@@ -467,28 +479,12 @@ impl Model {
 
             if !chunk_has_vision && self.bops.begin_bf16.is_some() && begin_bf16_enabled() {
                 ensure_vec_len(&mut sc.emb_bf16, (live as usize) * eu);
-                let src_p = SendConstPtr(src_emb);
                 let chunk_ids = &ids[base as usize..(base + live) as usize];
-                if live >= 64 {
-                    sc.emb_bf16[..(live as usize) * eu]
-                        .par_chunks_exact_mut(eu)
-                        .enumerate()
-                        .for_each(|(b, dst)| {
-                            let row = unsafe {
-                                std::slice::from_raw_parts(
-                                    src_p.get().add((chunk_ids[b] as usize) * eu),
-                                    eu,
-                                )
-                            };
-                            dst.copy_from_slice(row);
-                        });
-                } else {
-                    for (b, &tid) in chunk_ids.iter().enumerate() {
-                        let row = unsafe {
-                            std::slice::from_raw_parts(src_emb.add((tid as usize) * eu), eu)
-                        };
-                        sc.emb_bf16[b * eu..(b + 1) * eu].copy_from_slice(row);
-                    }
+                for (b, &tid) in chunk_ids.iter().enumerate() {
+                    let row = unsafe {
+                        std::slice::from_raw_parts(src_emb.add((tid as usize) * eu), eu)
+                    };
+                    sc.emb_bf16[b * eu..(b + 1) * eu].copy_from_slice(row);
                 }
                 if !unsafe {
                     self.bops.begin_bf16.unwrap()(
@@ -652,25 +648,30 @@ impl Model {
                     let rstride = eng_raw_stride as usize;
                     let idim = eng_in_dim as usize;
                     bg.launch(move |pool| {
-                        pool.install(|| {
-                            (0..lo).into_par_iter().for_each(|t| unsafe {
-                                let idp =
-                                    std::slice::from_raw_parts(ids_ptr.get().add(t * nl * nc), nc);
-                                if use_raw_eng {
-                                    let dst = std::slice::from_raw_parts_mut(
-                                        raw_ptr.get().add(t * rstride),
-                                        rstride,
-                                    );
-                                    eng_t_arc.gather_mxfp8(0, idp, dst);
-                                } else {
-                                    let dst = std::slice::from_raw_parts_mut(
-                                        rows_ptr.get().add(t * idim),
-                                        idim,
-                                    );
-                                    eng_t_arc.gather(0, idp, dst);
-                                }
+                        let run_job = |t: usize| unsafe {
+                            let idp =
+                                std::slice::from_raw_parts(ids_ptr.get().add(t * nl * nc), nc);
+                            if use_raw_eng {
+                                let dst = std::slice::from_raw_parts_mut(
+                                    raw_ptr.get().add(t * rstride),
+                                    rstride,
+                                );
+                                eng_t_arc.gather_mxfp8(0, idp, dst);
+                            } else {
+                                let dst = std::slice::from_raw_parts_mut(
+                                    rows_ptr.get().add(t * idim),
+                                    idim,
+                                );
+                                eng_t_arc.gather(0, idp, dst);
+                            }
+                        };
+                        if lo < 2 {
+                            (0..lo).for_each(run_job);
+                        } else {
+                            pool.install(|| {
+                                (0..lo).into_par_iter().for_each(run_job);
                             });
-                        });
+                        }
                     });
                     eng_wait.arm(bg);
                 }
@@ -705,29 +706,34 @@ impl Model {
                             let idim = eng_in_dim as usize;
                             let tail_jobs = (nl - 1) * lo;
                             bg.launch(move |pool| {
-                                pool.install(|| {
-                                    (0..tail_jobs).into_par_iter().for_each(|j| unsafe {
-                                        let si = 1 + j / lo;
-                                        let t = j % lo;
-                                        let idp = std::slice::from_raw_parts(
-                                            ids_ptr.get().add((t * nl + si) * nc),
-                                            nc,
+                                let run_tail_job = |j: usize| unsafe {
+                                    let si = 1 + j / lo;
+                                    let t = j % lo;
+                                    let idp = std::slice::from_raw_parts(
+                                        ids_ptr.get().add((t * nl + si) * nc),
+                                        nc,
+                                    );
+                                    if use_raw_eng {
+                                        let dst = std::slice::from_raw_parts_mut(
+                                            raw_ptr.get().add((si * lo + t) * rstride),
+                                            rstride,
                                         );
-                                        if use_raw_eng {
-                                            let dst = std::slice::from_raw_parts_mut(
-                                                raw_ptr.get().add((si * lo + t) * rstride),
-                                                rstride,
-                                            );
-                                            eng_t_arc.gather_mxfp8(si as u32, idp, dst);
-                                        } else {
-                                            let dst = std::slice::from_raw_parts_mut(
-                                                rows_ptr.get().add((si * lo + t) * idim),
-                                                idim,
-                                            );
-                                            eng_t_arc.gather(si as u32, idp, dst);
-                                        }
+                                        eng_t_arc.gather_mxfp8(si as u32, idp, dst);
+                                    } else {
+                                        let dst = std::slice::from_raw_parts_mut(
+                                            rows_ptr.get().add((si * lo + t) * idim),
+                                            idim,
+                                        );
+                                        eng_t_arc.gather(si as u32, idp, dst);
+                                    }
+                                };
+                                if lo < 2 {
+                                    (0..tail_jobs).for_each(run_tail_job);
+                                } else {
+                                    pool.install(|| {
+                                        (0..tail_jobs).into_par_iter().for_each(run_tail_job);
                                     });
-                                });
+                                }
                             });
                             eng_wait.arm(bg);
                         }

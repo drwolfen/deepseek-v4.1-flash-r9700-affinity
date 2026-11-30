@@ -403,6 +403,23 @@ void aff_gpu_dense_clear_batch_shexp_event(AffDenseGpu* g, size_t rank) {
   if (g) g->inner.clear_batch_shexp_event(rank);
 }
 
+AffPlacementBatchPtrs aff_gpu_placement_batch_ptrs(const AffDenseGpu* g, size_t rank) {
+  AffPlacementBatchPtrs out{};
+  if (!g) return out;
+  out.d_x = g->inner.batch_norm_dev(rank);
+  out.d_block = g->inner.batch_block_dev(rank);
+  out.stream = g->inner.stream(rank);
+  const aff::DenseGpu::RouteDev r = g->inner.route_dev(rank);
+  if (r.sel != nullptr && r.wt != nullptr) {
+    out.route.sel = r.sel;
+    out.route.wt = r.wt;
+    out.route.ready = r.ready;
+    out.has_route = true;
+  }
+  out.block_wait_ev = g->inner.batch_shexp_event(rank);
+  return out;
+}
+
 // ---- StaticPlacement C ABI --------------------------------------------------------------------
 
 AffPlacement* aff_gpu_placement_new(void) { return new AffPlacement(); }
