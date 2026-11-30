@@ -591,6 +591,34 @@ impl DenseGpuHandle {
     pub fn clear_batch_shexp_event(&mut self, rank: usize) {
         unsafe { (self.api.dense_clear_batch_shexp_event)(self.ptr.as_ptr(), rank) }
     }
+
+    /// # Safety
+    /// `src` must point to `vocab * n_embd` bf16 values.
+    pub unsafe fn embed_init(
+        &mut self,
+        vocab: u64,
+        n_embd: u64,
+        src: *const c_void,
+    ) -> Result<(), GpuError> {
+        let mut err = [0 as c_char; 512];
+        let ok = (self.api.dense_embed_init)(
+            self.ptr.as_ptr(),
+            vocab,
+            n_embd,
+            src,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        if ok {
+            Ok(())
+        } else {
+            Err(GpuError::Api(cbuf_to_string(&err)))
+        }
+    }
+
+    pub fn embed_uva_ptr(&self) -> *const u16 {
+        unsafe { (self.api.dense_embed_uva_ptr)(self.ptr.as_ptr()) }
+    }
 }
 
 impl Drop for DenseGpuHandle {

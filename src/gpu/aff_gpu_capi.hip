@@ -2,11 +2,19 @@
 
 #include "gpu/aff_gpu_capi.h"
 
+#include "engine/host_pool.h"
+#include "engine/instrument.h"
+#include "engine/model.h"
+#include "engine/route_trace.h"
+#include "format/aff_reader.h"
 #include "gpu/dense_gpu.h"
+#include "gpu/digest.h"
 #include "gpu/hip_common.h"
 #include "gpu/keepalive.h"
 #include "gpu/static_placement.h"
 #include "gpu/vmem.h"
+#include "quant/blockquant.h"
+#include "ui/log.h"
 
 #include <algorithm>
 #include <cstring>
@@ -884,5 +892,203 @@ size_t aff_gpu_vram_sample(AffVramSample* out, size_t cap) {
 bool aff_gpu_pin_host(void* ptr, size_t bytes) { return aff::DenseGpu::pin_host(ptr, bytes); }
 
 void aff_gpu_unpin_host(void* ptr) { aff::DenseGpu::unpin_host(ptr); }
+
+// ---- Wave 5 Engine / CLI Bridge Shims ---------------------------------------------------------
+
+struct AffCppReader {
+  aff::AffReader inner;
+};
+
+struct AffCppCodebook {
+  aff::Codebook inner;
+};
+
+struct AffCppHostPool {
+  aff::HostExpertPool inner;
+};
+
+void aff_gpu_ops_layout_sizes(size_t* dense_ops_sz, size_t* batch_ops_sz,
+                              size_t* compress_args_sz, size_t* index_args_sz,
+                              size_t* pos_draw_sz) {
+  if (dense_ops_sz) *dense_ops_sz = sizeof(aff::Model::DenseOps);
+  if (batch_ops_sz) *batch_ops_sz = sizeof(aff::Model::BatchOps);
+  if (compress_args_sz) *compress_args_sz = sizeof(aff::Model::CompressArgs);
+  if (index_args_sz) *index_args_sz = sizeof(aff::Model::IndexArgs);
+  if (pos_draw_sz) *pos_draw_sz = sizeof(aff::Model::PosDraw);
+}
+
+uint64_t aff_gpu_xrank_compared(void) { return aff::xrank_compared(); }
+
+bool aff_gpu_dense_embed_init(AffDenseGpu* g, uint64_t vocab, uint64_t n_embd,
+                              const void* src, char* err, size_t err_cap) {
+  if (!g) { copy_cstr("null AffDenseGpu", err, err_cap); return false; }
+  std::string e;
+  const bool ok = g->inner.embed_host_init(vocab, n_embd, src, &e);
+  if (!ok) copy_str(e, err, err_cap);
+  return ok;
+}
+
+const uint16_t* aff_gpu_dense_embed_uva_ptr(const AffDenseGpu* g) {
+  return g ? g->inner.embed_dev_ptr() : nullptr;
+}
+
+AffCppReader* aff_gpu_reader_open(const char* path, char* err, size_t err_cap) {
+  if (!path) { copy_cstr("null path", err, err_cap); return nullptr; }
+  auto* r = new AffCppReader();
+  std::string e;
+  if (!r->inner.open(path, &e)) {
+    copy_str(e, err, err_cap);
+    delete r;
+    return nullptr;
+  }
+  return r;
+}
+
+void aff_gpu_reader_free(AffCppReader* r) { delete r; }
+
+bool aff_gpu_reader_set_profile_override(AffCppReader* r, const float* prof, uint64_t count,
+                                         char* err, size_t err_cap) {
+  if (!r || !prof) { copy_cstr("null argument", err, err_cap); return false; }
+  std::string e;
+  const bool ok = r->inner.set_profile_override(prof, count, &e);
+  if (!ok) copy_str(e, err, err_cap);
+  return ok;
+}
+
+uint64_t aff_gpu_reader_release_cache(const AffCppReader* r) {
+  return r ? r->inner.release_cache() : 0ull;
+}
+
+const void* aff_gpu_reader_as_cpp(const AffCppReader* r) {
+  return r ? static_cast<const void*>(&r->inner) : nullptr;
+}
+
+AffCppCodebook* aff_gpu_codebook_new(uint32_t variants, uint32_t k, uint32_t pair,
+                                     const float* values, size_t n) {
+  auto* cb = new AffCppCodebook();
+  cb->inner.variants = variants;
+  cb->inner.k = k;
+  cb->inner.pair = pair;
+  if (values && n > 0u) cb->inner.v.assign(values, values + n);
+  return cb;
+}
+
+void aff_gpu_codebook_free(AffCppCodebook* cb) { delete cb; }
+
+const void* aff_gpu_codebook_as_cpp(const AffCppCodebook* cb) {
+  return cb ? static_cast<const void*>(&cb->inner) : nullptr;
+}
+
+AffCppHostPool* aff_gpu_host_pool_new(void) { return new AffCppHostPool(); }
+
+void aff_gpu_host_pool_free(AffCppHostPool* p) { delete p; }
+
+bool aff_gpu_host_pool_init(
+    AffCppHostPool* p, const AffCppReader* reader, uint64_t budget_bytes,
+    bool (*wanted)(void*, uint32_t, uint32_t), void* wanted_ctx,
+    uint32_t n_layer, uint32_t n_expert,
+    void (*tf)(void*, uint32_t, const uint8_t*, uint8_t*), void* tf_ctx,
+    uint64_t out_stride, uint64_t n_stage, uint64_t reserve_bytes,
+    char* err, size_t err_cap) {
+  if (!p || !reader) { copy_cstr("null argument to aff_gpu_host_pool_init", err, err_cap); return false; }
+  std::string e;
+  const bool ok = p->inner.init(&reader->inner, budget_bytes, wanted, wanted_ctx, n_layer,
+                                n_expert, &e, tf, tf_ctx, out_stride, n_stage, reserve_bytes);
+  if (!ok) copy_str(e, err, err_cap);
+  return ok;
+}
+
+bool aff_gpu_host_pool_enabled(const AffCppHostPool* p) {
+  return p ? p->inner.enabled() : false;
+}
+
+bool aff_gpu_host_pool_stats(const AffCppHostPool* p, AffHostPoolStats* out) {
+  if (!p || !out) return false;
+  const aff::HostPoolStats& s = p->inner.stats();
+  out->pooled = s.pooled;
+  out->ssd = s.ssd;
+  out->bytes = s.bytes;
+  out->ssd_reads = s.ssd_reads;
+  out->thp_bytes = s.thp_bytes;
+  out->load_seconds = s.load_seconds;
+  out->load_gbps = s.load_gbps;
+  return true;
+}
+
+const void* aff_gpu_host_pool_as_cpp(const AffCppHostPool* p) {
+  return p ? static_cast<const void*>(&p->inner) : nullptr;
+}
+
+void* aff_gpu_host_pool_as_cpp_mut(AffCppHostPool* p) {
+  return p ? static_cast<void*>(&p->inner) : nullptr;
+}
+
+bool aff_gpu_block_timed(void) { return aff::block_timed(); }
+
+uint64_t aff_gpu_drain_ns_now(void) { return aff::drain_ns_now(); }
+
+uint64_t aff_gpu_drain_count(void) {
+  return aff::drain_count().load(std::memory_order_relaxed);
+}
+
+uint64_t aff_gpu_drain_max_ns(void) {
+  return aff::drain_max_ns().load(std::memory_order_relaxed);
+}
+
+uint64_t aff_gpu_drain_slow(void) {
+  return aff::drain_slow().load(std::memory_order_relaxed);
+}
+
+uint64_t aff_gpu_drain_max_at(void) {
+  return aff::drain_max_at().load(std::memory_order_relaxed);
+}
+
+void aff_gpu_drain_reset_peaks(void) {
+  aff::drain_max_ns().store(0, std::memory_order_relaxed);
+  aff::drain_slow().store(0, std::memory_order_relaxed);
+  aff::drain_max_at().store(0, std::memory_order_relaxed);
+}
+
+size_t aff_gpu_block_site_count(void) { return static_cast<size_t>(aff::BlockSite::kCount); }
+
+const char* aff_gpu_block_site_read(size_t idx, uint64_t* count_out, uint64_t* ns_out,
+                                    uint64_t* max_ns_out, bool reset_max) {
+  if (idx >= static_cast<size_t>(aff::BlockSite::kCount)) return "";
+  aff::BlockStat& b = aff::block_stats()[idx];
+  if (count_out) *count_out = b.count.load(std::memory_order_relaxed);
+  if (ns_out) *ns_out = b.ns.load(std::memory_order_relaxed);
+  if (max_ns_out) *max_ns_out = b.max_ns.load(std::memory_order_relaxed);
+  if (reset_max) b.max_ns.store(0, std::memory_order_relaxed);
+  return aff::block_site_name(static_cast<aff::BlockSite>(idx));
+}
+
+bool aff_gpu_route_trace_open(const char* path, uint32_t n_layer, uint32_t n_expert, uint32_t k) {
+  if (!path) return false;
+  return aff::route_trace().open(path, n_layer, n_expert, k);
+}
+
+void aff_gpu_route_trace_resident(uint32_t layer, const uint32_t* experts, uint32_t n) {
+  aff::route_trace().resident(layer, experts, n);
+}
+
+static AffUiSinkFn g_rust_ui_sink = nullptr;
+static AffUiTeardownFn g_rust_ui_teardown = nullptr;
+
+static void cpp_ui_sink_trampoline(void*, aff::ui::Level lvl, std::string_view text) {
+  if (g_rust_ui_sink) {
+    g_rust_ui_sink(static_cast<uint8_t>(lvl), text.data(), text.size());
+  }
+}
+
+static void cpp_ui_teardown_trampoline() {
+  if (g_rust_ui_teardown) g_rust_ui_teardown();
+}
+
+void aff_gpu_ui_set_bridge(AffUiSinkFn sink, AffUiTeardownFn teardown) {
+  g_rust_ui_sink = sink;
+  g_rust_ui_teardown = teardown;
+  aff::ui::set_sink(sink ? &cpp_ui_sink_trampoline : nullptr, nullptr);
+  aff::ui::set_teardown(teardown ? &cpp_ui_teardown_trampoline : nullptr);
+}
 
 }  // extern "C"

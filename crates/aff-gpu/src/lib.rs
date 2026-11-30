@@ -1,5 +1,6 @@
 //! Safe Rust RAII wrappers over `src/gpu/aff_gpu_capi.{h,hip}` + Rust `GpuKeepalive`.
 
+pub mod bridge;
 pub mod dense;
 pub mod device;
 pub mod keepalive;
@@ -21,6 +22,12 @@ pub enum GpuError {
     Api(String),
 }
 
+pub use bridge::{
+    block_site_count, block_site_read, block_timed, drain_count, drain_max_at, drain_max_ns,
+    drain_ns_now, drain_reset_peaks, drain_slow, ops_layout_sizes, route_trace_open,
+    route_trace_resident, ui_set_bridge, xrank_compared, CppCodebookHandle, CppHostPoolHandle,
+    CppReaderHandle, OpsLayoutSizes,
+};
 pub use dense::{DenseGpuHandle, DigestItem, MoeExtArenas};
 pub use device::{
     free_vram_checked, gfx12_devices, pci_bus_id, pin_host, unpin_host, vram_sample, HipDeviceInfo,
@@ -29,11 +36,12 @@ pub use device::{
 pub use keepalive::{keepalive_notify_active, GpuKeepalive, KeepalivePingFn};
 pub use placement::{PlacementHandle, PlaneSnapshot};
 pub use sys::{
-    global_api, register_global_api, AffDenseGpu, AffDenseGpuStats, AffDigestItem,
-    AffGpuDeviceInfo, AffHeatParams, AffKvDtype, AffKvPart, AffPlacement,
-    AffPlacementEngineConfig, AffPlacementEngineStats, AffPlacementStats, AffPlacementStrategy,
-    AffRouteDev, AffVirtualSpan, AffVramElasticDeviceStatus, AffVramElasticStatus,
-    AffVramLoanRange, AffVramSample, GpuApi, AFF_GPU_MAX_DEVICES,
+    global_api, register_global_api, AffCppCodebook, AffCppHostPool, AffCppReader, AffDenseGpu,
+    AffDenseGpuStats, AffDigestItem, AffGpuDeviceInfo, AffHeatParams, AffHostPoolStats,
+    AffKvDtype, AffKvPart, AffPlacement, AffPlacementEngineConfig, AffPlacementEngineStats,
+    AffPlacementStats, AffPlacementStrategy, AffRouteDev, AffUiSinkFn, AffUiTeardownFn,
+    AffVirtualSpan, AffVramElasticDeviceStatus, AffVramElasticStatus, AffVramLoanRange,
+    AffVramSample, GpuApi, AFF_GPU_MAX_DEVICES,
 };
 pub use vspan::VirtualSpanHandle;
 
@@ -217,6 +225,33 @@ mod tests {
     }
     unsafe extern "C" fn m_pin(_: *mut c_void, _: usize) -> bool { true }
     unsafe extern "C" fn m_unpin(_: *mut c_void) {}
+    unsafe extern "C" fn m_layout(_: *mut usize, _: *mut usize, _: *mut usize, _: *mut usize, _: *mut usize) {}
+    unsafe extern "C" fn m_xrank() -> u64 { 0 }
+    unsafe extern "C" fn m_embed_init(_: *mut AffDenseGpu, _: u64, _: u64, _: *const c_void, _: *mut c_char, _: usize) -> bool { true }
+    unsafe extern "C" fn m_embed_ptr(_: *const AffDenseGpu) -> *const u16 { ptr::null() }
+    unsafe extern "C" fn m_r_open(_: *const c_char, _: *mut c_char, _: usize) -> *mut AffCppReader { ptr::null_mut() }
+    unsafe extern "C" fn m_r_free(_: *mut AffCppReader) {}
+    unsafe extern "C" fn m_r_prof(_: *mut AffCppReader, _: *const f32, _: u64, _: *mut c_char, _: usize) -> bool { true }
+    unsafe extern "C" fn m_r_rel(_: *const AffCppReader) -> u64 { 0 }
+    unsafe extern "C" fn m_r_cpp(_: *const AffCppReader) -> *const c_void { ptr::null() }
+    unsafe extern "C" fn m_cb_new(_: u32, _: u32, _: u32, _: *const f32, _: usize) -> *mut AffCppCodebook { ptr::null_mut() }
+    unsafe extern "C" fn m_cb_free(_: *mut AffCppCodebook) {}
+    unsafe extern "C" fn m_cb_cpp(_: *const AffCppCodebook) -> *const c_void { ptr::null() }
+    unsafe extern "C" fn m_hp_new() -> *mut AffCppHostPool { ptr::null_mut() }
+    unsafe extern "C" fn m_hp_free(_: *mut AffCppHostPool) {}
+    unsafe extern "C" fn m_hp_init(_: *mut AffCppHostPool, _: *const AffCppReader, _: u64, _: Option<unsafe extern "C" fn(*mut c_void, u32, u32) -> bool>, _: *mut c_void, _: u32, _: u32, _: Option<unsafe extern "C" fn(*mut c_void, u32, *const u8, *mut u8)>, _: *mut c_void, _: u64, _: u64, _: u64, _: *mut c_char, _: usize) -> bool { true }
+    unsafe extern "C" fn m_hp_en(_: *const AffCppHostPool) -> bool { false }
+    unsafe extern "C" fn m_hp_st(_: *const AffCppHostPool, _: *mut AffHostPoolStats) -> bool { true }
+    unsafe extern "C" fn m_hp_cpp(_: *const AffCppHostPool) -> *const c_void { ptr::null() }
+    unsafe extern "C" fn m_hp_cpp_m(_: *mut AffCppHostPool) -> *mut c_void { ptr::null_mut() }
+    unsafe extern "C" fn m_bt() -> bool { false }
+    unsafe extern "C" fn m_u64_0() -> u64 { 0 }
+    unsafe extern "C" fn m_void_0() {}
+    unsafe extern "C" fn m_usize_0() -> usize { 0 }
+    unsafe extern "C" fn m_site_r(_: usize, _: *mut u64, _: *mut u64, _: *mut u64, _: bool) -> *const c_char { ptr::null() }
+    unsafe extern "C" fn m_rt_open(_: *const c_char, _: u32, _: u32, _: u32) -> bool { true }
+    unsafe extern "C" fn m_rt_res(_: u32, _: *const u32, _: u32) {}
+    unsafe extern "C" fn m_ui_b(_: Option<AffUiSinkFn>, _: Option<AffUiTeardownFn>) {}
 
     static MOCK_API: GpuApi = GpuApi {
         dense_new: m_dense_new,
@@ -333,6 +368,37 @@ mod tests {
         vram_sample: m_vram_sample,
         pin_host: m_pin,
         unpin_host: m_unpin,
+        ops_layout_sizes: m_layout,
+        xrank_compared: m_xrank,
+        dense_embed_init: m_embed_init,
+        dense_embed_uva_ptr: m_embed_ptr,
+        reader_open: m_r_open,
+        reader_free: m_r_free,
+        reader_set_profile_override: m_r_prof,
+        reader_release_cache: m_r_rel,
+        reader_as_cpp: m_r_cpp,
+        codebook_new: m_cb_new,
+        codebook_free: m_cb_free,
+        codebook_as_cpp: m_cb_cpp,
+        host_pool_new: m_hp_new,
+        host_pool_free: m_hp_free,
+        host_pool_init: m_hp_init,
+        host_pool_enabled: m_hp_en,
+        host_pool_stats: m_hp_st,
+        host_pool_as_cpp: m_hp_cpp,
+        host_pool_as_cpp_mut: m_hp_cpp_m,
+        block_timed: m_bt,
+        drain_ns_now: m_u64_0,
+        drain_count: m_u64_0,
+        drain_max_ns: m_u64_0,
+        drain_slow: m_u64_0,
+        drain_max_at: m_u64_0,
+        drain_reset_peaks: m_void_0,
+        block_site_count: m_usize_0,
+        block_site_read: m_site_r,
+        route_trace_open: m_rt_open,
+        route_trace_resident: m_rt_res,
+        ui_set_bridge: m_ui_b,
     };
 
     #[test]

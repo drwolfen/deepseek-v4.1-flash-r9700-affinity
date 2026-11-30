@@ -1,0 +1,1164 @@
+//! Speculative decode loop (`spec_decode`), `SpecEmaBucket`, and exact `Mt19937_64`.
+
+use crate::model::{env_bool_default_off, env_bool_default_on, BlockOut, Model, SeqState};
+use aff_core::{pin_thread_numa0, SamplerConfig, K_SPEC_TOK};
+use aff_draft::{
+    cactus_accept_prob, dry_scan_window, CactusParams, SuffixAcquireHandle, SuffixGate,
+    SuffixLease, SuffixSessionPool, ThinkingBudget,
+};
+use parking_lot::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
+
+pub const K_MAX_Q: usize = (K_SPEC_TOK as usize) + 1;
+const K_MAX_MIN_MATCH: i32 = 32;
+
+/// Standard 64-bit Mersenne Twister (`std::mt19937_64`).
+#[derive(Clone)]
+pub struct Mt19937_64 {
+    mt: [u64; 312],
+    mti: usize,
+}
+
+impl Mt19937_64 {
+    const NN: usize = 312;
+    const MM: usize = 156;
+    const MATRIX_A: u64 = 0xB502_6F5A_A966_19E9;
+    const UM: u64 = 0xFFFF_FFFF_8000_0000;
+    const LM: u64 = 0x7FFF_FFFF;
+
+    pub fn new(seed: u64) -> Self {
+        let mut mt = [0u64; Self::NN];
+        mt[0] = seed;
+        for i in 1..Self::NN {
+            mt[i] = 6364136223846793005u64
+                .wrapping_mul(mt[i - 1] ^ (mt[i - 1] >> 62))
+                .wrapping_add(i as u64);
+        }
+        Self { mt, mti: Self::NN }
+    }
+
+    pub fn next_u64(&mut self) -> u64 {
+        if self.mti >= Self::NN {
+            for i in 0..(Self::NN - Self::MM) {
+                let x = (self.mt[i] & Self::UM) | (self.mt[i + 1] & Self::LM);
+                self.mt[i] = self.mt[i + Self::MM] ^ (x >> 1) ^ if (x & 1) != 0 { Self::MATRIX_A } else { 0 };
+            }
+            for i in (Self::NN - Self::MM)..(Self::NN - 1) {
+                let x = (self.mt[i] & Self::UM) | (self.mt[i + 1] & Self::LM);
+                self.mt[i] = self.mt[i + Self::MM - Self::NN] ^ (x >> 1) ^ if (x & 1) != 0 { Self::MATRIX_A } else { 0 };
+            }
+            let x = (self.mt[Self::NN - 1] & Self::UM) | (self.mt[0] & Self::LM);
+            self.mt[Self::NN - 1] =
+                self.mt[Self::MM - 1] ^ (x >> 1) ^ if (x & 1) != 0 { Self::MATRIX_A } else { 0 };
+            self.mti = 0;
+        }
+        let mut x = self.mt[self.mti];
+        self.mti += 1;
+        x ^= (x >> 29) & 0x5555_5555_5555_5555;
+        x ^= (x << 17) & 0x71D6_7FFF_EDA6_0000;
+        x ^= (x << 37) & 0xFFF7_EEE0_0000_0000;
+        x ^= x >> 43;
+        x
+    }
+
+    /// Uniform `f64` in `[0.0, 1.0)` matching `std::generate_canonical<double, 53>` / libstdc++.
+    #[inline]
+    pub fn uniform_01_f64(&mut self) -> f64 {
+        let r = self.next_u64();
+        let v = (r as f64) * (1.0 / 18446744073709551616.0);
+        if v >= 1.0 {
+            f64::from_bits(1.0f64.to_bits() - 1)
+        } else {
+            v
+        }
+    }
+}
+
+/// Context-bucketed adaptive verification EMAs (`<32K`, `32K..128K`, `>=128K`).
+pub struct SpecEmaBucket {
+    pub inner: Mutex<SpecEmaState>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpecEmaState {
+    pub initialized: bool,
+    pub surv_ema: [f32; K_MAX_Q],
+    pub conf_pred_ema: [f32; K_MAX_Q],
+    pub conf_act_ema: [f32; K_MAX_Q],
+    pub cost_ema: [f32; K_MAX_Q],
+    pub cost_samples: [u32; K_MAX_Q],
+}
+
+impl Default for SpecEmaState {
+    fn default() -> Self {
+        Self {
+            initialized: false,
+            surv_ema: [0.0; K_MAX_Q],
+            conf_pred_ema: [0.0; K_MAX_Q],
+            conf_act_ema: [0.0; K_MAX_Q],
+            cost_ema: [0.0; K_MAX_Q],
+            cost_samples: [0; K_MAX_Q],
+        }
+    }
+}
+
+impl Default for SpecEmaBucket {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new(SpecEmaState::default()),
+        }
+    }
+}
+
+pub type SpecEmaBuckets = [SpecEmaBucket; 3];
+
+pub fn new_spec_ema_buckets() -> SpecEmaBuckets {
+    [
+        SpecEmaBucket::default(),
+        SpecEmaBucket::default(),
+        SpecEmaBucket::default(),
+    ]
+}
+
+fn suffix_gate_v2_enabled() -> bool {
+    env_bool_default_on("AFF_SUFFIX_GATE_V2")
+}
+
+/// Launches async acquisition of a `SuffixLease` if suffix drafting or DRY is needed.
+pub fn launch_suffix_acquire(
+    pool: &Arc<SuffixSessionPool>,
+    seq: &[u32],
+    sc_opt: Option<&SamplerConfig>,
+) -> Option<SuffixAcquireHandle> {
+    let draft_sfx_on = env_bool_default_on("AFF_DRAFT_SUFFIX");
+    let need = draft_sfx_on || sc_opt.is_some_and(|s| s.dry_delta > 0.0 && s.dry_ngram > 0);
+    if !need || seq.len() < 256 {
+        return None;
+    }
+    Some(pool.acquire_async(Arc::from(seq), 1))
+}
+
+/// Callbacks and environment hooks provided by the caller (`affinity` CLI/server).
+pub trait SpecDecodeHost {
+    fn engine_mutex(&self) -> &Mutex<()>;
+    fn activate_slot(&self, slot: u32) -> bool;
+    fn tap_hash_debug(&self) -> u64;
+    fn kv_hash_debug(&self, layer: u32) -> u64;
+    fn kv_layers_debug(&self) -> u32;
+    fn kv_note_position(&self, pos: u32);
+    fn kv_backed_positions(&self) -> u64;
+    fn is_dry_exempt(&self, tok_id: u32) -> bool;
+    fn eos_token(&self) -> i32;
+    fn think_marker_ids(&self) -> &[i32];
+    fn on_block_done(&self, hist_len: usize, st_pos: u32, model_blocks: u64);
+    fn maybe_save_placement(&self);
+    fn quit_requested(&self) -> bool;
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spec_decode<H, FEmit, FCheckThink, FThinkCkpt>(
+    model: &Model,
+    host: &H,
+    ema_buckets: &SpecEmaBuckets,
+    suffix_pool: &Arc<SuffixSessionPool>,
+    dspark_on: bool,
+    no_routed: bool,
+    slot: u32,
+    st: &mut SeqState,
+    seed_blk: &BlockOut,
+    first: u32,
+    hist: &mut Vec<u32>,
+    max_new: u32,
+    ignore_eos: bool,
+    mut emit: FEmit,
+    sc: Option<&SamplerConfig>,
+    force: Option<&[u32]>,
+    mut budget: Option<&mut ThinkingBudget>,
+    mut check_think_closed: Option<FCheckThink>,
+    mut on_think_ckpt: Option<FThinkCkpt>,
+    dry_floor: Option<&AtomicU64>,
+    pre_sfx_handle: Option<SuffixAcquireHandle>,
+) -> u32
+where
+    H: SpecDecodeHost,
+    FEmit: FnMut(u32) -> bool,
+    FCheckThink: FnMut() -> bool,
+    FThinkCkpt: FnMut(u32),
+{
+    let c = model.config();
+    let b_sz = if dspark_on { c.dspark_block } else { 0 };
+    let draft_on = dspark_on && c.dspark_block > 0;
+    let _ = pin_thread_numa0();
+
+    let mut draft = vec![0u32; (c.dspark_block.max(1) as usize).max((K_SPEC_TOK - 1) as usize)];
+    let mut fed = vec![0u32; K_SPEC_TOK as usize];
+    let mut match_arr = vec![0u8; (K_SPEC_TOK - 1) as usize];
+    let mut vb = BlockOut::default();
+
+    let mut rng = Mt19937_64::new(sc.map_or(0, |s| s.seed));
+    let repeat_penalty_dynamic = env_bool_default_on("AFF_REPEAT_PENALTY_DYNAMIC");
+    let persist_spec_ema = env_bool_default_off("AFF_PERSIST_SPEC_EMA");
+
+    let eos_tok = host.eos_token();
+    let k_eos_token: u32 = if eos_tok >= 0 { eos_tok as u32 } else { 1 };
+    let think_markers = host.think_marker_ids();
+
+    let refresh_penalty_ids = |vb: &mut BlockOut, hist: &[u32]| {
+        if let Some(s) = sc {
+            if s.repeat_penalty != 1.0 && s.repeat_last_n != 0 {
+                let take = hist.len().min(s.repeat_last_n as usize);
+                let tail = &hist[hist.len() - take..];
+                vb.penalty_ids.clear();
+                vb.penalty_ids.extend(tail.iter().copied().filter(|&id| {
+                    if eos_tok >= 0 && id == eos_tok as u32 {
+                        return false;
+                    }
+                    if think_markers.iter().any(|&mid| mid >= 0 && id == mid as u32) {
+                        return false;
+                    }
+                    !host.is_dry_exempt(id)
+                }));
+                return;
+            }
+        }
+        vb.penalty_ids.clear();
+    };
+
+    if let Some(s) = sc {
+        vb.sample = true;
+        vb.temperature = s.temperature;
+        vb.top_p = s.top_p;
+        vb.top_k = s.top_k;
+        vb.min_p = s.min_p;
+        vb.repeat_penalty = s.repeat_penalty;
+        refresh_penalty_ids(&mut vb, hist);
+        vb.dry_delta = s.dry_delta;
+    }
+
+    let gen_start_pos = hist.len();
+    let dry_gen_only = env_bool_default_on("AFF_DRY_GEN_ONLY");
+    let draft_suffix_on = env_bool_default_on("AFF_DRAFT_SUFFIX");
+    let need_suffix_idx = draft_suffix_on || sc.is_some_and(|s| s.dry_delta > 0.0 && s.dry_ngram > 0);
+    let mut sfx_lease: Option<SuffixLease> = if need_suffix_idx {
+        Some(if let Some(handle) = pre_sfx_handle {
+            handle.wait()
+        } else {
+            suffix_pool.acquire(hist, 1)
+        })
+    } else {
+        None
+    };
+
+    let dry_dbg = std::env::var_os("AFF_DRY_DEBUG").is_some();
+    let mut dry_probe_ngram: Vec<u32> = Vec::new();
+
+    let slot_dbg = std::env::var_os("AFF_SLOT_DEBUG").is_some();
+    let mut tap_hash_prev = 0u64;
+    let mut kv_hash_prev = 0u64;
+    let kv_layers_dbg = host.kv_layers_debug();
+    let dbg_layer = if kv_layers_dbg > 0 { kv_layers_dbg - 1 } else { 0 };
+    let mut my_blocks = 0u32;
+    let mut my_accepted = 0u32;
+
+    let k_backoff: u32 = std::env::var("AFF_SPEC_BACKOFF")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0);
+    let k_conf_t: f32 = std::env::var("AFF_SPEC_CONF_T")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0.0);
+    let conf_dbg = std::env::var_os("AFF_SPEC_CONF_DEBUG").is_some();
+    let adaptive_width_on = env_bool_default_on("AFF_ADAPTIVE_WIDTH") && k_conf_t <= 0.0;
+    let adaptive_q1_on = env_bool_default_off("AFF_DRAFT_ADAPTIVE_Q1");
+
+    let sfx_min_match: i32 = std::env::var("AFF_DRAFT_SUFFIX_MIN_MATCH")
+        .ok()
+        .and_then(|v| v.trim().parse::<i32>().ok())
+        .map(|x| x.clamp(1, K_MAX_MIN_MATCH))
+        .unwrap_or(4);
+    let sfx_min_score: f32 = std::env::var("AFF_DRAFT_SUFFIX_MIN_SCORE")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|x| x.is_finite())
+        .map(|x| x.max(0.0))
+        .unwrap_or(0.35);
+    let sfx_max: u32 = std::env::var("AFF_DRAFT_SUFFIX_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|x| x.clamp(1, K_SPEC_TOK - 1))
+        .unwrap_or(12);
+    let sfx_burst_max: u32 = std::env::var("AFF_DRAFT_SUFFIX_BURST_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|x| x.clamp(sfx_max, K_SPEC_TOK - 1))
+        .unwrap_or(sfx_max);
+    let sfx_burst_hi_def = 15u32.clamp(sfx_burst_max, K_SPEC_TOK - 1);
+    let sfx_burst_hi: u32 = std::env::var("AFF_DRAFT_SUFFIX_BURST_HI")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .map(|x| x.clamp(sfx_burst_max, K_SPEC_TOK - 1))
+        .unwrap_or(sfx_burst_hi_def);
+    let sfx_min_expect: f32 = std::env::var("AFF_DRAFT_SUFFIX_MIN_EXPECT")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|x| x.is_finite())
+        .map(|x| x.max(0.0))
+        .unwrap_or(2.0);
+    let draft_suffix_dynamic_on = env_bool_default_on("AFF_DRAFT_SUFFIX_DYNAMIC");
+    let sfx_gain: f32 = std::env::var("AFF_DRAFT_SUFFIX_GAIN")
+        .ok()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|x| x.is_finite())
+        .map(|x| x.max(0.5))
+        .unwrap_or(1.05);
+    let draft_depth_stop_on = env_bool_default_on("AFF_DRAFT_DEPTH_STOP");
+
+    let mut sfx_gate = SuffixGate::new();
+    sfx_gate.reset();
+    let mut suffix_buf = vec![0u32; K_SPEC_TOK as usize];
+    let cactus_params = CactusParams::from_env();
+
+    let mut surv_ema = [0.0f32; K_MAX_Q];
+    let mut conf_pred_ema = [0.75f32; K_MAX_Q];
+    let mut conf_act_ema = [0.75f32; K_MAX_Q];
+    let mut cost_ema = [0.0f32; K_MAX_Q];
+    let init_surv = [1.0f32, 0.75, 0.60, 0.48, 0.38, 0.30, 0.24, 0.19];
+    let init_cost = [0.0f32, 48.0, 68.0, 82.0, 95.0, 108.0, 120.0, 132.0];
+    for q in 0..8.min(K_MAX_Q) {
+        surv_ema[q] = init_surv[q];
+        cost_ema[q] = init_cost[q];
+    }
+    conf_pred_ema[0] = 1.0;
+    conf_act_ema[0] = 1.0;
+    for q in 8..K_MAX_Q {
+        surv_ema[q] = if q == 8 { 0.15 } else { surv_ema[q - 1] * 0.8 };
+        conf_pred_ema[q] = 0.75;
+        conf_act_ema[q] = 0.75;
+        cost_ema[q] = cost_ema[7] + 12.0 * ((q - 7) as f32);
+    }
+
+    let mut cost_samples = [0u32; K_MAX_Q];
+    let mut cost_last_step = [0u32; K_MAX_Q];
+    let adaptive_cost_rescale_on = env_bool_default_on("AFF_ADAPTIVE_COST_RESCALE");
+    let ema_bucket_idx = if st.pos < 32768 {
+        0
+    } else if st.pos < 131072 {
+        1
+    } else {
+        2
+    };
+    if persist_spec_ema && adaptive_width_on {
+        let b = ema_buckets[ema_bucket_idx].inner.lock();
+        if b.initialized {
+            surv_ema = b.surv_ema;
+            conf_pred_ema = b.conf_pred_ema;
+            conf_act_ema = b.conf_act_ema;
+            cost_ema = b.cost_ema;
+            cost_samples = b.cost_samples;
+        }
+    }
+
+    let probe_neighbor_on = env_bool_default_off("AFF_SPEC_PROBE_NEIGHBOR");
+    let mut probe_in_flight = false;
+    let mut probe_phase = 0u32;
+    let mut probe_anchor_q = 0u32;
+    let mut probe_target_q = 0u32;
+    let mut steps_since_probe = 0u32;
+    let mut probe_samples_anchor: Vec<f32> = Vec::new();
+    let mut probe_samples_target: Vec<f32> = Vec::new();
+    let mut cost_row_exact_ema = [0.0f32; K_MAX_Q];
+    let mut cost_row_exact_samples = [0u32; K_MAX_Q];
+    let mut last_clean_accept = false;
+    let mut zero_run = 0u32;
+    let mut depth_stop_skips = 0u32;
+    let mut seed_n = seed_blk.tap_rows;
+    let mut seed_pos0 = seed_blk.tap_pos0;
+    let mut next = first;
+    let mut generated = 0u32;
+    let mut stop = false;
+    let mut accept_u: Vec<f64> = Vec::with_capacity(K_SPEC_TOK as usize);
+
+    while generated < max_new && !stop {
+        if let Some(ref mut lease) = sfx_lease {
+            let sam = lease.sam_mut();
+            if hist.len() < sam.len() {
+                sam.rollback_to(hist.len());
+            } else if hist.len() > sam.len() {
+                sam.push_slice(&hist[sam.len()..]);
+            }
+        }
+
+        if let Some(s) = sc {
+            if repeat_penalty_dynamic {
+                refresh_penalty_ids(&mut vb, hist);
+            }
+            // Compute DRY IDs for this block using SAM fast-path + SIMD dry_scan_window.
+            vb.dry_ids.clear();
+            if s.dry_delta > 0.0 && s.dry_ngram != 0 {
+                let ng = s.dry_ngram as usize;
+                let end = hist.len();
+                if end > ng + 1 {
+                    let sam_ref = sfx_lease.as_ref().map(|l| l.sam());
+                    let skip_o1 = sam_ref.is_some_and(|sm| sm.match_len() < ng);
+                    if !skip_o1 {
+                        let mut lo = end.saturating_sub((s.dry_window as usize).saturating_add(ng));
+                        if dry_gen_only {
+                            let mut floor_pos = gen_start_pos;
+                            if let Some(df_atom) = dry_floor {
+                                let df = df_atom.load(Ordering::Relaxed) as usize;
+                                if df > floor_pos {
+                                    floor_pos = df;
+                                }
+                            }
+                            lo = lo.max(floor_pos);
+                        }
+                        if end > lo + ng {
+                            let need = (s.dry_min_repeats as usize).max(2);
+                            // Narrow window passed to SIMD scanner so `lo` boundary is exact.
+                            let eff_win = end - ng - lo;
+                            let cand_hits = dry_scan_window(sam_ref, hist, ng, eff_win, need);
+                            let in_think = budget.as_ref().is_some_and(|b| !b.settled());
+                            for nx in cand_hits {
+                                if host.is_dry_exempt(nx) {
+                                    continue;
+                                }
+                                let in_prompt = if gen_start_pos <= ng {
+                                    false
+                                } else if let Some(sm) = sam_ref {
+                                    dry_probe_ngram.clear();
+                                    dry_probe_ngram.extend_from_slice(&hist[end - ng..end]);
+                                    dry_probe_ngram.push(nx);
+                                    let ep = sm.first_endpos(&dry_probe_ngram);
+                                    ep > 0 && ep <= gen_start_pos
+                                } else {
+                                    let k0 = hist[end - ng];
+                                    let mut found = false;
+                                    for i in 0..(gen_start_pos - ng) {
+                                        if hist[i] == k0
+                                            && hist[i + ng] == nx
+                                            && hist[i + 1..i + ng] == hist[end - ng + 1..end]
+                                        {
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    found
+                                };
+                                if dry_gen_only && !in_think && in_prompt {
+                                    // Re-check count >= need * 2 for prompt-copied spans.
+                                    let mut cnt = 0usize;
+                                    let key = &hist[end - ng..end];
+                                    for i in lo..(end - ng) {
+                                        if hist[i + ng] == nx && &hist[i..i + ng] == key {
+                                            cnt += 1;
+                                        }
+                                    }
+                                    if cnt >= need * 2 {
+                                        vb.dry_ids.push(nx);
+                                    }
+                                } else {
+                                    vb.dry_ids.push(nx);
+                                }
+                            }
+                            if dry_dbg {
+                                aff_ui::log::err(&format!(
+                                    "dry: hist {} ng {} kept {} delta {:.1}\n",
+                                    hist.len(),
+                                    ng,
+                                    vb.dry_ids.len(),
+                                    s.dry_delta
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Acquire engine step lock for one speculative block.
+        let step_guard = host.engine_mutex().lock();
+        let step_t0 = Instant::now();
+        if !host.activate_slot(slot) {
+            aff_ui::log::fatal(&format!("fatal: slot {slot} out of range\n"));
+            std::process::abort();
+        }
+        if slot_dbg && draft_on && seed_n != 0 {
+            let now = host.tap_hash_debug();
+            if tap_hash_prev != 0 && now != tap_hash_prev {
+                aff_ui::log::err(&format!(
+                    "slot {slot}: TAP CHANGED between blocks ({tap_hash_prev:016x} -> {now:016x})\n"
+                ));
+            } else if tap_hash_prev != 0 {
+                aff_ui::log::err(&format!(
+                    "slot {slot}: tap intact across the gap ({now:016x})\n"
+                ));
+            }
+            let kvnow = host.kv_hash_debug(dbg_layer);
+            if kv_hash_prev != 0 && kvnow != kv_hash_prev {
+                aff_ui::log::err(&format!(
+                    "slot {slot}: DRAFT KV CHANGED between blocks ({kv_hash_prev:016x} -> {kvnow:016x})\n"
+                ));
+            } else if kv_hash_prev != 0 {
+                aff_ui::log::err(&format!("slot {slot}: draft kv intact\n"));
+            }
+        }
+        if draft_on && seed_n != 0 && !model.dspark_seed(seed_n, seed_pos0) {
+            aff_ui::log::fatal(&format!(
+                "fatal: dspark_seed refused {seed_n} positions at {seed_pos0}\n"
+            ));
+            std::process::abort();
+        }
+
+        let rem_out = max_new - generated;
+        let mut nd = 0u32;
+        let mut used_suffix = false;
+        let forcing = budget.as_ref().is_some_and(|b| b.injecting());
+        let has_force = force.is_some_and(|f| !f.is_empty());
+        let skip_draft = !forcing && k_backoff != 0 && zero_run >= k_backoff;
+
+        if forcing {
+            let pend = budget.as_ref().map_or(0, |b| b.pending_close_tokens());
+            nd = pend
+                .min(b_sz as usize)
+                .min((rem_out - 1) as usize) as u32;
+        } else if !has_force && rem_out > 1 {
+            let max_nd = (K_SPEC_TOK - 1).min(rem_out - 1);
+            let dspark_eligible = draft_on && st.pos != 0 && !skip_draft;
+            if draft_suffix_on && sfx_lease.is_some() && max_nd >= sfx_min_match as u32 {
+                let sam = sfx_lease.as_ref().unwrap().sam();
+                let cur_mlen = sam.match_len();
+                let v2_on = suffix_gate_v2_enabled();
+                let burst_ok = v2_on
+                    && sfx_gate.good_steps >= 2
+                    && sfx_gate.miss_streak == 0
+                    && sfx_gate.acc_ema >= 0.85
+                    && cur_mlen >= 12;
+                let burst_hi_ok =
+                    burst_ok && sfx_gate.good_steps >= 3 && sfx_gate.acc_ema >= 0.94 && cur_mlen >= 16;
+                let eff_sfx_max = if burst_hi_ok {
+                    sfx_burst_hi
+                } else if burst_ok {
+                    sfx_burst_max
+                } else {
+                    sfx_max
+                };
+                let max_draft = eff_sfx_max.min(max_nd) as usize;
+                let prop = sam.propose_impl(
+                    hist,
+                    max_draft,
+                    sfx_min_match as usize,
+                    sfx_min_score,
+                    &mut suffix_buf[..max_draft],
+                );
+                let accept_suffix = if draft_suffix_dynamic_on {
+                    let max_d = (b_sz as usize).min(K_MAX_Q - 1);
+                    let mut dspark_exp_acc = 0.0f32;
+                    for d in 1..=max_d {
+                        dspark_exp_acc += surv_ema[d];
+                    }
+                    let dspark_cost_ms = cost_ema[((b_sz + 1) as usize).min(K_MAX_Q - 1)];
+                    let prop_nd = (prop.len as u32).min(max_nd);
+                    let raw_sfx_ms = cost_ema[((prop_nd + 1) as usize).min(K_MAX_Q - 1)];
+                    let sfx_cost_ms = if v2_on {
+                        (raw_sfx_ms - 20.0).max(cost_ema[1])
+                    } else {
+                        raw_sfx_ms
+                    };
+                    sfx_gate.should_preempt(
+                        prop,
+                        sfx_min_match as usize,
+                        sfx_min_expect,
+                        dspark_eligible,
+                        dspark_exp_acc,
+                        dspark_cost_ms,
+                        sfx_cost_ms,
+                        sfx_gain,
+                    )
+                } else {
+                    prop.len >= sfx_min_match as usize && prop.expect >= sfx_min_expect
+                };
+                if accept_suffix {
+                    nd = (prop.len as u32).min(max_nd);
+                    used_suffix = true;
+                    for i in 0..nd as usize {
+                        draft[i] = suffix_buf[i];
+                    }
+                }
+            }
+
+            if !used_suffix && dspark_eligible {
+                sfx_gate.observe_dspark();
+                let mut depth_stop = false;
+                if draft_depth_stop_on && !probe_in_flight {
+                    if adaptive_width_on
+                        && b_sz >= 2
+                        && my_blocks >= 4
+                        && cost_samples[1] >= 4
+                        && cost_samples[2] >= 4
+                        && surv_ema[1] < 0.25
+                        && (1.0 + surv_ema[1]) / cost_ema[2].max(1.0) < 1.0 / cost_ema[1].max(1.0)
+                    {
+                        if (depth_stop_skips & 7) != 7 {
+                            depth_stop = true;
+                            depth_stop_skips += 1;
+                        } else {
+                            depth_stop_skips = 0;
+                        }
+                    } else if k_backoff == 0 && zero_run >= 2 {
+                        depth_stop = true;
+                    }
+                }
+                if !depth_stop {
+                    if !model.dspark_draft(next, st, &mut draft) {
+                        aff_ui::log::fatal(&format!(
+                            "fatal: dspark_draft refused at position {}\n",
+                            st.pos
+                        ));
+                        std::process::abort();
+                    }
+                    nd = b_sz.min(max_nd);
+                    let conf = model.dspark_confidence();
+                    if k_conf_t > 0.0 {
+                        if conf.len() >= b_sz as usize {
+                            let mut n2 = 0u32;
+                            while n2 < b_sz && conf[n2 as usize] >= k_conf_t {
+                                n2 += 1;
+                            }
+                            nd = n2;
+                        }
+                    } else if adaptive_width_on && b_sz >= 2 {
+                        let max_q = (b_sz + 1)
+                            .min((K_MAX_Q - 1) as u32)
+                            .min(max_nd + 1);
+                        let min_q = if adaptive_q1_on { 1u32 } else { 2u32 };
+                        let mut util = [0.0f32; K_MAX_Q];
+                        let mut best_u = -1.0f32;
+                        let mut best_q = max_q;
+                        let mut survival = 1.0f32;
+                        let mut exp_commits = 1.0f32;
+                        if adaptive_q1_on {
+                            let c1_raw = cost_ema[1].max(cost_ema[2] * 0.98);
+                            util[1] = 1.0 / c1_raw.max(1.0);
+                            best_u = util[1];
+                            best_q = 1;
+                        }
+                        for q in 2..=max_q {
+                            let d = (q - 1) as usize;
+                            let p_cond = if d - 1 < conf.len() {
+                                let scale = (conf_act_ema[d] / conf_pred_ema[d].max(0.05))
+                                    .clamp(0.25, 1.50);
+                                (conf[d - 1] * scale).clamp(0.0, 1.0)
+                            } else {
+                                let prev_s = surv_ema[d - 1].max(0.05);
+                                (surv_ema[d] / prev_s).clamp(0.0, 1.0)
+                            };
+                            survival *= p_cond;
+                            exp_commits += survival;
+                            let c_ms = cost_ema[q as usize].max(1.0);
+                            util[q as usize] = exp_commits / c_ms;
+                            if util[q as usize] > best_u {
+                                best_u = util[q as usize];
+                                best_q = q;
+                            }
+                        }
+                        if last_clean_accept
+                            && best_q < max_q
+                            && util[(best_q + 1) as usize] >= best_u * 0.97
+                        {
+                            best_q += 1;
+                        }
+                        if probe_neighbor_on {
+                            if !probe_in_flight {
+                                steps_since_probe += 1;
+                                if steps_since_probe >= 32 {
+                                    let nbr = if best_q < max_q {
+                                        best_q + 1
+                                    } else {
+                                        best_q - 1
+                                    };
+                                    if nbr >= min_q {
+                                        probe_in_flight = true;
+                                        probe_phase = 0;
+                                        probe_anchor_q = best_q;
+                                        probe_target_q = nbr;
+                                        probe_samples_anchor.clear();
+                                        probe_samples_target.clear();
+                                    }
+                                }
+                            }
+                            if probe_in_flight {
+                                let run_q = if probe_phase < 4 {
+                                    probe_anchor_q
+                                } else {
+                                    probe_target_q
+                                };
+                                nd = run_q - 1;
+                            } else {
+                                nd = best_q - 1;
+                            }
+                        } else {
+                            nd = best_q - 1;
+                        }
+                    }
+                    if conf_dbg {
+                        let cs: Vec<String> = conf.iter().map(|v| v.to_string()).collect();
+                        aff_ui::log::err(&format!(
+                            "spec-conf P={} nd={nd} conf=[{}]\n",
+                            st.pos,
+                            cs.join(",")
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !forcing {
+            nd = nd.min(rem_out - 1);
+        }
+        if skip_draft && !used_suffix {
+            zero_run = 0;
+        }
+        let p_pos = st.pos;
+        if slot_dbg && nd != 0 {
+            let mut ds = String::new();
+            for i in 0..nd as usize {
+                let tok_v = if forcing {
+                    budget.as_ref().unwrap().pending_close_token(i) as u32
+                } else {
+                    draft[i]
+                };
+                if i > 0 {
+                    ds.push(',');
+                }
+                ds.push_str(&tok_v.to_string());
+            }
+            let tag = if forcing {
+                " (forced)"
+            } else if used_suffix {
+                " (suffix)"
+            } else {
+                ""
+            };
+            aff_ui::log::err(&format!(
+                "slot {slot} DRAFT P={p_pos} next={next} -> [{ds}]{tag}\n"
+            ));
+        }
+
+        fed[0] = next;
+        if forcing {
+            let b_ref = budget.as_ref().unwrap();
+            for i in 0..nd as usize {
+                fed[1 + i] = b_ref.pending_close_token(i) as u32;
+            }
+        } else {
+            for i in 0..nd as usize {
+                fed[1 + i] = draft[i];
+            }
+        }
+
+        if sc.is_some() {
+            vb.query.clear();
+            vb.query.resize((nd + 1) as usize, 0xFFFF_FFFF);
+            vb.uniforms.clear();
+            vb.uniforms.resize(2 * ((nd + 1) as usize), 0.0);
+            accept_u.resize((nd + 1) as usize, 0.0);
+            if !forcing {
+                for j in 0..nd as usize {
+                    vb.query[j] = fed[j + 1];
+                }
+            }
+            for j in 0..=nd as usize {
+                vb.uniforms[2 * j] = rng.uniform_01_f64() as f32;
+                vb.uniforms[2 * j + 1] = rng.uniform_01_f64() as f32;
+                accept_u[j] = rng.uniform_01_f64();
+            }
+        }
+
+        if !model.forward_prefill_simple(
+            &fed[..(nd + 1) as usize],
+            st,
+            None,
+            !no_routed,
+            Some(&mut vb),
+            None,
+        ) {
+            aff_ui::log::fatal(&format!(
+                "fatal: the verify block refused {} tokens at {p_pos}\n",
+                nd + 1
+            ));
+            std::process::abort();
+        }
+
+        if sc.is_some() {
+            for j in 0..=(nd as usize).min(vb.draws.len().saturating_sub(1)) {
+                let d = &mut vb.draws[j];
+                if d.tok >= c.vocab || d.tok_excl >= c.vocab {
+                    aff_ui::log::err(&format!(
+                        "SAMPLER OOB: slot {slot} P={p_pos} j={j} tok={} tok_excl={} p_query={:.4} (vocab {}, temp {:.2} top_p {:.2})\n",
+                        d.tok, d.tok_excl, d.p_query, c.vocab, vb.temperature, vb.top_p
+                    ));
+                    let safe = if j < nd as usize && fed[j + 1] < c.vocab {
+                        fed[j + 1]
+                    } else {
+                        0
+                    };
+                    if d.tok >= c.vocab {
+                        d.tok = safe;
+                    }
+                    if d.tok_excl >= c.vocab {
+                        d.tok_excl = safe;
+                    }
+                }
+            }
+        }
+
+        let mut k = 0u32;
+        let mut reject_tok = 0u32;
+        let mut rejected = false;
+        if forcing {
+            k = nd;
+        } else if sc.is_none() {
+            while k < nd && vb.greedy[k as usize] == fed[(k + 1) as usize] {
+                k += 1;
+            }
+            for j in 0..nd as usize {
+                match_arr[j] = u8::from(vb.greedy[j] == fed[j + 1]);
+            }
+        } else {
+            let accept_prob = |j: usize| -> f64 {
+                let q = vb.draws[j].p_query as f64;
+                cactus_accept_prob(q, 1.0, generated + (j as u32), &cactus_params)
+            };
+            while k < nd && accept_u[k as usize] < accept_prob(k as usize) {
+                k += 1;
+            }
+            if k < nd {
+                rejected = true;
+                reject_tok = vb.draws[k as usize].tok_excl;
+            }
+            for j in 0..nd as usize {
+                match_arr[j] = u8::from(accept_u[j] < accept_prob(j));
+            }
+        }
+
+        let mut tail = if sc.is_none() {
+            vb.greedy[k as usize]
+        } else if rejected {
+            reject_tok
+        } else {
+            vb.draws[k as usize].tok
+        };
+        let mut close_cut = false;
+        if let Some(ref mut b) = budget {
+            for i in 0..=k {
+                let cand = if i < k { fed[(i + 1) as usize] } else { tail } as i32;
+                let dec = b.apply(cand);
+                if dec.cut {
+                    k = i;
+                    tail = dec.token as u32;
+                    close_cut = true;
+                    break;
+                }
+                if i == k {
+                    tail = dec.token as u32;
+                }
+            }
+        }
+
+        if slot_dbg && nd != 0 && !forcing {
+            let mut gs = String::new();
+            for i in 0..nd as usize {
+                let v = if sc.is_none() {
+                    vb.greedy[i]
+                } else {
+                    vb.draws[i].tok
+                };
+                if i > 0 {
+                    gs.push(',');
+                }
+                gs.push_str(&v.to_string());
+            }
+            aff_ui::log::err(&format!(
+                "slot {slot} VERIFY P={p_pos} k={k} target=[{gs}]\n"
+            ));
+        }
+
+        if !forcing && !close_cut {
+            my_blocks += 1;
+            my_accepted += k;
+            zero_run = if nd != 0 && k == 0 { zero_run + 1 } else { 0 };
+            model.note_block(nd, k, &match_arr[..nd as usize]);
+            if used_suffix && draft_suffix_dynamic_on {
+                sfx_gate.observe(nd, k);
+            }
+        }
+
+        model.rollback(st, p_pos + k + 1);
+        if slot_dbg {
+            tap_hash_prev = host.tap_hash_debug();
+            kv_hash_prev = host.kv_hash_debug(dbg_layer);
+        }
+        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+        drop(step_guard);
+
+        if adaptive_width_on && !forcing && !close_cut {
+            let q_off = ((nd + 1) as usize).min(K_MAX_Q - 1);
+            if sc.is_some_and(|s| s.temperature > 0.0)
+                && !used_suffix
+                && q_off < K_MAX_Q
+                && {
+                    cost_samples[q_off] += 1;
+                    cost_samples[q_off] > 2
+                }
+                && step_ms > 1.0
+            {
+                let old_c = cost_ema[q_off];
+                let clamped_ms = if old_c > 0.0 {
+                    (step_ms as f32).min(old_c * 1.25)
+                } else {
+                    step_ms as f32
+                };
+                let new_c = if old_c > 0.0 {
+                    0.85 * old_c + 0.15 * clamped_ms
+                } else {
+                    clamped_ms
+                };
+                cost_ema[q_off] = new_c;
+                cost_last_step[q_off] = my_blocks;
+                if adaptive_cost_rescale_on && old_c > 1.0 && new_c > 1.0 {
+                    let ratio = (new_c / old_c).clamp(0.85, 1.15);
+                    let is_stale_q = |qi: usize, cs: &[u32; K_MAX_Q], cl: &[u32; K_MAX_Q]| {
+                        cs[qi] <= 2 || my_blocks >= cl[qi] + 8
+                    };
+                    for qi in 1..K_MAX_Q {
+                        if qi == q_off || cost_ema[qi] <= 0.0 {
+                            continue;
+                        }
+                        if cost_samples[qi] <= 2 {
+                            cost_ema[qi] *= ratio;
+                        } else if my_blocks >= cost_last_step[qi] + 8 {
+                            cost_ema[qi] *= 1.0 + 0.5 * (ratio - 1.0);
+                        }
+                    }
+                    let mut qi = q_off;
+                    while qi > 1 {
+                        qi -= 1;
+                        if is_stale_q(qi, &cost_samples, &cost_last_step)
+                            && cost_ema[qi] > cost_ema[qi + 1] * 0.99
+                        {
+                            cost_ema[qi] = cost_ema[qi + 1] * 0.99;
+                        }
+                    }
+                    for qi in (q_off + 1)..K_MAX_Q {
+                        if is_stale_q(qi, &cost_samples, &cost_last_step)
+                            && cost_ema[qi] < cost_ema[qi - 1] * 1.01
+                        {
+                            cost_ema[qi] = cost_ema[qi - 1] * 1.01;
+                        }
+                    }
+                }
+            }
+            if nd > 0 && !used_suffix {
+                last_clean_accept = k == nd;
+                if probe_neighbor_on && step_ms > 1.0 {
+                    cost_row_exact_samples[q_off] += 1;
+                    if cost_row_exact_samples[q_off] > 2 {
+                        if cost_row_exact_ema[q_off] <= 0.0 {
+                            cost_row_exact_ema[q_off] = step_ms as f32;
+                        } else {
+                            let cl = (step_ms as f32).min(cost_row_exact_ema[q_off] * 1.30);
+                            cost_row_exact_ema[q_off] =
+                                0.85 * cost_row_exact_ema[q_off] + 0.15 * cl;
+                        }
+                    }
+                    if probe_in_flight {
+                        if probe_phase < 4 {
+                            probe_samples_anchor.push(step_ms as f32);
+                        } else {
+                            probe_samples_target.push(step_ms as f32);
+                        }
+                        probe_phase += 1;
+                        if probe_phase >= 8 {
+                            if probe_samples_anchor.len() >= 4 && probe_samples_target.len() >= 4 {
+                                probe_samples_anchor.sort_by(|a, b| a.total_cmp(b));
+                                probe_samples_target.sort_by(|a, b| a.total_cmp(b));
+                                let med_anchor =
+                                    0.5 * (probe_samples_anchor[1] + probe_samples_anchor[2]);
+                                let med_target =
+                                    0.5 * (probe_samples_target[1] + probe_samples_target[2]);
+                                if med_anchor > 0.0 && med_target > 0.0 {
+                                    let ratio = med_target / med_anchor;
+                                    let tq = probe_target_q as usize;
+                                    let aq = probe_anchor_q as usize;
+                                    cost_ema[tq] =
+                                        0.70 * cost_ema[tq] + 0.30 * (cost_ema[aq] * ratio);
+                                }
+                            }
+                            probe_in_flight = false;
+                            steps_since_probe = 0;
+                        }
+                    }
+                }
+                let conf = model.dspark_confidence();
+                for d in 1..=(nd as usize).min(K_MAX_Q - 1) {
+                    let survived = if (k as usize) >= d { 1.0 } else { 0.0 };
+                    surv_ema[d] = 0.80 * surv_ema[d] + 0.20 * survived;
+                    if d - 1 <= k as usize && d - 1 < conf.len() {
+                        let cond_hit = if (k as usize) >= d { 1.0 } else { 0.0 };
+                        conf_pred_ema[d] = 0.90 * conf_pred_ema[d] + 0.10 * conf[d - 1];
+                        conf_act_ema[d] = 0.90 * conf_act_ema[d] + 0.10 * cond_hit;
+                    }
+                }
+                if k < nd {
+                    for d in ((nd + 1) as usize)..=(b_sz as usize).min(K_MAX_Q - 1) {
+                        surv_ema[d] *= 0.80;
+                    }
+                }
+            }
+        }
+
+        seed_n = if vb.tap_rows != 0 {
+            vb.tap_rows.min(k + 1)
+        } else {
+            0
+        };
+        seed_pos0 = p_pos;
+
+        // Teacher forcing at width 1 (`!draft_on`).
+        if let Some(f_ids) = force {
+            if !f_ids.is_empty() && !draft_on {
+                tail = f_ids[(generated as usize) % f_ids.len()];
+            }
+        }
+
+        for i in 0..=k {
+            if generated >= max_new {
+                break;
+            }
+            next = if i < k { fed[(i + 1) as usize] } else { tail };
+            hist.push(next);
+            generated += 1;
+            if next == k_eos_token && !ignore_eos {
+                stop = true;
+                break;
+            }
+            if !emit(next) {
+                stop = true;
+                break;
+            }
+            if (!forcing || i == k)
+                && check_think_closed
+                    .as_mut()
+                    .is_some_and(|chk| chk())
+            {
+                let _guard = host.engine_mutex().lock();
+                host.activate_slot(slot);
+                if i < k {
+                    model.rollback(st, p_pos + i + 1);
+                    seed_n = if vb.tap_rows != 0 {
+                        vb.tap_rows.min(i + 1)
+                    } else {
+                        0
+                    };
+                    seed_pos0 = p_pos;
+                    tail = next;
+                }
+                if let Some(ref mut cb) = on_think_ckpt {
+                    let pub_pos = (st.pos as usize).min(hist.len()) as u32;
+                    cb(pub_pos);
+                }
+                break;
+            }
+        }
+        next = tail;
+
+        host.on_block_done(hist.len(), st.pos, model.profile().blocks);
+        host.maybe_save_placement();
+        host.kv_note_position(st.pos);
+        if (st.pos as u64) + (K_SPEC_TOK as u64) + 1 > host.kv_backed_positions() {
+            aff_ui::log::err(&format!(
+                "kv cache: sequence reached {} and only {} positions are backed; stopping\n",
+                st.pos,
+                host.kv_backed_positions()
+            ));
+            stop = true;
+        }
+        if host.quit_requested() {
+            stop = true;
+        }
+    }
+
+    if persist_spec_ema && adaptive_width_on && my_blocks >= 4 {
+        let mut b = ema_buckets[ema_bucket_idx].inner.lock();
+        let alpha = if b.initialized { 0.5f32 } else { 1.0f32 };
+        let blend_clamp = |cur: f32, prev: f32, lo: f32, hi: f32, init: bool| -> f32 {
+            if !cur.is_finite() {
+                return prev;
+            }
+            let v = if init {
+                (1.0 - alpha) * prev + alpha * cur
+            } else {
+                cur
+            };
+            v.clamp(lo, hi)
+        };
+        let init = b.initialized;
+        for qi in 0..K_MAX_Q {
+            b.surv_ema[qi] = blend_clamp(surv_ema[qi], b.surv_ema[qi], 0.05, 1.0, init);
+            b.conf_pred_ema[qi] =
+                blend_clamp(conf_pred_ema[qi], b.conf_pred_ema[qi], 0.05, 1.0, init);
+            b.conf_act_ema[qi] = blend_clamp(conf_act_ema[qi], b.conf_act_ema[qi], 0.05, 1.0, init);
+            b.cost_ema[qi] = if qi == 0 {
+                0.0
+            } else {
+                blend_clamp(cost_ema[qi], b.cost_ema[qi], 5.0, 500.0, init)
+            };
+            b.cost_samples[qi] = b.cost_samples[qi].max(cost_samples[qi]).min(256);
+        }
+        b.initialized = true;
+    }
+
+    if let Some(lease) = sfx_lease {
+        lease.release(hist);
+    }
+    if slot_dbg {
+        aff_ui::log::err(&format!(
+            "LOCAL slot {slot}: {my_blocks} blocks, {my_accepted} accepted ({:.2} tok/blk), {generated} generated\n",
+            if my_blocks != 0 {
+                (generated as f64) / (my_blocks as f64)
+            } else {
+                0.0
+            }
+        ));
+    }
+    generated
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mt19937_64_matches_cpp_standard_reference() {
+        // Standard mt19937_64(5489) 10000th output from C++11 [rand.predef] = 9981545732273789042.
+        let mut rng = Mt19937_64::new(5489);
+        let mut last = 0u64;
+        for _ in 0..10_000 {
+            last = rng.next_u64();
+        }
+        assert_eq!(last, 9_981_545_732_273_789_042u64);
+
+        let u = rng.uniform_01_f64();
+        assert!((0.0..1.0).contains(&u));
+    }
+
+    #[test]
+    fn spec_ema_buckets_default_layout() {
+        let buckets = new_spec_ema_buckets();
+        assert_eq!(buckets.len(), 3);
+        assert!(!buckets[0].inner.lock().initialized);
+    }
+}

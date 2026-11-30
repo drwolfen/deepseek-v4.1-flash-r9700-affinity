@@ -15,8 +15,10 @@ members = [
     "crates/aff-server",
     "crates/aff-placement",
     "crates/aff-gpu",
+    "crates/aff-engine",
     "crates/aff-ffi",
     "crates/aff-tools",
+    "crates/aff-cli",
 ]
 resolver = "2"
 
@@ -52,6 +54,8 @@ aff-pcache = { path = "crates/aff-pcache" }
 aff-server = { path = "crates/aff-server" }
 aff-placement = { path = "crates/aff-placement" }
 aff-gpu = { path = "crates/aff-gpu" }
+aff-engine = { path = "crates/aff-engine" }
+aff-ffi = { path = "crates/aff-ffi" }
 
 [profile.release]
 opt-level = 3

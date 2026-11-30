@@ -362,6 +362,78 @@ size_t aff_gpu_vram_sample(AffVramSample* out, size_t cap);
 bool aff_gpu_pin_host(void* ptr, size_t bytes);
 void aff_gpu_unpin_host(void* ptr);
 
+// ---- Wave 5 Engine / CLI Bridge Shims (host-only, zero device kernels) ------------------------
+
+typedef struct AffCppReader AffCppReader;
+typedef struct AffCppCodebook AffCppCodebook;
+typedef struct AffCppHostPool AffCppHostPool;
+
+typedef struct AffHostPoolStats {
+  uint64_t pooled;
+  uint64_t ssd;
+  uint64_t bytes;
+  uint64_t ssd_reads;
+  uint64_t thp_bytes;
+  double   load_seconds;
+  double   load_gbps;
+} AffHostPoolStats;
+
+void aff_gpu_ops_layout_sizes(size_t* dense_ops_sz, size_t* batch_ops_sz,
+                              size_t* compress_args_sz, size_t* index_args_sz,
+                              size_t* pos_draw_sz);
+
+uint64_t aff_gpu_xrank_compared(void);
+
+bool aff_gpu_dense_embed_init(AffDenseGpu* g, uint64_t vocab, uint64_t n_embd,
+                              const void* src, char* err, size_t err_cap);
+const uint16_t* aff_gpu_dense_embed_uva_ptr(const AffDenseGpu* g);
+
+// C++ AffReader / Codebook / HostExpertPool handles required by StaticPlacement inside libaff_gpu.a.
+AffCppReader* aff_gpu_reader_open(const char* path, char* err, size_t err_cap);
+void aff_gpu_reader_free(AffCppReader* r);
+bool aff_gpu_reader_set_profile_override(AffCppReader* r, const float* prof, uint64_t count,
+                                         char* err, size_t err_cap);
+uint64_t aff_gpu_reader_release_cache(const AffCppReader* r);
+const void* aff_gpu_reader_as_cpp(const AffCppReader* r);
+
+AffCppCodebook* aff_gpu_codebook_new(uint32_t variants, uint32_t k, uint32_t pair,
+                                     const float* values, size_t n);
+void aff_gpu_codebook_free(AffCppCodebook* cb);
+const void* aff_gpu_codebook_as_cpp(const AffCppCodebook* cb);
+
+AffCppHostPool* aff_gpu_host_pool_new(void);
+void aff_gpu_host_pool_free(AffCppHostPool* p);
+bool aff_gpu_host_pool_init(
+    AffCppHostPool* p, const AffCppReader* reader, uint64_t budget_bytes,
+    bool (*wanted)(void*, uint32_t, uint32_t), void* wanted_ctx,
+    uint32_t n_layer, uint32_t n_expert,
+    void (*tf)(void*, uint32_t, const uint8_t*, uint8_t*), void* tf_ctx,
+    uint64_t out_stride, uint64_t n_stage, uint64_t reserve_bytes,
+    char* err, size_t err_cap);
+bool aff_gpu_host_pool_enabled(const AffCppHostPool* p);
+bool aff_gpu_host_pool_stats(const AffCppHostPool* p, AffHostPoolStats* out);
+const void* aff_gpu_host_pool_as_cpp(const AffCppHostPool* p);
+void* aff_gpu_host_pool_as_cpp_mut(AffCppHostPool* p);
+
+// C++ libaff_gpu.a instrumentation, route trace, and UI log sink bridge.
+bool aff_gpu_block_timed(void);
+uint64_t aff_gpu_drain_ns_now(void);
+uint64_t aff_gpu_drain_count(void);
+uint64_t aff_gpu_drain_max_ns(void);
+uint64_t aff_gpu_drain_slow(void);
+uint64_t aff_gpu_drain_max_at(void);
+void aff_gpu_drain_reset_peaks(void);
+size_t aff_gpu_block_site_count(void);
+const char* aff_gpu_block_site_read(size_t idx, uint64_t* count_out, uint64_t* ns_out,
+                                    uint64_t* max_ns_out, bool reset_max);
+
+bool aff_gpu_route_trace_open(const char* path, uint32_t n_layer, uint32_t n_expert, uint32_t k);
+void aff_gpu_route_trace_resident(uint32_t layer, const uint32_t* experts, uint32_t n);
+
+typedef void (*AffUiSinkFn)(uint8_t level, const char* data, size_t len);
+typedef void (*AffUiTeardownFn)(void);
+void aff_gpu_ui_set_bridge(AffUiSinkFn sink, AffUiTeardownFn teardown);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif
