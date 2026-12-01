@@ -316,6 +316,15 @@ pub unsafe extern "C" fn placement_reclaim_pre_cb(v: *mut c_void) {
     (&mut *(v as *mut PlacementHandle)).reclaim_vram_loan();
 }
 
+pub unsafe extern "C" fn placement_reclaim_range_cb(
+    v: *mut c_void,
+    n_ranks: usize,
+    used_per_rank: *const *const aff_gpu::AffVramLoanRange,
+    counts: *const usize,
+) {
+    (&mut *(v as *mut PlacementHandle)).reclaim_vram_loan_used(n_ranks, used_per_rank, counts);
+}
+
 pub unsafe extern "C" fn placement_reclaim_post_cb(v: *mut c_void) {
     (&mut *(v as *mut PlacementHandle)).mark_vram_loan_eligible(true);
 }
@@ -392,6 +401,7 @@ impl Drop for EngineRuntime {
         // Clear callbacks into `placement` before `placement` drops.
         unsafe {
             (*self.dense_gpu.get()).set_prefill_reclaim_cb(None, None, ptr::null_mut());
+            (*self.dense_gpu.get()).set_prefill_reclaim_range_cb(None, ptr::null_mut());
         }
     }
 }

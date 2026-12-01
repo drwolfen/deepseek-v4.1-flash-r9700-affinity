@@ -30,6 +30,17 @@ void ExpertHeat::set_tier(uint32_t idx, ExpertTier t) {
   tier_[idx] = t;
 }
 
+void ExpertHeat::set_tier_no_cooldown(uint32_t idx, ExpertTier t) {
+  if (idx >= tier_.size() || !n_expert_) return;
+  const uint32_t l = idx / n_expert_;
+  if (tier_[idx] == ExpertTier::Vram && t != ExpertTier::Vram) {
+    if (res_count_[l] > 0) --res_count_[l];
+  } else if (tier_[idx] != ExpertTier::Vram && t == ExpertTier::Vram) {
+    ++res_count_[l];
+  }
+  tier_[idx] = t;
+}
+
 void ExpertHeat::observe(uint32_t layer, const uint32_t* experts, uint32_t n,
                          const uint32_t* counts) {
   if (layer >= n_layer_) return;

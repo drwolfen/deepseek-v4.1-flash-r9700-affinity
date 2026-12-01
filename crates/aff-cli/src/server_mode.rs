@@ -57,13 +57,6 @@ fn env_bool_default_on(k: &str) -> bool {
     }
 }
 
-fn env_bool_default_off(k: &str) -> bool {
-    match std::env::var(k) {
-        Ok(v) if !v.is_empty() && v != "0" => true,
-        _ => false,
-    }
-}
-
 fn random_seed_u64() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let mut buf = [0u8; 8];
@@ -791,13 +784,9 @@ fn handle_request(
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(64);
-    let prefill_ckpt_on = env_bool_default_off("AFF_PCACHE_PREFILL_CKPT");
+    let prefill_ckpt_on = env_bool_default_on("AFF_PCACHE_PREFILL_CKPT");
     let prefill_ckpt_pos = if prefill_ckpt_on && pcache_ready && pv_count == 0 {
-        if rt.args.dspark_on {
-            n_pre.saturating_sub(c.sliding)
-        } else {
-            n_pre
-        }
+        n_pre
     } else {
         0
     };
@@ -825,12 +814,6 @@ fn handle_request(
             {
                 target = next_ckpt as u32;
             }
-        }
-        if prefill_ckpt_pos > from
-            && prefill_ckpt_pos < target
-            && prefill_ckpt_pos >= last_ckpt_pos + pcache_block_tokens
-        {
-            target = prefill_ckpt_pos;
         }
         if !sink("", Delta::Content, false) {
             res.finish_reason = "stop".into();
@@ -881,15 +864,9 @@ fn handle_request(
                     aff_ui::log::err(&format!("prefix cache: {e}\n"));
                 } else {
                     last_ckpt_pos = target;
-                    if target == prefill_ckpt_pos {
-                        aff_ui::log::err(&format!(
-                            "prefix cache: prefill checkpoint at {target}/{n_pre} tokens\n"
-                        ));
-                    } else {
-                        aff_ui::log::err(&format!(
-                            "prefix cache: stride checkpoint at {target}/{n_pre} tokens\n"
-                        ));
-                    }
+                    aff_ui::log::err(&format!(
+                        "prefix cache: stride checkpoint at {target}/{n_pre} tokens\n"
+                    ));
                 }
             }
             ok
@@ -906,11 +883,30 @@ fn handle_request(
     if prefill_ckpt_pos == n_pre
         && pcache_ready
         && pv_count == 0
-        && n_pre >= last_ckpt_pos + pcache_block_tokens
+        && n_pre != 0
+        && (n_pre as u64) >= (last_ckpt_pos as u64) + (pcache_block_tokens as u64)
     {
         let _step = rt.engine_mu.lock();
         unsafe {
             rt.dense_mut().set_slot(slot);
+        }
+        // Seed DSpark KV from prefill taps before publishing `n_pre` so a Turn-2
+        // exact `from == n_pre` pcache restore gets valid draft KV without re-seeding.
+        if rt.args.dspark_on && c.dspark_block > 0 && blk.tap_rows != 0 {
+            if !rt.model.dspark_seed(blk.tap_rows, blk.tap_pos0) {
+                aff_ui::log::fatal(&format!(
+                    "fatal: dspark_seed refused {} positions at {}\n",
+                    blk.tap_rows, blk.tap_pos0
+                ));
+                std::process::abort();
+            }
+            blk.tap_rows = 0;
+            if rt.dense_ref().n_slots() > 1 {
+                unsafe {
+                    rt.dense_mut().sync_devices();
+                    rt.dense_mut().tp_reset_seq();
+                }
+            }
         }
         let mut pc = rt.prefix_cache.lock();
         if let Err(e) = pc.publish(&ids[..n_pre as usize]) {
@@ -1571,4 +1567,145 @@ fn handle_request(
     }
     let _ = sink("", Delta::Content, true);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aff_pcache::{KvIo, KvRegion, PrefixCache, PrefixCacheOptions};
+    use std::sync::Mutex;
+
+    static ENV_MU: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn aff_pcache_prefill_ckpt_gating_and_turn2_restore_hit() {
+        let _lk = ENV_MU.lock().unwrap();
+        let prev = std::env::var("AFF_PCACHE_PREFILL_CKPT").ok();
+        std::env::set_var("AFF_PCACHE_PREFILL_CKPT", "0");
+        assert!(!env_bool_default_on("AFF_PCACHE_PREFILL_CKPT"));
+        std::env::set_var("AFF_PCACHE_PREFILL_CKPT", "1");
+        assert!(env_bool_default_on("AFF_PCACHE_PREFILL_CKPT"));
+
+        struct Ctx {
+            ring: Vec<u8>,
+            app: Vec<u8>,
+        }
+        unsafe extern "C" fn save(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            dst: *mut c_void,
+        ) -> bool {
+            let c = &*(ctx as *const Ctx);
+            if part == 0 {
+                std::ptr::copy_nonoverlapping(c.ring.as_ptr(), dst as *mut u8, 4096);
+            } else {
+                let off = (row0 * 256) as usize;
+                let len = (nrows * 256) as usize;
+                std::ptr::copy_nonoverlapping(c.app.as_ptr().add(off), dst as *mut u8, len);
+            }
+            true
+        }
+        unsafe extern "C" fn load(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            src: *const c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut Ctx);
+            if part == 0 {
+                std::ptr::copy_nonoverlapping(src as *const u8, c.ring.as_mut_ptr(), 4096);
+            } else {
+                let off = (row0 * 256) as usize;
+                let len = (nrows * 256) as usize;
+                std::ptr::copy_nonoverlapping(src as *const u8, c.app.as_mut_ptr().add(off), len);
+            }
+            true
+        }
+
+        let dir = std::env::temp_dir().join(format!("aff_cli_prefill_ckpt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sim = Box::new(Ctx {
+            ring: vec![0x7Au8; 4096],
+            app: (0..512 * 256).map(|i| ((i * 17 + 3) & 0xFF) as u8).collect(),
+        });
+        let regions = [
+            KvRegion {
+                part: 0,
+                layer: 0,
+                row_bytes: 4096,
+                rows: 1,
+                ratio: 0,
+            },
+            KvRegion {
+                part: 1,
+                layer: 0,
+                row_bytes: 256,
+                rows: 512,
+                ratio: 1,
+            },
+        ];
+        let io = KvIo {
+            save: Some(save),
+            load: Some(load),
+            ctx: &mut *sim as *mut Ctx as *mut c_void,
+            ..KvIo::default()
+        };
+        let block_tokens = 64u32;
+        let opt = PrefixCacheOptions {
+            dir: dir.to_string_lossy().into_owned(),
+            budget_bytes: 64 << 20,
+            block_tokens,
+            persistent: false,
+            queue_depth: 2,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let mut pc = PrefixCache::new();
+        pc.open(opt, &regions, io, 0xCAFE_BABE_0000_0001).unwrap();
+
+        let prefill_ckpt_on = env_bool_default_on("AFF_PCACHE_PREFILL_CKPT");
+        for &(n_pre, exp_blocks) in &[(128u32, 2u32), (90u32, 1u32)] {
+            let last_ckpt_pos = 0u32;
+            let prefill_ckpt_pos = if prefill_ckpt_on { n_pre } else { 0 };
+            assert_eq!(prefill_ckpt_pos, n_pre);
+            assert!((n_pre as u64) >= (last_ckpt_pos as u64) + (block_tokens as u64));
+
+            let base_id = n_pre * 1000;
+            let turn1_ids: Vec<u32> = (0..n_pre).map(|i| base_id + i).collect();
+            for (i, b) in sim.app.iter_mut().enumerate() {
+                *b = ((i * 17 + 3) & 0xFF) as u8;
+            }
+            pc.publish(&turn1_ids).unwrap();
+            pc.drain();
+
+            let mut turn2_ids = turn1_ids;
+            turn2_ids.extend((n_pre..n_pre + 32).map(|i| base_id + i));
+            let mut matched_blocks = 0u32;
+            let hit = pc.lookup(&turn2_ids, Some(&mut matched_blocks));
+            assert_eq!(hit, n_pre);
+            assert_eq!(matched_blocks, exp_blocks);
+            sim.ring.fill(0);
+            sim.app.fill(0);
+            pc.restore(&turn2_ids, hit).unwrap();
+            assert!(sim.ring.iter().all(|&b| b == 0x7A));
+            for i in 0..(n_pre as usize) * 256 {
+                assert_eq!(sim.app[i], ((i * 17 + 3) & 0xFF) as u8);
+            }
+        }
+
+        pc.close();
+        let _ = std::fs::remove_dir_all(&dir);
+        match prev {
+            Some(v) => std::env::set_var("AFF_PCACHE_PREFILL_CKPT", v),
+            None => std::env::remove_var("AFF_PCACHE_PREFILL_CKPT"),
+        }
+    }
 }

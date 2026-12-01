@@ -171,6 +171,8 @@ public:
   struct VramLoanRange { void* ptr = nullptr; size_t bytes = 0; };
   void     vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) const;
   void     set_prefill_reclaim_cb(void (*pre_cb)(void*), void (*post_cb)(void*), void* ctx);
+  void     set_prefill_reclaim_range_cb(
+               void (*cb)(void*, size_t, const VramLoanRange* const*, const size_t*), void* ctx);
 
   // Per-(slot, B, stage, variant) HIP Graph capture/replay for DSpark FFN sublayers (+ collapse).
   bool     draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse);
@@ -875,18 +877,25 @@ private:
   uint32_t b_tapin_ = 0;                        // 0 until draft_init
   bool     draft_seed_dm_in_by_ = false;
   bool     vram_loan_reclaimed_ = false;
+  bool     vram_loan_by_reclaimed_ = false;
   void (*prefill_reclaim_pre_cb_)(void*) = nullptr;
   void (*prefill_reclaim_post_cb_)(void*) = nullptr;
   void* prefill_reclaim_ctx_ = nullptr;
+  void (*prefill_reclaim_range_cb_)(void*, size_t, const VramLoanRange* const*,
+                                    const size_t*) = nullptr;
+  void* prefill_reclaim_range_ctx_ = nullptr;
   void reclaim_vram_loan_for_prefill() {
     if (prefill_reclaim_pre_cb_) {
       prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
       vram_loan_reclaimed_ = true;
+      vram_loan_by_reclaimed_ = true;
     }
   }
+  void reclaim_vram_loan_for_prefill_n(uint32_t nb);
   void release_vram_loan_for_decode() {
     if (prefill_reclaim_post_cb_) {
       vram_loan_reclaimed_ = false;
+      vram_loan_by_reclaimed_ = false;
       prefill_reclaim_post_cb_(prefill_reclaim_ctx_);
     }
   }

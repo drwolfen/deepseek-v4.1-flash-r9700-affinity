@@ -518,6 +518,18 @@ pub struct GpuApi {
         Option<unsafe extern "C" fn(*mut c_void)>,
         *mut c_void,
     ),
+    pub dense_set_prefill_reclaim_range_cb: unsafe extern "C" fn(
+        *mut AffDenseGpu,
+        Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                usize,
+                *const *const AffVramLoanRange,
+                *const usize,
+            ),
+        >,
+        *mut c_void,
+    ),
     pub dense_get_dense_ops: unsafe extern "C" fn(*mut AffDenseGpu, *mut c_void, usize) -> bool,
     pub dense_get_batch_ops: unsafe extern "C" fn(*mut AffDenseGpu, *mut c_void, usize) -> bool,
     pub dense_get_route_dev: unsafe extern "C" fn(*const AffDenseGpu, usize, *mut AffRouteDev) -> bool,
@@ -676,6 +688,12 @@ pub struct GpuApi {
     pub placement_pool_tf: unsafe extern "C" fn(*mut c_void, u32, *const u8, *mut u8),
     pub placement_pool_out_stride: unsafe extern "C" fn(*const AffPlacement) -> u64,
     pub placement_reclaim_vram_loan: unsafe extern "C" fn(*mut AffPlacement),
+    pub placement_reclaim_vram_loan_used: unsafe extern "C" fn(
+        *mut AffPlacement,
+        usize,
+        *const *const AffVramLoanRange,
+        *const usize,
+    ),
     pub placement_mark_vram_loan_eligible: unsafe extern "C" fn(*mut AffPlacement, bool),
     pub placement_stats: unsafe extern "C" fn(*const AffPlacement, *mut AffPlacementStats) -> bool,
     pub placement_bonus_shards: unsafe extern "C" fn(*const AffPlacement) -> u64,
@@ -864,6 +882,7 @@ mod linked {
         fn aff_gpu_dense_reserve_runtime(g: *mut AffDenseGpu, n_layer: u32, ratios: *const u32, width: u32, idx_dim: u32, idx_heads: u32, key_layers: *const u8, cand_block: u32, cand_topk_blocks: u32, err: *mut c_char, err_cap: usize) -> bool;
         fn aff_gpu_dense_engram_reserve(g: *mut AffDenseGpu, tile: u32, in_dim: u32, out_dim: u32) -> bool;
         fn aff_gpu_dense_set_prefill_reclaim_cb(g: *mut AffDenseGpu, pre_cb: Option<unsafe extern "C" fn(*mut c_void)>, post_cb: Option<unsafe extern "C" fn(*mut c_void)>, ctx: *mut c_void);
+        fn aff_gpu_dense_set_prefill_reclaim_range_cb(g: *mut AffDenseGpu, cb: Option<unsafe extern "C" fn(*mut c_void, usize, *const *const AffVramLoanRange, *const usize)>, ctx: *mut c_void);
         fn aff_gpu_dense_get_dense_ops(g: *mut AffDenseGpu, out_dense_ops: *mut c_void, sizeof_dense_ops: usize) -> bool;
         fn aff_gpu_dense_get_batch_ops(g: *mut AffDenseGpu, out_batch_ops: *mut c_void, sizeof_batch_ops: usize) -> bool;
         fn aff_gpu_dense_get_route_dev(g: *const AffDenseGpu, rank: usize, out: *mut AffRouteDev) -> bool;
@@ -928,6 +947,7 @@ mod linked {
         fn aff_gpu_placement_pool_tf(placement_ctx: *mut c_void, layer: u32, src: *const u8, dst: *mut u8);
         fn aff_gpu_placement_pool_out_stride(p: *const AffPlacement) -> u64;
         fn aff_gpu_placement_reclaim_vram_loan(p: *mut AffPlacement);
+        fn aff_gpu_placement_reclaim_vram_loan_used(p: *mut AffPlacement, n_ranks: usize, used_per_rank: *const *const AffVramLoanRange, counts: *const usize);
         fn aff_gpu_placement_mark_vram_loan_eligible(p: *mut AffPlacement, on: bool);
         fn aff_gpu_placement_stats(p: *const AffPlacement, out: *mut AffPlacementStats) -> bool;
         fn aff_gpu_placement_bonus_shards(p: *const AffPlacement) -> u64;
@@ -1022,6 +1042,7 @@ mod linked {
         dense_reserve_runtime: aff_gpu_dense_reserve_runtime,
         dense_engram_reserve: aff_gpu_dense_engram_reserve,
         dense_set_prefill_reclaim_cb: aff_gpu_dense_set_prefill_reclaim_cb,
+        dense_set_prefill_reclaim_range_cb: aff_gpu_dense_set_prefill_reclaim_range_cb,
         dense_get_dense_ops: aff_gpu_dense_get_dense_ops,
         dense_get_batch_ops: aff_gpu_dense_get_batch_ops,
         dense_get_route_dev: aff_gpu_dense_get_route_dev,
@@ -1086,6 +1107,7 @@ mod linked {
         placement_pool_tf: aff_gpu_placement_pool_tf,
         placement_pool_out_stride: aff_gpu_placement_pool_out_stride,
         placement_reclaim_vram_loan: aff_gpu_placement_reclaim_vram_loan,
+        placement_reclaim_vram_loan_used: aff_gpu_placement_reclaim_vram_loan_used,
         placement_mark_vram_loan_eligible: aff_gpu_placement_mark_vram_loan_eligible,
         placement_stats: aff_gpu_placement_stats,
         placement_bonus_shards: aff_gpu_placement_bonus_shards,

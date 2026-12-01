@@ -55,6 +55,7 @@ struct MoePlanStatus {
   uint32_t bad;          // slots whose expert has no address: the SSD tier. Fatal, read lazily.
   uint32_t over;         // a class needed more tiles than `tile_cap`. Fatal: tiles were dropped.
   uint32_t n_pref = 0;   // pooled experts staged into `pref_slab`
+  uint32_t n_res_slots = 0;  // resident slots [0, n_res_slots); pooled slots [n_res_slots, taken)
 };
 
 // ---- THE ACTIVATION RING: what the cards tell the CPU about routing ------------------------------
@@ -190,10 +191,13 @@ struct MoePlanArgs {
   uint32_t group_cap[8] = {};
   uint32_t plane_stride = 0;
 
-  // Optional VRAM prefetch ring for pooled (cls == 1) experts (AFF_PREFETCH_RING=N).
+  // Optional VRAM prefetch ring for pooled (cls == 1) experts (AFF_PREFETCH_RING=N) or
+  // split-phase D.b_y prefill staging (`pref_cap_dn > 0`: Phase 1 gate/up uses `pref_cap`,
+  // Phase 2 down uses `pref_cap_dn`).
   uint8_t*        pref_slab = nullptr;
   const uint8_t** pref_src  = nullptr;
   uint32_t        pref_cap  = 0;
+  uint32_t        pref_cap_dn = 0;
   uint32_t        pref_min_tok = 0;
   bool            hybrid_tile128 = false;
   bool            res_tile128 = false;
@@ -207,11 +211,18 @@ struct MoePlanArgs {
 // pass. Refusing is deliberate: a silent fallback is how an A/B measures one arm twice.
 bool moe_plan_hip(const MoePlanArgs& a, void* stream);
 
-// Linear uint4 coalesced burst copy of pooled expert shards from `pref_src[i]` into
-// `pref_slab + i * stride` on `stream` (the hybrid stream).
+// Linear uint4 coalesced burst copy of pooled expert shards from `pref_src[i] + src_off` into
+// `pref_slab + i * stride` on `stream` (the hybrid stream). When `copy_bytes == 0`, copies `stride`.
 void moe_prefetch_pack_hip(uint8_t* pref_slab, const uint8_t* const* pref_src,
                            const MoePlanStatus* status, uint32_t stride, uint32_t pref_cap,
-                           void* stream);
+                           void* stream, uint32_t src_off = 0, uint32_t copy_bytes = 0);
+
+// Range-partitioned SwiGLU + FP8 E4M3 quantization reading `[0, st_dev->n_res_slots)` for `part==0`
+// and `[st_dev->n_res_slots, st_dev->taken)` for `part==1` directly from device `MoePlanStatus`.
+void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const float* wt,
+                                uint8_t* q8, float* qs, uint32_t inter,
+                                const MoePlanStatus* st_dev, uint32_t part, float limit,
+                                void* stream, uint32_t taken_hint = 0);
 
 // The dynamic LDS the kernel needs, so the caller can refuse before launching rather than after.
 size_t moe_plan_lds_bytes(uint32_t n_expert, uint32_t nb_tok);

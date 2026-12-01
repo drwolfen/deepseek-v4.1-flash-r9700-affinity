@@ -382,8 +382,14 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   const uint32_t cap = a.tile_cap;
   const bool custom_caps = a.plane_stride > 0u;
   const uint32_t pstride = custom_caps ? a.plane_stride : 8u * cap;
-  const bool pref_on = (a.pref_slab && a.pref_src && a.pref_cap > 0u && n_uniq > n_res);
-  const bool rank_pref = pref_on && (a.pref_min_tok > 0u || (n_uniq - n_res) > a.pref_cap);
+  const bool split_phase_pref =
+      (a.pref_cap_dn > 0u && a.shard.data_off[2] > 0u && a.shard.stride > a.shard.data_off[2]);
+  const uint32_t max_pref_cap =
+      split_phase_pref ? (a.pref_cap_dn > a.pref_cap ? a.pref_cap_dn : a.pref_cap) : a.pref_cap;
+  const bool pref_on = (a.pref_slab && a.pref_src && max_pref_cap > 0u && n_uniq > n_res);
+  const bool rank_pref =
+      pref_on && (a.pref_min_tok > 0u || (n_uniq - n_res) > a.pref_cap ||
+                  (split_phase_pref && (n_uniq - n_res) > a.pref_cap_dn));
   if (rank_pref) {
     for (uint32_t j = n_res + threadIdx.x; j < n_uniq; j += kPlanThreads) {
       const uint32_t e = L.uniq[j];
@@ -399,10 +405,10 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
         const uint32_t ck = L.counts[ek];
         if (ck >= a.pref_min_tok && (ck > ce || (ck == ce && ek < e))) ++r;
       }
-      L.fill[e] = (r < a.pref_cap) ? r : kNone;
+      L.fill[e] = (r < max_pref_cap) ? r : kNone;
     }
     aff::lds_barrier();
-    if (!threadIdx.x) s_npref = s_elig < a.pref_cap ? s_elig : a.pref_cap;
+    if (!threadIdx.x) s_npref = s_elig < max_pref_cap ? s_elig : max_pref_cap;
   } else if (pref_on) {
     if (!threadIdx.x) s_npref = n_uniq - n_res;
   }
@@ -414,11 +420,24 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     const uint32_t q = c / wmax, r = c % wmax;
     const uint64_t pv = plc[e];
     uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
-    if (cls == 1u && a.pref_slab && a.pref_src && a.pref_cap > 0u) {
+    uint8_t* base_gu = base;
+    uint8_t* base_dn = base;
+    if (cls == 1u && a.pref_slab && a.pref_src && max_pref_cap > 0u) {
       const uint32_t pidx = rank_pref ? L.fill[e] : (j - n_res);
-      if (pidx < a.pref_cap) {
+      if (pidx < max_pref_cap) {
         a.pref_src[pidx] = base;
-        base = a.pref_slab + (size_t)pidx * a.shard.stride;
+      }
+      if (split_phase_pref) {
+        if (pidx < a.pref_cap) {
+          base_gu = a.pref_slab + (size_t)pidx * a.shard.data_off[2];
+        }
+        if (pidx < a.pref_cap_dn) {
+          const uint32_t dn_stride = a.shard.stride - a.shard.data_off[2];
+          base_dn = a.pref_slab + (size_t)pidx * dn_stride - a.shard.data_off[2];
+        }
+      } else if (pidx < a.pref_cap) {
+        base_gu = a.pref_slab + (size_t)pidx * a.shard.stride;
+        base_dn = base_gu;
       }
     }
     // gate, up, down for one tile, at the same index in each of the three planes. `grp` is the
@@ -432,10 +451,11 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
       const uint32_t goff = custom_caps ? a.group_off[grp] : grp * cap;
       const uint32_t at = goff + slot;
       for (uint32_t pl = 0; pl < 3; ++pl) {
+        uint8_t* const pbase = (pl == 2u) ? base_dn : base_gu;
         ExpertTile& T = a.tiles[(size_t)pl * pstride + at];
-        T.data = base + a.shard.data_off[pl];
-        T.fields = base + a.shard.scale_off[pl];
-        T.rscales = (const uint16_t*)(base + a.shard.rscale_off[pl]);
+        T.data = pbase + a.shard.data_off[pl];
+        T.fields = pbase + a.shard.scale_off[pl];
+        T.rscales = (const uint16_t*)(pbase + a.shard.rscale_off[pl]);
         // gate and up read the chunk's token columns; down reads the slot arena, so its token list
         // is the identity half of `tok`.
         T.tok = a.tok + (pl == 2u ? taken : 0u) + off;
@@ -534,11 +554,13 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     }
   }
   if (!threadIdx.x) {
+    const uint32_t n_res_slots = (n_res < n_uniq) ? L.start[L.uniq[n_res]] : taken;
     a.status->taken = taken;
     a.status->n_res = n_res;
     a.status->n_uniq = n_uniq;
     a.status->n_tiles = s_ntile[0] + s_ntile[1];
     a.status->n_pref = s_npref;
+    a.status->n_res_slots = n_res_slots;
     for (uint32_t b = 0; b < 8u; ++b) a.counts[b] = s_gtot[b];
     // An overflowing class is a bug in the host's bound, and it has already silently dropped tiles
     // by the time anyone can read this — so it is recorded beside `bad` rather than clamped, and
@@ -791,15 +813,32 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
   const uint32_t cap = a.tile_cap;
   const bool custom_caps = a.plane_stride > 0u;
   const uint32_t pstride = custom_caps ? a.plane_stride : 8u * cap;
+  const bool split_phase_pref =
+      (a.pref_cap_dn > 0u && a.shard.data_off[2] > 0u && a.shard.stride > a.shard.data_off[2]);
+  const uint32_t max_pref_cap =
+      split_phase_pref ? (a.pref_cap_dn > a.pref_cap ? a.pref_cap_dn : a.pref_cap) : a.pref_cap;
   for (uint32_t j = tid; j < n_uniq; j += kNarrowThreads) {
     const uint32_t e = L.uniq[j], c = L.counts[e], cls = (j < n_res) ? 0u : 1u;
     const uint64_t pv = plc[e];
     uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
+    uint8_t* base_gu = base;
+    uint8_t* base_dn = base;
     if (cls == 1u && a.pref_slab && a.pref_src && a.pref_min_tok == 0u &&
-        (j - n_res) < a.pref_cap) {
+        (j - n_res) < max_pref_cap) {
       const uint32_t pidx = j - n_res;
       a.pref_src[pidx] = base;
-      base = a.pref_slab + (size_t)pidx * a.shard.stride;
+      if (split_phase_pref) {
+        if (pidx < a.pref_cap) {
+          base_gu = a.pref_slab + (size_t)pidx * a.shard.data_off[2];
+        }
+        if (pidx < a.pref_cap_dn) {
+          const uint32_t dn_stride = a.shard.stride - a.shard.data_off[2];
+          base_dn = a.pref_slab + (size_t)pidx * dn_stride - a.shard.data_off[2];
+        }
+      } else if (pidx < a.pref_cap) {
+        base_gu = a.pref_slab + (size_t)pidx * a.shard.stride;
+        base_dn = base_gu;
+      }
     }
     auto emit = [&](uint32_t grp, uint32_t slot, uint32_t off, uint32_t nt) {
       const uint32_t gcap = custom_caps ? a.group_cap[grp] : cap;
@@ -807,10 +846,11 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
       const uint32_t goff = custom_caps ? a.group_off[grp] : grp * cap;
       const uint32_t at = goff + slot;
       for (uint32_t pl = 0u; pl < 3u; ++pl) {
+        uint8_t* const pbase = (pl == 2u) ? base_dn : base_gu;
         ExpertTile& T = a.tiles[(size_t)pl * pstride + at];
-        T.data = base + a.shard.data_off[pl];
-        T.fields = base + a.shard.scale_off[pl];
-        T.rscales = (const uint16_t*)(base + a.shard.rscale_off[pl]);
+        T.data = pbase + a.shard.data_off[pl];
+        T.fields = pbase + a.shard.scale_off[pl];
+        T.rscales = (const uint16_t*)(pbase + a.shard.rscale_off[pl]);
         T.tok = a.tok + (pl == 2u ? taken : 0u) + off;
         T.y = (pl == 0u ? a.bg : pl == 1u ? a.bu : a.bydn) + off;
         T.nt = nt;
@@ -924,6 +964,7 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     }
   }
   if (!tid) {
+    const uint32_t n_res_slots = (n_res < n_uniq) ? s_exp_start[L.uniq[n_res]] : taken;
     a.status->taken = taken;
     a.status->n_res = n_res;
     a.status->n_uniq = n_uniq;
@@ -934,9 +975,10 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     }
     a.status->n_tiles = n_tiles;
     const uint32_t n_pool = (n_uniq > n_res) ? (n_uniq - n_res) : 0u;
-    a.status->n_pref = (a.pref_slab && a.pref_src && a.pref_cap > 0u && a.pref_min_tok == 0u)
-                           ? (n_pool < a.pref_cap ? n_pool : a.pref_cap)
+    a.status->n_pref = (a.pref_slab && a.pref_src && max_pref_cap > 0u && a.pref_min_tok == 0u)
+                           ? (n_pool < max_pref_cap ? n_pool : max_pref_cap)
                            : 0u;
+    a.status->n_res_slots = n_res_slots;
     for (uint32_t g = 0u; g < 8u; ++g) {
       const uint32_t gcap = custom_caps ? a.group_cap[g] : cap;
       if (s_gtot[g] > gcap) a.status->over = 1u;
@@ -1041,14 +1083,17 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
 
 __global__ __launch_bounds__(256) void moe_prefetch_pack_kernel(
     uint8_t* __restrict__ pref_slab, const uint8_t* const* __restrict__ pref_src,
-    const MoePlanStatus* __restrict__ status, uint32_t stride, uint32_t pref_cap) {
+    const MoePlanStatus* __restrict__ status, uint32_t stride, uint32_t pref_cap,
+    uint32_t src_off, uint32_t copy_bytes) {
   const uint32_t n = status->n_pref < pref_cap ? status->n_pref : pref_cap;
   const uint32_t pidx = blockIdx.y;
   if (pidx >= n) return;
   const uint8_t* __restrict__ src = pref_src[pidx];
   if (!src) return;
+  src += src_off;
   uint8_t* __restrict__ dst = pref_slab + (size_t)pidx * stride;
-  const uint32_t n_vec = stride >> 4;
+  const uint32_t bytes = copy_bytes > 0u ? copy_bytes : stride;
+  const uint32_t n_vec = bytes >> 4;
   const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
   uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
   for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_vec;
@@ -1059,11 +1104,251 @@ __global__ __launch_bounds__(256) void moe_prefetch_pack_kernel(
 
 void moe_prefetch_pack_hip(uint8_t* pref_slab, const uint8_t* const* pref_src,
                            const MoePlanStatus* status, uint32_t stride, uint32_t pref_cap,
-                           void* stream) {
+                           void* stream, uint32_t src_off, uint32_t copy_bytes) {
   if (!pref_slab || !pref_src || !status || !stride || !pref_cap) return;
-  const uint32_t gx = std::min<uint32_t>(128u, ((stride >> 4) + 255u) / 256u);
+  const uint32_t bytes = copy_bytes > 0u ? copy_bytes : stride;
+  const uint32_t gx = std::min<uint32_t>(128u, ((bytes >> 4) + 255u) / 256u);
+  if (!gx) return;
   hipLaunchKernelGGL(moe_prefetch_pack_kernel, dim3(gx, pref_cap), dim3(256), 0,
-                     (hipStream_t)stream, pref_slab, pref_src, status, stride, pref_cap);
+                     (hipStream_t)stream, pref_slab, pref_src, status, stride, pref_cap, src_off,
+                     bytes);
+  AFF_HIP_CHECK(hipGetLastError());
+}
+
+namespace {
+constexpr uint32_t kSplitSQTok = 32u;
+constexpr uint32_t kSplitSQThreads = 256u;
+
+__device__ __forceinline__ float sq_bf16_to_f32(uint16_t h) {
+  return __uint_as_float((uint32_t)h << 16);
+}
+
+template <int VPL, uint32_t MASK>
+__device__ __forceinline__ void sq_fwht_xstage(float* v, uint32_t lane) {
+  const uint32_t sm = (lane & MASK) ? 0x80000000u : 0u;
+#pragma unroll
+  for (int j = 0; j < VPL; ++j) {
+    const float o = aff::dpp_xor_lane<MASK>(v[j]);
+    v[j] = __int_as_float(__float_as_int(v[j]) ^ sm) + o;
+  }
+}
+
+template <bool Hadamard32 = false>
+__global__ __launch_bounds__(kSplitSQThreads) void moe_swiglu_quant_split_kernel(
+    const uint16_t* __restrict__ g, const uint16_t* __restrict__ u, const float* __restrict__ w,
+    uint8_t* __restrict__ out, float* __restrict__ scales, uint32_t dim,
+    const MoePlanStatus* __restrict__ st_dev, uint32_t part, float limit) {
+  __shared__ float tile[128][kSplitSQTok];
+  __shared__ float part_max[8][kSplitSQTok];
+  __shared__ float smax[kSplitSQTok];
+
+  const uint32_t total = st_dev->taken;
+  const uint32_t res_slots = st_dev->n_res_slots < total ? st_dev->n_res_slots : total;
+  const uint32_t sl_beg = (part == 0u) ? 0u : res_slots;
+  const uint32_t sl_end = (part == 0u) ? res_slots : total;
+  if (sl_beg >= sl_end) return;
+
+  const uint32_t tid = threadIdx.x, tt = tid & 31u, kk = tid >> 5;
+  const uint32_t nkb = dim >> 7;
+
+  for (uint32_t t0 = sl_beg + blockIdx.x * kSplitSQTok; t0 < sl_end;
+       t0 += gridDim.x * kSplitSQTok) {
+    const uint32_t sl = t0 + tt;
+    const float wv = (sl < sl_end && w) ? w[sl] : 1.0f;
+    for (uint32_t kb = blockIdx.y; kb < nkb; kb += gridDim.y) {
+      aff::lds_barrier();
+      float m = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0; i < 16; ++i) {
+        const uint32_t k = kk + i * 8;
+        float v = 0.0f;
+        if (sl < sl_end) {
+          const size_t o = (size_t)(kb * 128 + k) * total + sl;
+          float gv = sq_bf16_to_f32(g[o]), uv = sq_bf16_to_f32(u[o]);
+          if (limit > 0.0f) { gv = fminf(gv, limit); uv = fminf(limit, fmaxf(-limit, uv)); }
+          v = (gv / (1.0f + expf(-gv))) * uv * wv;
+        }
+        if constexpr (Hadamard32) {
+          constexpr uint32_t kSignMask = 0x96696996u ^ 0xA53C965Au;
+          if ((kSignMask >> (k & 31u)) & 1u) v = -v;
+        }
+        tile[k][tt ^ ((k >> 4) & 7u)] = v;
+        if constexpr (!Hadamard32) m = fmaxf(m, fabsf(v));
+      }
+      if constexpr (Hadamard32) {
+        aff::lds_barrier();
+        for (uint32_t stride = 1; stride < 32u; stride <<= 1) {
+#pragma unroll
+          for (uint32_t b32 = 0; b32 < 4u; ++b32) {
+            for (uint32_t pair_idx = kk; pair_idx < 16u; pair_idx += 8u) {
+              const uint32_t base =
+                  b32 * 32u + (pair_idx / stride) * (2u * stride) + (pair_idx % stride);
+              const uint32_t c_a = tt ^ ((base >> 4) & 7u);
+              const uint32_t c_b = tt ^ (((base + stride) >> 4) & 7u);
+              const float a = tile[base][c_a], b = tile[base + stride][c_b];
+              tile[base][c_a] = a + b;
+              tile[base + stride][c_b] = a - b;
+            }
+          }
+          aff::lds_barrier();
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < 16; ++i) {
+          const uint32_t k = kk + i * 8;
+          const uint32_t c_k = tt ^ ((k >> 4) & 7u);
+          const float v = tile[k][c_k] * 0.17677669529663689f;
+          tile[k][c_k] = v;
+          m = fmaxf(m, fabsf(v));
+        }
+      }
+      part_max[kk][tt] = m;
+      aff::lds_barrier();
+      if (kk == 0) {
+        float mm = part_max[0][tt];
+#pragma unroll
+        for (uint32_t i = 1; i < 8; ++i) mm = fmaxf(mm, part_max[i][tt]);
+        smax[tt] = mm > 0.0f ? mm * (1.0f / 448.0f) : 1.0f;
+        if (sl < sl_end) scales[(size_t)sl * nkb + kb] = smax[tt];
+      }
+      aff::lds_barrier();
+
+      const uint32_t wt = tid >> 3, wk = (tid & 7u) * 16;
+      const uint32_t swz_wt = wt ^ ((wk >> 4) & 7u);
+      if (t0 + wt < sl_end) {
+        const float inv = 1.0f / smax[wt];
+        uint32_t wo[4];
+#pragma unroll
+        for (uint32_t q = 0; q < 4; ++q) {
+          float v[4];
+#pragma unroll
+          for (uint32_t j = 0; j < 4; ++j)
+            v[j] = fminf(fmaxf(tile[wk + q * 4 + j][swz_wt] * inv, -448.0f), 448.0f);
+          int pk = 0;
+          pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[0], v[1], pk, false);
+          pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[2], v[3], pk, true);
+          wo[q] = (uint32_t)pk;
+        }
+        *(uint4*)(out + (size_t)(t0 + wt) * dim + kb * 128 + wk) =
+            make_uint4(wo[0], wo[1], wo[2], wo[3]);
+      }
+    }
+  }
+}
+
+__global__ __launch_bounds__(kSplitSQThreads) void moe_swiglu_quant_split_dpp_kernel(
+    const uint16_t* __restrict__ g, const uint16_t* __restrict__ u, const float* __restrict__ w,
+    uint8_t* __restrict__ out, float* __restrict__ scales, uint32_t dim,
+    const MoePlanStatus* __restrict__ st_dev, uint32_t part, float limit) {
+  __shared__ float tile[128][kSplitSQTok + 1];
+
+  const uint32_t total = st_dev->taken;
+  const uint32_t res_slots = st_dev->n_res_slots < total ? st_dev->n_res_slots : total;
+  const uint32_t sl_beg = (part == 0u) ? 0u : res_slots;
+  const uint32_t sl_end = (part == 0u) ? res_slots : total;
+  if (sl_beg >= sl_end) return;
+
+  const uint32_t tid = threadIdx.x, tt = tid & 31u, kk = tid >> 5;
+  const uint32_t wave = tid >> 5, lane = tid & 31u;
+  const uint32_t nkb = dim >> 7;
+  constexpr uint32_t kSignMask = 0x96696996u ^ 0xA53C965Au;
+
+  bool first_tile = true;
+  for (uint32_t t0 = sl_beg + blockIdx.x * kSplitSQTok; t0 < sl_end;
+       t0 += gridDim.x * kSplitSQTok) {
+    const uint32_t sl = t0 + tt;
+    const float wv = (sl < sl_end && w) ? w[sl] : 1.0f;
+    for (uint32_t kb = blockIdx.y; kb < nkb; kb += gridDim.y) {
+      if (!first_tile) aff::lds_barrier();
+      first_tile = false;
+#pragma unroll
+      for (uint32_t i = 0; i < 16; ++i) {
+        const uint32_t k = kk + i * 8;
+        float v = 0.0f;
+        if (sl < sl_end) {
+          const size_t o = (size_t)(kb * 128 + k) * total + sl;
+          float gv = sq_bf16_to_f32(g[o]), uv = sq_bf16_to_f32(u[o]);
+          if (limit > 0.0f) { gv = fminf(gv, limit); uv = fminf(limit, fmaxf(-limit, uv)); }
+          v = (gv / (1.0f + expf(-gv))) * uv * wv;
+        }
+        if ((kSignMask >> (k & 31u)) & 1u) v = -v;
+        tile[k][tt] = v;
+      }
+      aff::lds_barrier();
+
+      constexpr uint32_t kWaves = kSplitSQThreads >> 5;
+      for (uint32_t tbase = 0u; tbase < kSplitSQTok; tbase += kWaves) {
+        const uint32_t tok = tbase + wave;
+        const uint32_t tok_idx = t0 + tok;
+        if (tok_idx >= sl_end) continue;
+        float v[4];
+#pragma unroll
+        for (uint32_t b32 = 0u; b32 < 4u; ++b32) v[b32] = tile[b32 * 32u + lane][tok];
+        sq_fwht_xstage<4, 1u>(v, lane);
+        sq_fwht_xstage<4, 2u>(v, lane);
+        sq_fwht_xstage<4, 4u>(v, lane);
+        sq_fwht_xstage<4, 8u>(v, lane);
+        sq_fwht_xstage<4, 16u>(v, lane);
+        float m = 0.0f;
+#pragma unroll
+        for (uint32_t b32 = 0u; b32 < 4u; ++b32) {
+          v[b32] *= 0.17677669529663689f;
+          m = fmaxf(m, fabsf(v[b32]));
+        }
+        m = aff::wave_reduce_max_dpp(m);
+        const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
+        if (lane == 0u) scales[(size_t)tok_idx * nkb + kb] = sc;
+        const float inv = 1.0f / sc;
+#pragma unroll
+        for (uint32_t b32 = 0u; b32 < 4u; ++b32) {
+          const float c = fminf(fmaxf(v[b32] * inv, -448.0f), 448.0f);
+          const uint32_t q =
+              (uint32_t)__builtin_amdgcn_cvt_pk_fp8_f32(c, 0.0f, 0, false) & 0xffu;
+          const uint32_t p1 = aff::dpp_xor_lane<1u>(q);
+          const uint32_t pair = ((lane & 1u) == 0u) ? (q | (p1 << 8)) : 0u;
+          const uint32_t p2 = aff::dpp_xor_lane<2u>(pair);
+          const uint32_t quad = pair | (p2 << 16);
+          if ((lane & 3u) == 0u) {
+            *(uint32_t*)(out + (size_t)tok_idx * dim + kb * 128u + b32 * 32u + lane) = quad;
+          }
+        }
+      }
+    }
+  }
+}
+} // namespace
+
+void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const float* wt,
+                                uint8_t* q8, float* qs, uint32_t inter,
+                                const MoePlanStatus* st_dev, uint32_t part, float limit,
+                                void* stream, uint32_t taken_hint) {
+  if (!inter || !st_dev) return;
+  const uint32_t bands = inter >> 7;
+  if (!bands) return;
+  const uint32_t slot_blocks =
+      taken_hint > 0u ? ((taken_hint + kSplitSQTok - 1u) / kSplitSQTok) : 64u;
+  const uint32_t gy =
+      taken_hint > 0u ? std::min(bands, std::max(1u, 128u / std::max(1u, slot_blocks))) : bands;
+  const bool had = AFF_CACHED_ENV_BOOL(hadamard_rot, [] {
+    const char* had_s = std::getenv("AFF_HADAMARD_ROT");
+    return had_s && *had_s && *had_s != '0';
+  }());
+  const bool had_dpp = AFF_CACHED_ENV_BOOL(expert_had32_dpp, [] {
+    const char* dpp_s = std::getenv("AFF_EXPERT_HAD32_DPP");
+    return !(dpp_s && dpp_s[0] == '0' && dpp_s[1] == '\0');
+  }());
+  if (had && had_dpp) {
+    hipLaunchKernelGGL(moe_swiglu_quant_split_dpp_kernel, dim3(slot_blocks, gy),
+                       dim3(kSplitSQThreads), 0, (hipStream_t)stream, g, u, wt, q8, qs, inter,
+                       st_dev, part, limit);
+  } else if (had) {
+    hipLaunchKernelGGL((moe_swiglu_quant_split_kernel<true>), dim3(slot_blocks, gy),
+                       dim3(kSplitSQThreads), 0, (hipStream_t)stream, g, u, wt, q8, qs, inter,
+                       st_dev, part, limit);
+  } else {
+    hipLaunchKernelGGL((moe_swiglu_quant_split_kernel<false>), dim3(slot_blocks, gy),
+                       dim3(kSplitSQThreads), 0, (hipStream_t)stream, g, u, wt, q8, qs, inter,
+                       st_dev, part, limit);
+  }
   AFF_HIP_CHECK(hipGetLastError());
 }
 

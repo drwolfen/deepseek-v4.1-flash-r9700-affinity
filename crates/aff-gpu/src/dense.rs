@@ -277,6 +277,18 @@ impl DenseGpuHandle {
     }
 
     /// # Safety
+    /// Callback and `ctx` must remain valid for the lifetime of the registration.
+    pub unsafe fn set_prefill_reclaim_range_cb(
+        &mut self,
+        cb: Option<
+            unsafe extern "C" fn(*mut c_void, usize, *const *const AffVramLoanRange, *const usize),
+        >,
+        ctx: *mut c_void,
+    ) {
+        (self.api.dense_set_prefill_reclaim_range_cb)(self.ptr.as_ptr(), cb, ctx);
+    }
+
+    /// # Safety
     /// `out_dense_ops` must point to writable storage matching `sizeof(aff::Model::DenseOps)`.
     pub unsafe fn get_dense_ops(&mut self, out_dense_ops: *mut c_void, size: usize) -> bool {
         (self.api.dense_get_dense_ops)(self.ptr.as_ptr(), out_dense_ops, size)

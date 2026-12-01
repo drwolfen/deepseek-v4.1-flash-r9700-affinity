@@ -18,7 +18,8 @@ use aff_cli::runtime::{
     make_host_pool_view, make_reader_view, pc_load_async_cb, pc_load_cb, pc_pin_host_cb,
     pc_save_async_cb, pc_save_cb, pc_sync_all_cb, pc_unpin_host_cb, placement_dev_dispatch_cb,
     placement_ffn_batch_cb, placement_preload_hint_cb, placement_reclaim_post_cb,
-    placement_reclaim_pre_cb, placement_resident_cb, DispatchCtx, EngineRuntime, ProfileDeltas,
+    placement_reclaim_pre_cb, placement_reclaim_range_cb, placement_resident_cb, DispatchCtx,
+    EngineRuntime, ProfileDeltas,
     RunView,
 };
 use aff_cli::server_mode::run_server;
@@ -1243,6 +1244,10 @@ fn main() -> ExitCode {
                 dense_gpu.set_prefill_reclaim_cb(
                     Some(placement_reclaim_pre_cb),
                     Some(placement_reclaim_post_cb),
+                    (&mut *placement as *mut PlacementHandle) as *mut c_void,
+                );
+                dense_gpu.set_prefill_reclaim_range_cb(
+                    Some(placement_reclaim_range_cb),
                     (&mut *placement as *mut PlacementHandle) as *mut c_void,
                 );
             }

@@ -910,6 +910,7 @@ __device__ __forceinline__ void gemm_fp8_body(
           const size_t plane = (size_t)ws_rows * nb;
           const uint32_t ksplit = gridDim.z;
           const uint32_t nrows = rhi - rlo;
+          constexpr uint32_t kSplitVecU = (NT == 1u) ? 4u : 8u;
           const uint32_t vec_cols = ncols & ~3u;
           const bool vec4_ok = (ncols >= 4u) && ((nb & 3u) == 0u) && ((plane & 3u) == 0u) &&
                                ((clo & 3u) == 0u) && (((uintptr_t)Y & 15u) == 0u) &&
@@ -922,7 +923,7 @@ __device__ __forceinline__ void gemm_fp8_body(
               const uint32_t col = clo + (idx % nvec) * 4u;
               const size_t o = (size_t)r * nb + col;
               const float* __restrict__ p = Y + o;
-              constexpr uint32_t U = 8;
+              constexpr uint32_t U = kSplitVecU;
               float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
               uint32_t z = 0;
               for (; z + U <= ksplit; z += U) {
@@ -962,7 +963,7 @@ __device__ __forceinline__ void gemm_fp8_body(
               const uint32_t col = tail_clo + idx % tail_cols;
               const size_t o = (size_t)r * nb + col;
               const float* __restrict__ p = Y + o;
-              constexpr uint32_t U = 8;
+              constexpr uint32_t U = kSplitVecU;
               float acc = 0.0f;
               uint32_t z = 0;
               for (; z + U <= ksplit; z += U) {

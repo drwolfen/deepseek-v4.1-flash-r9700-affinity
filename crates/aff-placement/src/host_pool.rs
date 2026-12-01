@@ -389,23 +389,27 @@ impl HostExpertPool {
                     libc::MADV_HUGEPAGE,
                 );
             }
-            if let Ok(v) = std::env::var("AFF_POOL_MLOCK") {
-                if !v.is_empty() && v != "0" {
-                    const MLOCK_ONFAULT: libc::c_uint = 1;
-                    let rc = unsafe {
-                        libc::syscall(
-                            libc::SYS_mlock2,
-                            self.base as *const c_void,
-                            self.alloc_bytes as usize,
-                            MLOCK_ONFAULT,
-                        )
-                    };
-                    if rc != 0 {
-                        aff_ui::log::err(&format!(
-                            "host pool: mlock2(ONFAULT) failed for {:.1} GiB — continuing unlocked\n",
-                            (self.alloc_bytes as f64) / 1_073_741_824.0
-                        ));
-                    }
+            let mlock_on = match std::env::var("AFF_POOL_MLOCK") {
+                Ok(v) if !v.trim().is_empty() && v.trim() != "0" => true,
+                _ => false,
+            };
+            if mlock_on {
+                static MLOCK_WARNED: AtomicBool = AtomicBool::new(false);
+                const MLOCK_ONFAULT: libc::c_uint = 0x01;
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_mlock2,
+                        self.base as *const c_void,
+                        self.alloc_bytes as usize,
+                        MLOCK_ONFAULT,
+                    )
+                };
+                if rc != 0 && !MLOCK_WARNED.swap(true, Ordering::Relaxed) {
+                    let err = std::io::Error::last_os_error();
+                    aff_ui::log::err(&format!(
+                        "host pool: mlock2(ONFAULT) failed for {:.1} GiB ({err}) — continuing unlocked\n",
+                        (self.alloc_bytes as f64) / 1_073_741_824.0
+                    ));
                 }
             }
         }

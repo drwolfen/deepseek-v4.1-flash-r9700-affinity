@@ -99,6 +99,24 @@ __device__ __forceinline__ void mass_wave_accum(bool match, uint32_t bin, float 
   }
 }
 
+__device__ __forceinline__ void compact_push(Shared& sh, uint32_t lane, bool take,
+                                             uint32_t id, float val) {
+  const uint32_t bm = (uint32_t)__ballot(take);
+  if (bm) {
+    uint32_t base = 0u;
+    if (lane == 0u) base = atomicAdd(&sh.n_cand, (uint32_t)__popc(bm));
+    base = __shfl(base, 0, 32);
+    if (take) {
+      const uint32_t mask_lt = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+      const uint32_t idx = base + (uint32_t)__popc(bm & mask_lt);
+      if (idx < kCandCap) {
+        sh.cand_id[idx] = id;
+        sh.cand_p[idx] = val;
+      }
+    }
+  }
+}
+
 __device__ __forceinline__ void wave_argmax_step(float& bv, uint32_t& bi, uint32_t off) {
   const float ov = wave32_shuffle_xor(bv, off);
   const uint32_t oi = wave32_shuffle_xor(bi, off);
@@ -196,27 +214,33 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
   for (uint32_t v = tid; v < vocab; v += kThr) zs += __expf((lg(v) - m) * inv_t);
   const float z = reduce_sum(sh, zs);
   const float inv_z = z > 0.0f ? 1.0f / z : 0.0f;
-  auto prob = [&](uint32_t v) { return __expf((lg(v) - m) * inv_t) * inv_z; };
+  auto prob_from_logit = [&](float x) { return __expf((x - m) * inv_t) * inv_z; };
+  const bool logit_order_ok = isfinite(m) && isfinite(z) && (z > 0.0f);
+  auto logit_key = [](float x) -> uint32_t {
+    return mono((x == 0.0f) ? 0.0f : x);
+  };
 
   // ---- top_k, as an exact threshold on the monotone key ----------------------------------------
   //
-  // Four radix passes narrowing one byte at a time, counting tokens. That is the k-th largest
-  // probability exactly, without sorting the vocabulary.
+  // Four radix passes narrowing one byte at a time, counting tokens. When logits are finite / -inf
+  // (no NaN/+inf edge), exp((v - m) / T) is strictly monotone in raw logit v, so top_k runs in
+  // logit space with zero __expf calls per vocab item and compacts b24/survivors into LDS.
   uint32_t k_key = 0u;
+  uint32_t k_lkey = 0u;
+  bool has_k_lkey = false;
+  bool compacted = false;
   if (top_k > 0 && top_k < vocab) {
-    if (tid == 0) sh.prefix = 0u;
-    lds_barrier();
-    uint32_t remaining = top_k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
+    if (logit_order_ok) {
+      if (tid == 0) { sh.prefix = 0u; sh.n_cand = 0u; sh.slice = 0u; }
       if (tid < 256) sh.cnt[tid] = 0u;
       lds_barrier();
-      const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+      uint32_t remaining = top_k;
       for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
         const uint32_t v = v0 + tid;
         const bool in_r = (v < vocab);
-        const uint32_t key = in_r ? mono(prob(v)) : 0u;
-        const bool match = in_r && ((key & mask) == (sh.prefix & mask));
-        cnt_wave_accum(match, (key >> shift) & 0xFFu, lane, sh.cnt);
+        const float x = in_r ? lg(v) : -INFINITY;
+        const uint32_t key = in_r ? logit_key(x) : 0u;
+        cnt_wave_accum(in_r, (key >> 24) & 0xFFu, lane, sh.cnt);
       }
       lds_barrier();
       if (tid == 0) {
@@ -225,12 +249,125 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
           if (acc + sh.cnt[i] >= remaining) { b = (uint32_t)i; break; }
           acc += sh.cnt[i];
         }
+        const uint32_t b24_total = acc + sh.cnt[b];
         remaining -= acc;
-        sh.prefix |= b << shift;
+        sh.prefix = b << 24;
+        sh.slice = (b24_total <= kCandCap) ? 1u : 0u;
       }
       lds_barrier();
+      const uint32_t b24 = sh.prefix >> 24;
+      const bool compact_b24 = (sh.slice != 0u);
+      if (compact_b24) {
+        for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
+          const uint32_t v = v0 + tid;
+          const bool in_r = (v < vocab);
+          const float x = in_r ? lg(v) : -INFINITY;
+          const uint32_t key = in_r ? logit_key(x) : 0u;
+          const bool take = in_r && ((key >> 24) >= b24);
+          compact_push(sh, lane, take, v, x);
+        }
+        lds_barrier();
+        compacted = (sh.n_cand <= kCandCap);
+      }
+      const uint32_t nc_b24 = sh.n_cand;
+      for (int shift = 16; shift >= 0; shift -= 8) {
+        if (tid < 256) sh.cnt[tid] = 0u;
+        lds_barrier();
+        const uint32_t mask = 0xFFFFFFFFu << (shift + 8);
+        if (compacted) {
+          for (uint32_t i0 = 0; i0 < nc_b24; i0 += kThr) {
+            const uint32_t i = i0 + tid;
+            const bool in_r = (i < nc_b24);
+            const uint32_t key = in_r ? logit_key(sh.cand_p[i]) : 0u;
+            const bool match = in_r && ((key & mask) == (sh.prefix & mask));
+            cnt_wave_accum(match, (key >> shift) & 0xFFu, lane, sh.cnt);
+          }
+        } else {
+          for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
+            const uint32_t v = v0 + tid;
+            const bool in_r = (v < vocab);
+            const uint32_t key = in_r ? logit_key(lg(v)) : 0u;
+            const bool match = in_r && ((key & mask) == (sh.prefix & mask));
+            cnt_wave_accum(match, (key >> shift) & 0xFFu, lane, sh.cnt);
+          }
+        }
+        lds_barrier();
+        if (tid == 0) {
+          uint32_t acc = 0u, b = 0u;
+          for (int i = 255; i >= 0; --i) {
+            if (acc + sh.cnt[i] >= remaining) { b = (uint32_t)i; break; }
+            acc += sh.cnt[i];
+          }
+          remaining -= acc;
+          sh.prefix |= b << shift;
+        }
+        lds_barrier();
+      }
+      k_lkey = sh.prefix;
+      has_k_lkey = true;
+
+      if (compacted) {
+        // Filter b24 superset in-place to exact top_k survivors and convert logits -> probs once.
+        const uint32_t i0 = tid, i1 = tid + kThr;
+        const bool has0 = (i0 < nc_b24);
+        const bool has1 = (i1 < nc_b24);
+        const uint32_t id0 = has0 ? sh.cand_id[i0] : 0u;
+        const float x0 = has0 ? sh.cand_p[i0] : -INFINITY;
+        const bool keep0 = has0 && (logit_key(x0) >= k_lkey);
+        const float p0 = keep0 ? prob_from_logit(x0) : 0.0f;
+        const uint32_t id1 = has1 ? sh.cand_id[i1] : 0u;
+        const float x1 = has1 ? sh.cand_p[i1] : -INFINITY;
+        const bool keep1 = has1 && (logit_key(x1) >= k_lkey);
+        const float p1 = keep1 ? prob_from_logit(x1) : 0.0f;
+        lds_barrier();
+        if (tid == 0) sh.n_cand = 0u;
+        lds_barrier();
+        compact_push(sh, lane, keep0, id0, p0);
+        compact_push(sh, lane, keep1, id1, p1);
+        lds_barrier();
+      } else if ((top_p < 1.0f || min_p > 0.0f || top_k <= kCandCap)) {
+        if (tid == 0) sh.n_cand = 0u;
+        lds_barrier();
+        for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
+          const uint32_t v = v0 + tid;
+          const bool in_r = (v < vocab);
+          const float x = in_r ? lg(v) : -INFINITY;
+          const bool take = in_r && (logit_key(x) >= k_lkey);
+          const float p = take ? prob_from_logit(x) : 0.0f;
+          compact_push(sh, lane, take, v, p);
+        }
+        lds_barrier();
+        compacted = (sh.n_cand <= kCandCap);
+      }
+    } else {
+      if (tid == 0) sh.prefix = 0u;
+      lds_barrier();
+      uint32_t remaining = top_k;
+      for (int shift = 24; shift >= 0; shift -= 8) {
+        if (tid < 256) sh.cnt[tid] = 0u;
+        lds_barrier();
+        const uint32_t mask = (shift == 24) ? 0u : (0xFFFFFFFFu << (shift + 8));
+        for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
+          const uint32_t v = v0 + tid;
+          const bool in_r = (v < vocab);
+          const uint32_t key = in_r ? mono(prob_from_logit(lg(v))) : 0u;
+          const bool match = in_r && ((key & mask) == (sh.prefix & mask));
+          cnt_wave_accum(match, (key >> shift) & 0xFFu, lane, sh.cnt);
+        }
+        lds_barrier();
+        if (tid == 0) {
+          uint32_t acc = 0u, b = 0u;
+          for (int i = 255; i >= 0; --i) {
+            if (acc + sh.cnt[i] >= remaining) { b = (uint32_t)i; break; }
+            acc += sh.cnt[i];
+          }
+          remaining -= acc;
+          sh.prefix |= b << shift;
+        }
+        lds_barrier();
+      }
+      k_key = sh.prefix;
     }
-    k_key = sh.prefix;
   }
 
   // ---- top_p, the same passes accumulating MASS ------------------------------------------------
@@ -240,25 +377,35 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
   // all kept, which can overshoot top_p by the mass of the tie — the alternative is inventing an
   // order among equal probabilities.
   //
-  // Fast compaction path: after the top byte (shift == 24) is resolved, any token with high byte
-  // < b is strictly below p_key; any token with high byte > b is strictly above p_key; only tokens
-  // with high byte == b need the remaining 3 radix passes. Compacting all tokens with high byte >= b
-  // into LDS (when <= kCandCap, which holds for 99.9%+ of LLM steps where <100 tokens have p >= 2^-10)
-  // eliminates 5 full 129,280-element global memory scans.
+  // Fast compaction path: when top_k already compacted survivors into LDS, all 4 top_p passes run
+  // directly in LDS. Otherwise, after the top byte (shift == 24) is resolved, compact all tokens
+  // with high byte >= b into LDS when <= kCandCap so shifts 16, 8, 0 and draw run in LDS.
   uint32_t p_key = 0u;
-  bool compacted = false;
   if (top_p < 1.0f) {
-    if (tid == 0) { sh.prefix = 0u; sh.n_cand = 0u; }
+    if (tid == 0) { sh.prefix = 0u; if (!compacted) sh.n_cand = 0u; }
     if (tid < 256) sh.mass[tid] = 0.0f;
     lds_barrier();
     float target = top_p;
-    for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
-      const uint32_t v = v0 + tid;
-      const bool in_r = (v < vocab);
-      const float p = in_r ? prob(v) : 0.0f;
-      const uint32_t key = in_r ? mono(p) : 0u;
-      const bool match = in_r && (k_key == 0u || key >= k_key);
-      mass_wave_accum(match, (key >> 24) & 0xFFu, p, lane, sh.mass);
+    if (compacted) {
+      const uint32_t nc = sh.n_cand;
+      for (uint32_t i0 = 0; i0 < nc; i0 += kThr) {
+        const uint32_t i = i0 + tid;
+        const bool in_r = (i < nc);
+        const float p = in_r ? sh.cand_p[i] : 0.0f;
+        const uint32_t key = in_r ? mono(p) : 0u;
+        mass_wave_accum(in_r, (key >> 24) & 0xFFu, p, lane, sh.mass);
+      }
+    } else {
+      for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
+        const uint32_t v = v0 + tid;
+        const bool in_r = (v < vocab);
+        const float x = in_r ? lg(v) : -INFINITY;
+        const bool k_ok = in_r && (has_k_lkey ? (logit_key(x) >= k_lkey) : true);
+        const float p = k_ok ? prob_from_logit(x) : 0.0f;
+        const uint32_t key = k_ok ? mono(p) : 0u;
+        const bool match = k_ok && (has_k_lkey || k_key == 0u || key >= k_key);
+        mass_wave_accum(match, (key >> 24) & 0xFFu, p, lane, sh.mass);
+      }
     }
     lds_barrier();
     if (tid == 0) {
@@ -272,30 +419,21 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
       sh.prefix = b << 24;
     }
     lds_barrier();
-    const uint32_t b24 = sh.prefix >> 24;
-    for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
-      const uint32_t v = v0 + tid;
-      const bool in_r = (v < vocab);
-      const float p = in_r ? prob(v) : 0.0f;
-      const uint32_t key = in_r ? mono(p) : 0u;
-      const bool take = in_r && (k_key == 0u || key >= k_key) && ((key >> 24) >= b24);
-      const uint32_t bm = (uint32_t)__ballot(take);
-      if (bm) {
-        uint32_t base = 0u;
-        if (lane == 0u) base = atomicAdd(&sh.n_cand, (uint32_t)__popc(bm));
-        base = __shfl(base, 0, 32);
-        if (take) {
-          const uint32_t mask_lt = (lane == 0u) ? 0u : ((1u << lane) - 1u);
-          const uint32_t idx = base + (uint32_t)__popc(bm & mask_lt);
-          if (idx < kCandCap) {
-            sh.cand_id[idx] = v;
-            sh.cand_p[idx] = p;
-          }
-        }
+    if (!compacted) {
+      const uint32_t b24 = sh.prefix >> 24;
+      for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
+        const uint32_t v = v0 + tid;
+        const bool in_r = (v < vocab);
+        const float x = in_r ? lg(v) : -INFINITY;
+        const bool k_ok = in_r && (has_k_lkey ? (logit_key(x) >= k_lkey) : true);
+        const float p = k_ok ? prob_from_logit(x) : 0.0f;
+        const uint32_t key = k_ok ? mono(p) : 0u;
+        const bool take = k_ok && (has_k_lkey || k_key == 0u || key >= k_key) && ((key >> 24) >= b24);
+        compact_push(sh, lane, take, v, p);
       }
+      lds_barrier();
+      compacted = (sh.n_cand <= kCandCap);
     }
-    lds_barrier();
-    compacted = (sh.n_cand <= kCandCap);
     const uint32_t nc = sh.n_cand;
     for (int shift = 16; shift >= 0; shift -= 8) {
       if (tid < 256) sh.mass[tid] = 0.0f;
@@ -314,10 +452,12 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
         for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
           const uint32_t v = v0 + tid;
           const bool in_r = (v < vocab);
-          const float p = in_r ? prob(v) : 0.0f;
-          const uint32_t key = in_r ? mono(p) : 0u;
-          const bool match = in_r && ((key & mask) == (sh.prefix & mask)) &&
-                             (k_key == 0u || key >= k_key);
+          const float x = in_r ? lg(v) : -INFINITY;
+          const bool k_ok = in_r && (has_k_lkey ? (logit_key(x) >= k_lkey) : true);
+          const float p = k_ok ? prob_from_logit(x) : 0.0f;
+          const uint32_t key = k_ok ? mono(p) : 0u;
+          const bool match = k_ok && ((key & mask) == (sh.prefix & mask)) &&
+                             (has_k_lkey || k_key == 0u || key >= k_key);
           mass_wave_accum(match, (key >> shift) & 0xFFu, p, lane, sh.mass);
         }
       }
@@ -340,28 +480,63 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
   // min_p is a floor relative to the mode, and the mode's probability is exp(0)/Z.
   const float floor_p = min_p > 0.0f ? min_p * inv_z : 0.0f;
 
-  auto keep = [&](float p) {
+  auto keep_p = [&](float p) {
     const uint32_t key = mono(p);
-    if (k_key && key < k_key) return false;
+    if (!has_k_lkey && k_key && key < k_key) return false;
     if (p_key && key < p_key) return false;
     return !(p < floor_p);
   };
+  auto keep_xp = [&](float x, float p) {
+    if (has_k_lkey && logit_key(x) < k_lkey) return false;
+    return keep_p(p);
+  };
+
+  if (!compacted && min_p > 0.0f) {
+    if (tid == 0) sh.n_cand = 0u;
+    lds_barrier();
+    for (uint32_t v0 = 0; v0 < vocab; v0 += kThr) {
+      const uint32_t v = v0 + tid;
+      const bool in_r = (v < vocab);
+      const float x = in_r ? lg(v) : -INFINITY;
+      const float p = in_r ? prob_from_logit(x) : 0.0f;
+      const bool take = in_r && keep_xp(x, p) && (p > 0.0f);
+      compact_push(sh, lane, take, v, p);
+    }
+    lds_barrier();
+    compacted = (sh.n_cand <= kCandCap);
+  }
 
   // ---- the surviving mass, with and without the proposal ----------------------------------------
   float kt = 0.0f, ke = 0.0f, pq = 0.0f;
+  uint32_t c_id0 = 0u, c_id1 = 0u;
+  float c_p0 = 0.0f, c_p1 = 0.0f;
+  bool c_keep0 = false, c_keep1 = false;
   if (compacted) {
     const uint32_t nc = sh.n_cand;
-    for (uint32_t i = tid; i < nc; i += kThr) {
-      const float p = sh.cand_p[i];
-      if (!keep(p)) continue;
-      const uint32_t v = sh.cand_id[i];
-      kt += p;
-      if (v == q) pq += p; else ke += p;
+    const uint32_t i0 = tid, i1 = tid + kThr;
+    if (i0 < nc) {
+      c_p0 = sh.cand_p[i0];
+      if (keep_p(c_p0)) {
+        c_id0 = sh.cand_id[i0];
+        kt += c_p0;
+        if (c_id0 == q) pq += c_p0; else ke += c_p0;
+        c_keep0 = (c_p0 > 0.0f);
+      }
+    }
+    if (i1 < nc) {
+      c_p1 = sh.cand_p[i1];
+      if (keep_p(c_p1)) {
+        c_id1 = sh.cand_id[i1];
+        kt += c_p1;
+        if (c_id1 == q) pq += c_p1; else ke += c_p1;
+        c_keep1 = (c_p1 > 0.0f);
+      }
     }
   } else {
     for (uint32_t v = tid; v < vocab; v += kThr) {
-      const float p = prob(v);
-      if (!keep(p)) continue;
+      const float x = lg(v);
+      const float p = prob_from_logit(x);
+      if (!keep_xp(x, p)) continue;
       kt += p;
       if (v == q) pq += p; else ke += p;
     }
@@ -377,31 +552,60 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
   lds_barrier();
 
   if (compacted) {
-    // Sort compacted survivors by ascending token id so inverse-CDF draw order is identical to the
-    // full-vocabulary contiguous walk.
-    const uint32_t nc = sh.n_cand;
-    if (tid == 0) {
-      for (uint32_t i = 1; i < nc; ++i) {
-        const uint32_t vid = sh.cand_id[i];
-        const float vp = sh.cand_p[i];
-        uint32_t j = i;
-        while (j > 0 && sh.cand_id[j - 1] > vid) {
-          sh.cand_id[j] = sh.cand_id[j - 1];
-          sh.cand_p[j] = sh.cand_p[j - 1];
-          --j;
-        }
-        sh.cand_id[j] = vid;
-        sh.cand_p[j] = vp;
+    // Filter/compact survivors in parallel, then sort via 1024-thread LDS bitonic sort
+    // (descending prob, ascending token_id on exact ties) before inverse-CDF draw.
+    if (tid == 0) sh.n_cand = 0u;
+    lds_barrier();
+    compact_push(sh, lane, c_keep0, c_id0, c_p0);
+    compact_push(sh, lane, c_keep1, c_id1, c_p1);
+    lds_barrier();
+    const uint32_t ns = sh.n_cand;
+    if (ns > 1u) {
+      uint32_t npow2 = 1u;
+      while (npow2 < ns) npow2 <<= 1;
+      for (uint32_t i = ns + tid; i < npow2; i += kThr) {
+        sh.cand_id[i] = 0xFFFFFFFFu;
+        sh.cand_p[i] = -1.0f;
       }
+      lds_barrier();
+      auto comes_before = [](float pa, uint32_t ida, float pb, uint32_t idb) -> bool {
+        return (pa > pb) || (pa == pb && ida < idb);
+      };
+      const uint32_t half = npow2 >> 1;
+      for (uint32_t k = 2u; k <= npow2; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0u; j >>= 1) {
+          if (tid < half) {
+            const uint32_t lo_mask = j - 1u;
+            const uint32_t i = ((tid & ~lo_mask) << 1) | (tid & lo_mask);
+            const uint32_t ixj = i | j;
+            const float pa = sh.cand_p[i];
+            const float pb = sh.cand_p[ixj];
+            const uint32_t ida = sh.cand_id[i];
+            const uint32_t idb = sh.cand_id[ixj];
+            const bool asc = ((i & k) == 0u);
+            const bool swap = asc ? comes_before(pb, idb, pa, ida)
+                                  : comes_before(pa, ida, pb, idb);
+            if (swap) {
+              sh.cand_p[i] = pb;
+              sh.cand_p[ixj] = pa;
+              sh.cand_id[i] = idb;
+              sh.cand_id[ixj] = ida;
+            }
+          }
+          lds_barrier();
+        }
+      }
+    }
+    if (tid == 0) {
       auto draw_compacted = [&](float uu, float total, uint32_t excl) -> uint32_t {
-        if (!(total > 0.0f) || nc == 0) return 0u;
+        if (!(total > 0.0f) || ns == 0u) return 0u;
         const float want = uu * total;
         float acc = 0.0f;
         uint32_t last = 0u;
-        for (uint32_t i = 0; i < nc; ++i) {
+        for (uint32_t i = 0; i < ns; ++i) {
           const uint32_t v = sh.cand_id[i];
           const float p = sh.cand_p[i];
-          if (!keep(p) || v == excl) continue;
+          if (v == excl) continue;
           last = v;
           acc += p;
           if (acc >= want) return v;
@@ -438,8 +642,9 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
     // highest kept id in the whole block rather than to 0xFFFFFFFF (see the fallback after the slice walk).
     int32_t my_last = -1;
     for (uint32_t v = lo; v < hi; ++v) {
-      const float p = prob(v);
-      if (!keep(p) || v == excl) continue;
+      const float x = lg(v);
+      const float p = prob_from_logit(x);
+      if (!keep_xp(x, p) || v == excl) continue;
       mine += p;
       my_last = (int32_t)v;
     }
@@ -461,8 +666,9 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
       float acc = sh.slice_base;
       uint32_t last = 0xFFFFFFFFu;
       for (uint32_t v = lo; v < hi; ++v) {
-        const float p = prob(v);
-        if (!keep(p) || v == excl) continue;
+        const float x = lg(v);
+        const float p = prob_from_logit(x);
+        if (!keep_xp(x, p) || v == excl) continue;
         last = v;
         acc += p;
         if (acc >= want) { sh.pick = v; break; }

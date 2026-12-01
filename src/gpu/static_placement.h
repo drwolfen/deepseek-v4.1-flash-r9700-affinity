@@ -356,6 +356,8 @@ public:
   bool set_vram_loan_ranges(size_t dv, const LoanRange* ranges, size_t n);
   void set_compute_streams(void* const* streams, size_t n);
   void reclaim_vram_loan();
+  void reclaim_vram_loan_used(size_t n_ranks, const LoanRange* const* used_per_rank,
+                              const size_t* counts_per_rank);
   void mark_vram_loan_eligible(bool on);
   bool vram_loan_eligible() const { return loan_eligible_; }
   size_t loan_slot_count(size_t dv) const;
@@ -732,7 +734,7 @@ private:
 public:
 private:
   bool plan_scratch(size_t dv, uint32_t total);
-  void lead_gate(void* const* streams, uint32_t nb_tok, size_t R);
+  bool lead_gate(void* const* streams, uint32_t nb_tok, size_t R);
   // ---- the activation ring ----------------------------------------------------------------------
   //
   // Pinned host memory the card writes and this thread reads, ~67 KiB. Stated because past a

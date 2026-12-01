@@ -108,6 +108,7 @@ public:
   // expert is or it will pick the same one twice. `busy` is what excludes an in-flight expert
   // instead.
   void set_tier(uint32_t idx, ExpertTier t);
+  void set_tier_no_cooldown(uint32_t idx, ExpertTier t);
   ExpertTier tier(uint32_t idx) const { return tier_[idx]; }
   void set_busy(uint32_t idx, bool b) { busy_[idx] = b ? 1u : 0u; }
   void set_protected(uint32_t idx, bool p) { if (idx < protected_.size()) protected_[idx] = p ? 1u : 0u; }

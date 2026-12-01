@@ -230,6 +230,11 @@ bool aff_gpu_dense_reserve_runtime(AffDenseGpu* g, uint32_t n_layer, const uint3
 bool aff_gpu_dense_engram_reserve(AffDenseGpu* g, uint32_t tile, uint32_t in_dim, uint32_t out_dim);
 void aff_gpu_dense_set_prefill_reclaim_cb(AffDenseGpu* g, void (*pre_cb)(void*),
                                           void (*post_cb)(void*), void* ctx);
+void aff_gpu_dense_set_prefill_reclaim_range_cb(
+    AffDenseGpu* g,
+    void (*cb)(void* ctx, size_t n_ranks, const AffVramLoanRange* const* used_per_rank,
+               const size_t* counts),
+    void* ctx);
 
 // Copies `Model::DenseOps` / `Model::BatchOps` into caller-supplied struct storage when
 // `sizeof_ops` matches `sizeof(aff::Model::DenseOps)` / `sizeof(aff::Model::BatchOps)`.
@@ -344,6 +349,9 @@ void aff_gpu_placement_pool_tf(void* placement_ctx, uint32_t layer,
                                const uint8_t* src, uint8_t* dst);
 uint64_t aff_gpu_placement_pool_out_stride(const AffPlacement* p);
 void aff_gpu_placement_reclaim_vram_loan(AffPlacement* p);
+void aff_gpu_placement_reclaim_vram_loan_used(AffPlacement* p, size_t n_ranks,
+                                              const AffVramLoanRange* const* used_per_rank,
+                                              const size_t* counts);
 void aff_gpu_placement_mark_vram_loan_eligible(AffPlacement* p, bool on);
 
 bool aff_gpu_placement_stats(const AffPlacement* p, AffPlacementStats* out);

@@ -241,24 +241,46 @@ fn launch_engram_layer(
     use_raw_eng: bool,
 ) {
     bg.launch(move |pool| {
-        if lo < 2 {
-            if lo == 1 {
-                let mut tmp = Vec::new();
-                unsafe {
-                    let idp = pack_engram_layer_ids(ids_ptr.get(), nl, nc, si, 0, 1, &mut tmp);
-                    if use_raw_eng {
-                        let dst = std::slice::from_raw_parts_mut(
-                            raw_ptr.get().add(si * lo * rstride),
-                            rstride,
-                        );
-                        eng_t_arc.gather_mxfp8_batch(si as u32, idp, 1, dst);
-                    } else {
-                        let dst = std::slice::from_raw_parts_mut(
-                            rows_ptr.get().add(si * lo * idim),
-                            idim,
-                        );
-                        eng_t_arc.gather(si as u32, idp, dst);
-                    }
+        if lo == 0 {
+            return;
+        }
+        // Run tiny decode/verify blocks serially on the EngramBgWorker thread so we avoid
+        // waking the 16-thread NUMA-1 rayon pool (and use 1-token gather_mxfp8 so
+        // gather_mxfp8_batch's total_cols >= 48 threshold never fans out to global rayon).
+        if lo <= 16 {
+            if use_raw_eng {
+                let layer_dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        raw_ptr.get().add(si * lo * rstride),
+                        lo * rstride,
+                    )
+                };
+                for t in 0..lo {
+                    let idp = unsafe {
+                        std::slice::from_raw_parts(ids_ptr.get().add((t * nl + si) * nc), nc)
+                    };
+                    eng_t_arc.gather_mxfp8(
+                        si as u32,
+                        idp,
+                        &mut layer_dst[t * rstride..(t + 1) * rstride],
+                    );
+                }
+            } else {
+                let layer_dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        rows_ptr.get().add(si * lo * idim),
+                        lo * idim,
+                    )
+                };
+                for t in 0..lo {
+                    let idp = unsafe {
+                        std::slice::from_raw_parts(ids_ptr.get().add((t * nl + si) * nc), nc)
+                    };
+                    eng_t_arc.gather(
+                        si as u32,
+                        idp,
+                        &mut layer_dst[t * idim..(t + 1) * idim],
+                    );
                 }
             }
             return;
@@ -608,7 +630,7 @@ impl Model {
 
             let chunk_ids = &ids[base as usize..(base + live) as usize];
             let mut began = false;
-            if !chunk_has_vision && begin_bf16_enabled() && begin_ids_uva_enabled() {
+            if !chunk_has_vision && live >= 64 && begin_bf16_enabled() && begin_ids_uva_enabled() {
                 if let Some(begin_ids_uva) = self.bops.begin_ids_uva {
                     began = unsafe {
                         begin_ids_uva(self.bops.ctx, live, pos0, chunk_ids.as_ptr(), e, hc)

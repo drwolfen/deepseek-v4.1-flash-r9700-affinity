@@ -24,6 +24,9 @@
 
 struct AffDenseGpu {
   aff::DenseGpu inner;
+  void (*range_cb)(void* ctx, size_t n_ranks, const AffVramLoanRange* const* used_per_rank,
+                   const size_t* counts) = nullptr;
+  void* range_ctx = nullptr;
 };
 
 struct AffPlacement {
@@ -205,9 +208,62 @@ bool aff_gpu_dense_engram_reserve(AffDenseGpu* g, uint32_t tile, uint32_t in_dim
   return g ? g->inner.engram_reserve(tile, in_dim, out_dim) : false;
 }
 
+namespace {
+void dense_reclaim_range_trampoline(void* ctx, size_t n_ranks,
+                                    const aff::DenseGpu::VramLoanRange* const* used_per_rank,
+                                    const size_t* counts) {
+  auto* g = static_cast<AffDenseGpu*>(ctx);
+  if (!g || !g->range_cb || !used_per_rank || !counts || n_ranks == 0u) return;
+  constexpr size_t kStackRanks = AFF_GPU_MAX_DEVICES;
+  constexpr size_t kStackItems = 16u;
+  if (n_ranks <= kStackRanks) {
+    AffVramLoanRange buf[kStackRanks][kStackItems];
+    const AffVramLoanRange* ptrs[kStackRanks] = {};
+    bool stack_ok = true;
+    for (size_t r = 0; r < n_ranks; ++r) {
+      if (counts[r] > kStackItems) {
+        stack_ok = false;
+        break;
+      }
+      for (size_t i = 0; i < counts[r]; ++i) {
+        buf[r][i].ptr = used_per_rank[r][i].ptr;
+        buf[r][i].bytes = used_per_rank[r][i].bytes;
+      }
+      ptrs[r] = buf[r];
+    }
+    if (stack_ok) {
+      g->range_cb(g->range_ctx, n_ranks, ptrs, counts);
+      return;
+    }
+  }
+  std::vector<std::vector<AffVramLoanRange>> vecs(n_ranks);
+  std::vector<const AffVramLoanRange*> ptrs(n_ranks, nullptr);
+  for (size_t r = 0; r < n_ranks; ++r) {
+    vecs[r].resize(counts[r]);
+    for (size_t i = 0; i < counts[r]; ++i) {
+      vecs[r][i].ptr = used_per_rank[r][i].ptr;
+      vecs[r][i].bytes = used_per_rank[r][i].bytes;
+    }
+    ptrs[r] = vecs[r].data();
+  }
+  g->range_cb(g->range_ctx, n_ranks, ptrs.data(), counts);
+}
+}  // namespace
+
 void aff_gpu_dense_set_prefill_reclaim_cb(AffDenseGpu* g, void (*pre_cb)(void*),
                                           void (*post_cb)(void*), void* ctx) {
   if (g) g->inner.set_prefill_reclaim_cb(pre_cb, post_cb, ctx);
+}
+
+void aff_gpu_dense_set_prefill_reclaim_range_cb(
+    AffDenseGpu* g,
+    void (*cb)(void* ctx, size_t n_ranks, const AffVramLoanRange* const* used_per_rank,
+               const size_t* counts),
+    void* ctx) {
+  if (!g) return;
+  g->range_cb = cb;
+  g->range_ctx = ctx;
+  g->inner.set_prefill_reclaim_range_cb(cb ? dense_reclaim_range_trampoline : nullptr, g);
 }
 
 bool aff_gpu_dense_get_dense_ops(AffDenseGpu* g, void* out_dense_ops, size_t sizeof_dense_ops) {
@@ -702,6 +758,53 @@ uint64_t aff_gpu_placement_pool_out_stride(const AffPlacement* p) {
 
 void aff_gpu_placement_reclaim_vram_loan(AffPlacement* p) {
   if (p) p->inner.reclaim_vram_loan();
+}
+
+void aff_gpu_placement_reclaim_vram_loan_used(AffPlacement* p, size_t n_ranks,
+                                              const AffVramLoanRange* const* used_per_rank,
+                                              const size_t* counts) {
+  if (!p) return;
+  if (!used_per_rank || !counts || n_ranks == 0u) {
+    p->inner.reclaim_vram_loan_used(0u, nullptr, nullptr);
+    return;
+  }
+  constexpr size_t kStackRanks = AFF_GPU_MAX_DEVICES;
+  constexpr size_t kStackItems = 16u;
+  if (n_ranks <= kStackRanks) {
+    aff::StaticPlacement::LoanRange buf[kStackRanks][kStackItems];
+    const aff::StaticPlacement::LoanRange* ptrs[kStackRanks] = {};
+    bool stack_ok = true;
+    for (size_t r = 0; r < n_ranks; ++r) {
+      if (counts[r] > kStackItems || (counts[r] > 0u && !used_per_rank[r])) {
+        stack_ok = false;
+        break;
+      }
+      for (size_t i = 0; i < counts[r]; ++i) {
+        buf[r][i].ptr = used_per_rank[r][i].ptr;
+        buf[r][i].bytes = used_per_rank[r][i].bytes;
+      }
+      ptrs[r] = buf[r];
+    }
+    if (stack_ok) {
+      p->inner.reclaim_vram_loan_used(n_ranks, ptrs, counts);
+      return;
+    }
+  }
+  std::vector<std::vector<aff::StaticPlacement::LoanRange>> vecs(n_ranks);
+  std::vector<const aff::StaticPlacement::LoanRange*> ptrs(n_ranks, nullptr);
+  std::vector<size_t> cnts(n_ranks, 0u);
+  for (size_t r = 0; r < n_ranks; ++r) {
+    if (counts[r] > 0u && used_per_rank[r]) {
+      cnts[r] = counts[r];
+      vecs[r].resize(counts[r]);
+      for (size_t i = 0; i < counts[r]; ++i) {
+        vecs[r][i].ptr = used_per_rank[r][i].ptr;
+        vecs[r][i].bytes = used_per_rank[r][i].bytes;
+      }
+      ptrs[r] = vecs[r].data();
+    }
+  }
+  p->inner.reclaim_vram_loan_used(n_ranks, ptrs.data(), cnts.data());
 }
 
 void aff_gpu_placement_mark_vram_loan_eligible(AffPlacement* p, bool on) {

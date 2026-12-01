@@ -239,6 +239,21 @@ impl ExpertHeat {
         self.tier[i] = t;
     }
 
+    pub fn set_tier_no_cooldown(&mut self, idx: u32, t: ExpertTier) {
+        let i = idx as usize;
+        if i >= self.tier.len() || self.n_expert == 0 {
+            return;
+        }
+        let l = (idx / self.n_expert) as usize;
+        let prev = self.tier[i];
+        if prev == ExpertTier::Vram && t != ExpertTier::Vram {
+            self.res_count[l] = self.res_count[l].saturating_sub(1);
+        } else if prev != ExpertTier::Vram && t == ExpertTier::Vram {
+            self.res_count[l] += 1;
+        }
+        self.tier[i] = t;
+    }
+
     #[inline]
     pub fn tier(&self, idx: u32) -> ExpertTier {
         self.tier[idx as usize]
@@ -801,5 +816,32 @@ mod tests {
         assert!(is_v41_massive_expert(40, 384, 39 * 384 + 378));
         assert!(!is_v41_massive_expert(40, 384, 0));
         assert!(!is_v41_massive_expert(43, 256, 79));
+    }
+
+    #[test]
+    fn set_tier_no_cooldown_updates_res_count_without_cooldown() {
+        let mut eh = ExpertHeat::new();
+        let p = HeatParams {
+            decay: 1.0,
+            hysteresis: 1.0,
+            min_gain: 1.0,
+            warmup_ticks: 0,
+            max_block_credit: 0,
+            cooldown_steps: 16,
+        };
+        eh.init(2, 4, p);
+        eh.set_tier(0, ExpertTier::Vram);
+        eh.set_tier(1, ExpertTier::Pool);
+        eh.observe(0, &[1], Some(&[5]));
+        assert_eq!(eh.resident_per_layer(), vec![1, 0]);
+
+        // Bulk shrink/restore style tier updates must not trigger cooldown_until.
+        eh.set_tier_no_cooldown(0, ExpertTier::Pool);
+        assert_eq!(eh.resident_per_layer(), vec![0, 0]);
+        eh.set_tier_no_cooldown(0, ExpertTier::Vram);
+        assert_eq!(eh.resident_per_layer(), vec![1, 0]);
+
+        // Expert 0 and 1 must still be immediately pickable (not gated by cooldown).
+        assert_eq!(eh.pick(), Some((1, 0)));
     }
 }

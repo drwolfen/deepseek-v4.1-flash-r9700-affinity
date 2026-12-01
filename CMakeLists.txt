@@ -381,6 +381,7 @@ if(AFF_HIP)
     aff_hip_test(test_v511_kernels v511_kernels)
     aff_hip_test(test_v512_kernels v512_kernels)
     aff_hip_test(test_v513_kernels v513_kernels)
+    aff_hip_test(test_v640_kernels v640_kernels)
   endif()
 
   # ---- benches ----------------------------------------------------------------------------------

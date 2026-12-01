@@ -369,6 +369,22 @@ impl PlacementHandle {
         unsafe { (self.api.placement_reclaim_vram_loan)(self.ptr.as_ptr()) }
     }
 
+    /// # Safety
+    /// `used_per_rank` must point to `n_ranks` slice pointers matching `counts[..n_ranks]`.
+    pub unsafe fn reclaim_vram_loan_used(
+        &mut self,
+        n_ranks: usize,
+        used_per_rank: *const *const AffVramLoanRange,
+        counts: *const usize,
+    ) {
+        (self.api.placement_reclaim_vram_loan_used)(
+            self.ptr.as_ptr(),
+            n_ranks,
+            used_per_rank,
+            counts,
+        );
+    }
+
     pub fn mark_vram_loan_eligible(&mut self, on: bool) {
         unsafe { (self.api.placement_mark_vram_loan_eligible)(self.ptr.as_ptr(), on) }
     }

@@ -249,6 +249,10 @@ constexpr uint32_t kEPitch = kEK + 8u; // padded LDS stride avoids 32-bank confl
 #define AFF_ESINGLE_A 1
 #endif
 constexpr bool kSingleAWanted = AFF_ESINGLE_A != 0;
+#ifndef AFF_EXPERT_HALFTR_DEDUP
+#define AFF_EXPERT_HALFTR_DEDUP 1
+#endif
+constexpr bool kHalfTrDedup = (AFF_EXPERT_HALFTR_DEDUP != 0) && ((kWave % 2u) == 0u);
 // LDS a WGP holds, so blocks a WGP = kWgpLds / bytes a block. 128 KiB is RDNA's, and this has to be
 // a literal because the occupancy predicate below it is constexpr — a device query cannot pick a
 // template arm. An architecture with a different LDS budget needs this changed by hand.
@@ -502,25 +506,55 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
         }
       } else if constexpr (kHalfTR) {
         const size_t g = (size_t)(c0 / kEK) * rows + row;
-        if constexpr (BUF_V2) {
-          const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u) + (sblk ? 8u : 0u));
-          const uint3 w3 = aff::buf_load_u32x3<aff::kGfx12ThNt>(rsrc_d, goff);
-          p.w0 = w3.x; p.w1 = w3.y; p.w2 = w3.z;
+        if constexpr (kHalfTrDedup) {
           if (sblk == 0u) {
-            const uint32_t foff = (uint32_t)(g * (kEK / 16u * 6u / 8u));
-            const uint32_t f0 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff);
-            const uint32_t f1 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 1u);
-            p.f01 = f0 | (f1 << 8);
-            p.f2  = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 2u);
+            if constexpr (BUF_V2) {
+              const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u));
+              const uint3 w3 = aff::buf_load_u32x3<aff::kGfx12ThNt>(rsrc_d, goff);
+              p.w0 = w3.x; p.w1 = w3.y; p.w2 = w3.z;
+              const uint32_t foff = (uint32_t)(g * (kEK / 16u * 6u / 8u));
+              const uint32_t f0 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff);
+              const uint32_t f1 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 1u);
+              p.f01 = f0 | (f1 << 8);
+              p.f2  = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 2u);
+            } else {
+              const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data + g * (kEK / 16 * 5));
+              p.w0 = ld_nt(&g32[0]); p.w1 = ld_nt(&g32[1]); p.w2 = ld_nt(&g32[2]);
+              const AFF_GLOBAL uint8_t* fp0 = as_global(fields + g * (kEK / 16 * 6 / 8));
+              p.f01 = (uint32_t)ld_nt((const AFF_GLOBAL u16_ua*)fp0);
+              p.f2  = (uint32_t)ld_nt(&fp0[2]);
+            }
+          } else {
+            if constexpr (BUF_V2) {
+              const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u) + 12u);
+              const uint2 w2 = aff::buf_load_u32x2<aff::kGfx12ThNt>(rsrc_d, goff);
+              p.w1 = w2.x; p.w2 = w2.y;
+            } else {
+              const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data + g * (kEK / 16 * 5));
+              p.w1 = ld_nt(&g32[3]); p.w2 = ld_nt(&g32[4]);
+            }
           }
         } else {
-          const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data + g * (kEK / 16 * 5));
-          const auto* gp = g32 + (sblk ? 2u : 0u);
-          p.w0 = ld_nt(&gp[0]); p.w1 = ld_nt(&gp[1]); p.w2 = ld_nt(&gp[2]);
-          if (sblk == 0u) {
-            const AFF_GLOBAL uint8_t* fp0 = as_global(fields + g * (kEK / 16 * 6 / 8));
-            p.f01 = (uint32_t)ld_nt((const AFF_GLOBAL u16_ua*)fp0);
-            p.f2  = (uint32_t)ld_nt(&fp0[2]);
+          if constexpr (BUF_V2) {
+            const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u) + (sblk ? 8u : 0u));
+            const uint3 w3 = aff::buf_load_u32x3<aff::kGfx12ThNt>(rsrc_d, goff);
+            p.w0 = w3.x; p.w1 = w3.y; p.w2 = w3.z;
+            if (sblk == 0u) {
+              const uint32_t foff = (uint32_t)(g * (kEK / 16u * 6u / 8u));
+              const uint32_t f0 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff);
+              const uint32_t f1 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 1u);
+              p.f01 = f0 | (f1 << 8);
+              p.f2  = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 2u);
+            }
+          } else {
+            const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data + g * (kEK / 16 * 5));
+            const auto* gp = g32 + (sblk ? 2u : 0u);
+            p.w0 = ld_nt(&gp[0]); p.w1 = ld_nt(&gp[1]); p.w2 = ld_nt(&gp[2]);
+            if (sblk == 0u) {
+              const AFF_GLOBAL uint8_t* fp0 = as_global(fields + g * (kEK / 16 * 6 / 8));
+              p.f01 = (uint32_t)ld_nt((const AFF_GLOBAL u16_ua*)fp0);
+              p.f2  = (uint32_t)ld_nt(&fp0[2]);
+            }
           }
         }
       }
@@ -534,6 +568,16 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
     // ---- A: decode 32 weights (two 16-column blocks) a thread, straight into LDS as E4M3.
     {
       const uint32_t row = m0 + sm;
+      uint32_t kht_w0 = p.w0;
+      uint32_t kht_f24 = p.f01 | (p.f2 << 16);
+      if constexpr (kHalfTR) {
+        if constexpr (kHalfTrDedup) {
+          const uint32_t w0_partner = aff::dpp_xor_lane<1u>(p.w2);
+          if (sblk != 0u) kht_w0 = w0_partner;
+        }
+        const uint32_t f24_partner = aff::dpp_xor_lane<1u>(kht_f24);
+        if (sblk != 0u) kht_f24 = f24_partner;
+      }
       uint32_t d[kEBPT * 2][2];
       if (row < rows) {
         const uint32_t b0 = (c0 >> 4) + sblk;
@@ -575,14 +619,11 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
         //
         // Under TR the same five dwords are still one aligned span, so the widened load survives the
         // reorder untouched.
-        const uint32_t w0 = p.w0, w1 = p.w1, w2 = p.w2, w3 = p.w3, w4 = p.w4;
-        uint32_t f24 = p.f01 | (p.f2 << 16);
+        const uint32_t w0 = kht_w0, w1 = p.w1, w2 = p.w2, w3 = p.w3, w4 = p.w4;
+        uint32_t f24 = kht_f24;
         // Row-major reaches this only when kWide made 6*b0 a multiple of 24; TR always can, because
         // the group's three bytes are a unit by construction.
-        if constexpr (kHalfTR) {
-          const uint32_t f24_partner = aff::dpp_xor_lane<1u>(f24);
-          if (sblk != 0u) f24 = f24_partner;
-        } else if constexpr (!kWide && TR) {
+        if constexpr (!kHalfTR && !kWide && TR) {
           f24 = (uint32_t)ld_nt(&fp0[0]) | ((uint32_t)ld_nt(&fp0[1]) << 8) |
                 ((uint32_t)ld_nt(&fp0[2]) << 16);
         }

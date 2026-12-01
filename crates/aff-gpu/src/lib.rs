@@ -78,6 +78,7 @@ mod tests {
     unsafe extern "C" fn m_dense_reserve_runtime(_: *mut AffDenseGpu, _: u32, _: *const u32, _: u32, _: u32, _: u32, _: *const u8, _: u32, _: u32, _: *mut c_char, _: usize) -> bool { true }
     unsafe extern "C" fn m_dense_engram_reserve(_: *mut AffDenseGpu, _: u32, _: u32, _: u32) -> bool { true }
     unsafe extern "C" fn m_dense_set_reclaim(_: *mut AffDenseGpu, _: Option<unsafe extern "C" fn(*mut c_void)>, _: Option<unsafe extern "C" fn(*mut c_void)>, _: *mut c_void) {}
+    unsafe extern "C" fn m_dense_set_reclaim_range(_: *mut AffDenseGpu, _: Option<unsafe extern "C" fn(*mut c_void, usize, *const *const AffVramLoanRange, *const usize)>, _: *mut c_void) {}
     unsafe extern "C" fn m_dense_get_ops(_: *mut AffDenseGpu, _: *mut c_void, _: usize) -> bool { true }
     unsafe extern "C" fn m_dense_get_route(_: *const AffDenseGpu, _: usize, _: *mut AffRouteDev) -> bool { false }
     unsafe extern "C" fn m_dense_ext_arenas(_: *const AffDenseGpu, _: usize, _: *mut *mut c_void, _: *mut usize, _: *mut *mut c_void, _: *mut usize, _: *mut *mut c_void, _: *mut usize) {}
@@ -141,6 +142,7 @@ mod tests {
     unsafe extern "C" fn m_plc_tf(_: *mut c_void, _: u32, _: *const u8, _: *mut u8) {}
     unsafe extern "C" fn m_plc_u64(_: *const AffPlacement) -> u64 { 4096 }
     unsafe extern "C" fn m_plc_void(_: *mut AffPlacement) {}
+    unsafe extern "C" fn m_plc_reclaim_used(_: *mut AffPlacement, _: usize, _: *const *const AffVramLoanRange, _: *const usize) {}
     unsafe extern "C" fn m_plc_cvoid(_: *const AffPlacement) {}
     unsafe extern "C" fn m_plc_loan_elig(_: *mut AffPlacement, _: bool) {}
     unsafe extern "C" fn m_plc_stats(_: *const AffPlacement, out: *mut AffPlacementStats) -> bool { (*out).resident_experts = 100; (*out).total_experts = 256; true }
@@ -288,6 +290,7 @@ mod tests {
         dense_reserve_runtime: m_dense_reserve_runtime,
         dense_engram_reserve: m_dense_engram_reserve,
         dense_set_prefill_reclaim_cb: m_dense_set_reclaim,
+        dense_set_prefill_reclaim_range_cb: m_dense_set_reclaim_range,
         dense_get_dense_ops: m_dense_get_ops,
         dense_get_batch_ops: m_dense_get_ops,
         dense_get_route_dev: m_dense_get_route,
@@ -351,6 +354,7 @@ mod tests {
         placement_pool_tf: m_plc_tf,
         placement_pool_out_stride: m_plc_u64,
         placement_reclaim_vram_loan: m_plc_void,
+        placement_reclaim_vram_loan_used: m_plc_reclaim_used,
         placement_mark_vram_loan_eligible: m_plc_loan_elig,
         placement_stats: m_plc_stats,
         placement_bonus_shards: m_plc_u64,

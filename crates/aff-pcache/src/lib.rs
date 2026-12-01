@@ -3055,4 +3055,103 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir_sync);
         let _ = std::fs::remove_dir_all(&dir_pipe);
     }
+
+    #[test]
+    fn multiturn_prefill_checkpoint_aligned_and_unaligned_restore_hit() {
+        let dir = std::env::temp_dir().join(format!("aff_pcache_mt_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sim = Box::new(SimCtx {
+            ring: vec![0x3Cu8; 4096],
+            app: (0..1024 * 1024)
+                .map(|i| ((i * 19 + 5) & 0xFF) as u8)
+                .collect(),
+            ring_row_bytes: 4096,
+            app_row_bytes: 1024,
+        });
+        let regions = [
+            KvRegion {
+                part: 0,
+                layer: 0,
+                row_bytes: 4096,
+                rows: 1,
+                ratio: 0,
+            },
+            KvRegion {
+                part: 1,
+                layer: 0,
+                row_bytes: 1024,
+                rows: 1024,
+                ratio: 1,
+            },
+        ];
+        let io = KvIo {
+            save: Some(sim_save),
+            load: Some(sim_load),
+            ctx: &mut *sim as *mut SimCtx as *mut c_void,
+            ..KvIo::default()
+        };
+        let opt = PrefixCacheOptions {
+            dir: dir.to_string_lossy().into_owned(),
+            budget_bytes: 128 << 20,
+            block_tokens: 64,
+            persistent: false,
+            queue_depth: 4,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let fp = 0x51a0_0001_2345_6789u64;
+        let mut cache = PrefixCache::new();
+        cache.open(opt, &regions, io, fp).unwrap();
+
+        // Turn 1 (block_tokens-aligned n_pre = 128): prefill checkpoint publishes at n_pre.
+        let ids_aligned: Vec<u32> = (0..192).map(|i| 500 + i).collect();
+        cache.publish(&ids_aligned[..128]).unwrap();
+        cache.drain();
+        let mut matched = 0u32;
+        assert_eq!(cache.lookup(&ids_aligned[..192], Some(&mut matched)), 128);
+        assert_eq!(matched, 2);
+        sim.ring.fill(0);
+        sim.app.fill(0);
+        cache.restore(&ids_aligned[..192], 128).unwrap();
+        assert!(sim.ring.iter().all(|&b| b == 0x3C));
+        for i in 0..128 * 1024 {
+            assert_eq!(sim.app[i], ((i * 19 + 5) & 0xFF) as u8);
+        }
+
+        // Turn 1 (non-aligned n_pre = 100 = 64 + 36 tail): prefill checkpoint publishes at n_pre.
+        let ids_unaligned: Vec<u32> = (0..160).map(|i| 9000 + i).collect();
+        for (i, b) in sim.app.iter_mut().enumerate() {
+            *b = ((i * 19 + 5) & 0xFF) as u8;
+        }
+        cache.publish(&ids_unaligned[..100]).unwrap();
+        cache.drain();
+
+        // Turn 2 extending Turn 1 hits exact n_pre = 100 (1 full block + 36-token checkpoint).
+        matched = 0;
+        assert_eq!(cache.lookup(&ids_unaligned[..160], Some(&mut matched)), 100);
+        assert_eq!(matched, 1);
+        sim.ring.fill(0);
+        sim.app.fill(0);
+        cache.restore(&ids_unaligned[..160], 100).unwrap();
+        assert!(sim.ring.iter().all(|&b| b == 0x3C));
+        for i in 0..100 * 1024 {
+            assert_eq!(sim.app[i], ((i * 19 + 5) & 0xFF) as u8);
+        }
+
+        // Diverging Turn 2 inside tail [64..100) misses checkpoint while matching full block 0 (64).
+        let mut ids_diverged = ids_unaligned.clone();
+        ids_diverged[95] ^= 0xFF;
+        assert_eq!(cache.lookup(&ids_diverged[..160], Some(&mut matched)), 0);
+        assert_eq!(matched, 1);
+
+        // Diverging Turn 2 after aligned checkpoint at 128 still hits exact checkpoint 128.
+        let mut ids_aligned_div = ids_aligned.clone();
+        ids_aligned_div[140] ^= 0xFF;
+        assert_eq!(cache.lookup(&ids_aligned_div[..192], Some(&mut matched)), 128);
+        assert_eq!(matched, 2);
+
+        cache.close();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

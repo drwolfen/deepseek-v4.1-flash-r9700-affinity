@@ -393,6 +393,72 @@ void test_demand_append_dedup_and_clear() {
   std::printf("PASS: test_demand_append_dedup_and_clear\n");
 }
 
+void test_set_tier_no_cooldown() {
+  ExpertHeat eh;
+  HeatParams p;
+  p.decay = 1.0f;
+  p.hysteresis = 1.0f;
+  p.min_gain = 1.0f;
+  p.cooldown_steps = 8;
+  const uint32_t n_layer = 2;
+  const uint32_t n_expert = 4;
+  eh.init(n_layer, n_expert, p);
+
+  // Initial setup at ticks == 0: 2 resident in layer 0 (0, 1), 2 resident in layer 1 (4, 5).
+  eh.set_tier(0, ExpertTier::Vram);
+  eh.set_tier(1, ExpertTier::Vram);
+  eh.set_tier(2, ExpertTier::Pool);
+  eh.set_tier(3, ExpertTier::Pool);
+  eh.set_tier(4, ExpertTier::Vram);
+  eh.set_tier(5, ExpertTier::Vram);
+  eh.set_tier(6, ExpertTier::Pool);
+  eh.set_tier(7, ExpertTier::Pool);
+
+  // Advance ticks_ > 0 so cooldowns arm on set_tier().
+  const uint32_t e3 = 3;
+  const uint32_t c5 = 5;
+  eh.observe(0, &e3, 1, &c5);
+  CHECK(eh.ticks() == 1);
+
+  // Demote idx 5 via set_tier_no_cooldown -> res_count[1] drops 2 -> 1, res_count[0] remains 2.
+  eh.set_tier_no_cooldown(5, ExpertTier::Pool);
+  CHECK(eh.tier(5) == ExpertTier::Pool);
+
+  // Toggle idx 3 Pool -> Vram -> Pool via set_tier_no_cooldown: must update tier & res_count
+  // without setting cooldown_until_[3].
+  eh.set_tier_no_cooldown(3, ExpertTier::Vram);
+  CHECK(eh.tier(3) == ExpertTier::Vram);
+  eh.set_tier_no_cooldown(3, ExpertTier::Pool);
+  CHECK(eh.tier(3) == ExpertTier::Pool);
+
+  // Out-of-bounds index is a safe no-op.
+  eh.set_tier_no_cooldown(9999u, ExpertTier::Vram);
+
+  // pick() & pick_demand() must immediately select idx 3 (no cooldown) and demote from layer 0
+  // (res_count[0] == 2 > res_count[1] == 1 at heat == 0).
+  uint32_t prom = 0, dem = 0;
+  CHECK(eh.pick(&prom, &dem));
+  CHECK(prom == 3u && dem < 4u);
+
+  eh.note_missing(0, &e3, 1);
+  CHECK(eh.pick_demand(&prom, &dem));
+  CHECK(prom == 3u && dem < 4u);
+
+  // Contrast with set_tier() at ticks_ > 0: arms cooldown_until_[3] and blocks idx 3.
+  const uint32_t e1 = 1;
+  eh.observe(1, &e1, 1, &c5);  // idx 5 (Pool) now has heat 5.0
+  eh.set_tier(3, ExpertTier::Vram);
+  eh.set_tier(3, ExpertTier::Pool);
+
+  CHECK(eh.pick(&prom, &dem));
+  CHECK(prom == 5u && dem < 4u);
+
+  eh.note_missing(0, &e3, 1);
+  CHECK(!eh.pick_demand(&prom, &dem));
+
+  std::printf("PASS: test_set_tier_no_cooldown\n");
+}
+
 #ifdef AFF_WITH_RUST
 struct RustHeatParams {
   float decay;
@@ -581,6 +647,7 @@ int main() {
   test_expert_kernel_v2_parity();
   test_pin_numa0_behavior();
   test_demand_append_dedup_and_clear();
+  test_set_tier_no_cooldown();
 #ifdef AFF_WITH_RUST
   test_rust_expert_heat_differential_parity();
 #endif

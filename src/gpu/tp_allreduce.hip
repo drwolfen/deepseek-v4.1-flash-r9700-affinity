@@ -250,7 +250,7 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
       unsigned int v = load_sys_relaxed(f);
       if ((int)(v - s) < 0) {
         do {
-          __builtin_amdgcn_s_sleep(1);
+          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
           v = load_sys_relaxed(f);
         } while ((int)(v - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(v - s) < 0) note_timeout(timeout, s);
@@ -268,7 +268,7 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
         unsigned int v = load_sys_relaxed(f);
         if ((int)(v - s) < 0) {
           do {
-            __builtin_amdgcn_s_sleep(1);
+            if (z > 16ull) __builtin_amdgcn_s_sleep(1);
             v = load_sys_relaxed(f);
           } while ((int)(v - s) < 0 && ++z <= kTpSpinMax);
           if ((int)(v - s) < 0) note_timeout(timeout, s);
@@ -489,7 +489,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          __builtin_amdgcn_s_sleep(1);
+          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -507,7 +507,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
         unsigned int fv = load_sys_relaxed(f);
         if ((int)(fv - s) < 0) {
           do {
-            __builtin_amdgcn_s_sleep(1);
+            if (z > 16ull) __builtin_amdgcn_s_sleep(1);
             fv = load_sys_relaxed(f);
           } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
           if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -729,7 +729,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_staged_kernel(const float* __re
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          __builtin_amdgcn_s_sleep(1);
+          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -904,7 +904,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          __builtin_amdgcn_s_sleep(1);
+          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -1245,7 +1245,7 @@ __global__ __launch_bounds__(256) void tp_ar_coded_kernel(
     unsigned int fv = load_sys_relaxed(f);
     if ((int)(fv - s) < 0) {
       do {
-        __builtin_amdgcn_s_sleep(1);
+        if (z > 16ull) __builtin_amdgcn_s_sleep(1);
         fv = load_sys_relaxed(f);
       } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
       if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -1352,7 +1352,7 @@ __global__ __launch_bounds__(256) void tp_ar_coded_staged_kernel(
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          __builtin_amdgcn_s_sleep(1);
+          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -1643,7 +1643,7 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
     unsigned int fv = load_sys_relaxed(f);
     if ((int)(fv - s) < 0) {
       do {
-        __builtin_amdgcn_s_sleep(1);
+        if (z > 16ull) __builtin_amdgcn_s_sleep(1);
         fv = load_sys_relaxed(f);
       } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
       if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -2346,6 +2346,30 @@ static inline int tp_ar_fixed_blk_cfg() {
   }());
 }
 
+static inline bool tp_ar_fixed_blk_explicit() {
+  return AFF_CACHED_ENV_BOOL(tp_ar_fixed_blk_explicit, [] {
+    const char* v = std::getenv("AFF_AR_FIXED_BLK");
+    return v && *v;
+  }());
+}
+
+static inline int tp_ar_narrow_blk_cfg() {
+  return (int)AFF_CACHED_ENV_U32(tp_ar_narrow_blk, []() -> uint32_t {
+    const char* v = std::getenv("AFF_TP_AR_NARROW_BLK");
+    if (!v || !*v) return 16u;
+    const int b = std::atoi(v);
+    if (b <= 0) return 1u;
+    return (uint32_t)(b > kTpMaxBlocks ? kTpMaxBlocks : b);
+  }());
+}
+
+static inline bool tp_ar_narrow_blk_explicit() {
+  return AFF_CACHED_ENV_BOOL(tp_ar_narrow_blk_explicit, [] {
+    const char* v = std::getenv("AFF_TP_AR_NARROW_BLK");
+    return v && *v;
+  }());
+}
+
 static inline bool tp_draft_proj_fixed_ar_enabled() {
   return AFF_CACHED_ENV_BOOL(tp_draft_proj_fixed_ar, [] {
     const char* v = std::getenv("AFF_DRAFT_PROJ_FIXED_AR");
@@ -2729,14 +2753,21 @@ void tp_all_reduce(TpContext& ctx, float* const* in, float* const* out, size_t n
     // and extra blocks add flag traffic without adding transfer.
     int nb = (int)((n4 + kTpWordsPerBlock - 1) / kTpWordsPerBlock);
     const int fixed_blk = tp_ar_fixed_blk_cfg();
-    if (np == 1u && fixed_blk > 0 && tp_draft_proj_fixed_ar_enabled() &&
+    const int narrow_blk = tp_ar_narrow_blk_cfg();
+    const bool narrow_payload = (cur <= 65536u);
+    const bool use_narrow_blk =
+        narrow_payload && (tp_ar_narrow_blk_explicit() || !tp_ar_fixed_blk_explicit());
+    const int eff_fixed_blk =
+        (use_narrow_blk && fixed_blk > 0) ? std::min(fixed_blk, narrow_blk) : fixed_blk;
+    if (np == 1u && eff_fixed_blk > 0 && tp_draft_proj_fixed_ar_enabled() &&
         tp_ar_reg_form_enabled() && n4 >= kTpWordsPerBlock &&
-        (size_t)n4 <= (size_t)fixed_blk * (size_t)nt * 8u) {
-      // Pin draft-size crossings to AFF_AR_FIXED_BLK (32) so tp_sync_on_grid_change never stalls
+        (size_t)n4 <= (size_t)eff_fixed_blk * (size_t)nt * 8u) {
+      // Pin draft-size crossings to eff_fixed_blk so tp_sync_on_grid_change never stalls
       // both cards dropping 32 -> 15 -> 32 around DSpark draft_proj.
-      nb = fixed_blk;
+      nb = eff_fixed_blk;
     } else {
       nb = std::max(1, std::min(nb, kTpMaxBlocks));
+      if (use_narrow_blk) nb = std::min(nb, narrow_blk);
     }
     tp_sync_on_grid_change(ctx, nb);
     switch (np) {
@@ -2814,8 +2845,14 @@ bool tp_ar_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
   const bool reg_form_env = tp_ar_reg_form_enabled();
   const int max_ar_blk = has_pre_collapse ? kTpHcnMaxBlocks : kTpMaxBlocks;
   const int fixed_blk = tp_ar_fixed_blk_cfg();
+  const int narrow_blk = tp_ar_narrow_blk_cfg();
+  const bool narrow_payload = (live_elems * wire_elem_bytes <= 262144u) && (live_elems <= 65536u);
+  const bool use_narrow_blk =
+      narrow_payload && (tp_ar_narrow_blk_explicit() || !tp_ar_fixed_blk_explicit());
   int ar_blk;
-  if (fixed_blk > 0 && reg_form_env && nb <= 16u && live <= 16u) {
+  if (use_narrow_blk && reg_form_env && nb <= 16u && live <= 16u) {
+    ar_blk = std::max(1, std::min(max_ar_blk, narrow_blk));
+  } else if (fixed_blk > 0 && reg_form_env && nb <= 16u && live <= 16u) {
     ar_blk = std::max(1, std::min(max_ar_blk, fixed_blk));
   } else if (reg_form_env && live <= 16u) {
     ar_blk = std::max(1, std::min(max_ar_blk,
