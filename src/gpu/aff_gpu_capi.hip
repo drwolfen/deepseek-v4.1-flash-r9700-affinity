@@ -441,6 +441,37 @@ bool aff_gpu_placement_init(AffPlacement* p, const void* aff_reader, const void*
   return ok;
 }
 
+bool aff_gpu_placement_init_with_views(
+    AffPlacement* p, const AffReaderView* aff_view, uint32_t cb_variants, uint32_t cb_k,
+    uint32_t cb_pair, const float* cb_values, size_t cb_values_len, double vram_budget_gib_per_gpu,
+    uint32_t n_layer, uint32_t n_expert, uint32_t batch_tok, uint32_t k, char* err,
+    size_t err_cap) {
+  if (!p || !aff_view || !cb_values || cb_values_len == 0u) {
+    copy_cstr("null argument to aff_gpu_placement_init_with_views", err, err_cap);
+    return false;
+  }
+  aff::ReaderView rv;
+  rv.ctx = aff_view->ctx;
+  rv.fd = aff_view->fd;
+  rv.n_layer = aff_view->n_layer;
+  rv.layers = static_cast<const aff::AffLayerDesc*>(aff_view->layers);
+  rv.profile = aff_view->profile;
+  rv.expert_offset = aff_view->expert_offset;
+  rv.advise_expert = aff_view->advise_expert;
+
+  aff::Codebook cb;
+  cb.variants = cb_variants;
+  cb.k = cb_k;
+  cb.pair = cb_pair;
+  cb.v.assign(cb_values, cb_values + cb_values_len);
+
+  std::string e;
+  const bool ok =
+      p->inner.init_view(rv, cb, vram_budget_gib_per_gpu, n_layer, n_expert, batch_tok, k, &e);
+  if (!ok) copy_str(e, err, err_cap);
+  return ok;
+}
+
 void aff_gpu_placement_set_rank_plan(AffPlacement* p, const int32_t* devs, size_t n) {
   if (p && devs && n > 0u) p->inner.set_rank_plan(devs, n);
 }
@@ -472,18 +503,27 @@ void aff_gpu_placement_set_ext_ba8_narrow(AffPlacement* p, size_t dv,
   if (p) p->inner.set_ext_ba8_narrow(dv, ba8_narrow, bytes);
 }
 
-bool aff_gpu_placement_set_host_pool(AffPlacement* p, const void* host_pool) {
-  if (!p) return false;
-  return p->inner.set_host_pool(static_cast<const aff::HostExpertPool*>(host_pool));
+namespace {
+aff::HostPoolView decode_pool_view(const AffHostPoolView* pv) {
+  aff::HostPoolView v;
+  if (!pv) return v;
+  v.ctx = pv->ctx;
+  v.base = pv->base;
+  v.bytes = pv->bytes;
+  v.stride = pv->stride;
+  v.out_stride = pv->out_stride;
+  v.slots = pv->slots;
+  v.stage0 = pv->stage0;
+  v.n_stage = pv->n_stage;
+  v.n_layer = pv->n_layer;
+  v.n_expert = pv->n_expert;
+  v.slots_ro = pv->slots_ro;
+  v.fetch = pv->fetch;
+  v.bind = pv->bind;
+  return v;
 }
 
-bool aff_gpu_placement_engine_init(AffPlacement* p, void* host_pool_mut,
-                                   const AffPlacementEngineConfig* cfg,
-                                   char* err, size_t err_cap) {
-  if (!p || !cfg) {
-    copy_cstr("null argument to aff_gpu_placement_engine_init", err, err_cap);
-    return false;
-  }
+aff::PlacementEngineConfig decode_engine_cfg(const AffPlacementEngineConfig* cfg) {
   aff::PlacementEngineConfig c;
   switch (cfg->strategy) {
     case AFF_PLACEMENT_HEAT:   c.strategy = aff::PlacementEngineConfig::Strategy::Heat; break;
@@ -498,13 +538,87 @@ bool aff_gpu_placement_engine_init(AffPlacement* p, void* host_pool_mut,
   c.heat.cooldown_steps = cfg->heat.cooldown_steps;
   c.moves_per_tick = cfg->moves_per_tick;
   c.max_lead_blocks = cfg->max_lead_blocks;
+  return c;
+}
+} // namespace
 
+bool aff_gpu_placement_set_host_pool(AffPlacement* p, const void* host_pool) {
+  if (!p) return false;
+  return p->inner.set_host_pool(static_cast<const aff::HostExpertPool*>(host_pool));
+}
+
+bool aff_gpu_placement_set_host_pool_view(AffPlacement* p, const AffHostPoolView* pool_view) {
+  if (!p || !pool_view) return false;
+  return p->inner.set_host_pool_view(decode_pool_view(pool_view));
+}
+
+bool aff_gpu_placement_engine_init(AffPlacement* p, void* host_pool_mut,
+                                   const AffPlacementEngineConfig* cfg,
+                                   char* err, size_t err_cap) {
+  if (!p || !cfg) {
+    copy_cstr("null argument to aff_gpu_placement_engine_init", err, err_cap);
+    return false;
+  }
   std::string e;
-  const bool ok =
-      p->inner.placement_engine_init(static_cast<aff::HostExpertPool*>(host_pool_mut), c, &e);
+  const bool ok = p->inner.placement_engine_init(
+      static_cast<aff::HostExpertPool*>(host_pool_mut), decode_engine_cfg(cfg), &e);
   if (!ok) copy_str(e, err, err_cap);
   return ok;
 }
+
+bool aff_gpu_placement_engine_init_view(AffPlacement* p, const AffHostPoolView* pool_view,
+                                        const AffPlacementEngineConfig* cfg, char* err,
+                                        size_t err_cap) {
+  if (!p || !cfg) {
+    copy_cstr("null argument to aff_gpu_placement_engine_init_view", err, err_cap);
+    return false;
+  }
+  const aff::HostPoolView pv = decode_pool_view(pool_view);
+  std::string e;
+  const bool ok = p->inner.placement_engine_init_view(pv, decode_engine_cfg(cfg), &e);
+  if (!ok) copy_str(e, err, err_cap);
+  return ok;
+}
+
+uint32_t aff_gpu_placement_run_batch_from_dense(AffPlacement* p, AffDenseGpu* g, uint32_t layer,
+                                                const uint32_t* sel, const float* w,
+                                                uint32_t nb_tok, uint32_t k, uint32_t hidden,
+                                                uint32_t inter, float limit, uint8_t* handled) {
+  if (!p || !g) return 0u;
+  const size_t ranks = std::min<size_t>(g->inner.ranks(), AFF_GPU_MAX_DEVICES);
+  const float* d_x[AFF_GPU_MAX_DEVICES] = {};
+  float* d_blk[AFF_GPU_MAX_DEVICES] = {};
+  void* st[AFF_GPU_MAX_DEVICES] = {};
+  aff::StaticPlacement::RouteDev rt[AFF_GPU_MAX_DEVICES] = {};
+  void* bwev[AFF_GPU_MAX_DEVICES] = {};
+  uint8_t bwdone[AFF_GPU_MAX_DEVICES] = {};
+  bool any_route = false;
+
+  for (size_t r = 0; r < ranks; ++r) {
+    d_x[r] = g->inner.batch_norm_dev(r);
+    d_blk[r] = g->inner.batch_block_dev(r);
+    st[r] = g->inner.stream(r);
+    if (!d_x[r] || !d_blk[r]) return 0u;
+    const aff::DenseGpu::RouteDev gr = g->inner.route_dev(r);
+    if (gr.sel && gr.wt) {
+      rt[r].sel = gr.sel;
+      rt[r].wt = gr.wt;
+      rt[r].ready = gr.ready;
+      any_route = true;
+    }
+    bwev[r] = g->inner.batch_shexp_event(r);
+  }
+
+  const uint32_t ret = p->inner.run_batch_device(
+      layer, sel, w, nb_tok, k, d_x, d_blk, g->inner.batch_nb(), hidden, inter, limit, st,
+      handled, any_route ? rt : nullptr, bwev, bwdone);
+  for (size_t r = 0; r < ranks; ++r) {
+    if (bwdone[r]) g->inner.clear_batch_shexp_event(r);
+  }
+  return ret;
+}
+
+void aff_gpu_env_cache_freeze(bool on) { aff::set_env_cache_frozen(on); }
 
 void aff_gpu_placement_seed_heat(AffPlacement* p, const float* heat, size_t n) {
   if (p) p->inner.seed_heat(heat, n);

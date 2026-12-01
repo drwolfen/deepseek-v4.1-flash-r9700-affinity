@@ -8,7 +8,9 @@ use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use thiserror::Error;
 
 const K_MAGIC: [u8; 8] = *b"AFFENGRM";
@@ -177,6 +179,9 @@ impl EngramConsts {
         if c.n_layer == 0 || c.max_ngram < 2 || c.n_heads == 0 || c.head_dim == 0 || c.vocab == 0 {
             return Err(fail("degenerate header"));
         }
+        if !c.head_dim.is_multiple_of(32) {
+            return Err(fail("head_dim must be a multiple of 32"));
+        }
         if c.n_cols != (c.max_ngram - 1) * c.n_heads {
             return Err(fail("n_cols disagrees with max_ngram * n_heads"));
         }
@@ -233,11 +238,21 @@ impl EngramConsts {
                 return Err(fail("token map out of range"));
             }
         }
-        for l in 0..c.n_layer {
-            let off_idx = (l as usize) * (c.n_cols as usize) + (c.n_cols as usize) - 1;
-            let end = c.offsets[off_idx] + c.prime(l, c.max_ngram - 2, c.n_heads - 1);
-            if end < 0 || (end as u64) > c.rows[l as usize] {
-                return Err(fail("bucket ranges overflow the table"));
+        for l in 0..c.n_layer as usize {
+            let row_cap = c.rows[l];
+            for col in 0..c.n_cols as usize {
+                let idx = l * (c.n_cols as usize) + col;
+                let off = c.offsets[idx];
+                let pr = c.primes[idx];
+                if off < 0 || pr <= 0 {
+                    return Err(fail("bucket ranges overflow the table"));
+                }
+                let Some(end) = off.checked_add(pr) else {
+                    return Err(fail("bucket ranges overflow the table"));
+                };
+                if (end as u64) > row_cap {
+                    return Err(fail("bucket ranges overflow the table"));
+                }
             }
         }
         c.build_prime_muls()?;
@@ -313,6 +328,11 @@ impl EngramHash {
     #[inline]
     pub fn reset(&mut self) {
         self.filled = 0;
+    }
+
+    #[inline]
+    pub fn truncate_to(&mut self, pos: u64) {
+        self.filled = self.filled.min(pos);
     }
 
     #[inline]
@@ -463,7 +483,7 @@ impl EngramHash {
                     }
                     for h in 0..n_heads {
                         let col = base_col + h;
-                        orow[col] = (rolling % pl[col]) + ol[col];
+                        orow[col] = rolling.rem_euclid(pl[col]) + ol[col];
                     }
                 }
             }
@@ -512,16 +532,143 @@ impl Drop for MappedLayer {
     }
 }
 
+/// Returns `true` only when `AFF_ENGRAM_WARM` is set, non-empty after trimming, and not `"0"`.
+pub fn engram_warm_env_enabled() -> bool {
+    match std::env::var("AFF_ENGRAM_WARM") {
+        Ok(v) => {
+            let t = v.trim();
+            !t.is_empty() && t != "0"
+        }
+        Err(_) => false,
+    }
+}
+
+fn pread_exact(fd: libc::c_int, mut off: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    let mut done = 0usize;
+    while done < buf.len() {
+        let rc = unsafe {
+            libc::pread(
+                fd,
+                buf[done..].as_mut_ptr() as *mut libc::c_void,
+                buf.len() - done,
+                off as libc::off_t,
+            )
+        };
+        if rc < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+        if rc == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read",
+            ));
+        }
+        done += rc as usize;
+        off += rc as u64;
+    }
+    Ok(())
+}
+
+fn validate_safetensors_table(
+    shard_str: &str,
+    hdr_len: u64,
+    hdr_bytes: &[u8],
+    t: &EngramTable,
+) -> Result<(), EngramError> {
+    let map: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(hdr_bytes)
+        .map_err(|e| {
+            EngramError::Format(format!("{shard_str}: invalid safetensors JSON header: {e}"))
+        })?;
+    let base = 8u64 + hdr_len;
+    let mut found_w = false;
+    let mut found_s = false;
+    for (key, val) in map {
+        if key == "__metadata__" {
+            continue;
+        }
+        let Some(obj) = val.as_object() else {
+            continue;
+        };
+        let Some(dtype) = obj.get("dtype").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(offs) = obj.get("data_offsets").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        if offs.len() != 2 {
+            continue;
+        }
+        let (Some(a), Some(b)) = (offs[0].as_u64(), offs[1].as_u64()) else {
+            continue;
+        };
+        if b < a {
+            continue;
+        }
+        let Some(abs_off) = base.checked_add(a) else {
+            continue;
+        };
+        let len = b - a;
+        if abs_off == t.w_off && len == t.w_bytes {
+            if dtype != "F8_E4M3" {
+                return Err(EngramError::Format(format!(
+                    "{shard_str}: weight tensor {key} has dtype {dtype}, expected F8_E4M3"
+                )));
+            }
+            found_w = true;
+        }
+        if abs_off == t.s_off && len == t.s_bytes {
+            if dtype != "F8_E8M0" {
+                return Err(EngramError::Format(format!(
+                    "{shard_str}: scale tensor {key} has dtype {dtype}, expected F8_E8M0"
+                )));
+            }
+            found_s = true;
+        }
+    }
+    if !found_w {
+        return Err(EngramError::Format(format!(
+            "{shard_str}: no F8_E4M3 tensor at offset {} len {}",
+            t.w_off, t.w_bytes
+        )));
+    }
+    if !found_s {
+        return Err(EngramError::Format(format!(
+            "{shard_str}: no F8_E8M0 tensor at offset {} len {}",
+            t.s_off, t.s_bytes
+        )));
+    }
+    Ok(())
+}
+
 /// Mmapped checkpoint shard tables for Engram lookups.
 pub struct EngramTables {
     consts: Option<Arc<EngramConsts>>,
     maps: Vec<MappedLayer>,
     bytes: u64,
+    warm_stop: Arc<AtomicBool>,
+    warm_active: Arc<AtomicBool>,
+    warm_started: AtomicBool,
+    warm_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
 // SAFETY: Mappings are read-only (`PROT_READ | MAP_PRIVATE`) after construction and unmapped only on drop.
 unsafe impl Send for EngramTables {}
 unsafe impl Sync for EngramTables {}
+
+impl Drop for EngramTables {
+    fn drop(&mut self) {
+        self.warm_stop.store(true, Ordering::Release);
+        if let Ok(mut g) = self.warm_handle.lock() {
+            if let Some(h) = g.take() {
+                let _ = h.join();
+            }
+        }
+    }
+}
 
 impl EngramTables {
     pub fn open<P: AsRef<Path>>(consts: Arc<EngramConsts>, dir: P) -> Result<Self, EngramError> {
@@ -562,11 +709,69 @@ impl EngramTables {
                 });
             }
             let file_size = st.st_size as u64;
-            if file_size < t.w_off + t.w_bytes || file_size < t.s_off + t.s_bytes {
+            let w_end = t.w_off.checked_add(t.w_bytes);
+            let s_end = t.s_off.checked_add(t.s_bytes);
+            if w_end.is_none_or(|e| e > file_size) || s_end.is_none_or(|e| e > file_size) {
                 unsafe { libc::close(fd) };
                 return Err(EngramError::Format(format!(
                     "{shard_str} is shorter than the table it is supposed to hold"
                 )));
+            }
+
+            let is_st_ext = t.shard.ends_with(".safetensors");
+            if is_st_ext && file_size < 9 {
+                unsafe { libc::close(fd) };
+                return Err(EngramError::Format(format!(
+                    "{shard_str}: truncated safetensors header"
+                )));
+            }
+            if file_size >= 9 {
+                let mut prefix = [0u8; 9];
+                if let Err(e) = pread_exact(fd, 0, &mut prefix) {
+                    unsafe { libc::close(fd) };
+                    return Err(EngramError::Io {
+                        path: shard_str,
+                        source: e,
+                    });
+                }
+                let hdr_len = u64::from_le_bytes(prefix[..8].try_into().unwrap());
+                const K_MAX_ST_HDR: u64 = 256 * 1024 * 1024;
+                let hdr_fits = (2..=K_MAX_ST_HDR).contains(&hdr_len)
+                    && 8u64.checked_add(hdr_len).is_some_and(|e| e <= file_size);
+                if is_st_ext {
+                    if prefix[8] != b'{' || !hdr_fits {
+                        unsafe { libc::close(fd) };
+                        return Err(EngramError::Format(format!(
+                            "{shard_str}: invalid safetensors header"
+                        )));
+                    }
+                    let mut hdr_buf = vec![0u8; hdr_len as usize];
+                    if let Err(e) = pread_exact(fd, 8, &mut hdr_buf) {
+                        unsafe { libc::close(fd) };
+                        return Err(EngramError::Io {
+                            path: shard_str,
+                            source: e,
+                        });
+                    }
+                    if let Err(e) = validate_safetensors_table(&shard_str, hdr_len, &hdr_buf, t) {
+                        unsafe { libc::close(fd) };
+                        return Err(e);
+                    }
+                } else if prefix[8] == b'{' && hdr_fits {
+                    let mut hdr_buf = vec![0u8; hdr_len as usize];
+                    if pread_exact(fd, 8, &mut hdr_buf).is_ok()
+                        && serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(
+                            &hdr_buf,
+                        )
+                        .is_ok()
+                    {
+                        if let Err(e) = validate_safetensors_table(&shard_str, hdr_len, &hdr_buf, t)
+                        {
+                            unsafe { libc::close(fd) };
+                            return Err(e);
+                        }
+                    }
+                }
             }
 
             let map_one = |off: u64, len: u64| -> Option<(*mut libc::c_void, usize, *const u8)> {
@@ -625,22 +830,137 @@ impl EngramTables {
             }
         }
 
-        // Parallel MADV_WILLNEED across shards when AFF_ENGRAM_WARM is set.
-        if std::env::var_os("AFF_ENGRAM_WARM").is_some() {
-            let regions: Vec<(usize, usize)> = maps
-                .iter()
-                .flat_map(|m| [(m.wbase as usize, m.wlen), (m.sbase as usize, m.slen)])
-                .collect();
-            regions.par_iter().for_each(|&(addr, len)| unsafe {
-                libc::madvise(addr as *mut libc::c_void, len, libc::MADV_WILLNEED);
-            });
-        }
-
         Ok(Self {
             consts: Some(consts),
             maps,
             bytes: total_bytes,
+            warm_stop: Arc::new(AtomicBool::new(false)),
+            warm_active: Arc::new(AtomicBool::new(false)),
+            warm_started: AtomicBool::new(false),
+            warm_handle: Mutex::new(None),
         })
+    }
+
+    pub fn start_background_warm_numa1(&self) {
+        if !engram_warm_env_enabled() || self.maps.is_empty() {
+            return;
+        }
+        if !Path::new("/sys/devices/system/node/node1").exists() {
+            return;
+        }
+        let Ok(mut guard) = self.warm_handle.lock() else {
+            return;
+        };
+        if self.warm_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let regions: Vec<(usize, usize)> = self
+            .maps
+            .iter()
+            .flat_map(|m| [(m.wbase as usize, m.wlen), (m.sbase as usize, m.slen)])
+            .filter(|&(_, len)| len > 0)
+            .collect();
+        if regions.is_empty() {
+            return;
+        }
+        let stop = Arc::clone(&self.warm_stop);
+        let active = Arc::clone(&self.warm_active);
+        active.store(true, Ordering::Release);
+        match std::thread::Builder::new()
+            .name("aff-engram-warm".into())
+            .spawn(move || {
+                use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+                let t0 = Instant::now();
+                let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
+                for &(addr, len) in &regions {
+                    if stop.load(Ordering::Acquire) {
+                        active.store(false, Ordering::Release);
+                        return;
+                    }
+                    let _ = unsafe {
+                        aff_core::mbind_preferred_node(addr as *mut libc::c_void, len, 1)
+                    };
+                }
+                const K_CHUNK: usize = 64 * 1024 * 1024;
+                let mut chunks: Vec<(usize, usize)> = Vec::new();
+                for &(addr, len) in &regions {
+                    let mut pos = 0usize;
+                    while pos < len {
+                        let chunk_len = (len - pos).min(K_CHUNK);
+                        chunks.push((addr + pos, chunk_len));
+                        pos += chunk_len;
+                    }
+                }
+                let n_workers = 8usize.min(chunks.len()).max(1);
+                let next_idx = AtomicUsize::new(0);
+                let warmed_bytes = AtomicU64::new(0);
+                std::thread::scope(|scope| {
+                    for _ in 0..n_workers {
+                        let chunks_ref = &chunks;
+                        let next_ref = &next_idx;
+                        let warmed_ref = &warmed_bytes;
+                        let stop_ref = &stop;
+                        let _ = std::thread::Builder::new()
+                            .name("aff-engram-warm-w".into())
+                            .spawn_scoped(scope, move || {
+                                let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
+                                loop {
+                                    if stop_ref.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&(chunk_addr, chunk_len)) = chunks_ref.get(idx) else {
+                                        break;
+                                    };
+                                    let chunk_ptr = chunk_addr as *const u8;
+                                    unsafe {
+                                        libc::madvise(
+                                            chunk_ptr as *mut libc::c_void,
+                                            chunk_len,
+                                            libc::MADV_WILLNEED,
+                                        );
+                                    }
+                                    let mut off = 0usize;
+                                    let mut pages = 0usize;
+                                    while off < chunk_len {
+                                        if pages & 1023 == 0 && stop_ref.load(Ordering::Relaxed) {
+                                            return;
+                                        }
+                                        let _ = unsafe { std::ptr::read_volatile(chunk_ptr.add(off)) };
+                                        off += 4096;
+                                        pages += 1;
+                                    }
+                                    warmed_ref.fetch_add(chunk_len as u64, Ordering::Relaxed);
+                                }
+                            });
+                    }
+                });
+                let stopped = stop.load(Ordering::Acquire);
+                active.store(false, Ordering::Release);
+                if !stopped {
+                    let total_warmed = warmed_bytes.load(Ordering::Relaxed);
+                    eprintln!(
+                        "engram: background NUMA-1 warm complete ({:.2} GiB in {:.2}s, {} threads)",
+                        (total_warmed as f64) / (1024.0 * 1024.0 * 1024.0),
+                        t0.elapsed().as_secs_f64(),
+                        n_workers
+                    );
+                }
+            }) {
+            Ok(h) => {
+                *guard = Some(h);
+            }
+            Err(_) => {
+                self.warm_active.store(false, Ordering::Release);
+                self.warm_started.store(false, Ordering::Release);
+            }
+        }
+    }
+
+    #[inline]
+    pub fn is_warm_active(&self) -> bool {
+        self.warm_active.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -822,6 +1142,45 @@ impl EngramTables {
     }
 }
 
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn prefetch_mxfp8_col(
+    mw: *const u8,
+    ms: *const u8,
+    mrows: u64,
+    ids: *const i64,
+    dim: usize,
+    nsc: usize,
+    k: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+    let pid = *ids.add(k);
+    if pid >= 0 && (pid as u64) < mrows {
+        let pw = mw.add((pid as usize) * dim) as *const i8;
+        let mut off = 0usize;
+        while off < dim {
+            _mm_prefetch(pw.add(off), _MM_HINT_T0);
+            off += 64;
+        }
+        if dim > 0 {
+            _mm_prefetch(pw.add(dim - 1), _MM_HINT_T0);
+        }
+        let ps = ms.add((pid as usize) * nsc) as *const i8;
+        let mut soff = 0usize;
+        while soff < nsc {
+            _mm_prefetch(ps.add(soff), _MM_HINT_T0);
+            soff += 64;
+        }
+        if nsc > 1 {
+            _mm_prefetch(ps.add(nsc - 1), _MM_HINT_T0);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn gather_mxfp8_scalar(
     mw: *const u8,
@@ -836,35 +1195,14 @@ unsafe fn gather_mxfp8_scalar(
 ) {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
-        #[cfg(target_arch = "x86_64")]
-        use std::arch::x86_64::*;
-        #[cfg(target_arch = "x86")]
-        use std::arch::x86::*;
         const K_PREFETCH_AHEAD: usize = 16;
-        let prefetch_col = |k: usize| {
-            let pid = *ids.add(k);
-            if pid >= 0 && (pid as u64) < mrows {
-                let pw = mw.add((pid as usize) * dim) as *const i8;
-                let mut off = 0usize;
-                while off < dim {
-                    _mm_prefetch(pw.add(off), _MM_HINT_T0);
-                    off += 64;
-                }
-                let ps = ms.add((pid as usize) * nsc) as *const i8;
-                let mut soff = 0usize;
-                while soff < nsc {
-                    _mm_prefetch(ps.add(soff), _MM_HINT_T0);
-                    soff += 64;
-                }
-            }
-        };
         let prime_n = K_PREFETCH_AHEAD.min(n_cols);
         for k in 0..prime_n {
-            prefetch_col(k);
+            prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, k);
         }
         for col in 0..n_cols {
             if col + K_PREFETCH_AHEAD < n_cols {
-                prefetch_col(col + K_PREFETCH_AHEAD);
+                prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, col + K_PREFETCH_AHEAD);
             }
             let w_dst = w_base.add(col * dim);
             let s_dst = s_base.add(col * nsc);
@@ -919,31 +1257,14 @@ unsafe fn gather_mxfp8_avx1(
     use std::arch::x86::*;
 
     const K_PREFETCH_AHEAD: usize = 16;
-    let prefetch_col = |k: usize| {
-        let pid = *ids.add(k);
-        if pid >= 0 && (pid as u64) < mrows {
-            let pw = mw.add((pid as usize) * dim) as *const i8;
-            let mut off = 0usize;
-            while off < dim {
-                _mm_prefetch(pw.add(off), _MM_HINT_T0);
-                off += 64;
-            }
-            let ps = ms.add((pid as usize) * nsc) as *const i8;
-            let mut soff = 0usize;
-            while soff < nsc {
-                _mm_prefetch(ps.add(soff), _MM_HINT_T0);
-                soff += 64;
-            }
-        }
-    };
     let prime_n = K_PREFETCH_AHEAD.min(n_cols);
     for k in 0..prime_n {
-        prefetch_col(k);
+        prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, k);
     }
     let vzero = _mm256_setzero_ps();
     for col in 0..n_cols {
         if col + K_PREFETCH_AHEAD < n_cols {
-            prefetch_col(col + K_PREFETCH_AHEAD);
+            prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, col + K_PREFETCH_AHEAD);
         }
         let w_dst = w_base.add(col * dim);
         let s_dst = s_base.add(col * nsc);
@@ -1002,31 +1323,14 @@ unsafe fn gather_mxfp8_avx2(
     use std::arch::x86::*;
 
     const K_PREFETCH_AHEAD: usize = 16;
-    let prefetch_col = |k: usize| {
-        let pid = *ids.add(k);
-        if pid >= 0 && (pid as u64) < mrows {
-            let pw = mw.add((pid as usize) * dim) as *const i8;
-            let mut off = 0usize;
-            while off < dim {
-                _mm_prefetch(pw.add(off), _MM_HINT_T0);
-                off += 64;
-            }
-            let ps = ms.add((pid as usize) * nsc) as *const i8;
-            let mut soff = 0usize;
-            while soff < nsc {
-                _mm_prefetch(ps.add(soff), _MM_HINT_T0);
-                soff += 64;
-            }
-        }
-    };
     let prime_n = K_PREFETCH_AHEAD.min(n_cols);
     for k in 0..prime_n {
-        prefetch_col(k);
+        prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, k);
     }
     let vzero = _mm256_setzero_si256();
     for col in 0..n_cols {
         if col + K_PREFETCH_AHEAD < n_cols {
-            prefetch_col(col + K_PREFETCH_AHEAD);
+            prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, col + K_PREFETCH_AHEAD);
         }
         let w_dst = w_base.add(col * dim);
         let s_dst = s_base.add(col * nsc);
@@ -1068,9 +1372,50 @@ mod tests {
     use super::*;
     use aff_core::set_cpu_isa_override;
     use std::io::Write;
-    use std::sync::Mutex;
 
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn write_engram_consts_file(path: &Path, c: &EngramConsts) {
+        let version = if c.tables.is_empty() { 1u32 } else { 2u32 };
+        let mut f = File::create(path).unwrap();
+        f.write_all(&K_MAGIC).unwrap();
+        for v in [
+            version,
+            c.n_layer,
+            c.max_ngram,
+            c.n_heads,
+            c.head_dim,
+            c.n_cols,
+            c.vocab,
+            c.cvocab,
+            c.pad,
+        ] {
+            f.write_all(&v.to_le_bytes()).unwrap();
+        }
+        for &r in &c.rows {
+            f.write_all(&r.to_le_bytes()).unwrap();
+        }
+        for &m in &c.mult {
+            f.write_all(&m.to_le_bytes()).unwrap();
+        }
+        for &p in &c.primes {
+            f.write_all(&p.to_le_bytes()).unwrap();
+        }
+        for &o in &c.offsets {
+            f.write_all(&o.to_le_bytes()).unwrap();
+        }
+        for &tm in &c.token_map {
+            f.write_all(&tm.to_le_bytes()).unwrap();
+        }
+        for t in &c.tables {
+            let nb = t.shard.as_bytes();
+            f.write_all(&(nb.len() as u32).to_le_bytes()).unwrap();
+            f.write_all(nb).unwrap();
+            for q in [t.w_off, t.s_off, t.w_bytes, t.s_bytes] {
+                f.write_all(&q.to_le_bytes()).unwrap();
+            }
+        }
+    }
 
     fn make_test_consts(n_layer: u32, max_ngram: u32, n_heads: u32, head_dim: u32) -> EngramConsts {
         let n_cols = (max_ngram - 1) * n_heads;
@@ -1288,6 +1633,261 @@ mod tests {
                 }
             }
         }
+
+        drop(tbl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn engram_warm_env_parsing() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let prev = std::env::var_os("AFF_ENGRAM_WARM");
+
+        std::env::remove_var("AFF_ENGRAM_WARM");
+        assert!(!engram_warm_env_enabled());
+
+        std::env::set_var("AFF_ENGRAM_WARM", "");
+        assert!(!engram_warm_env_enabled());
+
+        std::env::set_var("AFF_ENGRAM_WARM", "0");
+        assert!(!engram_warm_env_enabled());
+
+        std::env::set_var("AFF_ENGRAM_WARM", " 0 ");
+        assert!(!engram_warm_env_enabled());
+
+        std::env::set_var("AFF_ENGRAM_WARM", "1");
+        assert!(engram_warm_env_enabled());
+
+        match prev {
+            Some(v) => std::env::set_var("AFF_ENGRAM_WARM", v),
+            None => std::env::remove_var("AFF_ENGRAM_WARM"),
+        }
+    }
+
+    #[test]
+    fn safetensors_header_validation() {
+        let dir = std::env::temp_dir().join(format!("aff_engram_st_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut c = make_test_consts(1, 3, 2, 64);
+        let rows = c.rows[0];
+        let w_bytes = rows * (c.head_dim as u64);
+        let s_bytes = rows * ((c.head_dim / 32) as u64);
+        let hdr_json = serde_json::json!({
+            "layers.0.engram.embed.weight": {
+                "dtype": "F8_E4M3",
+                "shape": [rows, c.head_dim],
+                "data_offsets": [0, w_bytes]
+            },
+            "layers.0.engram.embed.scale": {
+                "dtype": "F8_E8M0",
+                "shape": [rows, c.head_dim / 32],
+                "data_offsets": [w_bytes, w_bytes + s_bytes]
+            }
+        });
+        let hdr_str = serde_json::to_string(&hdr_json).unwrap();
+        let hdr_len = hdr_str.len() as u64;
+        let base = 8 + hdr_len;
+
+        let shard_name = "shard0.safetensors";
+        let shard_path = dir.join(shard_name);
+        {
+            let mut f = File::create(&shard_path).unwrap();
+            f.write_all(&hdr_len.to_le_bytes()).unwrap();
+            f.write_all(hdr_str.as_bytes()).unwrap();
+            f.write_all(&vec![0x38u8; w_bytes as usize]).unwrap();
+            f.write_all(&vec![127u8; s_bytes as usize]).unwrap();
+        }
+
+        c.tables = vec![EngramTable {
+            shard: shard_name.into(),
+            w_off: base,
+            s_off: base + w_bytes,
+            w_bytes,
+            s_bytes,
+        }];
+        let c_arc = Arc::new(c.clone());
+        let tbl = EngramTables::open(c_arc, &dir).unwrap();
+        assert!(tbl.ready());
+        drop(tbl);
+
+        // Corrupted offset must be rejected.
+        let mut c_bad_off = c.clone();
+        c_bad_off.tables[0].w_off += 1;
+        assert!(EngramTables::open(Arc::new(c_bad_off), &dir).is_err());
+
+        // Wrong dtype in safetensors header must be rejected.
+        let bad_dtype_json = serde_json::json!({
+            "layers.0.engram.embed.weight": {
+                "dtype": "BF16",
+                "shape": [rows, c.head_dim],
+                "data_offsets": [0, w_bytes]
+            },
+            "layers.0.engram.embed.scale": {
+                "dtype": "F8_E8M0",
+                "shape": [rows, c.head_dim / 32],
+                "data_offsets": [w_bytes, w_bytes + s_bytes]
+            }
+        });
+        let bad_hdr_str = serde_json::to_string(&bad_dtype_json).unwrap();
+        let bad_hdr_len = bad_hdr_str.len() as u64;
+        let bad_base = 8 + bad_hdr_len;
+        {
+            let mut f = File::create(&shard_path).unwrap();
+            f.write_all(&bad_hdr_len.to_le_bytes()).unwrap();
+            f.write_all(bad_hdr_str.as_bytes()).unwrap();
+            f.write_all(&vec![0x38u8; w_bytes as usize]).unwrap();
+            f.write_all(&vec![127u8; s_bytes as usize]).unwrap();
+        }
+        let mut c_bad_dtype = c;
+        c_bad_dtype.tables[0].w_off = bad_base;
+        c_bad_dtype.tables[0].s_off = bad_base + w_bytes;
+        assert!(EngramTables::open(Arc::new(c_bad_dtype), &dir).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn barrett_fallback_negative_rolling() {
+        let mut c = make_test_consts(2, 4, 3, 64);
+        // Make multipliers negative and odd so `rolling` becomes negative on XOR/mul.
+        for (i, m) in c.mult.iter_mut().enumerate() {
+            *m = -((i as i64 + 1) * 1_000_003);
+        }
+        // Also clear `prime_muls` on a clone to exercise both `rolling < 0` and missing `prime_muls`.
+        let mut c_no_muls = c.clone();
+        c_no_muls.prime_muls.clear();
+
+        let c_arc = Arc::new(c.clone());
+        let mut h = EngramHash::new(Arc::clone(&c_arc), 32);
+        let mut h2 = EngramHash::new(Arc::new(c_no_muls), 32);
+        let stride = (c.n_layer * c.n_cols) as usize;
+        let ids: Vec<u32> = (0..16).collect();
+        let mut out1 = vec![0i64; ids.len() * stride];
+        let mut out2 = vec![0i64; ids.len() * stride];
+        h.push(&ids, 0, &mut out1, None);
+        h2.push(&ids, 0, &mut out2, None);
+
+        for (out, label) in [(&out1, "negative rolling"), (&out2, "missing prime_muls")] {
+            for t in 0..ids.len() {
+                for l in 0..c.n_layer as usize {
+                    for col in 0..c.n_cols as usize {
+                        let idx = l * (c.n_cols as usize) + col;
+                        let ol = c.offsets[idx];
+                        let p = c.primes[idx];
+                        let got = out[(t * (c.n_layer as usize) + l) * (c.n_cols as usize) + col];
+                        assert!(
+                            got >= ol && got < ol + p,
+                            "{label}: t={t} l={l} col={col} got={got} outside [{ol}, {})",
+                            ol + p
+                        );
+                    }
+                }
+            }
+        }
+
+        // Verify truncate_to resets filled and allows clean re-push.
+        h.truncate_to(5);
+        assert_eq!(h.filled(), 5);
+        let mut out_re = vec![0i64; stride];
+        h.push(&ids[5..6], 5, &mut out_re, None);
+        assert_eq!(out_re, out1[5 * stride..6 * stride]);
+    }
+
+    #[test]
+    fn head_dim_mod32_and_col_bounds() {
+        let dir = std::env::temp_dir().join(format!("aff_engram_bounds_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. head_dim not divisible by 32 must fail.
+        let c_bad_dim = make_test_consts(1, 3, 2, 48);
+        let p1 = dir.join("bad_dim.engram");
+        write_engram_consts_file(&p1, &c_bad_dim);
+        assert!(EngramConsts::load(&p1).is_err());
+
+        // 2. Non-last column overflowing rows[l] while last column fits must fail.
+        let mut c_bad_col = make_test_consts(1, 3, 2, 64);
+        // Shrink col 0 offset/prime overflow while leaving last column within rows[0].
+        c_bad_col.offsets[0] = (c_bad_col.rows[0] as i64) - 2;
+        let p2 = dir.join("bad_col.engram");
+        write_engram_consts_file(&p2, &c_bad_col);
+        assert!(EngramConsts::load(&p2).is_err());
+
+        // 3. Negative offset on non-last column must fail.
+        let mut c_neg_off = make_test_consts(1, 3, 2, 64);
+        c_neg_off.offsets[0] = -1;
+        let p3 = dir.join("neg_off.engram");
+        write_engram_consts_file(&p3, &c_neg_off);
+        assert!(EngramConsts::load(&p3).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fifth_cacheline_unaligned_gather_parity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("aff_engram_5cl_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // head_dim = 256 with w_off % 64 == 24 spans 5 cachelines per row.
+        let mut c = make_test_consts(1, 4, 4, 256);
+        let shard_name = "unaligned24.bin";
+        let shard_path = dir.join(shard_name);
+
+        let w_off = 24u64;
+        assert_eq!(w_off % 64, 24);
+        let mut shard_bytes = vec![0x5Au8; w_off as usize];
+        let w_bytes = c.rows[0] * (c.head_dim as u64);
+        for i in 0..w_bytes as usize {
+            let b = ((i * 37 + 13) & 0xFF) as u8;
+            shard_bytes.push(if (b & 0x7F) == 0x7F { 0x38 } else { b });
+        }
+        let s_off = shard_bytes.len() as u64;
+        let s_bytes = c.rows[0] * ((c.head_dim / 32) as u64);
+        for i in 0..s_bytes as usize {
+            shard_bytes.push((120 + (i % 9)) as u8);
+        }
+        File::create(&shard_path)
+            .unwrap()
+            .write_all(&shard_bytes)
+            .unwrap();
+        c.tables = vec![EngramTable {
+            shard: shard_name.into(),
+            w_off,
+            s_off,
+            w_bytes,
+            s_bytes,
+        }];
+
+        let c_arc = Arc::new(c);
+        let tbl = EngramTables::open(c_arc.clone(), &dir).unwrap();
+        let stride = tbl.raw_mxfp8_stride() as usize;
+        let n_tokens = 6usize;
+        let n_cols = c_arc.n_cols as usize;
+        let ids: Vec<i64> = (0..n_tokens * n_cols)
+            .map(|i| {
+                if i % 9 == 0 {
+                    -1
+                } else {
+                    (i as i64 * 3) % (c_arc.rows[0] as i64)
+                }
+            })
+            .collect();
+
+        set_cpu_isa_override(0);
+        let mut ref_buf = vec![0u8; n_tokens * stride];
+        tbl.gather_mxfp8_batch(0, &ids, n_tokens, &mut ref_buf);
+
+        for tier in [1, 2, 3, 4] {
+            set_cpu_isa_override(tier);
+            let mut got_buf = vec![0u8; n_tokens * stride];
+            tbl.gather_mxfp8_batch(0, &ids, n_tokens, &mut got_buf);
+            assert_eq!(got_buf, ref_buf, "mismatch at ISA tier {tier}");
+        }
+        set_cpu_isa_override(-1);
 
         drop(tbl);
         let _ = std::fs::remove_dir_all(&dir);

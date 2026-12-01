@@ -482,22 +482,20 @@ __device__ __forceinline__ void attend_body(
 }
 
 static inline bool draft_skip_masked_enabled() {
-  static const bool enabled = [] {
+  return AFF_CACHED_ENV_BOOL(draft_skip_masked, []() {
     const char* v = std::getenv("AFF_DRAFT_SKIP_MASKED");
     if (!v || !*v) v = std::getenv("AFF_DRAFT_RING_MASK_SKIP");
     if (v && (*v == '0' || std::strcmp(v, "false") == 0)) return false;
     return true; // default 1 for A/B candidate testing
-  }();
-  return enabled;
+  }());
 }
 
 static inline bool attn_lookahead_enabled() {
-  static const bool enabled = [] {
+  return AFF_CACHED_ENV_BOOL(attn_lookahead, []() {
     const char* v = std::getenv("AFF_ATTN_LOOKAHEAD");
     if (v && (*v == '1' || std::strcmp(v, "true") == 0)) return true;
     return false;
-  }();
-  return enabled;
+  }());
 }
 
 template <int DT, bool DRAFT_SKIP = false, bool LOOKAHEAD = false, bool HAS_ALLOWED = true>
@@ -822,8 +820,10 @@ void kv_commit_batch_hip(KvDtype d, const float* kv, uint32_t nb, uint32_t b0, u
 }
 
 bool kv_fuse_batch_norm_enabled() {
-  const char* v = std::getenv("AFF_FUSE_BATCH_KV_NORM");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  return AFF_CACHED_ENV_BOOL(kv_fuse_batch_norm, []() {
+    const char* v = std::getenv("AFF_FUSE_BATCH_KV_NORM");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }());
 }
 
 bool kv_norm_commit_batch_hip(KvDtype d, const float* latent, const float* nw, float eps,
@@ -843,8 +843,10 @@ bool kv_norm_commit_batch_hip(KvDtype d, const float* latent, const float* nw, f
   const uint32_t nope = width - n_rot;
   const uint64_t rb = kv_row_bytes(d, width, n_rot);
   const KvNorm nrm{nw, eps, n_rot, pos0, freq_scale, theta_scale, ext_factor, lo, hi};
-  const char* const coal_env = std::getenv("AFF_KV_COMMIT_COALESCED");
-  const bool use_coal = !(coal_env && *coal_env && std::strcmp(coal_env, "0") == 0);
+  const bool use_coal = AFF_CACHED_ENV_BOOL(kv_commit_coalesced, []() {
+    const char* const coal_env = std::getenv("AFF_KV_COMMIT_COALESCED");
+    return !(coal_env && *coal_env && std::strcmp(coal_env, "0") == 0);
+  }());
   if (use_coal && d == KvDtype::FP8R && width == 512u && n_rot == 64u && n >= 4u && nb > 1u) {
     hipLaunchKernelGGL(kv_norm_commit_fp8r_coalesced_kernel, dim3((n + 15u) / 16u), dim3(256), 0,
                        st, latent, nb, b0, n, raw, rb, pos0, ring, nrm);
@@ -951,13 +953,13 @@ void mqa_attend_batch_hip(KvDtype dt, const void* q, const void* raw, const void
   const uint32_t n_raw_max = flat_n ? flat_n : ((last_avail < sliding) ? last_avail : sliding);
   // Batched: n tokens already give the grid its width, so spend head-grouping on K/V reuse.
   // For narrow flat_n (DSpark draft_attend, n=5), smaller nhb boosts CU occupancy on 64-CU GPUs.
-  const uint32_t draft_nhb = []() -> uint32_t {
+  const uint32_t draft_nhb = AFF_CACHED_ENV_U32(draft_attn_nhb, []() -> uint32_t {
     const char* v = std::getenv("AFF_DRAFT_ATTN_NHB");
     if (!v || !*v) return 2u;
     const uint32_t val = (uint32_t)std::strtoul(v, nullptr, 10);
     if (val == 1u || val == 2u || val == 4u || val == 8u) return val;
     return 2u;
-  }();
+  }());
   const uint32_t nhb =
       (flat_n != 0u && n <= 8u && n_head >= 16u) ? std::min<uint32_t>(draft_nhb, kHeadsPerBlk)
                                                  : kHeadsPerBlk;

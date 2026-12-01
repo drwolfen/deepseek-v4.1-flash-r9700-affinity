@@ -96,17 +96,15 @@ impl Model {
 
         if self.eng_on {
             if let Some(eng_c) = &self.eng_c {
-                let mut sc = self.scratch.lock();
-                if !sc.eng_h.ready() {
-                    sc.eng_h.init(Arc::clone(eng_c), 0);
+                if !s.eng_h.ready() {
+                    s.eng_h.init(Arc::clone(eng_c), 0);
                 }
+                let mut sc = self.scratch.lock();
                 let ids_len = (eng_c.n_layer as usize) * (eng_c.n_cols as usize);
                 sc.eng_ids.resize(ids_len, 0);
                 let rows_len = (eng_c.n_cols as usize) * (eng_c.head_dim as usize);
                 sc.eng_rows.resize(rows_len, 0.0);
-                let mut eng_ids_local = vec![0i64; ids_len];
-                sc.eng_h.push(&[token_id], pos as u64, &mut eng_ids_local, None);
-                sc.eng_ids = eng_ids_local;
+                s.eng_h.push(&[token_id], pos as u64, &mut sc.eng_ids, None);
             }
         }
 
@@ -152,12 +150,13 @@ impl Model {
                     && w.engram_wkv.quant == AffQuant::Fp8E4M3 as u32
                     && raw_stride > 0
                     && eng_in_dim.is_multiple_of(128);
-                let mut sc = self.scratch.lock();
+                let mut sc_guard = self.scratch.lock();
+                let sc = &mut *sc_guard;
                 let id_off = (i as usize) * (eng_c.n_cols as usize);
-                let ids_slice = sc.eng_ids[id_off..id_off + (eng_c.n_cols as usize)].to_vec();
+                let ids_slice = &sc.eng_ids[id_off..id_off + (eng_c.n_cols as usize)];
                 let eng_ok = if use_raw {
                     sc.eng_raw.resize(raw_stride as usize, 0);
-                    eng_t.gather_mxfp8(i, &ids_slice, &mut sc.eng_raw);
+                    eng_t.gather_mxfp8(i, ids_slice, &mut sc.eng_raw);
                     unsafe {
                         self.dops.engram_mxfp8.unwrap()(
                             self.dops.ctx,
@@ -171,7 +170,7 @@ impl Model {
                         )
                     }
                 } else {
-                    eng_t.gather(i, &ids_slice, &mut sc.eng_rows);
+                    eng_t.gather(i, ids_slice, &mut sc.eng_rows);
                     unsafe {
                         self.dops.engram.unwrap()(
                             self.dops.ctx,

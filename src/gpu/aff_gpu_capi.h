@@ -175,6 +175,32 @@ typedef struct AffDigestItem {
   uint64_t hash;
 } AffDigestItem;
 
+typedef struct AffReaderView {
+  const void*  ctx;
+  int32_t      fd;
+  uint32_t     n_layer;
+  const void*  layers;   // const aff::AffLayerDesc[n_layer]
+  const float* profile;  // optional popularity profile [n_layer * n_expert]
+  uint64_t (*expert_offset)(const void* ctx, uint32_t layer, uint32_t expert);
+  void (*advise_expert)(const void* ctx, uint32_t layer, uint32_t expert, bool want);
+} AffReaderView;
+
+typedef struct AffHostPoolView {
+  void*          ctx;
+  uint8_t*       base;
+  uint64_t       bytes;
+  uint64_t       stride;
+  uint64_t       out_stride;
+  uint64_t       slots;
+  uint64_t       stage0;
+  uint64_t       n_stage;
+  uint32_t       n_layer;
+  uint32_t       n_expert;
+  const int64_t* slots_ro;
+  bool (*fetch)(const void* ctx, uint32_t layer, uint32_t expert, uint8_t* dst, size_t dst_cap);
+  void (*bind)(void* ctx, uint32_t layer, uint32_t expert, int64_t slot);
+} AffHostPoolView;
+
 // ---- DenseGpu C ABI ---------------------------------------------------------------------------
 
 AffDenseGpu* aff_gpu_dense_new(void);
@@ -268,6 +294,11 @@ void aff_gpu_placement_free(AffPlacement* p);
 bool aff_gpu_placement_init(AffPlacement* p, const void* aff_reader, const void* codebook,
                             double vram_budget_gib_per_gpu, uint32_t n_layer, uint32_t n_expert,
                             uint32_t batch_tok, uint32_t k, char* err, size_t err_cap);
+bool aff_gpu_placement_init_with_views(
+    AffPlacement* p, const AffReaderView* aff_view, uint32_t cb_variants, uint32_t cb_k,
+    uint32_t cb_pair, const float* cb_values, size_t cb_values_len, double vram_budget_gib_per_gpu,
+    uint32_t n_layer, uint32_t n_expert, uint32_t batch_tok, uint32_t k, char* err,
+    size_t err_cap);
 void aff_gpu_placement_set_rank_plan(AffPlacement* p, const int32_t* devs, size_t n);
 void aff_gpu_placement_set_route_trace_tag(AffPlacement* p, char tag);
 void aff_gpu_placement_reserve_shadow_slots(AffPlacement* p, uint32_t n);
@@ -279,9 +310,18 @@ void aff_gpu_placement_set_ext_batch_arenas(AffPlacement* p, size_t dv,
 void aff_gpu_placement_set_ext_ba8_narrow(AffPlacement* p, size_t dv,
                                           void* ba8_narrow, size_t bytes);
 bool aff_gpu_placement_set_host_pool(AffPlacement* p, const void* host_pool);
+bool aff_gpu_placement_set_host_pool_view(AffPlacement* p, const AffHostPoolView* pool_view);
 bool aff_gpu_placement_engine_init(AffPlacement* p, void* host_pool_mut,
                                    const AffPlacementEngineConfig* cfg,
                                    char* err, size_t err_cap);
+bool aff_gpu_placement_engine_init_view(AffPlacement* p, const AffHostPoolView* pool_view,
+                                        const AffPlacementEngineConfig* cfg, char* err,
+                                        size_t err_cap);
+uint32_t aff_gpu_placement_run_batch_from_dense(AffPlacement* p, AffDenseGpu* g, uint32_t layer,
+                                                const uint32_t* sel, const float* w,
+                                                uint32_t nb_tok, uint32_t k, uint32_t hidden,
+                                                uint32_t inter, float limit, uint8_t* handled);
+void aff_gpu_env_cache_freeze(bool on);
 void aff_gpu_placement_seed_heat(AffPlacement* p, const float* heat, size_t n);
 void aff_gpu_placement_set_compute_streams(AffPlacement* p, void* const* streams, size_t n);
 bool aff_gpu_placement_set_vram_loan_ranges(AffPlacement* p, size_t dv,

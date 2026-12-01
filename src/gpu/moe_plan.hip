@@ -20,6 +20,7 @@
 
 #include <hip/hip_runtime.h>
 
+#include <atomic>
 #include <cstdlib>
 #include <cstring>
 
@@ -34,16 +35,18 @@ constexpr uint32_t kPlanThreads = 1024;
 // the dispatch path and hipGetDeviceProperties is a driver call. 64 KiB is RDNA's figure and the
 // fallback when the query fails.
 size_t device_lds_per_block() {
-  static size_t cached[kMaxGpuDevices] = {};
+  static std::atomic<size_t> cached[kMaxGpuDevices]{};
   int d = 0;
   if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= kMaxGpuDevices) return 64u * 1024u;
-  if (!cached[d]) {
+  size_t v = cached[d].load(std::memory_order_relaxed);
+  if (!v) {
     hipDeviceProp_t p{};
-    cached[d] = (hipGetDeviceProperties(&p, d) == hipSuccess && p.sharedMemPerBlock > 0)
-                    ? (size_t)p.sharedMemPerBlock
-                    : (size_t)64u * 1024u;
+    v = (hipGetDeviceProperties(&p, d) == hipSuccess && p.sharedMemPerBlock > 0)
+            ? (size_t)p.sharedMemPerBlock
+            : (size_t)64u * 1024u;
+    cached[d].store(v, std::memory_order_relaxed);
   }
-  return cached[d];
+  return v;
 }
 
 // Tokens per pass of phase C. A token's top-k experts are DISTINCT, so within a group of 64 tokens
@@ -172,9 +175,27 @@ __device__ inline PlanLds plan_lds(char* raw, uint32_t n_expert, uint32_t nb_tok
 
 constexpr uint32_t kNone = 0xffffffffu;
 
+__device__ __forceinline__ void actring_publish_head(unsigned long long* head_ptr,
+                                                     unsigned long long next_head,
+                                                     bool fast_act_rel) {
+  __syncthreads();
+  if (!threadIdx.x) {
+    if (fast_act_rel) {
+#ifdef __HIP_DEVICE_COMPILE__
+      asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#endif
+      __hip_atomic_store(head_ptr, next_head, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+    } else {
+      __threadfence_system();
+      *head_ptr = next_head;
+    }
+  }
+}
+
 __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
                                                                uint32_t last_group_res,
-                                                               uint32_t last_group_hyb) {
+                                                               uint32_t last_group_hyb,
+                                                               bool fast_act_rel) {
   extern __shared__ char raw[];
   const uint32_t NE = a.n_expert, NB = a.nb_tok, K = a.k, TOTAL = NB * K;
   PlanLds L = plan_lds(raw, NE, NB);
@@ -481,30 +502,23 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
         rec->entries[pos].exp = (uint16_t)threadIdx.x;
         rec->entries[pos].cnt = (uint16_t)(cnt > 65535u ? 65535u : cnt);
       }
-      // Global/system stores to rec->entries must drain before thread 0 issues __threadfence_system().
-      __syncthreads();
-      if (!threadIdx.x) {
-        __threadfence_system();
-        a.act->head = h + 1ull;
-      }
+      // Global/system stores to rec->entries must drain before thread 0 publishes head.
+      actring_publish_head(&a.act->head, h + 1ull, fast_act_rel);
     } else {
       aff::lds_barrier();
       const unsigned long long h = s_head;
       ActRecord* const rec = &a.act->slot[h % kActSlots];
       for (uint32_t e = threadIdx.x; e < kActExperts; e += kPlanThreads)
         rec->counts[e] = e < NE ? L.counts[e] : 0u;
-      // Global/system stores to rec->counts must drain before thread 0 issues __threadfence_system().
-      __syncthreads();
       if (!threadIdx.x) {
         rec->layer = a.layer;
         rec->mode = 0u;
         rec->count = n_act;
         rec->pad = 0u;
-        // System scope: the reader is the CPU, and a device-scope fence would leave the record in a
-        // cache the host cannot see while the head says it is there.
-        __threadfence_system();
-        a.act->head = h + 1ull;
       }
+      // System scope: the reader is the CPU, and a device-scope fence would leave the record in a
+      // cache the host cannot see while the head says it is there.
+      actring_publish_head(&a.act->head, h + 1ull, fast_act_rel);
     }
   }
   if (!threadIdx.x) {
@@ -555,36 +569,17 @@ __device__ inline NarrowPlanLds narrow_plan_lds(char* raw, uint32_t n_expert, ui
 }
 
 inline bool moe_plan_fast_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(moe_plan_fast, [] {
     const char* s = std::getenv("AFF_MOE_PLAN_FAST");
     return !s || !*s || std::strcmp(s, "0") != 0;
-  }();
-  return on;
+  }());
 }
 
 inline bool actring_fast_rel_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(actring_fast_rel, [] {
     const char* s = std::getenv("AFF_ACTRING_FAST_REL");
     return !s || !*s || std::strcmp(s, "0") != 0;
-  }();
-  return on;
-}
-
-__device__ __forceinline__ void actring_publish_head(unsigned long long* head_ptr,
-                                                     unsigned long long next_head,
-                                                     bool fast_act_rel) {
-  __syncthreads();
-  if (!threadIdx.x) {
-    if (fast_act_rel) {
-#ifdef __HIP_DEVICE_COMPILE__
-      asm volatile("s_wait_storecnt 0x0" ::: "memory");
-#endif
-      __hip_atomic_store(head_ptr, next_head, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
-    } else {
-      __threadfence_system();
-      *head_ptr = next_head;
-    }
-  }
+  }());
 }
 
 template <bool Decode16, bool FastPlan = false>
@@ -933,7 +928,8 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
 
 // One wave, one store each. See the note in moe_plan.h: this exists so that a placement edit lands
 // at the point in the QUEUE the host published it from, rather than at the point in TIME.
-__global__ void plc_publish_kernel(uint64_t* __restrict__ plc, PlcPatch p) {
+__global__ __launch_bounds__(kPlcPatchMax) void plc_publish_kernel(uint64_t* __restrict__ plc,
+                                                                  PlcPatch p) {
   const uint32_t i = threadIdx.x;
   if (i < p.n) plc[p.idx[i]] = p.val[i];
 }
@@ -977,10 +973,10 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
       if ((uint64_t)a.group_off[g] + a.group_cap[g] > a.plane_stride) return false;
     }
   }
-  static const bool narrow_on = [] {
+  const bool narrow_on = AFF_CACHED_ENV_BOOL(moe_plan_narrow, [] {
     const char* s = std::getenv("AFF_MOE_PLAN_NARROW");
     return !s || !*s || std::strcmp(s, "0") != 0;
-  }();
+  }());
   if (narrow_on && a.nb_tok <= kMoePlanNarrowMaxTok &&
       (uint64_t)a.nb_tok * a.k <= kMoePlanNarrowMaxSlots) {
     const size_t dyn_lds = moe_plan_narrow_lds_bytes(a.n_expert, a.nb_tok);
@@ -1016,8 +1012,9 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
       (a.res_tile128 && a.nb_tok > kExpertWmmaTok) ? 3u : moe_plan_last_group(a.nb_tok);
   const uint32_t last_hyb =
       (a.hybrid_tile128 && a.nb_tok > kExpertWmmaTok) ? 3u : moe_plan_last_group(a.nb_tok);
+  const bool fast_rel = actring_fast_rel_enabled();
   hipLaunchKernelGGL(moe_plan_kernel, dim3(1), dim3(kPlanThreads), lds, (hipStream_t)stream, a,
-                     last_res, last_hyb);
+                     last_res, last_hyb, fast_rel);
   return hipGetLastError() == hipSuccess;   // amdnas-fixes: an unbuilt plan must not be dispatched
 }
 

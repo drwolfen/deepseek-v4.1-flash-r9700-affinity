@@ -534,6 +534,19 @@ impl Model {
             if eng_c.head_dim * eng_c.n_cols == 0 {
                 return Err("degenerate engram geometry".into());
             }
+            if !eng_c.head_dim.is_multiple_of(32) {
+                return Err(format!(
+                    "engram head_dim {} is not divisible by 32",
+                    eng_c.head_dim
+                ));
+            }
+            if eng_c.vocab < cfg.vocab {
+                return Err(format!(
+                    "engram vocab {} is smaller than model vocab {}",
+                    eng_c.vocab, cfg.vocab
+                ));
+            }
+            let eng_in_dim = (eng_c.n_cols as u64) * (eng_c.head_dim as u64);
             let qk_len = (cfg.hc_mult as usize) * (cfg.n_embd as usize);
             for i in 0..eng_c.n_layer as usize {
                 let l = cfg.engram_layers[i] as u32;
@@ -545,6 +558,14 @@ impl Model {
                     return Err(format!(
                         "layer {l} is an engram layer with no engram weights"
                     ));
+                }
+                if let Some(ew_entry) = aff.find_tensor(&format!("blk.{l}.engram_wkv")) {
+                    if ew_entry.desc.cols != eng_in_dim {
+                        return Err(format!(
+                            "layer {l} engram_wkv cols {} disagree with engram n_cols * head_dim ({eng_in_dim})",
+                            ew_entry.desc.cols
+                        ));
+                    }
                 }
                 let q_sl = unsafe { std::slice::from_raw_parts(w.engram_q, qk_len) };
                 let k_sl = unsafe { std::slice::from_raw_parts(w.engram_k, qk_len) };

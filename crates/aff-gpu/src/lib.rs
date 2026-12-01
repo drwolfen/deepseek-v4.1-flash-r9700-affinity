@@ -24,9 +24,9 @@ pub enum GpuError {
 
 pub use bridge::{
     block_site_count, block_site_read, block_timed, drain_count, drain_max_at, drain_max_ns,
-    drain_ns_now, drain_reset_peaks, drain_slow, ops_layout_sizes, route_trace_open,
-    route_trace_resident, ui_set_bridge, xrank_compared, CppCodebookHandle, CppHostPoolHandle,
-    CppReaderHandle, OpsLayoutSizes,
+    drain_ns_now, drain_reset_peaks, drain_slow, env_cache_freeze, ops_layout_sizes,
+    route_trace_open, route_trace_resident, ui_set_bridge, xrank_compared, CppCodebookHandle,
+    CppHostPoolHandle, CppReaderHandle, OpsLayoutSizes,
 };
 pub use dense::{DenseGpuHandle, DigestItem, MoeExtArenas};
 pub use device::{
@@ -38,11 +38,11 @@ pub use placement::{PlacementHandle, PlaneSnapshot};
 pub use sys::{
     global_api, register_global_api, AffCppCodebook, AffCppHostPool, AffCppReader, AffDenseGpu,
     AffDenseGpuStats, AffDigestItem, AffGpuDeviceInfo, AffHeatParams, AffHostPoolStats,
-    AffKvDtype, AffKvPart, AffPlacement, AffPlacementBatchPtrs, AffPlacementEngineConfig,
-    AffPlacementEngineStats, AffPlacementStats, AffPlacementStrategy, AffRouteDev, AffUiSinkFn,
-    AffUiTeardownFn,
-    AffVirtualSpan, AffVramElasticDeviceStatus, AffVramElasticStatus, AffVramLoanRange,
-    AffVramSample, GpuApi, AFF_GPU_MAX_DEVICES,
+    AffHostPoolView, AffKvDtype, AffKvPart, AffPlacement, AffPlacementBatchPtrs,
+    AffPlacementEngineConfig, AffPlacementEngineStats, AffPlacementStats, AffPlacementStrategy,
+    AffReaderView, AffRouteDev, AffUiSinkFn, AffUiTeardownFn, AffVirtualSpan,
+    AffVramElasticDeviceStatus, AffVramElasticStatus, AffVramLoanRange, AffVramSample, GpuApi,
+    AFF_GPU_MAX_DEVICES,
 };
 pub use vspan::VirtualSpanHandle;
 
@@ -116,6 +116,7 @@ mod tests {
         }
     }
     unsafe extern "C" fn m_plc_init(_: *mut AffPlacement, _: *const c_void, _: *const c_void, _: f64, _: u32, _: u32, _: u32, _: u32, _: *mut c_char, _: usize) -> bool { true }
+    unsafe extern "C" fn m_plc_init_views(_: *mut AffPlacement, _: *const AffReaderView, _: u32, _: u32, _: u32, _: *const f32, _: usize, _: f64, _: u32, _: u32, _: u32, _: u32, _: *mut c_char, _: usize) -> bool { true }
     unsafe extern "C" fn m_plc_rank_plan(_: *mut AffPlacement, _: *const i32, _: usize) {}
     unsafe extern "C" fn m_plc_tag(_: *mut AffPlacement, _: c_char) {}
     unsafe extern "C" fn m_plc_shadow(_: *mut AffPlacement, _: u32) {}
@@ -124,7 +125,11 @@ mod tests {
     unsafe extern "C" fn m_plc_ext_arenas(_: *mut AffPlacement, _: usize, _: *mut c_void, _: usize, _: *mut c_void, _: usize) {}
     unsafe extern "C" fn m_plc_ext_narrow(_: *mut AffPlacement, _: usize, _: *mut c_void, _: usize) {}
     unsafe extern "C" fn m_plc_host_pool(_: *mut AffPlacement, _: *const c_void) -> bool { true }
+    unsafe extern "C" fn m_plc_host_pool_view(_: *mut AffPlacement, _: *const AffHostPoolView) -> bool { true }
     unsafe extern "C" fn m_plc_engine_init(_: *mut AffPlacement, _: *mut c_void, _: *const AffPlacementEngineConfig, _: *mut c_char, _: usize) -> bool { true }
+    unsafe extern "C" fn m_plc_engine_init_view(_: *mut AffPlacement, _: *const AffHostPoolView, _: *const AffPlacementEngineConfig, _: *mut c_char, _: usize) -> bool { true }
+    unsafe extern "C" fn m_plc_run_from_dense(_: *mut AffPlacement, _: *mut AffDenseGpu, _: u32, _: *const u32, _: *const f32, nb: u32, k: u32, _: u32, _: u32, _: f32, _: *mut u8) -> u32 { nb * k }
+    unsafe extern "C" fn m_env_freeze(_: bool) {}
     unsafe extern "C" fn m_plc_seed_heat(_: *mut AffPlacement, _: *const f32, _: usize) {}
     unsafe extern "C" fn m_plc_streams(_: *mut AffPlacement, _: *const *mut c_void, _: usize) {}
     unsafe extern "C" fn m_plc_loan(_: *mut AffPlacement, _: usize, _: *const AffVramLoanRange, _: usize) -> bool { true }
@@ -321,6 +326,7 @@ mod tests {
         placement_new: m_plc_new,
         placement_free: m_plc_free,
         placement_init: m_plc_init,
+        placement_init_with_views: m_plc_init_views,
         placement_set_rank_plan: m_plc_rank_plan,
         placement_set_route_trace_tag: m_plc_tag,
         placement_reserve_shadow_slots: m_plc_shadow,
@@ -329,7 +335,11 @@ mod tests {
         placement_set_ext_batch_arenas: m_plc_ext_arenas,
         placement_set_ext_ba8_narrow: m_plc_ext_narrow,
         placement_set_host_pool: m_plc_host_pool,
+        placement_set_host_pool_view: m_plc_host_pool_view,
         placement_engine_init: m_plc_engine_init,
+        placement_engine_init_view: m_plc_engine_init_view,
+        placement_run_batch_from_dense: m_plc_run_from_dense,
+        env_cache_freeze: m_env_freeze,
         placement_seed_heat: m_plc_seed_heat,
         placement_set_compute_streams: m_plc_streams,
         placement_set_vram_loan_ranges: m_plc_loan,
@@ -450,6 +460,15 @@ mod tests {
             assert_eq!(bp.stream as usize, 0x3100);
             assert_eq!(bp.route.sel as usize, 0x4100);
             assert_eq!(bp.block_wait_ev as usize, 0x7100);
+            let rv = AffReaderView::default();
+            let pv = AffHostPoolView::default();
+            unsafe {
+                plc.init_with_views(&rv, 2, 4, 4, &[1.0], 8.0, 43, 384, 256, 6).unwrap();
+                assert!(plc.set_host_pool_view(&pv));
+                plc.engine_init_view(Some(&pv), &AffPlacementEngineConfig::default()).unwrap();
+                assert_eq!(plc.run_batch_from_dense(&mut dg, 0, ptr::null(), ptr::null(), 4, 6, 4096, 2048, 0.0, ptr::null_mut()), 24);
+            }
+            env_cache_freeze(true);
 
             let mut vs = VirtualSpanHandle::new_with_api(&MOCK_API).unwrap();
             assert_eq!(VirtualSpanHandle::granularity_for_with(&MOCK_API, 0).unwrap(), 2 << 20);

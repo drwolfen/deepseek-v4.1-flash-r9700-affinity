@@ -602,6 +602,8 @@ private:
       a_idx_gather_[i] = false; a_idx_topk_[i] = 0;
     }
     b_idx_tp_read_pending_ = false;
+    b_idx_q_split_ = false;
+    b_idx_q_live_ = 0;
   }
 
  private:
@@ -637,6 +639,8 @@ private:
   int32_t  pending_pf0_ = -1;
   int32_t  pending_pf1_ = -1;
   bool     b_idx_tp_read_pending_ = false;
+  bool     b_idx_q_split_ = false;
+  uint32_t b_idx_q_live_ = 0;
   size_t   n_vec_ = 0, n_router_ = 0;
   uint32_t r_max_expert_ = 0;
   void     batch_shexp_join(size_t r);

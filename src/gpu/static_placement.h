@@ -49,6 +49,33 @@
 
 namespace aff {
 
+struct ReaderView {
+  const void*         ctx           = nullptr;
+  int                 fd            = -1;
+  uint32_t            n_layer       = 0;
+  const AffLayerDesc* layers        = nullptr;
+  const float*        profile       = nullptr;
+  uint64_t (*expert_offset)(const void* ctx, uint32_t layer, uint32_t expert) = nullptr;
+  void (*advise_expert)(const void* ctx, uint32_t layer, uint32_t expert, bool want) = nullptr;
+};
+
+struct HostPoolView {
+  void*          ctx        = nullptr;
+  uint8_t*       base       = nullptr;
+  uint64_t       bytes      = 0;
+  uint64_t       stride     = 0;
+  uint64_t       out_stride = 0;
+  uint64_t       slots      = 0;
+  uint64_t       stage0     = 0;
+  uint64_t       n_stage    = 0;
+  uint32_t       n_layer    = 0;
+  uint32_t       n_expert   = 0;
+  const int64_t* slots_ro   = nullptr;
+  bool (*fetch)(const void* ctx, uint32_t layer, uint32_t expert, uint8_t* dst,
+                size_t dst_cap) = nullptr;
+  void (*bind)(void* ctx, uint32_t layer, uint32_t expert, int64_t slot) = nullptr;
+};
+
 // ---- the placement engine's configuration ------------------------------------------------------
 struct PlacementEngineConfig {
   // `Static` is today: nothing moves, and it is the control arm every heat measurement is against.
@@ -170,6 +197,9 @@ public:
   // experts, it gets `hipErrorOutOfMemory` out of the first launch after the arena fails to grow.
   bool init(const AffReader* aff, const Codebook& cb, double vram_budget_gib_per_gpu,
             uint32_t n_layer, uint32_t n_expert, uint32_t batch_tok, uint32_t k, std::string* err);
+  bool init_view(const ReaderView& aff, const Codebook& cb, double vram_budget_gib_per_gpu,
+                 uint32_t n_layer, uint32_t n_expert, uint32_t batch_tok, uint32_t k,
+                 std::string* err);
 
   // ---- SHADOW SLOTS: call before init(), and only when the engine will run ----------------------
   //
@@ -218,6 +248,7 @@ public:
   // Returns false if registration failed, and that is FATAL to the caller rather than a degraded
   // mode: with no pool there is nothing for a missing expert's tile to point at.
   bool set_host_pool(const HostExpertPool* p);
+  bool set_host_pool_view(const HostPoolView& p);
 
   // ---- the hybrid tier: what the host pool has to hold, and where it is ------------------------
   //
@@ -275,6 +306,8 @@ public:
   // are each an error, not a quieter mode.
   bool placement_engine_init(HostExpertPool* pool, const PlacementEngineConfig& cfg,
                              std::string* err);
+  bool placement_engine_init_view(const HostPoolView& pool, const PlacementEngineConfig& cfg,
+                                  std::string* err);
   // Preload hint from predictive draft lookahead (e.g., DSpark hash-routed layers).
   void hint_preload(uint32_t layer, const uint32_t* experts, uint32_t n, void* const* streams);
   // The exit banner: what moved, what it cost, and the per-layer residency histogram — which is the
@@ -429,7 +462,7 @@ private:
   std::vector<double> h_imat_w13_;
   std::vector<double> h_imat_w2_;
   std::vector<double> h_imat_cnt_;
-  const AffReader* aff_ = nullptr;
+  std::vector<AffLayerDesc> layers_;
   Codebook cb_;
   bool enabled_ = false;
   uint32_t n_layer_ = 0, n_expert_ = 0;
@@ -533,7 +566,7 @@ private:
   // `offset_of_` it publishes must agree, and they are written in three different functions.
   uint64_t slot_stride() const;
   std::vector<int> devs_;
-  const HostExpertPool* pool_ = nullptr;
+  HostPoolView pool_view_;
   // The pool's base as the CARDS see it. On ROCm this is the host address itself, but going through
   // hipHostGetDevicePointer is what makes that a checked fact rather than an assumption.
   uint8_t* pool_dev_ = nullptr;
@@ -545,7 +578,40 @@ private:
   // The strategy is a plain host object and lives here rather than in Impl on purpose: it has no
   // HIP in it, so tests/test_expert_heat.cpp exercises the whole decision half on a machine with no
   // card. Everything that needs a stream or an event is in Impl.
-  HostExpertPool* pool_mut_ = nullptr;
+  bool pool_mut_ready_ = false;
+
+  inline bool pool_enabled() const noexcept {
+    return pool_view_.base != nullptr && pool_view_.bytes > 0;
+  }
+  inline const uint8_t* pool_base() const noexcept { return pool_view_.base; }
+  inline uint64_t pool_bytes() const noexcept { return pool_view_.bytes; }
+  inline uint64_t pool_stride() const noexcept { return pool_view_.stride; }
+  inline uint64_t pool_out_stride_val() const noexcept { return pool_view_.out_stride; }
+  inline uint64_t pool_stage_slots() const noexcept { return pool_view_.n_stage; }
+  inline int64_t pool_slot_of(uint32_t layer, uint32_t expert) const noexcept {
+    if (!pool_view_.base || !pool_view_.slots_ro ||
+        layer >= pool_view_.n_layer || expert >= pool_view_.n_expert)
+      return -1;
+    return pool_view_.slots_ro[(size_t)layer * pool_view_.n_expert + expert];
+  }
+  inline uint8_t* pool_slot_base(int64_t slot) const noexcept {
+    if (!pool_view_.base || slot < 0 || (uint64_t)slot >= pool_view_.slots) return nullptr;
+    return pool_view_.base + (uint64_t)slot * pool_view_.out_stride;
+  }
+  inline const uint8_t* pool_resident(uint32_t layer, uint32_t expert) const noexcept {
+    const int64_t s = pool_slot_of(layer, expert);
+    return s < 0 ? nullptr : pool_view_.base + (uint64_t)s * pool_view_.out_stride;
+  }
+  inline uint8_t* pool_stage_base(uint64_t i) const noexcept {
+    if (!pool_view_.base || i >= pool_view_.n_stage) return nullptr;
+    return pool_view_.base + (pool_view_.stage0 + i) * pool_view_.out_stride;
+  }
+  inline bool pool_fetch(uint32_t layer, uint32_t expert, uint8_t* dst, size_t dst_cap) const {
+    return pool_view_.fetch ? pool_view_.fetch(pool_view_.ctx, layer, expert, dst, dst_cap) : false;
+  }
+  inline void pool_bind(uint32_t layer, uint32_t expert, int64_t slot) const {
+    if (pool_view_.bind && pool_view_.ctx) pool_view_.bind(pool_view_.ctx, layer, expert, slot);
+  }
   PlacementEngineConfig ecfg_;
   PlacementEngineStats estats_;
   ExpertHeat heat_;

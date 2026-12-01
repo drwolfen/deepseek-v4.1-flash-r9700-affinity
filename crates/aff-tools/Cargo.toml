@@ -32,6 +32,10 @@ path = "src/bin/aff_fp8check.rs"
 name = "aff-vitcheck"
 path = "src/bin/aff_vitcheck.rs"
 
+[[bin]]
+name = "aff-proxy"
+path = "src/bin/aff_proxy.rs"
+
 [dependencies]
 aff-core = { workspace = true }
 aff-cpu-ops = { workspace = true }

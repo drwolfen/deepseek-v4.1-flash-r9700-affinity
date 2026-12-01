@@ -8,6 +8,7 @@
 #include "gpu/hip_common.h"
 #include "gpu/indexer_gpu.h"
 #include "gpu/static_placement.h"
+#include "gpu/tp_allreduce.h"
 #include "gpu/vmem.h"
 
 #include <hip/hip_runtime.h>
@@ -1032,6 +1033,344 @@ int check_router_topk_v2_prefill_parity() {
   return 0;
 }
 
+int check_tp_ar_fp8_hc_expand_nb8192_parity() {
+  const auto devs = aff::gfx12_devices();
+  if (devs.size() < 2u) {
+    std::printf("SKIP: check_tp_ar_fp8_hc_expand_nb8192_parity (need 2+ GPUs)\n");
+    return 0;
+  }
+  const char* prev_mode = std::getenv("AFF_TP_AR_MODE");
+  const std::string saved_mode = prev_mode ? prev_mode : "";
+  const char* prev_cache = std::getenv("AFF_TP_AR_STAGED_CACHE");
+  const std::string saved_cache = prev_cache ? prev_cache : "";
+  auto restore_env = [&]() {
+    if (prev_mode) ::setenv("AFF_TP_AR_MODE", saved_mode.c_str(), 1);
+    else           ::unsetenv("AFF_TP_AR_MODE");
+    if (prev_cache) ::setenv("AFF_TP_AR_STAGED_CACHE", saved_cache.c_str(), 1);
+    else            ::unsetenv("AFF_TP_AR_STAGED_CACHE");
+  };
+  ::setenv("AFF_TP_AR_MODE", "fp8", 1);
+
+  constexpr uint32_t nb = 8192u, n_embd = 5120u, n_hc = 4u;
+  constexpr size_t blk_elems = (size_t)n_embd * nb;
+  constexpr size_t hc_elems = (size_t)n_hc * n_embd * nb;
+  constexpr size_t post_elems = (size_t)n_hc * nb;
+  constexpr size_t comb_elems = (size_t)n_hc * n_hc * nb;
+
+  aff::TpContext tp{};
+  std::string err;
+  int dev_ids[2] = {devs[0], devs[1]};
+  assert(aff::tp_init(&tp, blk_elems, &err, nullptr, 2, dev_ids));
+
+  std::vector<float> h_blk0(blk_elems), h_blk1(blk_elems);
+  for (size_t i = 0; i < blk_elems; ++i) {
+    h_blk0[i] = 0.25f * std::sin((float)(i % 997u) * 0.031f);
+    h_blk1[i] = 0.25f * std::cos((float)(i % 991u) * 0.029f);
+  }
+  std::vector<uint16_t> h_hc0(hc_elems), h_hc1(hc_elems);
+  for (size_t i = 0; i < hc_elems; ++i) {
+    h_hc0[i] = f32_to_bf16_cpu(0.5f * std::sin((float)(i % 389u) * 0.017f));
+    h_hc1[i] = f32_to_bf16_cpu(0.5f * std::cos((float)(i % 397u) * 0.019f));
+  }
+  std::vector<float> h_post0(post_elems), h_post1(post_elems);
+  for (size_t i = 0; i < post_elems; ++i) {
+    h_post0[i] = 0.7f + 0.1f * std::sin((float)(i % 131u));
+    h_post1[i] = 0.7f + 0.1f * std::sin((float)(i % 131u));
+  }
+  std::vector<float> h_comb0(comb_elems), h_comb1(comb_elems);
+  for (size_t i = 0; i < comb_elems; ++i) {
+    const float v = ((i / nb) / n_hc == (i / nb) % n_hc) ? 0.9f : 0.02f;
+    h_comb0[i] = v;
+    h_comb1[i] = v;
+  }
+
+  uint16_t* d_out[aff::kTpMaxRanks]{};
+  float* d_blk[aff::kTpMaxRanks]{};
+  const uint16_t* d_hc[aff::kTpMaxRanks]{};
+  const float* d_post[aff::kTpMaxRanks]{};
+  const float* d_comb[aff::kTpMaxRanks]{};
+  uint16_t* d_hc_rw[2]{};
+  float* d_post_rw[2]{};
+  float* d_comb_rw[2]{};
+
+  for (int r = 0; r < 2; ++r) {
+    assert(hipSetDevice(devs[r]) == hipSuccess);
+    assert(hipMalloc(&d_out[r], hc_elems * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_blk[r], blk_elems * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_hc_rw[r], hc_elems * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_post_rw[r], post_elems * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_comb_rw[r], comb_elems * sizeof(float)) == hipSuccess);
+    assert(hipMemcpy(d_hc_rw[r], r == 0 ? h_hc0.data() : h_hc1.data(),
+                     hc_elems * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_post_rw[r], r == 0 ? h_post0.data() : h_post1.data(),
+                     post_elems * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_comb_rw[r], r == 0 ? h_comb0.data() : h_comb1.data(),
+                     comb_elems * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    d_hc[r] = d_hc_rw[r];
+    d_post[r] = d_post_rw[r];
+    d_comb[r] = d_comb_rw[r];
+  }
+
+  auto run_mode = [&](const char* staged_val, std::vector<uint16_t>& o0,
+                      std::vector<uint16_t>& o1) {
+    for (int r = 0; r < 2; ++r) {
+      assert(hipSetDevice(devs[r]) == hipSuccess);
+      assert(hipMemcpy(d_blk[r], r == 0 ? h_blk0.data() : h_blk1.data(),
+                       blk_elems * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemset(d_out[r], 0, hc_elems * sizeof(uint16_t)) == hipSuccess);
+      assert(hipDeviceSynchronize() == hipSuccess);
+    }
+    ::setenv("AFF_TP_AR_STAGED_CACHE", staged_val, 1);
+    assert(aff::tp_ar_fp8_batch_hc_expand(tp, d_out, d_blk, d_hc, d_post, d_comb, n_embd, n_hc, nb,
+                                          true, 1));
+    aff::tp_sync(tp);
+    aff::tp_check(tp);
+    o0.resize(hc_elems);
+    o1.resize(hc_elems);
+    std::vector<float> zblk(nb, 1.0f);
+    for (int r = 0; r < 2; ++r) {
+      assert(hipSetDevice(devs[r]) == hipSuccess);
+      assert(hipMemcpy(r == 0 ? o0.data() : o1.data(), d_out[r], hc_elems * sizeof(uint16_t),
+                       hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(zblk.data(), d_blk[r], nb * sizeof(float), hipMemcpyDeviceToHost) ==
+             hipSuccess);
+      for (float v : zblk) assert(v == 0.0f);
+    }
+  };
+
+  std::vector<uint16_t> out0_ref, out1_ref, out0_opt, out1_opt;
+  run_mode("0", out0_ref, out1_ref);
+  run_mode("1", out0_opt, out1_opt);
+
+  assert(std::memcmp(out0_ref.data(), out0_opt.data(), hc_elems * sizeof(uint16_t)) == 0);
+  assert(std::memcmp(out1_ref.data(), out1_opt.data(), hc_elems * sizeof(uint16_t)) == 0);
+
+  for (int r = 0; r < 2; ++r) {
+    assert(hipSetDevice(devs[r]) == hipSuccess);
+    (void)hipFree(d_out[r]);
+    (void)hipFree(d_blk[r]);
+    (void)hipFree(d_hc_rw[r]);
+    (void)hipFree(d_post_rw[r]);
+    (void)hipFree(d_comb_rw[r]);
+  }
+  aff::tp_free(&tp);
+  restore_env();
+  std::printf("PASS: check_tp_ar_fp8_hc_expand_nb8192_parity (max_diff=0.0f, bitwise)\n");
+  return 0;
+}
+
+int check_indexer_q_tp_split_parity() {
+  const auto devs = aff::gfx12_devices();
+  if (devs.size() < 2u) {
+    std::printf("SKIP: check_indexer_q_tp_split_parity (need 2+ GPUs)\n");
+    return 0;
+  }
+  const char* prev_split = std::getenv("AFF_IDX_TP_SPLIT");
+  const std::string saved_split = prev_split ? prev_split : "";
+  auto restore_env = [&]() {
+    if (prev_split) ::setenv("AFF_IDX_TP_SPLIT", saved_split.c_str(), 1);
+    else            ::unsetenv("AFF_IDX_TP_SPLIT");
+  };
+
+  const uint32_t tp = 2u;
+  const uint32_t n_embd = 512u, n_hc = 4u, n_head = 32u, width = 512u, n_rot = 64u;
+  const uint32_t qr_dim = 256u, rank_wo = 128u, idx_head = 32u, idx_dim = aff::kIdxDim;
+  const uint32_t topk = 64u, vocab = 256u, max_mid = 4096u, cap = 256u;
+  const uint32_t seed_n = 128u, test_n = 197u;
+
+  auto run_pass = [&](const char* split_val, std::vector<float>& hc_out) {
+    ::setenv("AFF_IDX_TP_SPLIT", split_val, 1);
+    aff::DenseGpu dg;
+    std::string err;
+    assert(dg.init(max_mid, n_embd, &err, tp));
+    assert(dg.hc_init(n_embd, n_hc, &err));
+    const uint32_t comp_rows[1] = {seed_n + test_n};
+    assert(dg.attn_init(1u, n_head, width, n_rot, 512u, comp_rows, aff::KvDtype::FP8R, 512u,
+                        512u, &err));
+    assert(dg.batch_init(cap, n_embd, n_hc, n_head, width, max_mid, vocab, topk, &err));
+    const uint32_t ratios[1] = {1u};
+    const uint8_t key_layers[1] = {1u};
+    assert(dg.reserve_runtime(1u, ratios, width, idx_dim, idx_head, &err, key_layers));
+
+    const auto dops = dg.ops();
+    const auto bops = dg.batch_ops();
+    dops.set_no_qrms(dops.ctx, true);
+    dops.set_shift_pre(dops.ctx, true);
+    const uint32_t kv_owner[1] = {0u};
+    const uint32_t idx_owner[1] = {0u};
+    dops.set_kv_owner(dops.ctx, kv_owner, 1u);
+    dops.set_idx_owner(dops.ctx, idx_owner, 1u);
+
+    auto make_fp8 = [&](uint64_t rows, uint64_t cols, float phase, std::vector<uint8_t>& w,
+                        std::vector<uint8_t>& sc) {
+      w.resize((size_t)rows * cols);
+      sc.assign((size_t)((rows + 127u) / 128u) * ((cols + 127u) / 128u), 0x7fu);
+      for (size_t i = 0; i < w.size(); ++i) {
+        const uint8_t mag = (uint8_t)((i * 7u + (uint32_t)(phase * 13.0f)) % 0x38u);
+        w[i] = (uint8_t)((i & 1u) ? (0x80u | mag) : mag);
+      }
+    };
+    auto make_bf16 = [&](uint64_t rows, uint64_t cols, float amp, std::vector<uint16_t>& w) {
+      w.resize((size_t)rows * cols);
+      for (size_t i = 0; i < w.size(); ++i) {
+        w[i] = f32_to_bf16_cpu(amp * std::sin((float)((i % 211u) + 1u) * 0.13f));
+      }
+    };
+
+    std::vector<uint8_t> w_qa, s_qa, w_qb, s_qb, w_kv, s_kv, w_iqb, s_iqb, w_ip, s_ip, w_ob, s_ob;
+    std::vector<uint16_t> w_fn, w_ckv, w_csc, w_iwk, w_oa;
+    make_fp8(qr_dim, n_embd, 1.0f, w_qa, s_qa);
+    make_fp8((uint64_t)n_head * width, qr_dim, 2.0f, w_qb, s_qb);
+    make_fp8(width, n_embd, 3.0f, w_kv, s_kv);
+    make_fp8((uint64_t)idx_head * idx_dim, qr_dim, 4.0f, w_iqb, s_iqb);
+    make_fp8(idx_head, n_embd, 5.0f, w_ip, s_ip);
+    make_fp8(n_embd, (uint64_t)n_head * rank_wo, 6.0f, w_ob, s_ob);
+    make_bf16(n_hc * 2u + n_hc * n_hc, (uint64_t)n_embd * n_hc, 0.02f, w_fn);
+    make_bf16(width, n_embd, 0.03f, w_ckv);
+    make_bf16(width, n_embd, 0.03f, w_csc);
+    make_bf16(idx_dim, width, 0.04f, w_iwk);
+    make_bf16((uint64_t)n_head * rank_wo, width, 0.03f, w_oa);
+
+    std::vector<float> v_sv(n_hc * 2u + n_hc * n_hc, 0.0f);
+    std::vector<float> v_bv(n_hc * 2u + n_hc * n_hc, 0.0f);
+    for (uint32_t i = 0; i < n_hc; ++i) {
+      v_bv[i] = 1.0f;
+      v_bv[n_hc + i] = 0.25f;
+      v_bv[2u * n_hc + i * n_hc + i] = 1.0f;
+    }
+    std::vector<float> v_nw(n_embd, 1.0f), v_qn(qr_dim, 1.0f), v_kn(width, 1.0f);
+    std::vector<float> v_ikn(idx_dim, 1.0f);
+
+    const int32_t h_fn = dops.reg(dops.ctx, "blk.0.hc_fn", w_fn.data(), nullptr, aff::AFF_BF16,
+                                  n_hc * 2u + n_hc * n_hc, (uint64_t)n_embd * n_hc);
+    const int32_t h_sv = dops.reg_vec(dops.ctx, v_sv.data(), v_sv.size());
+    const int32_t h_bv = dops.reg_vec(dops.ctx, v_bv.data(), v_bv.size());
+    const int32_t h_nw = dops.reg_vec(dops.ctx, v_nw.data(), v_nw.size());
+    const int32_t h_qa = dops.reg(dops.ctx, "blk.0.attn_q_a", w_qa.data(), s_qa.data(),
+                                  aff::AFF_FP8_E4M3, qr_dim, n_embd);
+    const int32_t h_qb = dops.reg(dops.ctx, "blk.0.attn_q_b", w_qb.data(), s_qb.data(),
+                                  aff::AFF_FP8_E4M3, (uint64_t)n_head * width, qr_dim);
+    const int32_t h_kv = dops.reg(dops.ctx, "blk.0.attn_kv", w_kv.data(), s_kv.data(),
+                                  aff::AFF_FP8_E4M3, width, n_embd);
+    const int32_t h_qn = dops.reg_vec(dops.ctx, v_qn.data(), v_qn.size());
+    const int32_t h_kn = dops.reg_vec(dops.ctx, v_kn.data(), v_kn.size());
+    const int32_t h_ckv = dops.reg(dops.ctx, "blk.0.comp_wkv", w_ckv.data(), nullptr,
+                                   aff::AFF_BF16, width, n_embd);
+    const int32_t h_csc = dops.reg(dops.ctx, "blk.0.comp_wgate", w_csc.data(), nullptr,
+                                   aff::AFF_BF16, width, n_embd);
+    const int32_t h_iwk = dops.reg(dops.ctx, "blk.0.idx_wk", w_iwk.data(), nullptr,
+                                   aff::AFF_BF16, idx_dim, width);
+    const int32_t h_iqb = dops.reg(dops.ctx, "blk.0.idx_wq_b", w_iqb.data(), s_iqb.data(),
+                                   aff::AFF_FP8_E4M3, (uint64_t)idx_head * idx_dim, qr_dim);
+    const int32_t h_ip = dops.reg(dops.ctx, "blk.0.idx_proj", w_ip.data(), s_ip.data(),
+                                  aff::AFF_FP8_E4M3, idx_head, n_embd);
+    const int32_t h_oa = dops.reg(dops.ctx, "blk.0.attn_out_a", w_oa.data(), nullptr,
+                                  aff::AFF_BF16, (uint64_t)n_head * rank_wo, width);
+    const int32_t h_ob = dops.reg(dops.ctx, "blk.0.attn_out_b", w_ob.data(), s_ob.data(),
+                                  aff::AFF_FP8_E4M3, n_embd, (uint64_t)n_head * rank_wo);
+    assert(h_fn >= 0 && h_sv >= 0 && h_bv >= 0 && h_nw >= 0 && h_qa >= 0 && h_qb >= 0 &&
+           h_kv >= 0 && h_qn >= 0 && h_kn >= 0 && h_ckv >= 0 && h_csc >= 0 && h_iwk >= 0 &&
+           h_iqb >= 0 && h_ip >= 0 && h_oa >= 0 && h_ob >= 0);
+
+    aff::RopeDerived rope{};
+    rope.freq_scale = 1.0f;
+    rope.theta_scale = 1.0f;
+    rope.ext_factor = 0.0f;
+    rope.lo = 0.0f;
+    rope.hi = 1.0f;
+
+    auto run_chunk = [&](uint32_t n_tok, uint32_t pos0, uint32_t n_keys,
+                         const std::vector<uint32_t>& n_comp_v) {
+      std::vector<float> emb((size_t)n_tok * n_embd);
+      for (size_t i = 0; i < emb.size(); ++i)
+        emb[i] = 0.2f * std::sin((float)((i + pos0 * 17u) % 313u) * 0.07f);
+      assert(bops.begin(bops.ctx, n_tok, pos0, emb.data(), n_embd, n_hc));
+      assert(bops.hc_pre(bops.ctx, h_fn, h_sv, h_bv, h_nw, n_embd, n_hc, 2u, 1e-6f, 1e-6f,
+                         nullptr));
+      assert(bops.attn_qkv(bops.ctx, h_qa, h_qb, h_qn, h_kv, h_kn, n_embd, qr_dim, n_head, width,
+                           n_rot, rope, 1e-6f, nullptr, true));
+      std::vector<float> ape((size_t)n_tok * width, 0.01f);
+      std::vector<float> v_cnorm(width, 1.0f);
+      aff::Model::CompressArgs ca{};
+      ca.layer = 0u;
+      ca.n = n_tok;
+      ca.pos0 = pos0;
+      ca.ratio = 1u;
+      ca.n_out = n_tok;
+      ca.h_kv = h_ckv;
+      ca.h_sc = h_csc;
+      ca.ape = ape.data();
+      ca.norm = v_cnorm.data();
+      ca.width = width;
+      ca.idx_dim = idx_dim;
+      ca.n_rot = n_rot;
+      ca.n_embd = n_embd;
+      ca.slot0 = pos0;
+      ca.idx_slot0 = pos0;
+      ca.rope = rope;
+      ca.eps = 1e-6f;
+      ca.h_idx_wk = h_iwk;
+      ca.idx_k_norm = v_ikn.data();
+      assert(bops.compress(bops.ctx, ca));
+      assert(bops.kv_commit(bops.ctx, 0u, 0u, n_tok, pos0, width, n_rot));
+      if (n_keys > 0u) {
+        assert(bops.indexer_q(bops.ctx, h_iqb, (uint64_t)idx_head * idx_dim, qr_dim, idx_head,
+                              idx_dim, h_ip, n_embd, 0.015625f));
+        aff::Model::IndexArgs ia{};
+        ia.layer = 0u;
+        ia.n = n_tok;
+        ia.h_wq_b = h_iqb;
+        ia.qr = qr_dim;
+        ia.n_head = idx_head;
+        ia.dim = idx_dim;
+        ia.n_keys = n_keys;
+        ia.n_mask = n_keys;
+        ia.topk = topk;
+        ia.pos0 = pos0;
+        ia.n_rot = n_rot;
+        ia.rope = rope;
+        ia.n_comp = n_comp_v.data();
+        ia.h_proj = h_ip;
+        ia.n_embd = n_embd;
+        ia.scale = 0.015625f;
+        ia.hadamard = false;
+        assert(bops.indexer(bops.ctx, ia));
+        assert(bops.attend(bops.ctx, 0u, 0u, n_tok, pos0, nullptr, 0u, n_comp_v.data(),
+                           1.0f / std::sqrt((float)width), 0u));
+        assert(bops.attn_out(bops.ctx, h_oa, h_ob, n_head, width, n_rot, rope, n_head, rank_wo,
+                             n_embd));
+        assert(bops.block_reduce(bops.ctx, n_embd));
+        assert(bops.hc_post(bops.ctx, true, n_embd, n_hc));
+      }
+    };
+
+    std::vector<uint32_t> empty_nc;
+    run_chunk(seed_n, 0u, 0u, empty_nc);
+    std::vector<uint32_t> n_comp(test_n);
+    for (uint32_t t = 0; t < test_n; ++t) n_comp[t] = seed_n + t + 1u;
+    run_chunk(test_n, seed_n, seed_n + test_n, n_comp);
+
+    hc_out.resize((size_t)test_n * n_hc * n_embd);
+    for (uint32_t t = 0; t < test_n; ++t) {
+      assert(bops.hc_read(bops.ctx, t, hc_out.data() + (size_t)t * n_hc * n_embd, n_embd, n_hc));
+    }
+  };
+
+  std::vector<float> hc_ref, hc_split;
+  run_pass("0", hc_ref);
+  run_pass("1", hc_split);
+
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < hc_ref.size(); ++i) {
+    max_diff = std::max(max_diff, std::fabs(hc_ref[i] - hc_split[i]));
+  }
+  assert(max_diff == 0.0f);
+
+  restore_env();
+  std::printf("PASS: check_indexer_q_tp_split_parity (n=%u, max_diff=%.6f)\n", test_n, max_diff);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1045,6 +1384,8 @@ int main() {
   if (check_static_placement_no_host_pool() != 0) return 1;
   if (check_vram_loan_expanded_isolation() != 0) return 1;
   if (check_router_topk_v2_prefill_parity() != 0) return 1;
+  if (check_tp_ar_fp8_hc_expand_nb8192_parity() != 0) return 1;
+  if (check_indexer_q_tp_split_parity() != 0) return 1;
 #if __has_include("test_v513_prefill_checks.h")
   if (!run_v513_prefill_checks()) return 1;
 #endif

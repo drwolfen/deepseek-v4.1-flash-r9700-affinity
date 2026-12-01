@@ -219,6 +219,7 @@ pub struct SeqState {
     pub hc_host: bool,
     pub last_ffn_pre: [f32; 8],
     pub last_ffn_pre_valid: bool,
+    pub eng_h: EngramHash,
 }
 
 impl Default for SeqState {
@@ -230,6 +231,7 @@ impl Default for SeqState {
             hc_host: true,
             last_ffn_pre: [0.0; 8],
             last_ffn_pre_valid: false,
+            eng_h: EngramHash::default(),
         }
     }
 }
@@ -649,7 +651,6 @@ pub(crate) struct ModelScratch {
     pub dspark_emb: Vec<f32>,
     pub dspark_emb_bf16: Vec<u16>,
     pub dspark_conf: Vec<f32>,
-    pub eng_h: EngramHash,
     pub eng_ids: Vec<i64>,
     pub eng_rows: Vec<f32>,
     pub eng_raw: Vec<u8>,
@@ -832,6 +833,12 @@ impl Model {
         self.eng_t.as_ref().map_or(0, |t| t.bytes())
     }
 
+    pub fn start_engram_warm_numa1(&self) {
+        if let Some(t) = &self.eng_t {
+            t.start_background_warm_numa1();
+        }
+    }
+
     pub fn set_dense_ops(&mut self, d: DenseOps) {
         self.dops = d;
     }
@@ -951,6 +958,11 @@ impl Model {
         s.hc_host = true;
         s.last_ffn_pre = [0.0; 8];
         s.last_ffn_pre_valid = false;
+        if self.eng_on {
+            if let Some(eng_c) = &self.eng_c {
+                s.eng_h.init(Arc::clone(eng_c), max_pos.min(4096));
+            }
+        }
         if let Some(reset) = self.bops.compress_reset {
             if !self.bops.ctx.is_null() {
                 unsafe {
@@ -970,6 +982,7 @@ impl Model {
         if keep > s.pos {
             return;
         }
+        s.eng_h.truncate_to(keep as u64);
         for l in 0..self.cfg.n_layer {
             let st = &mut s.layer[l as usize];
             let ratio = self.cfg.ratio_for(l);
@@ -995,15 +1008,16 @@ impl Model {
         }
         if self.eng_on {
             if let (Some(ids_sl), Some(eng_c)) = (ids, &self.eng_c) {
+                if !s.eng_h.ready() {
+                    s.eng_h.init(Arc::clone(eng_c), (pos as u64).min(4096));
+                } else {
+                    s.eng_h.truncate_to(pos as u64);
+                }
                 if pos > 0 {
-                    let mut sc = self.scratch.lock();
-                    if !sc.eng_h.ready() {
-                        sc.eng_h.init(Arc::clone(eng_c), 0);
-                    }
-                    let k = pos.min(sc.eng_h.lookback()) as usize;
+                    let k = pos.min(s.eng_h.lookback()) as usize;
                     let start = (pos as usize).saturating_sub(k);
                     if start + k <= ids_sl.len() {
-                        sc.eng_h.seed(&ids_sl[start..start + k], start as u64);
+                        s.eng_h.seed(&ids_sl[start..start + k], start as u64);
                     }
                 }
             }

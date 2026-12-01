@@ -379,6 +379,70 @@ impl Default for AffDigestItem {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AffReaderView {
+    pub ctx: *const c_void,
+    pub fd: i32,
+    pub n_layer: u32,
+    pub layers: *const c_void,
+    pub profile: *const f32,
+    pub expert_offset: Option<unsafe extern "C" fn(*const c_void, u32, u32) -> u64>,
+    pub advise_expert: Option<unsafe extern "C" fn(*const c_void, u32, u32, bool)>,
+}
+
+impl Default for AffReaderView {
+    fn default() -> Self {
+        Self {
+            ctx: std::ptr::null(),
+            fd: -1,
+            n_layer: 0,
+            layers: std::ptr::null(),
+            profile: std::ptr::null(),
+            expert_offset: None,
+            advise_expert: None,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AffHostPoolView {
+    pub ctx: *mut c_void,
+    pub base: *mut u8,
+    pub bytes: u64,
+    pub stride: u64,
+    pub out_stride: u64,
+    pub slots: u64,
+    pub stage0: u64,
+    pub n_stage: u64,
+    pub n_layer: u32,
+    pub n_expert: u32,
+    pub slots_ro: *const i64,
+    pub fetch: Option<unsafe extern "C" fn(*const c_void, u32, u32, *mut u8, usize) -> bool>,
+    pub bind: Option<unsafe extern "C" fn(*mut c_void, u32, u32, i64)>,
+}
+
+impl Default for AffHostPoolView {
+    fn default() -> Self {
+        Self {
+            ctx: std::ptr::null_mut(),
+            base: std::ptr::null_mut(),
+            bytes: 0,
+            stride: 0,
+            out_stride: 0,
+            slots: 0,
+            stage0: 0,
+            n_stage: 0,
+            n_layer: 0,
+            n_expert: 0,
+            slots_ro: std::ptr::null(),
+            fetch: None,
+            bind: None,
+        }
+    }
+}
+
 pub(crate) fn cbuf_to_string(buf: &[c_char]) -> String {
     let nul = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
     if nul == 0 {
@@ -524,6 +588,22 @@ pub struct GpuApi {
         *mut c_char,
         usize,
     ) -> bool,
+    pub placement_init_with_views: unsafe extern "C" fn(
+        *mut AffPlacement,
+        *const AffReaderView,
+        u32,
+        u32,
+        u32,
+        *const f32,
+        usize,
+        f64,
+        u32,
+        u32,
+        u32,
+        u32,
+        *mut c_char,
+        usize,
+    ) -> bool,
     pub placement_set_rank_plan: unsafe extern "C" fn(*mut AffPlacement, *const i32, usize),
     pub placement_set_route_trace_tag: unsafe extern "C" fn(*mut AffPlacement, c_char),
     pub placement_reserve_shadow_slots: unsafe extern "C" fn(*mut AffPlacement, u32),
@@ -534,6 +614,8 @@ pub struct GpuApi {
     pub placement_set_ext_ba8_narrow:
         unsafe extern "C" fn(*mut AffPlacement, usize, *mut c_void, usize),
     pub placement_set_host_pool: unsafe extern "C" fn(*mut AffPlacement, *const c_void) -> bool,
+    pub placement_set_host_pool_view:
+        unsafe extern "C" fn(*mut AffPlacement, *const AffHostPoolView) -> bool,
     pub placement_engine_init: unsafe extern "C" fn(
         *mut AffPlacement,
         *mut c_void,
@@ -541,6 +623,27 @@ pub struct GpuApi {
         *mut c_char,
         usize,
     ) -> bool,
+    pub placement_engine_init_view: unsafe extern "C" fn(
+        *mut AffPlacement,
+        *const AffHostPoolView,
+        *const AffPlacementEngineConfig,
+        *mut c_char,
+        usize,
+    ) -> bool,
+    pub placement_run_batch_from_dense: unsafe extern "C" fn(
+        *mut AffPlacement,
+        *mut AffDenseGpu,
+        u32,
+        *const u32,
+        *const f32,
+        u32,
+        u32,
+        u32,
+        u32,
+        f32,
+        *mut u8,
+    ) -> u32,
+    pub env_cache_freeze: unsafe extern "C" fn(bool),
     pub placement_seed_heat: unsafe extern "C" fn(*mut AffPlacement, *const f32, usize),
     pub placement_set_compute_streams:
         unsafe extern "C" fn(*mut AffPlacement, *const *mut c_void, usize),
@@ -800,6 +903,7 @@ mod linked {
         fn aff_gpu_placement_new() -> *mut AffPlacement;
         fn aff_gpu_placement_free(p: *mut AffPlacement);
         fn aff_gpu_placement_init(p: *mut AffPlacement, aff_reader: *const c_void, codebook: *const c_void, vram_budget_gib_per_gpu: f64, n_layer: u32, n_expert: u32, batch_tok: u32, k: u32, err: *mut c_char, err_cap: usize) -> bool;
+        fn aff_gpu_placement_init_with_views(p: *mut AffPlacement, aff_view: *const AffReaderView, cb_variants: u32, cb_k: u32, cb_pair: u32, cb_values: *const f32, cb_values_len: usize, vram_budget_gib_per_gpu: f64, n_layer: u32, n_expert: u32, batch_tok: u32, k: u32, err: *mut c_char, err_cap: usize) -> bool;
         fn aff_gpu_placement_set_rank_plan(p: *mut AffPlacement, devs: *const i32, n: usize);
         fn aff_gpu_placement_set_route_trace_tag(p: *mut AffPlacement, tag: c_char);
         fn aff_gpu_placement_reserve_shadow_slots(p: *mut AffPlacement, n: u32);
@@ -808,7 +912,11 @@ mod linked {
         fn aff_gpu_placement_set_ext_batch_arenas(p: *mut AffPlacement, dv: usize, bydn: *mut c_void, bydn_bytes: usize, ba8: *mut c_void, ba8_bytes: usize);
         fn aff_gpu_placement_set_ext_ba8_narrow(p: *mut AffPlacement, dv: usize, ba8_narrow: *mut c_void, bytes: usize);
         fn aff_gpu_placement_set_host_pool(p: *mut AffPlacement, host_pool: *const c_void) -> bool;
+        fn aff_gpu_placement_set_host_pool_view(p: *mut AffPlacement, pool_view: *const AffHostPoolView) -> bool;
         fn aff_gpu_placement_engine_init(p: *mut AffPlacement, host_pool_mut: *mut c_void, cfg: *const AffPlacementEngineConfig, err: *mut c_char, err_cap: usize) -> bool;
+        fn aff_gpu_placement_engine_init_view(p: *mut AffPlacement, pool_view: *const AffHostPoolView, cfg: *const AffPlacementEngineConfig, err: *mut c_char, err_cap: usize) -> bool;
+        fn aff_gpu_placement_run_batch_from_dense(p: *mut AffPlacement, g: *mut AffDenseGpu, layer: u32, sel: *const u32, w: *const f32, nb_tok: u32, k: u32, hidden: u32, inter: u32, limit: f32, handled: *mut u8) -> u32;
+        fn aff_gpu_env_cache_freeze(on: bool);
         fn aff_gpu_placement_seed_heat(p: *mut AffPlacement, heat: *const f32, n: usize);
         fn aff_gpu_placement_set_compute_streams(p: *mut AffPlacement, streams: *const *mut c_void, n: usize);
         fn aff_gpu_placement_set_vram_loan_ranges(p: *mut AffPlacement, dv: usize, ranges: *const AffVramLoanRange, n: usize) -> bool;
@@ -953,6 +1061,7 @@ mod linked {
         placement_new: aff_gpu_placement_new,
         placement_free: aff_gpu_placement_free,
         placement_init: aff_gpu_placement_init,
+        placement_init_with_views: aff_gpu_placement_init_with_views,
         placement_set_rank_plan: aff_gpu_placement_set_rank_plan,
         placement_set_route_trace_tag: aff_gpu_placement_set_route_trace_tag,
         placement_reserve_shadow_slots: aff_gpu_placement_reserve_shadow_slots,
@@ -961,7 +1070,11 @@ mod linked {
         placement_set_ext_batch_arenas: aff_gpu_placement_set_ext_batch_arenas,
         placement_set_ext_ba8_narrow: aff_gpu_placement_set_ext_ba8_narrow,
         placement_set_host_pool: aff_gpu_placement_set_host_pool,
+        placement_set_host_pool_view: aff_gpu_placement_set_host_pool_view,
         placement_engine_init: aff_gpu_placement_engine_init,
+        placement_engine_init_view: aff_gpu_placement_engine_init_view,
+        placement_run_batch_from_dense: aff_gpu_placement_run_batch_from_dense,
+        env_cache_freeze: aff_gpu_env_cache_freeze,
         placement_seed_heat: aff_gpu_placement_seed_heat,
         placement_set_compute_streams: aff_gpu_placement_set_compute_streams,
         placement_set_vram_loan_ranges: aff_gpu_placement_set_vram_loan_ranges,

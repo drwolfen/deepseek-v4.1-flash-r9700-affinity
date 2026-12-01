@@ -15,26 +15,34 @@ namespace aff {
 namespace {
 
 inline bool idx_cand_multitok_enabled() {
-  const char* s = std::getenv("AFF_IDX_CAND_MULTITOK");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(idx_cand_multitok, []() {
+    const char* s = std::getenv("AFF_IDX_CAND_MULTITOK");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
 }
 
 inline bool idx_topk_v2_enabled() {
-  const char* s = std::getenv("AFF_IDX_TOPK_V2");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(idx_topk_v2, []() {
+    const char* s = std::getenv("AFF_IDX_TOPK_V2");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
 }
 
 inline bool idx_score_nt_store_enabled() {
-  const char* s = std::getenv("AFF_IDX_SCORE_NT_STORE");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(idx_score_nt_store, []() {
+    const char* s = std::getenv("AFF_IDX_SCORE_NT_STORE");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
 }
 
 inline uint64_t idx_score_nt_threshold_bytes() {
-  const char* s = std::getenv("AFF_IDX_SCORE_NT_BYTES");
-  if (!s || !*s) return 64ull << 20;
-  char* end = nullptr;
-  const unsigned long long v = std::strtoull(s, &end, 10);
-  return (end != s) ? (uint64_t)v : (64ull << 20);
+  return (uint64_t)AFF_CACHED_ENV_SIZE(idx_score_nt_bytes, []() -> size_t {
+    const char* s = std::getenv("AFF_IDX_SCORE_NT_BYTES");
+    if (!s || !*s) return 64ull << 20;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    return (end != s) ? (size_t)v : (64ull << 20);
+  }());
 }
 
 constexpr uint32_t kD = kIdxDim;             // 128
@@ -2103,8 +2111,10 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
 }  // namespace
 
 bool idx_cand_gather_enabled() {
-  const char* s = std::getenv("AFF_IDX_CAND_GATHER");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(idx_cand_gather, []() {
+    const char* s = std::getenv("AFF_IDX_CAND_GATHER");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
 }
 
 inline uint32_t idx_narrow_max_nb() {
@@ -2131,8 +2141,10 @@ void indexer_scores_hip(const uint8_t* q8, const float* qs, const uint8_t* k8, c
   if (nb <= dec_max_nb && n_head <= kIdxDecHeads && (n_head % 16u) == 0u) {
     const uint32_t kpb = kWaves * 16u;                // 64 keys a block
     const uint32_t gx = (n_keys + kpb - 1u) / kpb;
-    const char* mt_env = std::getenv("AFF_IDX_DEC_MULTITOK");
-    const bool dec_multitok = !(mt_env && *mt_env && std::strcmp(mt_env, "0") == 0);
+    const bool dec_multitok = AFF_CACHED_ENV_BOOL(idx_dec_multitok, []() {
+      const char* mt_env = std::getenv("AFF_IDX_DEC_MULTITOK");
+      return !(mt_env && *mt_env && std::strcmp(mt_env, "0") == 0);
+    }());
     const bool use_mt = dec_multitok && nb > 1u && (!idx_cand_multitok_enabled() || gx >= 64u);
     auto launch_dec = [&]<bool MT, uint32_t MH, bool NT>() {
       const dim3 g(gx, 1u, MT ? 1u : nb);

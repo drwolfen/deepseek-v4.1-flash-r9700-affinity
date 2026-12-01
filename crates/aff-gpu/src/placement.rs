@@ -2,9 +2,10 @@
 
 use crate::dense::{DenseGpuHandle, DigestItem};
 use crate::sys::{
-    cbuf_to_string, global_api, AffDigestItem, AffPlacement, AffPlacementBatchPtrs,
-    AffPlacementEngineConfig, AffPlacementEngineStats, AffPlacementStats, AffRouteDev,
-    AffVramElasticStatus, AffVramLoanRange, GpuApi, AFF_GPU_MAX_DEVICES,
+    cbuf_to_string, global_api, AffDigestItem, AffHostPoolView, AffPlacement,
+    AffPlacementBatchPtrs, AffPlacementEngineConfig, AffPlacementEngineStats, AffPlacementStats,
+    AffReaderView, AffRouteDev, AffVramElasticStatus, AffVramLoanRange, GpuApi,
+    AFF_GPU_MAX_DEVICES,
 };
 use crate::GpuError;
 use aff_core::VramElasticStatus;
@@ -82,6 +83,46 @@ impl PlacementHandle {
         }
     }
 
+    /// # Safety
+    /// `aff_view` pointers must remain valid for the duration of `init_with_views`.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn init_with_views(
+        &mut self,
+        aff_view: &AffReaderView,
+        cb_variants: u32,
+        cb_k: u32,
+        cb_pair: u32,
+        cb_values: &[f32],
+        vram_budget_gib_per_gpu: f64,
+        n_layer: u32,
+        n_expert: u32,
+        batch_tok: u32,
+        k: u32,
+    ) -> Result<(), GpuError> {
+        let mut err = [0 as c_char; 512];
+        let ok = (self.api.placement_init_with_views)(
+            self.ptr.as_ptr(),
+            aff_view,
+            cb_variants,
+            cb_k,
+            cb_pair,
+            cb_values.as_ptr(),
+            cb_values.len(),
+            vram_budget_gib_per_gpu,
+            n_layer,
+            n_expert,
+            batch_tok,
+            k,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        if ok {
+            Ok(())
+        } else {
+            Err(GpuError::Api(cbuf_to_string(&err)))
+        }
+    }
+
     pub fn set_rank_plan(&mut self, devs: &[i32]) {
         unsafe { (self.api.placement_set_rank_plan)(self.ptr.as_ptr(), devs.as_ptr(), devs.len()) }
     }
@@ -135,6 +176,12 @@ impl PlacementHandle {
     }
 
     /// # Safety
+    /// Pointers inside `pool_view` must remain valid while this placement uses the pool.
+    pub unsafe fn set_host_pool_view(&mut self, pool_view: &AffHostPoolView) -> bool {
+        (self.api.placement_set_host_pool_view)(self.ptr.as_ptr(), pool_view)
+    }
+
+    /// # Safety
     /// `host_pool_mut` must point to a valid mutable `aff::HostExpertPool` outliving this placement.
     pub unsafe fn engine_init(
         &mut self,
@@ -145,6 +192,28 @@ impl PlacementHandle {
         let ok = (self.api.placement_engine_init)(
             self.ptr.as_ptr(),
             host_pool_mut,
+            cfg,
+            err.as_mut_ptr(),
+            err.len(),
+        );
+        if ok {
+            Ok(())
+        } else {
+            Err(GpuError::Api(cbuf_to_string(&err)))
+        }
+    }
+
+    /// # Safety
+    /// Pointers inside `pool_view` must outlive placement engine usage.
+    pub unsafe fn engine_init_view(
+        &mut self,
+        pool_view: Option<&AffHostPoolView>,
+        cfg: &AffPlacementEngineConfig,
+    ) -> Result<(), GpuError> {
+        let mut err = [0 as c_char; 512];
+        let ok = (self.api.placement_engine_init_view)(
+            self.ptr.as_ptr(),
+            pool_view.map_or(ptr::null(), |v| v as *const AffHostPoolView),
             cfg,
             err.as_mut_ptr(),
             err.len(),
@@ -221,6 +290,39 @@ impl PlacementHandle {
             route.map_or(ptr::null(), |r| r.as_ptr()),
             block_wait_ev.map_or(ptr::null(), |e| e.as_ptr()),
             block_wait_done,
+        )
+    }
+
+    /// Single-FFI-call dispatch fetching per-rank device pointers from `dense`.
+    ///
+    /// # Safety
+    /// Pointers (`sel`, `w`, `handled`) and device state must remain valid for the dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn run_batch_from_dense(
+        &mut self,
+        dense: &mut DenseGpuHandle,
+        layer: u32,
+        sel: *const u32,
+        w: *const f32,
+        nb_tok: u32,
+        k: u32,
+        hidden: u32,
+        inter: u32,
+        limit: f32,
+        handled: *mut u8,
+    ) -> u32 {
+        (self.api.placement_run_batch_from_dense)(
+            self.ptr.as_ptr(),
+            dense.as_mut_ptr(),
+            layer,
+            sel,
+            w,
+            nb_tok,
+            k,
+            hidden,
+            inter,
+            limit,
+            handled,
         )
     }
 

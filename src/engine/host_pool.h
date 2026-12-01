@@ -172,6 +172,10 @@ public:
   // entire difference between this being useful and not.
   const uint8_t* base() const noexcept { return base_; }
   uint64_t bytes() const noexcept { return alloc_bytes_; }
+  uint32_t n_layer() const noexcept { return n_layer_; }
+  uint32_t n_expert() const noexcept { return n_expert_; }
+  uint64_t stage0() const noexcept { return stage0_; }
+  const int64_t* slots_data() const noexcept { return slot_.empty() ? nullptr : slot_.data(); }
 
   const HostPoolStats& stats() const {
     st_.ssd_reads = ssd_reads_.load(std::memory_order_relaxed);

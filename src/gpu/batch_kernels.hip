@@ -148,7 +148,7 @@ __global__ __launch_bounds__(QTok * 8u) void batch_quant_fp8_kernel(
     Src src, uint8_t* __restrict__ out,
     float* __restrict__ scales, uint32_t dim, uint32_t nb, uint32_t x_off) {
   static_assert(QTok == 8u || QTok == 16u || QTok == 32u, "QTok must be 8, 16, or 32");
-  __shared__ float tile[128][QTok + 1];
+  __shared__ float tile[128][QTok];
   __shared__ float part[8][QTok];
   __shared__ float smax[QTok];
 
@@ -174,7 +174,7 @@ __global__ __launch_bounds__(QTok * 8u) void batch_quant_fp8_kernel(
         constexpr uint32_t kSignMask = 0x96696996u ^ 0xA53C965Au;
         if ((kSignMask >> (k & 31u)) & 1u) v = -v;
       }
-      tile[k][tt] = v;
+      tile[k][tt ^ ((k >> 4) & 7u)] = v;
       if constexpr (!Hadamard32) m = fmaxf(m, fabsf(v));
     }
     if constexpr (Hadamard32) {
@@ -185,9 +185,11 @@ __global__ __launch_bounds__(QTok * 8u) void batch_quant_fp8_kernel(
           for (uint32_t b32 = 0; b32 < 4u; ++b32) {
             for (uint32_t pair_idx = kk; pair_idx < 16u; pair_idx += 8u) {
               const uint32_t base = b32 * 32u + (pair_idx / stride) * (2u * stride) + (pair_idx % stride);
-              const float a = tile[base][tt], b = tile[base + stride][tt];
-              tile[base][tt] = a + b;
-              tile[base + stride][tt] = a - b;
+              const uint32_t col_a = tt ^ ((base >> 4) & 7u);
+              const uint32_t col_b = tt ^ (((base + stride) >> 4) & 7u);
+              const float a = tile[base][col_a], b = tile[base + stride][col_b];
+              tile[base][col_a] = a + b;
+              tile[base + stride][col_b] = a - b;
             }
           }
         }
@@ -197,8 +199,9 @@ __global__ __launch_bounds__(QTok * 8u) void batch_quant_fp8_kernel(
 #pragma unroll
         for (uint32_t i = 0; i < 16; ++i) {
           const uint32_t k = kk + i * 8;
-          const float v = tile[k][tt] * 0.17677669529663689f;
-          tile[k][tt] = v;
+          const uint32_t col = tt ^ ((k >> 4) & 7u);
+          const float v = tile[k][col] * 0.17677669529663689f;
+          tile[k][col] = v;
           m = fmaxf(m, fabsf(v));
         }
       }
@@ -230,8 +233,10 @@ __global__ __launch_bounds__(QTok * 8u) void batch_quant_fp8_kernel(
       for (uint32_t q = 0; q < 4; ++q) {
         float v[4];
 #pragma unroll
-        for (uint32_t j = 0; j < 4; ++j)
-          v[j] = fminf(fmaxf(tile[wk + q * 4 + j][wt] * inv, -448.0f), 448.0f);
+        for (uint32_t j = 0; j < 4; ++j) {
+          const uint32_t k = wk + q * 4 + j;
+          v[j] = fminf(fmaxf(tile[k][wt ^ ((k >> 4) & 7u)] * inv, -448.0f), 448.0f);
+        }
         int pk = 0;
         pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[0], v[1], pk, false);
         pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[2], v[3], pk, true);
@@ -257,8 +262,9 @@ __global__ __launch_bounds__(QTok * 8u) void batch_quant_fp8_kernel(
 // Batching eight loads before the adds breaks the chain without touching the ORDER of the adds:
 // they are still z ascending, one accumulator, no tree and no atomic. Bit-identical by
 // construction, which is what the fixed order above requires.
-__global__ void splitk_reduce_kernel(const float* __restrict__ ws, float* __restrict__ y,
-                                     uint32_t rows, uint32_t nb, uint32_t ksplit) {
+__global__ __launch_bounds__(256) void splitk_reduce_kernel(
+    const float* __restrict__ ws, float* __restrict__ y, uint32_t rows, uint32_t nb,
+    uint32_t ksplit) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
   const size_t n = (size_t)rows * nb;
   if (i >= n) return;
@@ -337,9 +343,23 @@ SplitKWs* select_splitk_slot(int dev, hipStream_t st) {
 }
 
 float* splitk_buf_with_ctr(size_t need, unsigned int** ctr_out, hipStream_t st = nullptr) {
-  int dev = 0;
-  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxGpuDevices) return nullptr;
-  SplitKWs* const wp = select_splitk_slot(dev, st);
+  SplitKWs* wp = nullptr;
+  int dev = -1;
+  if (st != nullptr) {
+    for (int d = 0; d < kMaxGpuDevices && !wp; ++d) {
+      for (uint32_t i = 0; i < kMaxSplitKStreams; ++i) {
+        if (g_skws[d][i].bound && g_skws[d][i].stream == st) {
+          wp = &g_skws[d][i];
+          dev = d;
+          break;
+        }
+      }
+    }
+  }
+  if (!wp) {
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxGpuDevices) return nullptr;
+    wp = select_splitk_slot(dev, st);
+  }
   SplitKWs& w = *wp;
   const size_t total_need = (size_t)kSplitCtrFloats + need;
   if (w.n < total_need) {
@@ -451,8 +471,9 @@ __device__ __forceinline__ wmma::i2v load_frag8_ps(const uint8_t* __restrict__ W
   return f;
 }
 
-__global__ void preshuffle_fp8_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst,
-                                      uint32_t cols, uint32_t ktiles, uint32_t groups) {
+__global__ __launch_bounds__(256) void preshuffle_fp8_kernel(
+    const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, uint32_t cols, uint32_t ktiles,
+    uint32_t groups) {
   const uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
   if (g >= groups) return;
   const uint32_t lane = g & 31u, kt = (g >> 5) % ktiles, rt = (g >> 5) / ktiles;
@@ -915,11 +936,13 @@ __device__ __forceinline__ void gemm_fp8_body(
 }
 
 inline uint32_t gemm_swizzle_group_m() {
-  const char* s = std::getenv("AFF_GEMM_SWIZZLE");
-  if (!s || !*s) return 8u;
-  if (s[0] == '0' && s[1] == '\0') return 0u;
-  const long v = std::strtol(s, nullptr, 10);
-  return v > 0 ? (uint32_t)v : 0u;
+  return AFF_CACHED_ENV_U32(gemm_swizzle, []() -> uint32_t {
+    const char* s = std::getenv("AFF_GEMM_SWIZZLE");
+    if (!s || !*s) return 8u;
+    if (s[0] == '0' && s[1] == '\0') return 0u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v > 0 ? (uint32_t)v : 0u;
+  }());
 }
 
 template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, uint32_t MTW = 1u,
@@ -1252,10 +1275,10 @@ __device__ __forceinline__ void gemm_fp8_grouped_b32_body(
           mm = fmaxf(mm, fabsf(v));
         }
       }
-      mm = fmaxf(mm, __shfl_xor(mm, 8, 32));
-      mm = fmaxf(mm, __shfl_xor(mm, 4, 32));
-      mm = fmaxf(mm, __shfl_xor(mm, 2, 32));
-      mm = fmaxf(mm, __shfl_xor(mm, 1, 32));
+      mm = fmaxf(mm, aff::dpp_xor_lane<8u>(mm));
+      mm = fmaxf(mm, aff::dpp_xor_lane<4u>(mm));
+      mm = fmaxf(mm, aff::dpp_xor_lane<2u>(mm));
+      mm = fmaxf(mm, aff::dpp_xor_lane<1u>(mm));
       if (wt < n_cols) {
         const float scale = (mm > 0.0f) ? (mm * (1.0f / 448.0f)) : 1.0f;
         if (rk == 0u) Qs[(size_t)(col_blk + wt) * nkb + kb] = scale;
@@ -2539,10 +2562,10 @@ __global__ __launch_bounds__(kTokPerBlk * kBlkStripe) void batch_rms_norm_rope_k
 // The same on a bf16 buffer. Rotating in f32 and rounding once is what the f32 form does too — it
 // reads two floats that were themselves rounded on the way in — so the only difference is where the
 // bytes live.
-__global__ void batch_rope_tail_bf16_kernel(uint16_t* __restrict__ x, uint32_t n_head,
-                                            uint32_t head_dim, uint32_t nb, uint32_t n_rot,
-                                            uint32_t pos0, float freq_scale, float theta_scale,
-                                            float ext_factor, float lo, float hi, float sin_sign) {
+__global__ __launch_bounds__(256) void batch_rope_tail_bf16_kernel(
+    uint16_t* __restrict__ x, uint32_t n_head, uint32_t head_dim, uint32_t nb, uint32_t n_rot,
+    uint32_t pos0, float freq_scale, float theta_scale, float ext_factor, float lo, float hi,
+    float sin_sign) {
   const uint32_t pairs = n_rot / 2;
   const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t b = t % nb, rest = t / nb;
@@ -2589,8 +2612,8 @@ __device__ __forceinline__ uint16_t o_fp8_qdq_wave32(uint16_t bits) {
 
 // One wave32 owns one (block_of_32_dims, token b) in dim-major [dim][nb] bf16 layout.
 template <bool HwFp8 = true>
-__global__ void batch_o_fp8_qdq_bf16_kernel(uint16_t* __restrict__ x, uint32_t n_blocks32,
-                                            uint32_t nb) {
+__global__ __launch_bounds__(256) void batch_o_fp8_qdq_bf16_kernel(
+    uint16_t* __restrict__ x, uint32_t n_blocks32, uint32_t nb) {
   const uint32_t wid = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const uint32_t lane = threadIdx.x & 31u;
   const uint32_t total = n_blocks32 * nb;
@@ -2601,7 +2624,8 @@ __global__ void batch_o_fp8_qdq_bf16_kernel(uint16_t* __restrict__ x, uint32_t n
 }
 
 template <bool HwFp8 = true>
-__global__ void o_fp8_qdq_f32_kernel(float* __restrict__ x, uint32_t n_blocks32) {
+__global__ __launch_bounds__(256) void o_fp8_qdq_f32_kernel(float* __restrict__ x,
+                                                            uint32_t n_blocks32) {
   const uint32_t blk = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
   const uint32_t lane = threadIdx.x & 31u;
   if (blk >= n_blocks32) return;
@@ -2610,8 +2634,9 @@ __global__ void o_fp8_qdq_f32_kernel(float* __restrict__ x, uint32_t n_blocks32)
 }
 
 // gate is clamped on ONE side, up on BOTH — see engine/ops.cpp, this asymmetry is from the model.
-__global__ void batch_swiglu_kernel(const float* __restrict__ g, const float* __restrict__ u,
-                                    float* __restrict__ out, uint64_t n, float limit) {
+__global__ __launch_bounds__(256) void batch_swiglu_kernel(
+    const float* __restrict__ g, const float* __restrict__ u, float* __restrict__ out, uint64_t n,
+    float limit) {
   const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i >= n) return;
   float gv = g[i], uv = u[i];
@@ -2889,9 +2914,9 @@ __global__ __launch_bounds__(kTrTile * kTrRows) void batch_transpose_multi_kerne
 // its dims have been read. Everything after it is elementwise, and the transpose has to touch every
 // element anyway — so the scale and the rope ride on the transpose. The one below produces the scale
 // and nothing else.
-__global__ void batch_head_rms_inv_kernel(const float* __restrict__ x, float* __restrict__ inv,
-                                          uint32_t n_head, uint32_t head_dim, uint32_t nb,
-                                          float eps) {
+__global__ __launch_bounds__(256) void batch_head_rms_inv_kernel(
+    const float* __restrict__ x, float* __restrict__ inv, uint32_t n_head, uint32_t head_dim,
+    uint32_t nb, float eps) {
   const uint32_t t = blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t b = t % nb, h = t / nb;
   if (h >= n_head) return;
@@ -3098,8 +3123,10 @@ __device__ inline void hc_gates_lane(const float* __restrict__ mix, uint32_t nb,
 }
 
 static inline bool mhc_mix_fast_enabled() {
-  const char* s = std::getenv("AFF_MHC_MIX_FAST");
-  return !(s && s[0] == '0' && s[1] == '\0');
+  return AFF_CACHED_ENV_BOOL(mhc_mix_fast, [] {
+    const char* s = std::getenv("AFF_MHC_MIX_FAST");
+    return !(s && s[0] == '0' && s[1] == '\0');
+  }());
 }
 
 // Single-barrier DPP wave-butterfly + Kahan reduction across kBlkStripe (=64) stripes per token.
@@ -3646,7 +3673,7 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_head_gate_kernel(
         for (uint32_t b = 0; b < NB; ++b) o[b] += v[b] * s_pre[h * NB + b];
       };
       if constexpr (NH <= 4u) {
-#pragma unroll
+#pragma nounroll
         for (uint32_t h = 0; h < NH; ++h) step_h(h);
       } else {
 #pragma unroll 2
@@ -3671,7 +3698,7 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_head_gate_kernel(
         for (uint32_t b = 0; b < NB; ++b) o[b] += v[b] * s_pre[h * NB + b];
       };
       if constexpr (NH <= 4u) {
-#pragma unroll
+#pragma nounroll
         for (uint32_t h = 0; h < NH; ++h) step_h(h);
       } else {
 #pragma unroll 2
@@ -3937,7 +3964,7 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_v41_collapse_sq_kernel(
         }
       };
       if constexpr (NH <= 4u) {
-#pragma unroll
+#pragma nounroll
         for (uint32_t h = 0; h < NH; ++h) step_h(h);
       } else {
 #pragma unroll 2
@@ -3980,7 +4007,7 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_v41_collapse_sq_kernel(
         }
       };
       if constexpr (NH <= 4u) {
-#pragma unroll
+#pragma nounroll
         for (uint32_t h = 0; h < NH; ++h) step_h(h);
       } else {
 #pragma unroll 2
@@ -4026,7 +4053,7 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
     float* __restrict__ pre_out, float* __restrict__ post_out, float* __restrict__ comb_out,
     const float* __restrict__ nw, float* __restrict__ norm, uint8_t* __restrict__ q8,
     float* __restrict__ qs, uint32_t n_embd, uint64_t hc_dim, uint32_t n_part, uint32_t iters,
-    float hc_eps, float rms_eps) {
+    float hc_eps, float rms_eps, uint32_t live = NB) {
   __shared__ float s_inv[NB];
   __shared__ float s_wmax[2][4][NB];
   __shared__ float s_inv_sc[2][NB];
@@ -4078,8 +4105,10 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
   if (q8) {
     const uint32_t win = tid >> 7;
     const uint32_t wave_in_win = (tid >> 5) & 3u;
+    const uint32_t live_nb = (live < NB) ? live : NB;
 #pragma unroll
     for (uint32_t b = 0; b < NB; ++b) {
+      if (b >= live_nb) break;
       const float av = (d < n_embd) ? fabsf(v[b]) : 0.0f;
       const float wm = aff::wave_reduce_max_dpp(av);
       if ((tid & 31u) == 0u) s_wmax[win][wave_in_win][b] = wm;
@@ -4088,7 +4117,7 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
     const uint32_t nkb = n_embd >> 7;
     const uint32_t kb = blockIdx.x * 2 + win;
     const uint32_t lb = tid & 127u;
-    if (lb < NB) {
+    if (lb < live_nb) {
       const float m = fmaxf(fmaxf(s_wmax[win][0][lb], s_wmax[win][1][lb]),
                             fmaxf(s_wmax[win][2][lb], s_wmax[win][3][lb]));
       const float sc = m > 0.0f ? m * (1.0f / 448.0f) : 1.0f;
@@ -4101,30 +4130,36 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
     static_assert((NB & 1u) == 0u, "NB must be even");
 #pragma unroll
     for (uint32_t b = 0; b < NB; b += 2u) {
+      if (b >= live_nb) break;
+      const bool has_b1 = (b + 1u) < live_nb;
       uint32_t qb0 = 0u, qb1 = 0u;
       if (d < n_embd) {
         const float t0 = fminf(fmaxf(v[b] * s_inv_sc[win][b], -448.0f), 448.0f);
-        const float t1 = fminf(fmaxf(v[b + 1u] * s_inv_sc[win][b + 1u], -448.0f), 448.0f);
+        const float t1 =
+            has_b1 ? fminf(fmaxf(v[b + 1u] * s_inv_sc[win][b + 1u], -448.0f), 448.0f) : 0.0f;
         const int pk = __builtin_amdgcn_cvt_pk_fp8_f32(t0, t1, 0, false);
         qb0 = (uint32_t)pk & 0xffu;
         qb1 = ((uint32_t)pk >> 8) & 0xffu;
       }
       const uint32_t p1_0 = aff::dpp_xor_lane<1u>(qb0);
-      const uint32_t p1_1 = aff::dpp_xor_lane<1u>(qb1);
       const uint32_t pair0 = ((tid & 1u) == 0u) ? (qb0 | (p1_0 << 8)) : 0u;
-      const uint32_t pair1 = ((tid & 1u) == 0u) ? (qb1 | (p1_1 << 8)) : 0u;
       const uint32_t p2_0 = aff::dpp_xor_lane<2u>(pair0);
-      const uint32_t p2_1 = aff::dpp_xor_lane<2u>(pair1);
       const uint32_t quad0 = pair0 | (p2_0 << 16);
-      const uint32_t quad1 = pair1 | (p2_1 << 16);
+      uint32_t quad1 = 0u;
+      if (has_b1) {
+        const uint32_t p1_1 = aff::dpp_xor_lane<1u>(qb1);
+        const uint32_t pair1 = ((tid & 1u) == 0u) ? (qb1 | (p1_1 << 8)) : 0u;
+        const uint32_t p2_1 = aff::dpp_xor_lane<2u>(pair1);
+        quad1 = pair1 | (p2_1 << 16);
+      }
       if (vec4_q8) {
         if ((tid & 3u) == 0u) {
           *(uint32_t*)(q8 + (size_t)b * n_embd + d) = quad0;
-          *(uint32_t*)(q8 + (size_t)(b + 1u) * n_embd + d) = quad1;
+          if (has_b1) *(uint32_t*)(q8 + (size_t)(b + 1u) * n_embd + d) = quad1;
         }
       } else if (d < n_embd) {
         q8[(size_t)b * n_embd + d] = (uint8_t)qb0;
-        q8[(size_t)(b + 1u) * n_embd + d] = (uint8_t)qb1;
+        if (has_b1) q8[(size_t)(b + 1u) * n_embd + d] = (uint8_t)qb1;
       }
     }
   }
@@ -4174,15 +4209,11 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
 // a single store, so an instantiation would buy nothing and the comma in a two-parameter template
 // argument list does not survive the launch macro.
 template <uint32_t NH>
-__global__ void batch_hc_expand_reg_kernel(uint16_t* out_hc,
-                                           float* __restrict__ block,
-                                           const uint16_t* hc,
-                                           const float* __restrict__ post,
-                                           const float* __restrict__ comb, uint32_t n_embd,
-                                           uint32_t nb, int zb, float* __restrict__ tap,
-                                           uint32_t b_lo, uint32_t n_keep, uint32_t row0,
-                                           uint32_t rows_cap, uint32_t row_stride,
-                                           uint32_t slot_off) {
+__global__ __launch_bounds__(256) void batch_hc_expand_reg_kernel(
+    uint16_t* out_hc, float* __restrict__ block, const uint16_t* hc,
+    const float* __restrict__ post, const float* __restrict__ comb, uint32_t n_embd, uint32_t nb,
+    int zb, float* __restrict__ tap, uint32_t b_lo, uint32_t n_keep, uint32_t row0,
+    uint32_t rows_cap, uint32_t row_stride, uint32_t slot_off) {
   const uint64_t t = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t b = (uint32_t)(t % nb), d = (uint32_t)(t / nb);
   if (d >= n_embd) return;
@@ -4210,7 +4241,7 @@ __global__ void batch_hc_expand_reg_kernel(uint16_t* out_hc,
 }
 
 template <uint32_t NH>
-__global__ void batch_hc_expand_reg_vec4_kernel(
+__global__ __launch_bounds__(256) void batch_hc_expand_reg_vec4_kernel(
     uint16_t* out_hc, float* __restrict__ block, const uint16_t* hc,
     const float* __restrict__ post, const float* __restrict__ comb, uint32_t n_embd, uint32_t nb,
     int zb, float* __restrict__ tap, uint32_t b_lo, uint32_t n_keep, uint32_t row0,
@@ -4267,8 +4298,8 @@ __global__ void batch_hc_expand_reg_vec4_kernel(
   }
 }
 
-__global__ void batch_hc_add_kernel(float* __restrict__ dst, const float* __restrict__ src,
-                                    uint64_t n) {
+__global__ __launch_bounds__(256) void batch_hc_add_kernel(float* __restrict__ dst,
+                                                         const float* __restrict__ src, uint64_t n) {
   const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] += src[i];
 }
@@ -4276,8 +4307,9 @@ __global__ void batch_hc_add_kernel(float* __restrict__ dst, const float* __rest
 // The same, into the bf16 hyper-connection lane. Only a layer with NO control reaches this: it adds
 // the sublayer's block into lane 0 and leaves the other lanes alone. `ZB` as above — one thread per
 // element of `src`, so the zero rides the pass that was already reading it.
-__global__ void batch_hc_add_bf16_kernel(uint16_t* __restrict__ dst, float* __restrict__ src,
-                                         uint64_t n, int zb) {
+__global__ __launch_bounds__(256) void batch_hc_add_bf16_kernel(uint16_t* __restrict__ dst,
+                                                              float* __restrict__ src, uint64_t n,
+                                                              int zb) {
   const uint64_t i = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) {
     dst[i] = wmma::f32_to_bf16(wmma::bf16_to_f32(dst[i]) + src[i]);
@@ -4285,8 +4317,10 @@ __global__ void batch_hc_add_bf16_kernel(uint16_t* __restrict__ dst, float* __re
   }
 }
 
-__global__ void batch_hc_seed_kernel(const float* __restrict__ emb, uint16_t* __restrict__ hc,
-                                     uint32_t n_embd, uint32_t n_hc, uint32_t nb) {
+__global__ __launch_bounds__(256) void batch_hc_seed_kernel(const float* __restrict__ emb,
+                                                          uint16_t* __restrict__ hc,
+                                                          uint32_t n_embd, uint32_t n_hc,
+                                                          uint32_t nb) {
   const uint64_t t = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t b = (uint32_t)(t % nb), d = (uint32_t)(t / nb);
   if (d >= n_embd) return;
@@ -4294,9 +4328,10 @@ __global__ void batch_hc_seed_kernel(const float* __restrict__ emb, uint16_t* __
   for (uint32_t h = 0; h < n_hc; ++h) hc[((size_t)h * n_embd + d) * nb + b] = v;
 }
 
-__global__ void batch_hc_seed_bf16_kernel(const uint16_t* __restrict__ emb,
-                                          uint16_t* __restrict__ hc, uint32_t n_embd,
-                                          uint32_t n_hc, uint32_t n_live, uint32_t nb) {
+__global__ __launch_bounds__(256) void batch_hc_seed_bf16_kernel(const uint16_t* __restrict__ emb,
+                                                               uint16_t* __restrict__ hc,
+                                                               uint32_t n_embd, uint32_t n_hc,
+                                                               uint32_t n_live, uint32_t nb) {
   const uint64_t t = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t b = (uint32_t)(t % nb), d = (uint32_t)(t / nb);
   if (d >= n_embd) return;
@@ -4304,7 +4339,7 @@ __global__ void batch_hc_seed_bf16_kernel(const uint16_t* __restrict__ emb,
   for (uint32_t h = 0; h < n_hc; ++h) hc[((size_t)h * n_embd + d) * nb + b] = v;
 }
 
-__global__ void batch_hc_seed_draft_bf16_kernel(
+__global__ __launch_bounds__(256) void batch_hc_seed_draft_bf16_kernel(
     const uint16_t* __restrict__ row0_bf16, const uint16_t* __restrict__ noise_bf16,
     uint16_t* __restrict__ hc, float* __restrict__ pre_prev, uint32_t n_embd, uint32_t n_hc,
     uint32_t n_live, uint32_t nb) {
@@ -4327,14 +4362,15 @@ __global__ void batch_hc_seed_draft_bf16_kernel(
 
 // The same gather out of a bf16 dim-major buffer — the hyper-connection lanes, which the host reads
 // one token at a time at the end of a chunk.
-__global__ void batch_column_bf16_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst,
-                                         uint32_t n, uint32_t nb, uint32_t b) {
+__global__ __launch_bounds__(256) void batch_column_bf16_kernel(
+    const uint16_t* __restrict__ src, float* __restrict__ dst, uint32_t n, uint32_t nb,
+    uint32_t b) {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = wmma::bf16_to_f32(src[(size_t)i * nb + b]);
 }
 
-__global__ void batch_column_f32_kernel(const float* __restrict__ src, float* __restrict__ dst,
-                                        uint32_t n, uint32_t nb, uint32_t b) {
+__global__ __launch_bounds__(256) void batch_column_f32_kernel(
+    const float* __restrict__ src, float* __restrict__ dst, uint32_t n, uint32_t nb, uint32_t b) {
   const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
   if (i < n) dst[i] = src[(size_t)i * nb + b];
 }
@@ -4354,10 +4390,10 @@ __global__ void batch_column_f32_kernel(const float* __restrict__ src, float* __
 //
 // `b_lo` is where this sub-batch's kept tokens start: a chunk that straddles the trailing window
 // keeps only its tail, and the row a token lands on is `row0 + (b - b_lo)`.
-__global__ void batch_hc_tap_kernel(const uint16_t* __restrict__ hc, float* __restrict__ tap,
-                                    uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t b_lo,
-                                    uint32_t n_keep, uint32_t row0, uint32_t rows_cap,
-                                    uint32_t row_stride, uint32_t slot_off) {
+__global__ __launch_bounds__(256) void batch_hc_tap_kernel(
+    const uint16_t* __restrict__ hc, float* __restrict__ tap, uint32_t n_embd, uint32_t n_hc,
+    uint32_t nb, uint32_t b_lo, uint32_t n_keep, uint32_t row0, uint32_t rows_cap,
+    uint32_t row_stride, uint32_t slot_off) {
   const uint64_t t = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
   const uint32_t b = (uint32_t)(t % n_keep), d = (uint32_t)(t / n_keep);
   if (d >= n_embd) return;
@@ -4376,8 +4412,9 @@ __global__ __launch_bounds__(kArgmaxThr) void batch_argmax_kernel(const float* _
                                                                   uint32_t rows, uint32_t nb,
                                                                   uint32_t row0, uint32_t y_rs,
                                                                   uint32_t y_cs) {
-  __shared__ float sv[kArgmaxThr];
-  __shared__ uint32_t si[kArgmaxThr];
+  constexpr uint32_t kWaves = kArgmaxThr / kWave;
+  __shared__ float sv[kWaves];
+  __shared__ uint32_t si[kWaves];
   const uint32_t b = blockIdx.x;
   float best = -INFINITY;
   uint32_t bi = 0;
@@ -4388,20 +4425,39 @@ __global__ __launch_bounds__(kArgmaxThr) void batch_argmax_kernel(const float* _
     const float v = y[(size_t)r * y_rs + (size_t)b * y_cs];
     if (v > best) { best = v; bi = r; }
   }
-  sv[threadIdx.x] = best;
-  si[threadIdx.x] = bi;
+  auto dpp_step = [&](auto tag) {
+    constexpr uint32_t L = decltype(tag)::value;
+    const float ov = aff::dpp_xor_lane<L>(best);
+    const uint32_t oi = aff::dpp_xor_lane<L>(bi);
+    if (ov > best || (ov == best && oi < bi)) { best = ov; bi = oi; }
+  };
+  dpp_step(std::integral_constant<uint32_t, 16u>{});
+  dpp_step(std::integral_constant<uint32_t, 8u>{});
+  dpp_step(std::integral_constant<uint32_t, 4u>{});
+  dpp_step(std::integral_constant<uint32_t, 2u>{});
+  dpp_step(std::integral_constant<uint32_t, 1u>{});
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t wave = threadIdx.x >> 5;
+  if (lane == 0u) {
+    sv[wave] = best;
+    si[wave] = bi;
+  }
   aff::lds_barrier();
-  for (uint32_t s = kArgmaxThr / 2; s; s >>= 1) {
-    if (threadIdx.x < s) {
-      const float ov = sv[threadIdx.x + s];
-      const uint32_t oi = si[threadIdx.x + s];
-      if (ov > sv[threadIdx.x] || (ov == sv[threadIdx.x] && oi < si[threadIdx.x])) {
-        sv[threadIdx.x] = ov; si[threadIdx.x] = oi;
+  if (!threadIdx.x) {
+    float bval = sv[0];
+    uint32_t bind = si[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < kWaves; ++w) {
+      const float ov = sv[w];
+      const uint32_t oi = si[w];
+      if (ov > bval || (ov == bval && oi < bind)) {
+        bval = ov;
+        bind = oi;
       }
     }
-    aff::lds_barrier();
+    out[b] = bval;
+    out[(size_t)nb + b] = (float)(row0 + bind);
   }
-  if (!threadIdx.x) { out[b] = sv[0]; out[(size_t)nb + b] = (float)(row0 + si[0]); }
 }
 
 // One block per 256 rows of the band, so the whole thing is one grid-wide argmax done in two
@@ -4550,9 +4606,9 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_kernel(
 // contiguously. `max` is associative and commutative and the packed key is a total order, so the
 // fold lands on the same winner on every card whatever order it visits them in — which is what
 // makes the rank count free here, where a float sum would have needed a fixed order.
-__global__ void markov_combine_kernel(const unsigned long long* __restrict__ a,
-                                      const unsigned long long* __restrict__ peers, uint32_t npeer,
-                                      uint32_t* __restrict__ ids, uint32_t col) {
+__global__ __launch_bounds__(64) void markov_combine_kernel(
+    const unsigned long long* __restrict__ a, const unsigned long long* __restrict__ peers,
+    uint32_t npeer, uint32_t* __restrict__ ids, uint32_t col) {
   if (threadIdx.x) return;
   uint64_t k = *a;
   for (uint32_t j = 0; j < npeer; ++j) {
@@ -4729,7 +4785,12 @@ __device__ __forceinline__ void markov_step_pruned_body(
         if (k >= seed_key && k > wave_best) wave_best = k;
         if (tot > best_val) best_val = tot;
       }
+#ifdef __HIP_DEVICE_COMPILE__
+      best_val = __builtin_bit_cast(
+          float, __builtin_amdgcn_readfirstlane(__builtin_bit_cast(int, best_val)));
+#else
       best_val = __shfl(best_val, 0, 32);
+#endif
     }
   }
   if (!lane && wave_best) atomicMax(&s_best, (unsigned long long)wave_best);
@@ -4822,9 +4883,9 @@ __global__ __launch_bounds__(32) void markov_combine_p2p_kernel(
 // `a` is this card's plane and `peers` the copies of the others', staged back to back. Each is
 // [2][nb]: value at [t], id-as-float at [nb + t]. Ids are under 2^24 so the float holds them
 // exactly. npeer == 0 is the identity, which is what "no other card had a band" means.
-__global__ void batch_head_combine_kernel(const float* __restrict__ a,
-                                          const float* __restrict__ peers, uint32_t npeer,
-                                          uint32_t* __restrict__ ids, uint32_t n, uint32_t nb) {
+__global__ __launch_bounds__(kNarrowTok) void batch_head_combine_kernel(
+    const float* __restrict__ a, const float* __restrict__ peers, uint32_t npeer,
+    uint32_t* __restrict__ ids, uint32_t n, uint32_t nb) {
   const uint32_t t = threadIdx.x;
   if (t >= n) return;
   uint64_t k = markov_key(a[t], (uint32_t)a[(size_t)nb + t]);
@@ -5748,9 +5809,20 @@ uint64_t batch_splitk_epoch_hip() {
 }
 
 void batch_splitk_release_hip(void* stream) {
+  const hipStream_t st = (hipStream_t)stream;
+  if (st != nullptr) {
+    for (int d = 0; d < kMaxGpuDevices; ++d) {
+      for (uint32_t i = 0; i < kMaxSplitKStreams; ++i) {
+        if (g_skws[d][i].bound && g_skws[d][i].stream == st) {
+          g_skws[d][i].bound = false;
+          g_skws[d][i].stream = nullptr;
+        }
+      }
+    }
+    return;
+  }
   int dev = 0;
   if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxGpuDevices) return;
-  const hipStream_t st = (hipStream_t)stream;
   for (uint32_t i = 0; i < kMaxSplitKStreams; ++i) {
     if (g_skws[dev][i].bound && g_skws[dev][i].stream == st) {
       g_skws[dev][i].bound = false;
@@ -5876,8 +5948,10 @@ void batch_rope_tail_bf16_hip(uint16_t* x, uint32_t n_head, uint32_t head_dim, u
 }
 
 inline bool hw_oqdq_enabled() {
-  const char* s = std::getenv("AFF_HW_OQDQ");
-  return !(s && *s && std::strcmp(s, "0") == 0);
+  return AFF_CACHED_ENV_BOOL(hw_oqdq, [] {
+    const char* s = std::getenv("AFF_HW_OQDQ");
+    return !(s && *s && std::strcmp(s, "0") == 0);
+  }());
 }
 
 void batch_o_fp8_qdq_bf16_hip(uint16_t* x, uint32_t n_blocks32, uint32_t nb, void* stream) {
@@ -6132,7 +6206,7 @@ void batch_hc_fused_narrow_hip(const uint16_t* hc, const float* mix, const float
                                float* comb, float* cur, float* norm, float* part, uint8_t* q8,
                                float* qs, uint32_t n_embd, uint32_t n_hc, uint32_t nb,
                                uint32_t iters, float hc_eps, float rms_eps, int has_control,
-                               void* stream, const float* pre_in) {
+                               void* stream, const float* pre_in, uint32_t live) {
   // Not a size the caller may vary: the arena is kNarrowTok columns wide and NB below is that
   // constant. A different width here would read past the plane it was told to reduce.
   if (nb != kNarrowTok || !part) {
@@ -6149,10 +6223,11 @@ void batch_hc_fused_narrow_hip(const uint16_t* hc, const float* mix, const float
   // TWO partial planes. The expand kernel reads the first (every block re-derives the gates from
   // it) and writes the second, and one plane would let block 0's write race block 5's read.
   float* const part2 = part + (size_t)kHcnChunks * NB;
-  static const bool v41_hc_fused = [] {
+  const bool v41_hc_fused = AFF_CACHED_ENV_BOOL(v41_hc_fused, []() {
     const char* s = std::getenv("AFF_V41_HC_FUSED");
     return !s || !*s || std::strcmp(s, "0") != 0;
-  }();
+  }());
+  const uint32_t live_nb = std::min(live, NB);
   if (has_control && pre_in && v41_hc_fused) {
     const uint32_t v41_part = std::min<uint32_t>(kHcnChunks, nblk);
 #define AFF_HCN_V41(NH, FAST)                                                                     \
@@ -6161,7 +6236,7 @@ void batch_hc_fused_narrow_hip(const uint16_t* hc, const float* mix, const float
                 cur, part, part2, n_embd, v41_part);                                              \
     AFF_BLAUNCH((hcn_norm_v41_kernel<NB, NH, FAST>), dim3(nblk), t, 0, st, cur, part2, part, mix, \
                 scale, base, pre, post, comb, nw, norm, q8, qs, n_embd, (uint64_t)n_embd * NH,    \
-                v41_part, iters, hc_eps, rms_eps);                                                \
+                v41_part, iters, hc_eps, rms_eps, live_nb);                                       \
   } while (0)
     if (fast) {
       if (n_hc == 1)      { AFF_HCN_V41(1, true); }
@@ -6280,7 +6355,8 @@ void batch_hc_norm_v41_only_hip(const float* cur, const float* mix, const float*
                                 const float* base, const float* nw, float* pre, float* post,
                                 float* comb, float* norm, float* part, uint8_t* q8, float* qs,
                                 uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t n_part,
-                                uint32_t iters, float hc_eps, float rms_eps, void* stream) {
+                                uint32_t iters, float hc_eps, float rms_eps, void* stream,
+                                uint32_t live) {
   if (nb != kNarrowTok || !part) {
     aff::ui::fatal("batch_hc_norm_v41_only: nb=%u is not the %u-column arena\n", nb,
                    kNarrowTok);
@@ -6291,6 +6367,7 @@ void batch_hc_norm_v41_only_hip(const float* cur, const float* mix, const float*
     std::abort();
   }
   constexpr uint32_t NB = kNarrowTok;
+  const uint32_t live_clamped = std::min(live, NB);
   const hipStream_t st = (hipStream_t)stream;
   const dim3 t(kHcnThreads);
   const uint32_t nblk = (n_embd + kHcnThreads - 1) / kHcnThreads;
@@ -6299,7 +6376,7 @@ void batch_hc_norm_v41_only_hip(const float* cur, const float* mix, const float*
 #define AFF_HCN_V41_ONLY(NH, FAST)                                                                \
   AFF_BLAUNCH((hcn_norm_v41_kernel<NB, NH, FAST>), dim3(nblk), t, 0, st, cur, part2, part, mix,   \
               scale, base, pre, post, comb, nw, norm, q8, qs, n_embd, (uint64_t)n_embd * NH,      \
-              n_part, iters, hc_eps, rms_eps)
+              n_part, iters, hc_eps, rms_eps, live_clamped)
   if (fast) {
     if (n_hc == 1)      { AFF_HCN_V41_ONLY(1, true); }
     else if (n_hc == 2) { AFF_HCN_V41_ONLY(2, true); }
@@ -6618,8 +6695,10 @@ void router_hash_wt_hip(const float* logits, const uint32_t* sel, const uint32_t
 }
 
 static inline bool router_topk_v2_enabled() {
-  const char* s = std::getenv("AFF_ROUTER_TOPK_V2");
-  return !(s && s[0] == '0' && s[1] == '\0');
+  return AFF_CACHED_ENV_BOOL(router_topk_v2, [] {
+    const char* s = std::getenv("AFF_ROUTER_TOPK_V2");
+    return !(s && s[0] == '0' && s[1] == '\0');
+  }());
 }
 
 __device__ __forceinline__ uint64_t wave_min_u64_dpp(uint64_t v) {
@@ -6855,6 +6934,10 @@ void router_topk_hip(const float* logits, const float* bias, const uint8_t* resi
         hipLaunchKernelGGL((router_topk_v2_prefill_kernel<8u>), g, dim3(256u), 0,
                            (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
                            live, k, norm_topk_prob, routed_scaling, res_bias);
+      } else if (n_expert <= 384u) {
+        hipLaunchKernelGGL((router_topk_v2_prefill_kernel<12u>), g, dim3(256u), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           live, k, norm_topk_prob, routed_scaling, res_bias);
       } else {
         hipLaunchKernelGGL((router_topk_v2_prefill_kernel<16u>), g, dim3(256u), 0,
                            (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
@@ -6863,6 +6946,10 @@ void router_topk_hip(const float* logits, const float* bias, const uint8_t* resi
     } else {
       if (n_expert <= 256u) {
         hipLaunchKernelGGL((router_topk_v2_kernel<8u>), dim3(live), dim3(aff::kWave), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           k, norm_topk_prob, routed_scaling, res_bias);
+      } else if (n_expert <= 384u) {
+        hipLaunchKernelGGL((router_topk_v2_kernel<12u>), dim3(live), dim3(aff::kWave), 0,
                            (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
                            k, norm_topk_prob, routed_scaling, res_bias);
       } else {
@@ -7101,13 +7188,11 @@ void markov_combine_hip(const uint64_t* own, const uint64_t* peers, uint32_t npe
 // One fp32 confidence score a token. `cw` is [n_embd + rank] fp32 (the checkpoint's bf16 upcast at
 // load), `hidden_dm` is the un-normed collapsed hidden dim-major [n_embd][nb], `w1` is [vocab][rank]
 // bf16 replicated. Block b reduces over n_embd + rank with a shared tree; a block a token.
-__global__ void dspark_confidence_kernel(const float* __restrict__ cw,
-                                         const uint16_t* __restrict__ w1,
-                                         const float* __restrict__ hidden_dm,
-                                         const uint32_t* __restrict__ ids,
-                                         float* __restrict__ out, uint32_t n_embd, uint32_t rank,
-                                         uint32_t nb) {
-  __shared__ float s[256];
+__global__ __launch_bounds__(256) void dspark_confidence_kernel(
+    const float* __restrict__ cw, const uint16_t* __restrict__ w1,
+    const float* __restrict__ hidden_dm, const uint32_t* __restrict__ ids,
+    float* __restrict__ out, uint32_t n_embd, uint32_t rank, uint32_t nb) {
+  __shared__ float s[8];
   const uint32_t b = blockIdx.x;
   const uint32_t token = ids[b];
   float acc = 0.0f;
@@ -7116,13 +7201,17 @@ __global__ void dspark_confidence_kernel(const float* __restrict__ cw,
   const uint16_t* emb = w1 + (size_t)token * rank;
   for (uint32_t i = threadIdx.x; i < rank; i += blockDim.x)
     acc = fmaf(cw[n_embd + i], wmma::bf16_to_f32(emb[i]), acc);
-  s[threadIdx.x] = acc;
+  acc = aff::wave_reduce_add_dpp(acc);
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t wave = threadIdx.x >> 5;
+  if (lane == 0u) s[wave] = acc;
   aff::lds_barrier();
-  for (uint32_t o = blockDim.x / 2; o; o >>= 1) {
-    if (threadIdx.x < o) s[threadIdx.x] += s[threadIdx.x + o];
-    aff::lds_barrier();
+  if (!threadIdx.x) {
+    float tot = s[0];
+#pragma unroll
+    for (uint32_t w = 1u; w < 8u; ++w) tot += s[w];
+    out[b] = 1.0f / (1.0f + __expf(-tot));
   }
-  if (!threadIdx.x) out[b] = 1.0f / (1.0f + __expf(-s[0]));
 }
 
 void dspark_confidence_hip(const float* cw, const uint16_t* w1, const float* hidden_dm,
@@ -7443,8 +7532,10 @@ __global__ __launch_bounds__(kFp8G128Threads) void matvec_fp8_g128_multix_kernel
 }
 
 inline bool lmhead_nt_enabled() {
-  const char* v = std::getenv("AFF_LMHEAD_NT");
-  return !v || !*v || !(v[0] == '0' && v[1] == '\0');
+  return AFF_CACHED_ENV_BOOL(lmhead_nt, [] {
+    const char* v = std::getenv("AFF_LMHEAD_NT");
+    return !v || !*v || !(v[0] == '0' && v[1] == '\0');
+  }());
 }
 
 bool matvec_fp8_g128_multix_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
@@ -8021,65 +8112,114 @@ void batch_hc_chained_decode_hip(const uint16_t* h, const float* w, const void* 
 }
 
 namespace {
+constexpr uint32_t kMaxNormQ8Slots = 16u;
 struct NormQ8Slot {
-  int dev_id = -1;
-  const float* src = nullptr;
-  const uint8_t* q8 = nullptr;
-  const float* qs = nullptr;
-  uint32_t dim = 0;
-  uint32_t nb = 0;
+  std::atomic<uint64_t> seq{0u};
+  std::atomic<const float*> src{nullptr};
+  std::atomic<const uint8_t*> q8{nullptr};
+  std::atomic<const float*> qs{nullptr};
+  std::atomic<uint32_t> dim{0u};
+  std::atomic<uint32_t> nb{0u};
 };
-std::mutex g_norm_q8_mu;
-std::vector<NormQ8Slot> g_norm_q8;
+struct alignas(64) NormQ8DevTable {
+  std::atomic_flag write_lock = ATOMIC_FLAG_INIT;
+  uint32_t evict_rr = 0u;
+  NormQ8Slot slots[kMaxNormQ8Slots];
+};
+NormQ8DevTable g_norm_q8[kMaxGpuDevices];
+
+inline void norm_q8_write_lock(NormQ8DevTable& tbl) {
+  while (tbl.write_lock.test_and_set(std::memory_order_acquire)) {
+  }
+}
+inline void norm_q8_write_unlock(NormQ8DevTable& tbl) {
+  tbl.write_lock.clear(std::memory_order_release);
+}
+inline void norm_q8_store_slot(NormQ8Slot& s, const float* src, const uint8_t* q8, const float* qs,
+                               uint32_t dim, uint32_t nb) {
+  const uint64_t seq0 = s.seq.load(std::memory_order_relaxed);
+  s.seq.store(seq0 + 1u, std::memory_order_release);
+  s.src.store(src, std::memory_order_relaxed);
+  s.q8.store(q8, std::memory_order_relaxed);
+  s.qs.store(qs, std::memory_order_relaxed);
+  s.dim.store(dim, std::memory_order_relaxed);
+  s.nb.store(nb, std::memory_order_relaxed);
+  s.seq.store(seq0 + 2u, std::memory_order_release);
+}
 }  // namespace
 
 void norm_q8_publish(int dev_id, const float* src, const uint8_t* q8, const float* qs, uint32_t dim,
                      uint32_t nb) {
-  if (!src || !q8 || !qs || !dim || !nb) return;
-  std::lock_guard<std::mutex> lk(g_norm_q8_mu);
-  for (NormQ8Slot& s : g_norm_q8) {
-    if (s.dev_id == dev_id && s.src == src) {
-      s.q8 = q8; s.qs = qs; s.dim = dim; s.nb = nb;
+  if (!src || !q8 || !qs || !dim || !nb || dev_id < 0 || dev_id >= kMaxGpuDevices) return;
+  NormQ8DevTable& tbl = g_norm_q8[dev_id];
+  norm_q8_write_lock(tbl);
+  int empty_idx = -1;
+  for (uint32_t i = 0u; i < kMaxNormQ8Slots; ++i) {
+    const float* cur = tbl.slots[i].src.load(std::memory_order_relaxed);
+    if (cur == src) {
+      norm_q8_store_slot(tbl.slots[i], src, q8, qs, dim, nb);
+      norm_q8_write_unlock(tbl);
       return;
     }
+    if (!cur && empty_idx < 0) empty_idx = (int)i;
   }
-  g_norm_q8.push_back({dev_id, src, q8, qs, dim, nb});
+  const uint32_t idx = (empty_idx >= 0) ? (uint32_t)empty_idx : (tbl.evict_rr++ % kMaxNormQ8Slots);
+  norm_q8_store_slot(tbl.slots[idx], src, q8, qs, dim, nb);
+  norm_q8_write_unlock(tbl);
 }
 
 void norm_q8_invalidate(int dev_id, const float* src) {
-  if (!src) return;
-  std::lock_guard<std::mutex> lk(g_norm_q8_mu);
-  for (size_t i = 0; i < g_norm_q8.size();) {
-    if (g_norm_q8[i].dev_id == dev_id && g_norm_q8[i].src == src) {
-      g_norm_q8[i] = g_norm_q8.back();
-      g_norm_q8.pop_back();
-    } else {
-      ++i;
+  if (!src || dev_id < 0 || dev_id >= kMaxGpuDevices) return;
+  NormQ8DevTable& tbl = g_norm_q8[dev_id];
+  norm_q8_write_lock(tbl);
+  for (uint32_t i = 0u; i < kMaxNormQ8Slots; ++i) {
+    if (tbl.slots[i].src.load(std::memory_order_relaxed) == src) {
+      norm_q8_store_slot(tbl.slots[i], nullptr, nullptr, nullptr, 0u, 0u);
     }
   }
+  norm_q8_write_unlock(tbl);
 }
 
 void norm_q8_invalidate_dev(int dev_id) {
-  std::lock_guard<std::mutex> lk(g_norm_q8_mu);
-  for (size_t i = 0; i < g_norm_q8.size();) {
-    if (g_norm_q8[i].dev_id == dev_id) {
-      g_norm_q8[i] = g_norm_q8.back();
-      g_norm_q8.pop_back();
-    } else {
-      ++i;
+  if (dev_id < 0 || dev_id >= kMaxGpuDevices) return;
+  NormQ8DevTable& tbl = g_norm_q8[dev_id];
+  norm_q8_write_lock(tbl);
+  for (uint32_t i = 0u; i < kMaxNormQ8Slots; ++i) {
+    if (tbl.slots[i].src.load(std::memory_order_relaxed) != nullptr) {
+      norm_q8_store_slot(tbl.slots[i], nullptr, nullptr, nullptr, 0u, 0u);
     }
   }
+  norm_q8_write_unlock(tbl);
 }
 
 bool norm_q8_lookup(int dev_id, const float* src, uint32_t dim, uint32_t nb, const uint8_t** q8,
                     const float** qs) {
-  if (!src || !q8 || !qs) return false;
-  std::lock_guard<std::mutex> lk(g_norm_q8_mu);
-  for (const NormQ8Slot& s : g_norm_q8) {
-    if (s.dev_id == dev_id && s.src == src && s.dim == dim && s.nb == nb) {
-      *q8 = s.q8;
-      *qs = s.qs;
-      return true;
+  if (!src || !q8 || !qs || dev_id < 0 || dev_id >= kMaxGpuDevices) return false;
+  const NormQ8DevTable& tbl = g_norm_q8[dev_id];
+  for (uint32_t i = 0u; i < kMaxNormQ8Slots; ++i) {
+    const NormQ8Slot& s = tbl.slots[i];
+    for (int retry = 0; retry < 4; ++retry) {
+      const uint64_t seq1 = s.seq.load(std::memory_order_acquire);
+      if ((seq1 & 1u) != 0u) continue;
+      const float* const cur_src = s.src.load(std::memory_order_relaxed);
+      if (cur_src != src) {
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (s.seq.load(std::memory_order_relaxed) == seq1) break;
+        continue;
+      }
+      const uint32_t cur_dim = s.dim.load(std::memory_order_relaxed);
+      const uint32_t cur_nb = s.nb.load(std::memory_order_relaxed);
+      const uint8_t* const cur_q8 = s.q8.load(std::memory_order_relaxed);
+      const float* const cur_qs = s.qs.load(std::memory_order_relaxed);
+      std::atomic_thread_fence(std::memory_order_acquire);
+      if (s.seq.load(std::memory_order_relaxed) == seq1) {
+        if (cur_dim == dim && cur_nb == nb && cur_q8 && cur_qs) {
+          *q8 = cur_q8;
+          *qs = cur_qs;
+          return true;
+        }
+        return false;
+      }
     }
   }
   return false;

@@ -101,17 +101,36 @@ __device__ __forceinline__ void tp_ar_seq_take(unsigned int* __restrict__ ctrs,
   aff::lds_barrier();
 }
 
-__device__ __forceinline__ void store_sys_rel(unsigned int* p, unsigned int v) {
+#ifdef __HIP_DEVICE_COMPILE__
+#define AFF_GLOBAL __attribute__((address_space(1)))
+#else
+#define AFF_GLOBAL
+#endif
+
+template <typename T>
+__device__ __forceinline__ AFF_GLOBAL T* as_global_mut(T* p) {
+  return (AFF_GLOBAL T*)p;
+}
+template <typename T>
+__device__ __forceinline__ const AFF_GLOBAL T* as_global(const T* p) {
+  return (const AFF_GLOBAL T*)p;
+}
+
+template <typename UPtr>
+__device__ __forceinline__ void store_sys_rel(UPtr p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ void store_sys_relaxed(unsigned int* p, unsigned int v) {
+template <typename UPtr>
+__device__ __forceinline__ void store_sys_relaxed(UPtr p, unsigned int v) {
   __hip_atomic_store(p, v, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
-__device__ __forceinline__ void publish_flag(unsigned int* p, unsigned int v, bool fast_rel) {
+template <typename UPtr>
+__device__ __forceinline__ void publish_flag(UPtr p, unsigned int v, bool fast_rel) {
   if (fast_rel) store_sys_relaxed(p, v);
   else store_sys_rel(p, v);
 }
-__device__ __forceinline__ unsigned int load_sys_relaxed(const unsigned int* p) {
+template <typename UPtr>
+__device__ __forceinline__ unsigned int load_sys_relaxed(UPtr p) {
   return __hip_atomic_load(p, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
 }
 __device__ __forceinline__ void fence_sys_acq() {
@@ -149,9 +168,12 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
                              int n4, int slot_stride4, int peer_stride4, int own,
                              uint32_t ar_flags) {
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const AFF_GLOBAL float4* __restrict__ in_g = as_global(in);
+  AFF_GLOBAL float4* __restrict__ out_g = as_global_mut(out);
+  const AFF_GLOBAL unsigned int* my_flags_g = as_global(my_flags);
   if ((ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) {
 #pragma unroll
-    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(push.wake[j], 1u);
+    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(as_global_mut(push.wake[j]), 1u);
   }
 
   __shared__ unsigned int s_seq, s_slot;
@@ -162,15 +184,15 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
 
   if (!(ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) {
 #pragma unroll
-    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(push.wake[j], s);
+    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(as_global_mut(push.wake[j]), s);
   }
 
-  float4* ps[NPEER];
-  const float4* ms[NPEER];
+  AFF_GLOBAL float4* ps[NPEER];
+  const AFF_GLOBAL float4* ms[NPEER];
 #pragma unroll
   for (int j = 0; j < NPEER; ++j) {
-    ps[j] = push.scratch[j] + (size_t)slot * slot_stride4;
-    ms[j] = my_scratch + (size_t)slot * slot_stride4 + (size_t)j * peer_stride4;
+    ps[j] = as_global_mut(push.scratch[j]) + (size_t)slot * slot_stride4;
+    ms[j] = as_global(my_scratch) + (size_t)slot * slot_stride4 + (size_t)j * peer_stride4;
   }
 
   const int w = (n4 + nb - 1) / nb;
@@ -187,25 +209,25 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
 #pragma unroll
     for (int i = 0; i < kExactRegCap; ++i) {
       const int k = k0 + i * nt;
-      if (k < end) r_in[i] = in[k];
+      if (k < end) r_in[i] = in_g[k];
     }
 #pragma unroll
     for (int i = 0; i < kExactRegCap; ++i) {
       const int k = k0 + i * nt;
       if (k < end) ps[0][k] = r_in[i];
     }
-    for (int k = k0 + kExactRegCap * nt; k < end; k += nt) ps[0][k] = in[k];
+    for (int k = k0 + kExactRegCap * nt; k < end; k += nt) ps[0][k] = in_g[k];
   } else {
     int k = start + tid;
     for (; k + 3 * nt < end; k += 4 * nt) {
-      const float4 v0 = in[k], v1 = in[k + nt], v2 = in[k + 2 * nt], v3 = in[k + 3 * nt];
+      const float4 v0 = in_g[k], v1 = in_g[k + nt], v2 = in_g[k + 2 * nt], v3 = in_g[k + 3 * nt];
 #pragma unroll
       for (int j = 0; j < NPEER; ++j) {
         ps[j][k] = v0; ps[j][k + nt] = v1; ps[j][k + 2 * nt] = v2; ps[j][k + 3 * nt] = v3;
       }
     }
     for (; k < end; k += nt) {
-      const float4 v = in[k];
+      const float4 v = in_g[k];
 #pragma unroll
       for (int j = 0; j < NPEER; ++j) ps[j][k] = v;
     }
@@ -219,10 +241,11 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
   if constexpr (NRANK_SYNC && NPEER > 1) {
     if (tid == 0) {
 #pragma unroll
-      for (int j = 0; j < NPEER; ++j) publish_flag(&push.flags[j][b], s, fast_rel);
+      for (int j = 0; j < NPEER; ++j)
+        publish_flag(&as_global_mut(push.flags[j])[b], s, fast_rel);
     }
     if (tid < NPEER) {
-      const unsigned int* f = &my_flags[tid * kTpFlagStride + b];
+      const AFF_GLOBAL unsigned int* f = &my_flags_g[tid * kTpFlagStride + b];
       unsigned long long z = 0;
       unsigned int v = load_sys_relaxed(f);
       if ((int)(v - s) < 0) {
@@ -236,11 +259,12 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
   } else {
     if (tid == 0) {
 #pragma unroll
-      for (int j = 0; j < NPEER; ++j) publish_flag(&push.flags[j][b], s, fast_rel);
+      for (int j = 0; j < NPEER; ++j)
+        publish_flag(&as_global_mut(push.flags[j])[b], s, fast_rel);
       unsigned long long z = 0;
 #pragma unroll
       for (int j = 0; j < NPEER; ++j) {
-        const unsigned int* f = &my_flags[j * kTpFlagStride + b];
+        const AFF_GLOBAL unsigned int* f = &my_flags_g[j * kTpFlagStride + b];
         unsigned int v = load_sys_relaxed(f);
         if ((int)(v - s) < 0) {
           do {
@@ -280,28 +304,29 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
 #pragma unroll
           for (int j = 0; j < 2; ++j) {
             const int kj = k0 + (g * 2 + j) * nt;
-            if (kj < end) out[kj] = f4add(r_in[g * 2 + j], r_peer[j]);
+            if (kj < end) out_g[kj] = f4add(r_in[g * 2 + j], r_peer[j]);
           }
         }
-        for (int kt = k0 + kExactRegCap * nt; kt < end; kt += nt) out[kt] = f4add(in[kt], ms[0][kt]);
+        for (int kt = k0 + kExactRegCap * nt; kt < end; kt += nt)
+          out_g[kt] = f4add(in_g[kt], ms[0][kt]);
       } else {
         // The two-rank straight line, kept verbatim: one peer, no source table, no select.
         for (; k + 3 * nt < end; k += 4 * nt) {
-          const float4 a0 = in[k], a1 = in[k + nt], a2 = in[k + 2 * nt], a3 = in[k + 3 * nt];
+          const float4 a0 = in_g[k], a1 = in_g[k + nt], a2 = in_g[k + 2 * nt], a3 = in_g[k + 3 * nt];
           const float4 b0 = ms[0][k], b1 = ms[0][k + nt];
           const float4 b2 = ms[0][k + 2 * nt], b3 = ms[0][k + 3 * nt];
-          out[k]          = f4add(a0, b0); out[k + nt]     = f4add(a1, b1);
-          out[k + 2 * nt] = f4add(a2, b2); out[k + 3 * nt] = f4add(a3, b3);
+          out_g[k]          = f4add(a0, b0); out_g[k + nt]     = f4add(a1, b1);
+          out_g[k + 2 * nt] = f4add(a2, b2); out_g[k + 3 * nt] = f4add(a3, b3);
         }
-        for (; k < end; k += nt) out[k] = f4add(in[k], ms[0][k]);
+        for (; k < end; k += nt) out_g[k] = f4add(in_g[k], ms[0][k]);
       }
     } else {
       // src[p] is where rank p's contribution lives as this rank sees it: `in` for my own, the
       // matching sub-slot for everyone else. Summing over p in order is then the same expression on
       // every rank by construction rather than by an argument about which slot holds what.
-      const float4* src[NPEER + 1];
+      const AFF_GLOBAL float4* src[NPEER + 1];
 #pragma unroll
-      for (int p = 0; p <= NPEER; ++p) src[p] = (p == own) ? in : ms[p < own ? p : p - 1];
+      for (int p = 0; p <= NPEER; ++p) src[p] = (p == own) ? in_g : ms[p < own ? p : p - 1];
       for (; k + 3 * nt < end; k += 4 * nt) {
         float4 a0 = src[0][k], a1 = src[0][k + nt];
         float4 a2 = src[0][k + 2 * nt], a3 = src[0][k + 3 * nt];
@@ -310,13 +335,13 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
           a0 = f4add(a0, src[p][k]);          a1 = f4add(a1, src[p][k + nt]);
           a2 = f4add(a2, src[p][k + 2 * nt]); a3 = f4add(a3, src[p][k + 3 * nt]);
         }
-        out[k] = a0; out[k + nt] = a1; out[k + 2 * nt] = a2; out[k + 3 * nt] = a3;
+        out_g[k] = a0; out_g[k + nt] = a1; out_g[k + 2 * nt] = a2; out_g[k + 3 * nt] = a3;
       }
       for (; k < end; k += nt) {
         float4 a = src[0][k];
 #pragma unroll
         for (int p = 1; p <= NPEER; ++p) a = f4add(a, src[p][k]);
-        out[k] = a;
+        out_g[k] = a;
       }
     }
   }
@@ -359,9 +384,12 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
                                  int n, int slot_stride_bytes, int peer_stride_bytes,
                                  int scale_off_bytes, int own, uint32_t ar_flags) {
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
+  const AFF_GLOBAL float* __restrict__ in_g = as_global(in);
+  AFF_GLOBAL float* __restrict__ out_g = as_global_mut(out);
+  const AFF_GLOBAL unsigned int* my_flags_g = as_global(my_flags);
   if ((ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) {
 #pragma unroll
-    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(push.wake[j], 1u);
+    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(as_global_mut(push.wake[j]), 1u);
   }
   __shared__ unsigned int s_seq, s_slot;
   tp_ar_seq_take(seq_ctrs, (unsigned int)b, (unsigned int)nb, (unsigned int)tid, (unsigned int)nt,
@@ -371,19 +399,19 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
 
   if (!(ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) {
 #pragma unroll
-    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(push.wake[j], s);
+    for (int j = 0; j < NPEER; ++j) store_sys_relaxed(as_global_mut(push.wake[j]), s);
   }
 
-  unsigned char* pb[NPEER];
-  float* p_scale[NPEER];
-  const unsigned char* mb[NPEER];
-  const float* m_scale[NPEER];
+  AFF_GLOBAL unsigned char* pb[NPEER];
+  AFF_GLOBAL float* p_scale[NPEER];
+  const AFF_GLOBAL unsigned char* mb[NPEER];
+  const AFF_GLOBAL float* m_scale[NPEER];
 #pragma unroll
   for (int j = 0; j < NPEER; ++j) {
-    pb[j] = push.base[j] + (size_t)slot * slot_stride_bytes;
-    p_scale[j] = (float*)(pb[j] + scale_off_bytes);
-    mb[j] = my_base + (size_t)slot * slot_stride_bytes + (size_t)j * peer_stride_bytes;
-    m_scale[j] = (const float*)(mb[j] + scale_off_bytes);
+    pb[j] = as_global_mut(push.base[j]) + (size_t)slot * slot_stride_bytes;
+    p_scale[j] = (AFF_GLOBAL float*)(pb[j] + scale_off_bytes);
+    mb[j] = as_global(my_base) + (size_t)slot * slot_stride_bytes + (size_t)j * peer_stride_bytes;
+    m_scale[j] = (const AFF_GLOBAL float*)(mb[j] + scale_off_bytes);
   }
 
   // ONE WAVE per group, not one thread. Each lane owns 4 contiguous elements, packs its 4
@@ -412,7 +440,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
       #pragma unroll
       for (int i = 0; i < kPerLane; ++i) {
         const int idx = base_idx + i;
-        v[i] = (idx < n) ? in[idx] : 0.0f;
+        v[i] = (idx < n) ? in_g[idx] : 0.0f;
         amax = fmaxf(amax, fabsf(v[i]));
       }
       amax = aff::wave_reduce_max_dpp(amax);
@@ -425,7 +453,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
       const uint32_t pk = pack4_e4m3(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
       if (base_idx + (kPerLane - 1) < n) {
         #pragma unroll
-        for (int j = 0; j < NPEER; ++j) *(uint32_t*)(pb[j] + base_idx) = pk;
+        for (int j = 0; j < NPEER; ++j) *(AFF_GLOBAL uint32_t*)(pb[j] + base_idx) = pk;
       } else {
         #pragma unroll
         for (int i = 0; i < kPerLane; ++i) {
@@ -451,11 +479,12 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
   const bool fast_rel = (ar_flags & kTpArFlagFastRel) != 0u;
   if constexpr (NRANK_SYNC && NPEER > 1) {
     if (tid == 0) {
-      #pragma unroll
-      for (int j = 0; j < NPEER; ++j) publish_flag(&push.flags[j][b], s, fast_rel);
+#pragma unroll
+      for (int j = 0; j < NPEER; ++j)
+        publish_flag(&as_global_mut(push.flags[j])[b], s, fast_rel);
     }
     if (tid < NPEER) {
-      const unsigned int* f = &my_flags[tid * kTpFlagStride + b];
+      const AFF_GLOBAL unsigned int* f = &my_flags_g[tid * kTpFlagStride + b];
       unsigned long long z = 0;
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
@@ -468,12 +497,13 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
     }
   } else {
     if (tid == 0) {
-      #pragma unroll
-      for (int j = 0; j < NPEER; ++j) publish_flag(&push.flags[j][b], s, fast_rel);
+#pragma unroll
+      for (int j = 0; j < NPEER; ++j)
+        publish_flag(&as_global_mut(push.flags[j])[b], s, fast_rel);
       unsigned long long z = 0;
       #pragma unroll
       for (int j = 0; j < NPEER; ++j) {
-        const unsigned int* f = &my_flags[j * kTpFlagStride + b];
+        const AFF_GLOBAL unsigned int* f = &my_flags_g[j * kTpFlagStride + b];
         unsigned int fv = load_sys_relaxed(f);
         if ((int)(fv - s) < 0) {
           do {
@@ -506,7 +536,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
         #pragma unroll
         for (int i = 0; i < kPerLane; ++i) {
           const int idx = base_idx + i;
-          v[i] = (idx < n) ? in[idx] : 0.0f;
+          v[i] = (idx < n) ? in_g[idx] : 0.0f;
           amax = fmaxf(amax, fabsf(v[i]));
         }
         amax = aff::wave_reduce_max_dpp(amax);
@@ -528,16 +558,17 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
       if (base_idx + (kPerLane - 1) < n) {
         uint32_t peer_pk[NPEER];
         #pragma unroll
-        for (int j = 0; j < NPEER; ++j) peer_pk[j] = *(const uint32_t*)(mb[j] + base_idx);
+        for (int j = 0; j < NPEER; ++j)
+          peer_pk[j] = *(const AFF_GLOBAL uint32_t*)(mb[j] + base_idx);
         if constexpr (NPEER == 1) {
           const aff::aff_f32x2 m0 = aff::e4m3_decode_pk<false>(pk);
           const aff::aff_f32x2 m1 = aff::e4m3_decode_pk<true>(pk);
           const aff::aff_f32x2 p0 = aff::e4m3_decode_pk<false>(peer_pk[0]);
           const aff::aff_f32x2 p1 = aff::e4m3_decode_pk<true>(peer_pk[0]);
-          out[base_idx + 0] = m0.x * mine_scale + p0.x * sc[0];
-          out[base_idx + 1] = m0.y * mine_scale + p0.y * sc[0];
-          out[base_idx + 2] = m1.x * mine_scale + p1.x * sc[0];
-          out[base_idx + 3] = m1.y * mine_scale + p1.y * sc[0];
+          out_g[base_idx + 0] = m0.x * mine_scale + p0.x * sc[0];
+          out_g[base_idx + 1] = m0.y * mine_scale + p0.y * sc[0];
+          out_g[base_idx + 2] = m1.x * mine_scale + p1.x * sc[0];
+          out_g[base_idx + 3] = m1.y * mine_scale + p1.y * sc[0];
         } else {
           float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
           #pragma unroll
@@ -559,10 +590,10 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
             acc2 += d1.x * s_val;
             acc3 += d1.y * s_val;
           }
-          out[base_idx + 0] = acc0;
-          out[base_idx + 1] = acc1;
-          out[base_idx + 2] = acc2;
-          out[base_idx + 3] = acc3;
+          out_g[base_idx + 0] = acc0;
+          out_g[base_idx + 1] = acc1;
+          out_g[base_idx + 2] = acc2;
+          out_g[base_idx + 3] = acc3;
         }
       } else {
         #pragma unroll
@@ -571,7 +602,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
           if (idx < n) {
             const float mine = aff::e4m3_decode((pk >> (8 * i)) & 0xFFu) * mine_scale;
             if constexpr (NPEER == 1) {
-              out[idx] = mine + aff::e4m3_decode(mb[0][idx]) * sc[0];
+              out_g[idx] = mine + aff::e4m3_decode(mb[0][idx]) * sc[0];
             } else {
               float acc = 0.0f;
               #pragma unroll
@@ -580,7 +611,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
                 const int j = p < own ? p : p - 1;
                 acc += aff::e4m3_decode(mb[j][idx]) * sc[j];
               }
-              out[idx] = acc;
+              out_g[idx] = acc;
             }
           }
         }
@@ -600,7 +631,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_staged_kernel(const float* __re
                                         unsigned int* my_flags,
                                         unsigned int* seq_ctrs, unsigned int* timeout,
                                         int n, int slot_stride_bytes, int scale_off_bytes,
-                                        int stages, uint32_t ar_flags) {
+                                        int stages, bool spill_out, uint32_t ar_flags) {
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   if ((ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) store_sys_relaxed(push.wake[0], 1u);
   __shared__ unsigned int s_seq, s_slot;
@@ -667,6 +698,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_staged_kernel(const float* __re
     const int sg1 = g0 + (gw_blk * (st + 1)) / stages;
     const int bank = st & 1;
     for (int g = sg0 + wave; g < sg1; g += waves) {
+      const int lo = g * kTpFp8Group;
       float sc_tmp;
       uint32_t pk_tmp;
       quant_group(g, sc_tmp, pk_tmp, true);
@@ -675,6 +707,9 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_staged_kernel(const float* __re
         if (lg < kStageCacheGroups) {
           s_pk[bank][lg][lane] = pk_tmp;
           if (lane == 0) s_sc[bank][lg] = sc_tmp;
+        } else if (spill_out && lo + kTpFp8Group <= n) {
+          out[lo + lane] = __uint_as_float(pk_tmp);
+          if (lane == 0) out[lo + 32] = sc_tmp;
         }
       }
     }
@@ -717,6 +752,9 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_staged_kernel(const float* __re
         if (lg < kStageCacheGroups) {
           pk = s_pk[bank][lg][lane];
           mine_scale = s_sc[bank][lg];
+        } else if (spill_out && lo + kTpFp8Group <= n) {
+          pk = __float_as_uint(out[lo + lane]);
+          mine_scale = out[lo + 32];
         } else {
           quant_group(g, mine_scale, pk, false);
         }
@@ -763,8 +801,8 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     uint16_t* out_hc, float* __restrict__ block, const uint16_t* hc,
     const float* __restrict__ post, const float* __restrict__ comb, TpPush8<1> push,
     const unsigned char* my_base, unsigned int* my_flags, unsigned int* seq_ctrs,
-    unsigned int* timeout, uint32_t n_embd, uint32_t nb, int n, int slot_stride_bytes,
-    int scale_off_bytes, int stages, int zb, uint32_t ar_flags) {
+    unsigned int* timeout, uint32_t n_embd, uint32_t nb, aff::FastDivU32 nb4_fd, int n,
+    int slot_stride_bytes, int scale_off_bytes, int stages, int zb, uint32_t ar_flags) {
   const int b = blockIdx.x, grid_nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   if ((ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) store_sys_relaxed(push.wake[0], 1u);
   __shared__ unsigned int s_seq, s_slot;
@@ -833,6 +871,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     const int sg1 = g0 + (gw_blk * (st + 1)) / stages;
     const int bank = st & 1;
     for (int g = sg0 + wave; g < sg1; g += waves) {
+      const int lo = g * kTpFp8Group;
       float sc_tmp;
       uint32_t pk_tmp;
       quant_group(g, sc_tmp, pk_tmp, true);
@@ -841,6 +880,9 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
         if (lg < kStageCacheGroups) {
           s_pk[bank][lg][lane] = pk_tmp;
           if (lane == 0) s_sc[bank][lg] = sc_tmp;
+        } else if (zb && lo + kTpFp8Group <= n) {
+          block[lo + lane] = __uint_as_float(pk_tmp);
+          if (lane == 0) block[lo + 32] = sc_tmp;
         }
       }
     }
@@ -872,76 +914,91 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     const int sg0 = g0 + (gw_blk * st) / stages;
     const int sg1 = g0 + (gw_blk * (st + 1)) / stages;
     const int bank = st & 1;
+    uint32_t d = 0u, b0_4 = 0u, step_d = 0u, step_rem = 0u;
+    if constexpr (HasControl) {
+      if (sg0 + wave < sg1) {
+        const uint32_t idx4_init = (uint32_t)((sg0 + wave) * 32 + lane);
+        d = aff::fast_div_u32(idx4_init, nb4_fd, &b0_4);
+        step_d = aff::fast_div_u32((uint32_t)(waves * 32), nb4_fd, &step_rem);
+      }
+    }
     for (int g = sg0 + wave; g < sg1; g += waves) {
       const int lo = g * kTpFp8Group;
       const int base_idx = lo + lane * kPerLane;
-      if (base_idx >= n) continue;
-      const float peer_scale = m_scale0[g];
-      float mine_scale;
-      uint32_t pk;
-      if constexpr (CacheStage) {
-        const int lg = g - sg0;
-        if (lg < kStageCacheGroups) {
-          pk = s_pk[bank][lg][lane];
-          mine_scale = s_sc[bank][lg];
+      if (base_idx < n) {
+        const float peer_scale = m_scale0[g];
+        float mine_scale;
+        uint32_t pk;
+        if constexpr (CacheStage) {
+          const int lg = g - sg0;
+          if (lg < kStageCacheGroups) {
+            pk = s_pk[bank][lg][lane];
+            mine_scale = s_sc[bank][lg];
+          } else if (zb && lo + kTpFp8Group <= n) {
+            pk = __float_as_uint(block[lo + lane]);
+            mine_scale = block[lo + 32];
+          } else {
+            quant_group(g, mine_scale, pk, false);
+          }
         } else {
           quant_group(g, mine_scale, pk, false);
         }
-      } else {
-        quant_group(g, mine_scale, pk, false);
-      }
-      const uint32_t peer_pk = *(const uint32_t*)(mb0 + base_idx);
-      const aff::aff_f32x2 m0 = aff::e4m3_decode_pk<false>(pk);
-      const aff::aff_f32x2 m1 = aff::e4m3_decode_pk<true>(pk);
-      const aff::aff_f32x2 p0 = aff::e4m3_decode_pk<false>(peer_pk);
-      const aff::aff_f32x2 p1 = aff::e4m3_decode_pk<true>(peer_pk);
-      const float bv[4] = {
-          m0.x * mine_scale + p0.x * peer_scale,
-          m0.y * mine_scale + p0.y * peer_scale,
-          m1.x * mine_scale + p1.x * peer_scale,
-          m1.y * mine_scale + p1.y * peer_scale,
-      };
-      if (zb) *(float4*)(block + base_idx) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-      if constexpr (HasControl) {
-        const uint32_t idx4 = (uint32_t)base_idx >> 2;
-        const uint32_t d = idx4 / nb4;
-        const uint32_t b0 = (idx4 - d * nb4) << 2;
-        float v[NH][4];
-#pragma unroll
-        for (uint32_t src = 0; src < NH; ++src) {
-          const uint2 h4 = *(const uint2*)(hc + ((size_t)src * n_embd + d) * nb + b0);
-          v[src][0] = wmma::bf16_to_f32((uint16_t)(h4.x & 0xFFFFu));
-          v[src][1] = wmma::bf16_to_f32((uint16_t)(h4.x >> 16));
-          v[src][2] = wmma::bf16_to_f32((uint16_t)(h4.y & 0xFFFFu));
-          v[src][3] = wmma::bf16_to_f32((uint16_t)(h4.y >> 16));
-        }
-#pragma unroll
-        for (uint32_t dst = 0; dst < NH; ++dst) {
-          const float4 pv4 = *(const float4*)(post + (size_t)dst * nb + b0);
-          float acc[4] = {bv[0] * pv4.x, bv[1] * pv4.y, bv[2] * pv4.z, bv[3] * pv4.w};
+        const uint32_t peer_pk = *(const uint32_t*)(mb0 + base_idx);
+        const aff::aff_f32x2 m0 = aff::e4m3_decode_pk<false>(pk);
+        const aff::aff_f32x2 m1 = aff::e4m3_decode_pk<true>(pk);
+        const aff::aff_f32x2 p0 = aff::e4m3_decode_pk<false>(peer_pk);
+        const aff::aff_f32x2 p1 = aff::e4m3_decode_pk<true>(peer_pk);
+        const float bv[4] = {
+            m0.x * mine_scale + p0.x * peer_scale,
+            m0.y * mine_scale + p0.y * peer_scale,
+            m1.x * mine_scale + p1.x * peer_scale,
+            m1.y * mine_scale + p1.y * peer_scale,
+        };
+        if (zb) *(float4*)(block + base_idx) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if constexpr (HasControl) {
+          const uint32_t b0 = b0_4 << 2;
+          float v[NH][4];
 #pragma unroll
           for (uint32_t src = 0; src < NH; ++src) {
-            const float4 cv4 = *(const float4*)(comb + (size_t)(dst + src * NH) * nb + b0);
-            acc[0] += cv4.x * v[src][0];
-            acc[1] += cv4.y * v[src][1];
-            acc[2] += cv4.z * v[src][2];
-            acc[3] += cv4.w * v[src][3];
+            const uint2 h4 = *(const uint2*)(hc + ((size_t)src * n_embd + d) * nb + b0);
+            v[src][0] = wmma::bf16_to_f32((uint16_t)(h4.x & 0xFFFFu));
+            v[src][1] = wmma::bf16_to_f32((uint16_t)(h4.x >> 16));
+            v[src][2] = wmma::bf16_to_f32((uint16_t)(h4.y & 0xFFFFu));
+            v[src][3] = wmma::bf16_to_f32((uint16_t)(h4.y >> 16));
           }
-          const uint16_t h0 = wmma::f32_to_bf16(acc[0]);
-          const uint16_t h1 = wmma::f32_to_bf16(acc[1]);
-          const uint16_t h2 = wmma::f32_to_bf16(acc[2]);
-          const uint16_t h3 = wmma::f32_to_bf16(acc[3]);
-          *(uint2*)(out_hc + ((size_t)dst * n_embd + d) * nb + b0) =
+#pragma unroll
+          for (uint32_t dst = 0; dst < NH; ++dst) {
+            const float4 pv4 = *(const float4*)(post + (size_t)dst * nb + b0);
+            float acc[4] = {bv[0] * pv4.x, bv[1] * pv4.y, bv[2] * pv4.z, bv[3] * pv4.w};
+#pragma unroll
+            for (uint32_t src = 0; src < NH; ++src) {
+              const float4 cv4 = *(const float4*)(comb + (size_t)(dst + src * NH) * nb + b0);
+              acc[0] += cv4.x * v[src][0];
+              acc[1] += cv4.y * v[src][1];
+              acc[2] += cv4.z * v[src][2];
+              acc[3] += cv4.w * v[src][3];
+            }
+            const uint16_t h0 = wmma::f32_to_bf16(acc[0]);
+            const uint16_t h1 = wmma::f32_to_bf16(acc[1]);
+            const uint16_t h2 = wmma::f32_to_bf16(acc[2]);
+            const uint16_t h3 = wmma::f32_to_bf16(acc[3]);
+            *(uint2*)(out_hc + ((size_t)dst * n_embd + d) * nb + b0) =
+                make_uint2((uint32_t)h0 | ((uint32_t)h1 << 16), (uint32_t)h2 | ((uint32_t)h3 << 16));
+          }
+        } else {
+          const uint2 h4 = *(const uint2*)(out_hc + base_idx);
+          const uint16_t h0 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.x & 0xFFFFu)) + bv[0]);
+          const uint16_t h1 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.x >> 16)) + bv[1]);
+          const uint16_t h2 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.y & 0xFFFFu)) + bv[2]);
+          const uint16_t h3 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.y >> 16)) + bv[3]);
+          *(uint2*)(out_hc + base_idx) =
               make_uint2((uint32_t)h0 | ((uint32_t)h1 << 16), (uint32_t)h2 | ((uint32_t)h3 << 16));
         }
-      } else {
-        const uint2 h4 = *(const uint2*)(out_hc + base_idx);
-        const uint16_t h0 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.x & 0xFFFFu)) + bv[0]);
-        const uint16_t h1 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.x >> 16)) + bv[1]);
-        const uint16_t h2 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.y & 0xFFFFu)) + bv[2]);
-        const uint16_t h3 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.y >> 16)) + bv[3]);
-        *(uint2*)(out_hc + base_idx) =
-            make_uint2((uint32_t)h0 | ((uint32_t)h1 << 16), (uint32_t)h2 | ((uint32_t)h3 << 16));
+      }
+      if constexpr (HasControl) {
+        d += step_d;
+        b0_4 += step_rem;
+        if (b0_4 >= nb4) { b0_4 -= nb4; ++d; }
       }
     }
   };
@@ -960,8 +1017,14 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
 // Wave32 lanes. Encodes normals within span <= 14 exponents + exact +-0.0 into 96 B/group + 1 B
 // base_exp, with 128 B raw BF16 fallback (base_exp == 0xFF) for subnormals, Inf/NaN, or wide
 // exponent span so all 65,536 BF16 values round-trip bit-exactly.
-__device__ __forceinline__ unsigned r4d_arc_shfl(unsigned v, int src) {
-  return (unsigned)__builtin_amdgcn_ds_bpermute(src << 2, (int)v);
+template <uint32_t Mask>
+__device__ __forceinline__ void r4d_arc_xor_step(unsigned& emin, unsigned& emax, unsigned& bad) {
+  const unsigned a = aff::dpp_xor_lane<Mask>(emin);
+  const unsigned b = aff::dpp_xor_lane<Mask>(emax);
+  const unsigned c = aff::dpp_xor_lane<Mask>(bad);
+  emin = a < emin ? a : emin;
+  emax = b > emax ? b : emax;
+  bad |= c;
 }
 
 struct R4dArcEnc { unsigned w[3]; unsigned base; };
@@ -976,16 +1039,9 @@ __device__ __forceinline__ R4dArcEnc r4d_arc_enc(int4 v) {
     if (e) { emin = e < emin ? e : emin; emax = e > emax ? e : emax; }
     bad |= (unsigned)(e == 0u && m != 0u) | (unsigned)(e == 255u);
   }
-  const int lane = (int)(threadIdx.x & 31u);
-#pragma unroll
-  for (int s = 1; s < 8; s <<= 1) {
-    const unsigned a = r4d_arc_shfl(emin, lane ^ s);
-    const unsigned b = r4d_arc_shfl(emax, lane ^ s);
-    const unsigned c = r4d_arc_shfl(bad, lane ^ s);
-    emin = a < emin ? a : emin;
-    emax = b > emax ? b : emax;
-    bad |= c;
-  }
+  r4d_arc_xor_step<1u>(emin, emax, bad);
+  r4d_arc_xor_step<2u>(emin, emax, bad);
+  r4d_arc_xor_step<4u>(emin, emax, bad);
   R4dArcEnc r;
   const unsigned base = (emin == 255u) ? 1u : emin;
   r.base = (bad || emax > base + 14u) ? 0xFFu : base;
@@ -1358,11 +1414,19 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
     const size_t p_stride = (size_t)pf_blocks * nt;
     unsigned int init_f = 0u;
     if ((tid & 31u) == 0u) init_f = load_sys_relaxed(&my_flags[0]);
+#ifdef __HIP_DEVICE_COMPILE__
+    init_f = (unsigned int)__builtin_amdgcn_readfirstlane((int)init_f);
+#else
     init_f = (unsigned int)__shfl((int)init_f, 0, kWave);
+#endif
     auto peer_done = [&]() -> bool {
       unsigned int f = 0u;
       if ((tid & 31u) == 0u) f = load_sys_relaxed(&my_flags[0]);
+#ifdef __HIP_DEVICE_COMPILE__
+      f = (unsigned int)__builtin_amdgcn_readfirstlane((int)f);
+#else
       f = (unsigned int)__shfl((int)f, 0, kWave);
+#endif
       return f != init_f;
     };
     unsigned int acc = 0u;
@@ -1386,13 +1450,17 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
 
   constexpr bool kPreDpp = HasPreCollapse && HcDpp;
   constexpr bool kPreLds = HasPreCollapse && !HcDpp;
+  constexpr bool kStagePostComb = HasControl && !FixedTok;
   __shared__ unsigned int s_seq, s_slot;
   __shared__ float s_pre[HasPreCollapse ? (NH * 16u) : 1u];
+  __shared__ float s_post[kStagePostComb ? (NH * 16u) : 1u];
+  __shared__ float s_comb[kStagePostComb ? (NH * NH * 16u) : 1u];
   __shared__ float s_red_cur[kPreLds ? (16u * 256u) : 1u];
   __shared__ float s_red_hc[kPreLds ? (16u * 256u) : 1u];
   // 1 KiB per-wave reduction buffer ([hc/cur][tok][wave]) replacing 32 KiB s_red_cur/hc when HcDpp.
   __shared__ float s_dpp[kPreDpp ? 2u : 1u][kPreDpp ? (LiveOne ? 1u : 16u) : 1u][kPreDpp ? 8u : 1u];
   const uint32_t eff_live = LiveOne ? 1u : live;
+  const bool stage_pc = kStagePostComb && (eff_live <= 16u);
   tp_ar_seq_take_nb(seq_ctrs, b_blk, ar_blk, tid, nt, s_seq, s_slot,
                     (ar_flags & kTpArFlagParity) != 0u);
   if constexpr (HasPreCollapse) {
@@ -1405,6 +1473,20 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
       for (uint32_t b = 0u; b < eff_live; ++b) {
         s_red_cur[b * 256u + tid] = 0.0f;
         s_red_hc[b * 256u + tid] = 0.0f;
+      }
+    }
+  }
+  if constexpr (kStagePostComb) {
+    if (stage_pc) {
+      for (uint32_t i = tid; i < NH * 16u; i += nt) {
+        const uint32_t dst = i >> 4;
+        const uint32_t b = i & 15u;
+        s_post[i] = (b < eff_live) ? post[(size_t)dst * nb + b] : 0.0f;
+      }
+      for (uint32_t i = tid; i < NH * NH * 16u; i += nt) {
+        const uint32_t p = i >> 4;
+        const uint32_t b = i & 15u;
+        s_comb[i] = (b < eff_live) ? comb[(size_t)p * nb + b] : 0.0f;
       }
     }
   }
@@ -1579,7 +1661,8 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
     }
   }
 
-  auto process_elem = [&](uint32_t d, uint32_t tok, float bv) __attribute__((always_inline)) {
+  auto process_elem = [&]<bool StagePc>(uint32_t d, uint32_t tok, float bv)
+      __attribute__((always_inline)) {
     const size_t blk_idx = (size_t)d * nb + tok;
     if (zb) block[blk_idx] = 0.0f;
     if constexpr (HasControl) {
@@ -1592,10 +1675,14 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
       float hsq = 0.0f;
 #pragma unroll
       for (uint32_t dst = 0u; dst < NH; ++dst) {
-        float acc = bv * post[(size_t)dst * nb + tok];
+        const float pv = StagePc ? s_post[dst * 16u + tok] : post[(size_t)dst * nb + tok];
+        float acc = bv * pv;
 #pragma unroll
-        for (uint32_t src = 0u; src < NH; ++src)
-          acc += comb[(size_t)(dst + src * NH) * nb + tok] * v[src];
+        for (uint32_t src = 0u; src < NH; ++src) {
+          const float cv = StagePc ? s_comb[(dst + src * NH) * 16u + tok]
+                                   : comb[(size_t)(dst + src * NH) * nb + tok];
+          acc += cv * v[src];
+        }
         const uint16_t h16 = wmma::f32_to_bf16(acc);
         out_hc[((size_t)dst * n_embd + d) * nb + tok] = h16;
         if constexpr (HasTap || HasPreCollapse) {
@@ -1635,6 +1722,86 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
       }
     } else {
       out_hc[blk_idx] = wmma::f32_to_bf16(wmma::bf16_to_f32(out_hc[blk_idx]) + bv);
+    }
+  };
+
+  auto run_elem_loops = [&]<bool StagePc>() __attribute__((always_inline)) {
+    if constexpr (RegForm) {
+      const uint32_t step_d = LiveOne ? (nt * 4u) : ((nt * 4u) / eff_live);
+      const uint32_t step_tok = LiveOne ? 0u : ((nt * 4u) - step_d * eff_live);
+      uint32_t d_g = d0_t, tok_g = tok0_t;
+#pragma unroll
+      for (uint32_t g = 0u; g < kRegChunks; ++g) {
+        const size_t off = (size_t)g * (nt * 4u) + (size_t)tid * 4u;
+        if (off + 3u < blk_elems) {
+          float m_arr[4];
+          if constexpr (Bf16Wire) {
+            const uint2 m2 = *(const uint2*)(ms16 + idx0 + off);
+            m_arr[0] = wmma::bf16_to_f32((uint16_t)(m2.x & 0xFFFFu));
+            m_arr[1] = wmma::bf16_to_f32((uint16_t)(m2.x >> 16));
+            m_arr[2] = wmma::bf16_to_f32((uint16_t)(m2.y & 0xFFFFu));
+            m_arr[3] = wmma::bf16_to_f32((uint16_t)(m2.y >> 16));
+          } else {
+            const float4 m4 = *(const float4*)(ms + idx0 + off);
+            m_arr[0] = m4.x;
+            m_arr[1] = m4.y;
+            m_arr[2] = m4.z;
+            m_arr[3] = m4.w;
+          }
+          uint32_t d = d_g, tok = tok_g;
+#pragma unroll
+          for (uint32_t j = 0u; j < 4u; ++j) {
+            process_elem.template operator()<StagePc>(d, tok, r_blk[g * 4u + j] + m_arr[j]);
+            if constexpr (!LiveOne) {
+              ++tok;
+              if (tok == eff_live) { tok = 0u; ++d; }
+            } else {
+              ++d;
+            }
+          }
+        } else if (off < blk_elems) {
+          uint32_t d = d_g, tok = tok_g;
+#pragma unroll
+          for (uint32_t j = 0u; j < 4u; ++j) {
+            if (off + j < blk_elems) {
+              const float mv =
+                  Bf16Wire ? wmma::bf16_to_f32(ms16[idx0 + off + j]) : ms[idx0 + off + j];
+              process_elem.template operator()<StagePc>(d, tok, r_blk[g * 4u + j] + mv);
+            }
+            if constexpr (!LiveOne) {
+              ++tok;
+              if (tok == eff_live) { tok = 0u; ++d; }
+            } else {
+              ++d;
+            }
+          }
+        }
+        if constexpr (!LiveOne) {
+          tok_g += step_tok;
+          d_g += step_d;
+          if (tok_g >= eff_live) { tok_g -= eff_live; ++d_g; }
+        } else {
+          d_g += nt * 4u;
+        }
+      }
+    } else {
+      const uint32_t step_d = LiveOne ? nt : (nt / eff_live);
+      const uint32_t step_tok = LiveOne ? 0u : (nt - step_d * eff_live);
+      uint32_t d = d0_t, tok = tok0_t;
+      for (size_t idx = idx0 + tid; idx < idx1; idx += nt) {
+        const float loc = block[(size_t)d * nb + tok];
+        const float bv = Bf16Wire
+            ? (wmma::bf16_to_f32(wmma::f32_to_bf16(loc)) + wmma::bf16_to_f32(ms16[idx]))
+            : (loc + ms[idx]);
+        process_elem.template operator()<StagePc>(d, tok, bv);
+        if constexpr (!LiveOne) {
+          tok += step_tok;
+          d += step_d;
+          if (tok >= eff_live) { tok -= eff_live; ++d; }
+        } else {
+          d += nt;
+        }
+      }
     }
   };
 
@@ -1707,80 +1874,14 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
         out_cur[blk_idx] = 0.0f;
       }
     }
-  } else if constexpr (RegForm) {
-    const uint32_t step_d = LiveOne ? (nt * 4u) : ((nt * 4u) / eff_live);
-    const uint32_t step_tok = LiveOne ? 0u : ((nt * 4u) - step_d * eff_live);
-    uint32_t d_g = d0_t, tok_g = tok0_t;
-#pragma unroll
-    for (uint32_t g = 0u; g < kRegChunks; ++g) {
-      const size_t off = (size_t)g * (nt * 4u) + (size_t)tid * 4u;
-      if (off + 3u < blk_elems) {
-        float m_arr[4];
-        if constexpr (Bf16Wire) {
-          const uint2 m2 = *(const uint2*)(ms16 + idx0 + off);
-          m_arr[0] = wmma::bf16_to_f32((uint16_t)(m2.x & 0xFFFFu));
-          m_arr[1] = wmma::bf16_to_f32((uint16_t)(m2.x >> 16));
-          m_arr[2] = wmma::bf16_to_f32((uint16_t)(m2.y & 0xFFFFu));
-          m_arr[3] = wmma::bf16_to_f32((uint16_t)(m2.y >> 16));
-        } else {
-          const float4 m4 = *(const float4*)(ms + idx0 + off);
-          m_arr[0] = m4.x;
-          m_arr[1] = m4.y;
-          m_arr[2] = m4.z;
-          m_arr[3] = m4.w;
-        }
-        uint32_t d = d_g, tok = tok_g;
-#pragma unroll
-        for (uint32_t j = 0u; j < 4u; ++j) {
-          process_elem(d, tok, r_blk[g * 4u + j] + m_arr[j]);
-          if constexpr (!LiveOne) {
-            ++tok;
-            if (tok == eff_live) { tok = 0u; ++d; }
-          } else {
-            ++d;
-          }
-        }
-      } else if (off < blk_elems) {
-        uint32_t d = d_g, tok = tok_g;
-#pragma unroll
-        for (uint32_t j = 0u; j < 4u; ++j) {
-          if (off + j < blk_elems) {
-            const float mv = Bf16Wire ? wmma::bf16_to_f32(ms16[idx0 + off + j]) : ms[idx0 + off + j];
-            process_elem(d, tok, r_blk[g * 4u + j] + mv);
-          }
-          if constexpr (!LiveOne) {
-            ++tok;
-            if (tok == eff_live) { tok = 0u; ++d; }
-          } else {
-            ++d;
-          }
-        }
-      }
-      if constexpr (!LiveOne) {
-        tok_g += step_tok;
-        d_g += step_d;
-        if (tok_g >= eff_live) { tok_g -= eff_live; ++d_g; }
-      } else {
-        d_g += nt * 4u;
-      }
-    }
   } else {
-    const uint32_t step_d = LiveOne ? nt : (nt / eff_live);
-    const uint32_t step_tok = LiveOne ? 0u : (nt - step_d * eff_live);
-    uint32_t d = d0_t, tok = tok0_t;
-    for (size_t idx = idx0 + tid; idx < idx1; idx += nt) {
-      const float loc = block[(size_t)d * nb + tok];
-      const float bv = Bf16Wire
-          ? (wmma::bf16_to_f32(wmma::f32_to_bf16(loc)) + wmma::bf16_to_f32(ms16[idx]))
-          : (loc + ms[idx]);
-      process_elem(d, tok, bv);
-      if constexpr (!LiveOne) {
-        tok += step_tok;
-        d += step_d;
-        if (tok >= eff_live) { tok -= eff_live; ++d; }
-      } else {
-        d += nt;
-      }
+    if constexpr (HasControl && (HasPreCollapse || LiveOne)) {
+      run_elem_loops.template operator()<true>();
+    } else if constexpr (HasControl) {
+      if (stage_pc) run_elem_loops.template operator()<true>();
+      else          run_elem_loops.template operator()<false>();
+    } else {
+      run_elem_loops.template operator()<false>();
     }
   }
 
@@ -1910,11 +2011,10 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
 static inline size_t tp_npeer(const TpContext* ctx) { return ctx->ranks ? ctx->ranks - 1 : 0; }
 
 static inline bool tp_scratch_fp8_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(tp_scratch_fp8, [] {
     const char* v = std::getenv("AFF_TP_SCRATCH_FP8");
     return !(v && *v && std::strcmp(v, "0") == 0);
-  }();
-  return on;
+  }());
 }
 
 bool tp_grow(TpContext* ctx, size_t max_floats, std::string* err) {
@@ -2172,94 +2272,99 @@ void tp_free(TpContext* ctx) {
 namespace {
 
 static inline bool tp_nrank_sync_enabled() {
-  static const bool enabled = [] {
+  return AFF_CACHED_ENV_BOOL(tp_nrank_sync, [] {
     const char* v = std::getenv("AFF_TP_NRANK_SYNC");
     return v && *v && std::strcmp(v, "0") != 0;
-  }();
-  return enabled;
+  }());
 }
 
 static inline bool tp_ar_staged_enabled() {
-  static const bool enabled = [] {
+  return AFF_CACHED_ENV_BOOL(tp_ar_staged, [] {
     const char* v = std::getenv("AFF_TP_AR_STAGED");
     return !(v && *v && std::strcmp(v, "0") == 0);
-  }();
-  return enabled;
+  }());
 }
 
 static inline bool tp_ar_staged_cache_enabled() {
-  const char* v = std::getenv("AFF_TP_AR_STAGED_CACHE");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  return AFF_CACHED_ENV_BOOL(tp_ar_staged_cache, [] {
+    const char* v = std::getenv("AFF_TP_AR_STAGED_CACHE");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }());
 }
 
 static inline bool tp_ar_fast_rel_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(tp_ar_fast_rel, [] {
     const char* v = std::getenv("AFF_AR_FAST_REL");
     return v && std::strcmp(v, "1") == 0;
-  }();
-  return on;
+  }());
 }
 
 static inline bool tp_ar_wake_store_enabled() {
-  const char* v = std::getenv("AFF_AR_WAKE_STORE");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  return AFF_CACHED_ENV_BOOL(tp_ar_wake_store, [] {
+    const char* v = std::getenv("AFF_AR_WAKE_STORE");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }());
 }
 
 static inline bool tp_ar_reg_form_enabled() {
-  const char* v = std::getenv("AFF_AR_REG_FORM");
-  return !(v && *v && std::strcmp(v, "0") == 0);
+  return AFF_CACHED_ENV_BOOL(tp_ar_reg_form, [] {
+    const char* v = std::getenv("AFF_AR_REG_FORM");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }());
 }
 
 static inline bool tp_ar_hc_bf16_enabled() {
-  const char* v = std::getenv("AFF_AR_HC_BF16");
-  return v && *v && std::strcmp(v, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(tp_ar_hc_bf16, [] {
+    const char* v = std::getenv("AFF_AR_HC_BF16");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }());
 }
 
 static inline bool tp_hc_dpp_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(tp_hc_dpp, [] {
     const char* v = std::getenv("AFF_TP_HC_DPP");
     return !(v && *v && std::strcmp(v, "0") == 0);
-  }();
-  return on;
+  }());
 }
 
 static inline bool tp_ar_coded_enabled() {
-  const char* v = std::getenv("AFF_TP_AR_CODED");
-  return v && *v && std::strcmp(v, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(tp_ar_coded, [] {
+    const char* v = std::getenv("AFF_TP_AR_CODED");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }());
 }
 
 static inline int tp_ar_fixed_blk_cfg() {
-  const char* v = std::getenv("AFF_AR_FIXED_BLK");
-  if (!v || !*v) return 32;
-  const int b = std::atoi(v);
-  if (b <= 0) return 0;
-  return b > kTpMaxBlocks ? kTpMaxBlocks : b;
+  return (int)AFF_CACHED_ENV_U32(tp_ar_fixed_blk, []() -> uint32_t {
+    const char* v = std::getenv("AFF_AR_FIXED_BLK");
+    if (!v || !*v) return 32u;
+    const int b = std::atoi(v);
+    if (b <= 0) return 0u;
+    return (uint32_t)(b > kTpMaxBlocks ? kTpMaxBlocks : b);
+  }());
 }
 
 static inline bool tp_draft_proj_fixed_ar_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(tp_draft_proj_fixed_ar, [] {
     const char* v = std::getenv("AFF_DRAFT_PROJ_FIXED_AR");
     return !(v && *v && std::strcmp(v, "0") == 0);
-  }();
-  return on;
+  }());
 }
 
 static inline size_t tp_ar_prefetch_max_bytes() {
-  static const size_t max_bytes = []() -> size_t {
+  return AFF_CACHED_ENV_SIZE(tp_ar_prefetch_mb, []() -> size_t {
     const char* v = std::getenv("AFF_PREFETCH_MB");
     if (!v || !*v) return (size_t)8u << 20;
     const long mb = std::strtol(v, nullptr, 10);
     return mb > 0 ? ((size_t)mb << 20) : 0u;
-  }();
-  return max_bytes;
+  }());
 }
 
 static inline bool tp_ar_parity_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(tp_ar_parity, [] {
     const char* v = std::getenv("AFF_TP_AR_PARITY");
     return !(v && *v && std::strcmp(v, "0") == 0);
-  }();
-  return on;
+  }());
 }
 
 static inline uint32_t tp_ar_flags_cfg() {
@@ -2282,14 +2387,25 @@ static inline void tp_sync_on_grid_change(TpContext& ctx, int nb) {
 }
 
 static inline int tp_ar_fp8_stages_cfg() {
-  static const int stages = [] {
+  return (int)AFF_CACHED_ENV_U32(tp_ar_fp8_stages, []() -> uint32_t {
     const char* v = std::getenv("AFF_TP_AR_STAGES");
-    if (!v || !*v) return kTpFp8DefaultStages;
+    if (!v || !*v) return (uint32_t)kTpFp8DefaultStages;
     const int s = std::atoi(v);
-    if (s <= 1) return 1;
-    return s > kTpFp8MaxStages ? kTpFp8MaxStages : s;
-  }();
-  return stages;
+    if (s <= 1) return 1u;
+    return (uint32_t)(s > kTpFp8MaxStages ? kTpFp8MaxStages : s);
+  }());
+}
+
+// 0=unset/empty, 1="exact", 2="fp8", 3="coded", 4=other
+static inline uint32_t tp_ar_mode_cfg() {
+  return AFF_CACHED_ENV_U32(tp_ar_mode, []() -> uint32_t {
+    const char* v = std::getenv("AFF_TP_AR_MODE");
+    if (!v || !*v) return 0u;
+    if (std::strcmp(v, "exact") == 0) return 1u;
+    if (std::strcmp(v, "fp8") == 0) return 2u;
+    if (std::strcmp(v, "coded") == 0) return 3u;
+    return 4u;
+  }());
 }
 
 // One launch per rank, with that rank's peer table filled in. NPEER is a template argument so the
@@ -2355,18 +2471,19 @@ void tp_launch_fp8(TpContext& ctx, float* const* in, float* const* out, int n, i
           push.flags[0] = ctx.flags[q];
           push.wake[0] = ctx.flags[q] + kTpFlagStride;
           set_device(ctx.dev[r]);
+          const bool spill_out = (in[r] != out[r]);
           if (cache_stage) {
             hipLaunchKernelGGL((tp_ar_fp8_staged_kernel<true>), dim3(nb), dim3(256), 0,
                                (hipStream_t)ctx.stream[r], in[r], push,
                                (const unsigned char*)ctx.scratch[r], out[r], ctx.flags[r],
                                ctx.seq[r], ctx.timeout_dev, n, slot_bytes, scale_off, stages,
-                               ar_flags);
+                               spill_out, ar_flags);
           } else {
             hipLaunchKernelGGL((tp_ar_fp8_staged_kernel<false>), dim3(nb), dim3(256), 0,
                                (hipStream_t)ctx.stream[r], in[r], push,
                                (const unsigned char*)ctx.scratch[r], out[r], ctx.flags[r],
                                ctx.seq[r], ctx.timeout_dev, n, slot_bytes, scale_off, stages,
-                               ar_flags);
+                               spill_out, ar_flags);
           }
           AFF_HIP_CHECK(hipGetLastError());
         }
@@ -2489,13 +2606,13 @@ void tp_all_reduce(TpContext& ctx, float* const* in, float* const* out, size_t n
     return;
   }
   if (mode == TpReduce::Auto) {
-    const char* env_mode = std::getenv("AFF_TP_AR_MODE");
-    if (env_mode && std::strcmp(env_mode, "exact") == 0) {
+    const uint32_t env_mode = tp_ar_mode_cfg();
+    if (env_mode == 1u) {
       mode = TpReduce::Exact;
     } else if (n * sizeof(float) >= kTpFp8MinBytes) {
-      if (env_mode && std::strcmp(env_mode, "fp8") == 0) {
+      if (env_mode == 2u) {
         mode = TpReduce::Fp8;
-      } else if (env_mode && std::strcmp(env_mode, "coded") == 0) {
+      } else if (env_mode == 3u) {
         mode = (ctx.ranks == 2) ? TpReduce::Coded : TpReduce::Fp8;
       } else {
         mode = (ctx.ranks == 2 && tp_ar_coded_enabled()) ? TpReduce::Coded : TpReduce::Fp8;
@@ -2644,11 +2761,10 @@ void tp_all_reduce(TpContext& ctx, float* const* in, float* const* out, size_t n
 }
 
 inline bool tp_ar_fixed_tok_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(tp_ar_fixed_tok, [] {
     const char* s = std::getenv("AFF_TP_AR_FIXED_TOK");
     return s && *s && !(s[0] == '0' && s[1] == '\0');
-  }();
-  return on;
+  }());
 }
 
 bool tp_ar_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
@@ -2818,8 +2934,10 @@ bool tp_ar_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
 }
 
 inline bool prefill_fuse_ar_hc_enabled() {
-  const char* v = std::getenv("AFF_PREFILL_FUSE_AR_HC");
-  return !v || !*v || !(v[0] == '0' && v[1] == '\0');
+  return AFF_CACHED_ENV_BOOL(prefill_fuse_ar_hc, [] {
+    const char* v = std::getenv("AFF_PREFILL_FUSE_AR_HC");
+    return !v || !*v || !(v[0] == '0' && v[1] == '\0');
+  }());
 }
 
 bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
@@ -2832,9 +2950,9 @@ bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRank
   if (!ctx.ready || ctx.ranks != 2 || !n_embd || !nb || (nb & 3u) != 0u) return false;
   if (has_control && n_hc != 1u && n_hc != 2u && n_hc != 4u && n_hc != 8u) return false;
 
-  const char* env_mode = std::getenv("AFF_TP_AR_MODE");
-  if (env_mode && *env_mode && std::strcmp(env_mode, "fp8") != 0) return false;
-  if ((!env_mode || !*env_mode) && tp_ar_coded_enabled()) return false;
+  const uint32_t env_mode = tp_ar_mode_cfg();
+  if (env_mode != 0u && env_mode != 2u) return false;
+  if (env_mode == 0u && tp_ar_coded_enabled()) return false;
 
   const size_t n_total = (size_t)n_embd * nb;
   if (n_total > (size_t)INT32_MAX || n_total * sizeof(float) < kTpFp8MinBytes) return false;
@@ -2866,6 +2984,7 @@ bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRank
   const int slot_bytes = (int)ctx.scratch_peer_bytes;
   const int scale_off = (int)scale_off_total;
   const uint32_t ar_flags = tp_ar_flags_cfg();
+  const aff::FastDivU32 nb4_fd = aff::make_fast_div_u32(nb >> 2);
 
   tp_sync_on_grid_change(ctx, grid_nb);
 
@@ -2884,7 +3003,8 @@ bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRank
   hipLaunchKernelGGL((tp_ar_fp8_hc_expand_kernel<NH_, CTL_, CS_>), dim3(grid_nb), dim3(256), 0,   \
                      st, out_hc[r], block[r], hc_r, post_r, comb_r, push,                          \
                      (const unsigned char*)ctx.scratch[r], ctx.flags[r], ctx.seq[r],               \
-                     ctx.timeout_dev, n_embd, nb, n, slot_bytes, scale_off, stages, zb, ar_flags)
+                     ctx.timeout_dev, n_embd, nb, nb4_fd, n, slot_bytes, scale_off, stages, zb,    \
+                     ar_flags)
 #define AFF_TP_FP8_HC_CS(NH_, CTL_)                                                                \
   do {                                                                                             \
     if (cache_stage) AFF_TP_FP8_HC_LAUNCH(NH_, CTL_, true);                                        \

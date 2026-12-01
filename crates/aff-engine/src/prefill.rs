@@ -3,7 +3,7 @@
 use crate::model::{
     begin_bf16_enabled, engram_async_dec_enabled, engram_raw_h2d_enabled, ensure_vec_len,
     env_bool_default_on, is_v41_protected_expert, profiling, sigmoid_f32, sparse_indexer_enabled,
-    BlockOut, Model, PhaseTimer, PrefillVision, SeqState, K_COMPRESSOR_ROT,
+    BlockOut, LayerState, Model, PhaseTimer, PrefillVision, SeqState, K_COMPRESSOR_ROT,
 };
 use crate::ops_abi::{CompressArgs, IndexArgs, PosDraw};
 use aff_core::{pin_thread_numa0, rope_derive, AffQuant, K_ATTN_BATCH, K_SPEC_TOK};
@@ -187,6 +187,129 @@ impl<T> SendConstPtr<T> {
     fn get(self) -> *const T {
         self.0
     }
+}
+
+#[inline]
+fn advance_raw_window(st: &mut LayerState, count: u32, sliding: u32) {
+    if sliding != 0 {
+        st.raw_head = ((st.raw_head as u64 + count as u64) % (sliding as u64)) as u32;
+        st.n_raw = ((st.n_raw as u64 + count as u64).min(sliding as u64)) as u32;
+    }
+}
+
+unsafe fn pack_engram_layer_ids<'a>(
+    ids_ptr: *const i64,
+    nl: usize,
+    nc: usize,
+    si: usize,
+    t0: usize,
+    count: usize,
+    scratch: &'a mut Vec<i64>,
+) -> &'a [i64] {
+    if nl == 1 {
+        std::slice::from_raw_parts(ids_ptr.add(t0 * nc), count * nc)
+    } else {
+        scratch.clear();
+        scratch.reserve(count * nc);
+        for dt in 0..count {
+            let src = std::slice::from_raw_parts(ids_ptr.add(((t0 + dt) * nl + si) * nc), nc);
+            scratch.extend_from_slice(src);
+        }
+        scratch.as_slice()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_engram_layer(
+    bg: &EngramBgWorker,
+    eng_t_arc: Arc<aff_engram::EngramTables>,
+    ids_ptr: SendConstPtr<i64>,
+    raw_ptr: SendPtr<u8>,
+    rows_ptr: SendPtr<f32>,
+    si: usize,
+    nl: usize,
+    nc: usize,
+    lo: usize,
+    rstride: usize,
+    idim: usize,
+    use_raw_eng: bool,
+) {
+    bg.launch(move |pool| {
+        if lo < 2 {
+            if lo == 1 {
+                let mut tmp = Vec::new();
+                unsafe {
+                    let idp = pack_engram_layer_ids(ids_ptr.get(), nl, nc, si, 0, 1, &mut tmp);
+                    if use_raw_eng {
+                        let dst = std::slice::from_raw_parts_mut(
+                            raw_ptr.get().add(si * lo * rstride),
+                            rstride,
+                        );
+                        eng_t_arc.gather_mxfp8_batch(si as u32, idp, 1, dst);
+                    } else {
+                        let dst = std::slice::from_raw_parts_mut(
+                            rows_ptr.get().add(si * lo * idim),
+                            idim,
+                        );
+                        eng_t_arc.gather(si as u32, idp, dst);
+                    }
+                }
+            }
+            return;
+        }
+        let n_threads = pool.current_num_threads().max(1);
+        let chunk_toks = lo.div_ceil(n_threads).max(1);
+        pool.install(|| {
+            if use_raw_eng {
+                let layer_dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        raw_ptr.get().add(si * lo * rstride),
+                        lo * rstride,
+                    )
+                };
+                layer_dst
+                    .par_chunks_mut(chunk_toks * rstride)
+                    .enumerate()
+                    .for_each(|(ci, dst_chunk)| {
+                        let t0 = ci * chunk_toks;
+                        let count = dst_chunk.len() / rstride;
+                        let mut tmp = Vec::new();
+                        let idp = unsafe {
+                            pack_engram_layer_ids(ids_ptr.get(), nl, nc, si, t0, count, &mut tmp)
+                        };
+                        eng_t_arc.gather_mxfp8_batch(si as u32, idp, count, dst_chunk);
+                    });
+            } else {
+                let layer_dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        rows_ptr.get().add(si * lo * idim),
+                        lo * idim,
+                    )
+                };
+                layer_dst
+                    .par_chunks_mut(chunk_toks * idim)
+                    .enumerate()
+                    .for_each(|(ci, dst_chunk)| {
+                        let t0 = ci * chunk_toks;
+                        let count = dst_chunk.len() / idim;
+                        for dt in 0..count {
+                            let t = t0 + dt;
+                            let idp = unsafe {
+                                std::slice::from_raw_parts(
+                                    ids_ptr.get().add((t * nl + si) * nc),
+                                    nc,
+                                )
+                            };
+                            eng_t_arc.gather(
+                                si as u32,
+                                idp,
+                                &mut dst_chunk[dt * idim..(dt + 1) * idim],
+                            );
+                        }
+                    });
+            }
+        });
+    });
 }
 
 fn bounded_replay_enabled() -> bool {
@@ -579,8 +702,8 @@ impl Model {
             if self.eng_on && eng_n_layer > 0 {
                 let eng_c = self.eng_c.as_ref().unwrap();
                 let eng_t = self.eng_t.as_ref().unwrap();
-                if !sc.eng_h.ready() {
-                    sc.eng_h.init(Arc::clone(eng_c), 0);
+                if !s.eng_h.ready() {
+                    s.eng_h.init(Arc::clone(eng_c), 0);
                 }
                 let ids_need = (live_orig as usize) * (eng_n_layer as usize) * (eng_n_cols as usize);
                 sc.eng_ids.resize(ids_need, 0);
@@ -602,15 +725,12 @@ impl Model {
                 } else {
                     None
                 };
-                // Split borrow via temporary vec avoided by swapping or direct field borrow.
-                let mut tmp_ids = std::mem::take(&mut sc.eng_ids);
-                sc.eng_h.push(
+                s.eng_h.push(
                     &ids[base as usize..(base + live_orig) as usize],
                     pos0 as u64,
-                    &mut tmp_ids,
+                    &mut sc.eng_ids,
                     alive_opt,
                 );
-                sc.eng_ids = tmp_ids;
 
                 if !async_eng {
                     for i in 0..eng_n_layer as usize {
@@ -638,41 +758,20 @@ impl Model {
                     }
                 } else {
                     let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
-                    let eng_t_arc = Arc::clone(eng_t);
-                    let ids_ptr = SendConstPtr(sc.eng_ids.as_ptr());
-                    let raw_ptr = SendPtr(sc.eng_raw.as_mut_ptr());
-                    let rows_ptr = SendPtr(sc.eng_rows.as_mut_ptr());
-                    let nl = eng_n_layer as usize;
-                    let nc = eng_n_cols as usize;
-                    let lo = live_orig as usize;
-                    let rstride = eng_raw_stride as usize;
-                    let idim = eng_in_dim as usize;
-                    bg.launch(move |pool| {
-                        let run_job = |t: usize| unsafe {
-                            let idp =
-                                std::slice::from_raw_parts(ids_ptr.get().add(t * nl * nc), nc);
-                            if use_raw_eng {
-                                let dst = std::slice::from_raw_parts_mut(
-                                    raw_ptr.get().add(t * rstride),
-                                    rstride,
-                                );
-                                eng_t_arc.gather_mxfp8(0, idp, dst);
-                            } else {
-                                let dst = std::slice::from_raw_parts_mut(
-                                    rows_ptr.get().add(t * idim),
-                                    idim,
-                                );
-                                eng_t_arc.gather(0, idp, dst);
-                            }
-                        };
-                        if lo < 2 {
-                            (0..lo).for_each(run_job);
-                        } else {
-                            pool.install(|| {
-                                (0..lo).into_par_iter().for_each(run_job);
-                            });
-                        }
-                    });
+                    launch_engram_layer(
+                        bg,
+                        Arc::clone(eng_t),
+                        SendConstPtr(sc.eng_ids.as_ptr()),
+                        SendPtr(sc.eng_raw.as_mut_ptr()),
+                        SendPtr(sc.eng_rows.as_mut_ptr()),
+                        0,
+                        eng_n_layer as usize,
+                        eng_n_cols as usize,
+                        live_orig as usize,
+                        eng_raw_stride as usize,
+                        eng_in_dim as usize,
+                        use_raw_eng,
+                    );
                     eng_wait.arm(bg);
                 }
             }
@@ -693,50 +792,6 @@ impl Model {
                     let i = self.eng_slot[l as usize] as u32;
                     if async_eng {
                         eng_wait.sync();
-                        if i == 0 && eng_n_layer > 1 {
-                            let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
-                            let eng_t_arc = Arc::clone(self.eng_t.as_ref().unwrap());
-                            let ids_ptr = SendConstPtr(sc.eng_ids.as_ptr());
-                            let raw_ptr = SendPtr(sc.eng_raw.as_mut_ptr());
-                            let rows_ptr = SendPtr(sc.eng_rows.as_mut_ptr());
-                            let nl = eng_n_layer as usize;
-                            let nc = eng_n_cols as usize;
-                            let lo = live_orig as usize;
-                            let rstride = eng_raw_stride as usize;
-                            let idim = eng_in_dim as usize;
-                            let tail_jobs = (nl - 1) * lo;
-                            bg.launch(move |pool| {
-                                let run_tail_job = |j: usize| unsafe {
-                                    let si = 1 + j / lo;
-                                    let t = j % lo;
-                                    let idp = std::slice::from_raw_parts(
-                                        ids_ptr.get().add((t * nl + si) * nc),
-                                        nc,
-                                    );
-                                    if use_raw_eng {
-                                        let dst = std::slice::from_raw_parts_mut(
-                                            raw_ptr.get().add((si * lo + t) * rstride),
-                                            rstride,
-                                        );
-                                        eng_t_arc.gather_mxfp8(si as u32, idp, dst);
-                                    } else {
-                                        let dst = std::slice::from_raw_parts_mut(
-                                            rows_ptr.get().add((si * lo + t) * idim),
-                                            idim,
-                                        );
-                                        eng_t_arc.gather(si as u32, idp, dst);
-                                    }
-                                };
-                                if lo < 2 {
-                                    (0..tail_jobs).for_each(run_tail_job);
-                                } else {
-                                    pool.install(|| {
-                                        (0..tail_jobs).into_par_iter().for_each(run_tail_job);
-                                    });
-                                }
-                            });
-                            eng_wait.arm(bg);
-                        }
                     }
                     let eng_tok_off = (i as usize) * (live_orig as usize)
                         + ((live_orig - live) as usize);
@@ -784,6 +839,24 @@ impl Model {
                             "fatal: engram refused at layer {l} in batched prefill — this write is part of the model, not an optimisation\n"
                         ));
                         std::process::abort();
+                    }
+                    if async_eng && i + 1 < eng_n_layer {
+                        let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
+                        launch_engram_layer(
+                            bg,
+                            Arc::clone(self.eng_t.as_ref().unwrap()),
+                            SendConstPtr(sc.eng_ids.as_ptr()),
+                            SendPtr(sc.eng_raw.as_mut_ptr()),
+                            SendPtr(sc.eng_rows.as_mut_ptr()),
+                            (i + 1) as usize,
+                            eng_n_layer as usize,
+                            eng_n_cols as usize,
+                            live_orig as usize,
+                            eng_raw_stride as usize,
+                            eng_in_dim as usize,
+                            use_raw_eng,
+                        );
+                        eng_wait.arm(bg);
                     }
                 }
 
@@ -945,12 +1018,9 @@ impl Model {
                     let shares_kv = w.ratio != 0 && w.kv_owner != l;
                     let owner_n_comp = s.layer[w.kv_owner as usize].n_comp;
                     let st = &mut s.layer[l as usize];
+                    advance_raw_window(st, live, self.cfg.sliding);
                     for b in 0..live {
                         let pos = pos0 + b;
-                        st.raw_head = (st.raw_head + 1) % self.cfg.sliding;
-                        if st.n_raw < self.cfg.sliding {
-                            st.n_raw += 1;
-                        }
                         if dev_comp {
                             if (pos + 1).is_multiple_of(w.ratio) && st.n_comp < n_comp_end {
                                 st.n_comp += 1;
@@ -1112,12 +1182,9 @@ impl Model {
                     let owner_nc = s.layer[w.kv_owner as usize].n_comp;
                     {
                         let st = &mut s.layer[l as usize];
+                        advance_raw_window(st, tail_off, self.cfg.sliding);
                         for b in 0..tail_off {
                             let pos = pos0 + b;
-                            st.raw_head = (st.raw_head + 1) % self.cfg.sliding;
-                            if st.n_raw < self.cfg.sliding {
-                                st.n_raw += 1;
-                            }
                             if dev_comp {
                                 if (pos + 1).is_multiple_of(w.ratio) && st.n_comp < n_comp_end {
                                     st.n_comp += 1;
@@ -1141,12 +1208,9 @@ impl Model {
                         let kw_skip = self.layers[ls as usize].kv_owner;
                         let owner_nc_s = s.layer[kw_skip as usize].n_comp;
                         let st_skip = &mut s.layer[ls as usize];
+                        advance_raw_window(st_skip, tail_off, self.cfg.sliding);
                         for b in 0..tail_off {
                             let pos = pos0 + b;
-                            st_skip.raw_head = (st_skip.raw_head + 1) % self.cfg.sliding;
-                            if st_skip.n_raw < self.cfg.sliding {
-                                st_skip.n_raw += 1;
-                            }
                             if r_skip != 0
                                 && kw_skip != ls
                                 && (pos + 1).is_multiple_of(r_skip)
@@ -1255,15 +1319,12 @@ impl Model {
                     sparse_indexer_on,
                     self.cfg.index_topk,
                 );
-                let owner_nc_after = s.layer[w.kv_owner as usize].n_comp;
+                    let owner_nc_after = s.layer[w.kv_owner as usize].n_comp;
                 {
                     let st = &mut s.layer[l as usize];
+                    advance_raw_window(st, live, self.cfg.sliding);
                     for b in 0..live {
                         let pos = pos0 + b;
-                        st.raw_head = (st.raw_head + 1) % self.cfg.sliding;
-                        if st.n_raw < self.cfg.sliding {
-                            st.n_raw += 1;
-                        }
                         if dev_comp {
                             if (pos + 1).is_multiple_of(w.ratio) && st.n_comp < n_comp_end {
                                 st.n_comp += 1;
@@ -1675,9 +1736,16 @@ impl Model {
                     pt.record(&mut self.prof.lock().ffn_dense);
                 }
 
-                sc.handled[..lks].fill(0);
+                if !(routed_experts && dev_plan && self.ffnb.is_some()) {
+                    sc.handled[..lks].fill(0);
+                }
                 if routed_experts {
                     if let Some(ffnb) = self.ffnb {
+                        let handled_ptr = if dev_plan {
+                            ptr::null_mut()
+                        } else {
+                            sc.handled.as_mut_ptr()
+                        };
                         unsafe {
                             ffnb(
                                 self.ffnb_ctx,
@@ -1686,7 +1754,7 @@ impl Model {
                                 sc.swb.as_ptr(),
                                 live,
                                 ks,
-                                sc.handled.as_mut_ptr(),
+                                handled_ptr,
                             );
                         }
                     }
@@ -1745,7 +1813,7 @@ impl Model {
                 }
 
                 let mut any_host = false;
-                if routed_experts {
+                if routed_experts && !(dev_plan && self.ffnb.is_some()) {
                     for i in 0..lks {
                         if (i % (ks as usize)) < (sc.nselb[i / (ks as usize)] as usize)
                             && sc.handled[i] == 0
@@ -1906,12 +1974,9 @@ impl Model {
                     let kw_skip = self.layers[l as usize].kv_owner;
                     let owner_nc = s.layer[kw_skip as usize].n_comp;
                     let st_skip = &mut s.layer[l as usize];
+                    advance_raw_window(st_skip, live, self.cfg.sliding);
                     for b in 0..live {
                         let pos = pos0 + b;
-                        st_skip.raw_head = (st_skip.raw_head + 1) % self.cfg.sliding;
-                        if st_skip.n_raw < self.cfg.sliding {
-                            st_skip.n_raw += 1;
-                        }
                         if r_skip != 0
                             && kw_skip != l
                             && (pos + 1).is_multiple_of(r_skip)

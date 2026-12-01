@@ -199,7 +199,13 @@ int main() {
     if (run_case(512u, 4u, 1u, 1u, bf16)) return 1;
     if (run_case(512u, 4u, 1u, 16u, bf16)) return 1;
     if (run_case(512u, 4u, 5u, 16u, bf16)) return 1;
+    if (run_case(512u, 4u, 8u, 8u, bf16)) return 1;
+    if (run_case(512u, 4u, 8u, 16u, bf16)) return 1;
     if (run_case(512u, 4u, 16u, 16u, bf16)) return 1;
+    if (run_case(2048u, 4u, 1u, 1u, bf16)) return 1;
+    if (run_case(2048u, 4u, 5u, 16u, bf16)) return 1;
+    if (run_case(2048u, 4u, 8u, 8u, bf16)) return 1;
+    if (run_case(2048u, 4u, 16u, 16u, bf16)) return 1;
   }
   // Prefill cases (nb > 16)
   for (bool bf16 : {false, true}) {

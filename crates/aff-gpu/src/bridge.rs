@@ -119,6 +119,12 @@ pub fn ui_set_bridge(sink: Option<AffUiSinkFn>, teardown: Option<AffUiTeardownFn
     }
 }
 
+pub fn env_cache_freeze(on: bool) {
+    if let Some(api) = global_api() {
+        unsafe { (api.env_cache_freeze)(on) };
+    }
+}
+
 pub struct CppReaderHandle {
     ptr: NonNull<AffCppReader>,
     api: &'static GpuApi,

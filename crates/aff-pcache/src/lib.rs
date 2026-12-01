@@ -2153,7 +2153,8 @@ impl PrefixCache {
             (imp.use_async_save, imp.shared.stage.len())
         };
         let queue_depth = stage_count.clamp(1, self.blk.len().max(1));
-        let mut pending: Vec<PendingBlock> = Vec::with_capacity(queue_depth);
+        let flush_batch = (queue_depth / 2).max(1);
+        let mut pending: Vec<PendingBlock> = Vec::with_capacity(flush_batch);
         let mut async_in_batch = false;
         let mut queued = 0usize;
 
@@ -2269,8 +2270,7 @@ impl PrefixCache {
                     stage_idx: bi,
                 });
                 queued += 1;
-                let slot_idx = queued % queue_depth;
-                if slot_idx == 0 {
+                if queued % flush_batch == 0 {
                     flush_pending(self, &mut pending, &mut async_in_batch)?;
                 }
             } else {
@@ -2851,6 +2851,7 @@ mod tests {
             base: SimCtx,
             pending_saves: Vec<(usize, *mut u8, usize)>,
             sync_calls: usize,
+            sync_batch_sizes: Vec<usize>,
         }
 
         unsafe extern "C" fn sim_save_async(
@@ -2899,6 +2900,7 @@ mod tests {
         unsafe extern "C" fn sim_sync_all(ctx: *mut c_void) -> bool {
             let c = &mut *(ctx as *mut AsyncSimCtx);
             c.sync_calls += 1;
+            c.sync_batch_sizes.push(c.pending_saves.len());
             for (off, dst, len) in c.pending_saves.drain(..) {
                 if off == usize::MAX {
                     std::ptr::copy_nonoverlapping(c.base.ring.as_ptr(), dst, len);
@@ -2932,6 +2934,7 @@ mod tests {
             },
             pending_saves: Vec::new(),
             sync_calls: 0,
+            sync_batch_sizes: Vec::new(),
         });
 
         let regions = [
@@ -3000,8 +3003,10 @@ mod tests {
         cache_pipe.publish(&ids).unwrap();
         cache_pipe.drain();
         assert_eq!(cache_pipe.stats().blocks_written, 9);
-        // 9 full blocks pipelined at depth 4 = 3 syncs + 1 checkpoint sync = 4 sync_all calls (not 10).
-        assert_eq!(sim_pipe.sync_calls, 4);
+        // 9 full blocks flushed every (queue_depth / 2).max(1) = 2 blocks:
+        // 4 batches of 2 + 1 remainder block + 1 checkpoint sync = 6 sync_all calls.
+        assert_eq!(sim_pipe.sync_calls, 6);
+        assert_eq!(sim_pipe.sync_batch_sizes, vec![2, 2, 2, 2, 1, 2]);
         assert!(sim_pipe.pending_saves.is_empty());
         cache_pipe.close();
 
@@ -3009,6 +3014,16 @@ mod tests {
         let blk_sync_bytes = std::fs::read(dir_sync.join("blocks.bin")).unwrap();
         let blk_pipe_bytes = std::fs::read(dir_pipe.join("blocks.bin")).unwrap();
         assert_eq!(blk_sync_bytes, blk_pipe_bytes);
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let idx_mode = std::fs::metadata(dir_pipe.join("index.bin"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(idx_mode, 0o644);
+        }
 
         let idx_bytes = std::fs::read(dir_pipe.join("index.bin")).unwrap();
         let idx_hdr = unsafe { &*(idx_bytes.as_ptr() as *const IndexHeader) };

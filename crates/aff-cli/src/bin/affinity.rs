@@ -14,11 +14,12 @@ use aff_cli::cli::{
     statvfs_free_bytes, ParseOutcome, HELP_TEXT,
 };
 use aff_cli::runtime::{
-    always_wanted_cb, anchor_ffi_symbols, cpp_ui_sink_cb, cpp_ui_teardown_cb, draft_dev_dispatch_cb,
-    pc_load_async_cb, pc_load_cb, pc_pin_host_cb, pc_save_async_cb, pc_save_cb, pc_sync_all_cb,
-    pc_unpin_host_cb, placement_dev_dispatch_cb, placement_ffn_batch_cb, placement_not_resident_cb,
-    placement_preload_hint_cb, placement_reclaim_post_cb, placement_reclaim_pre_cb,
-    placement_resident_cb, DispatchCtx, EngineRuntime, ProfileDeltas, RunView,
+    anchor_ffi_symbols, cpp_ui_sink_cb, cpp_ui_teardown_cb, draft_dev_dispatch_cb,
+    make_host_pool_view, make_reader_view, pc_load_async_cb, pc_load_cb, pc_pin_host_cb,
+    pc_save_async_cb, pc_save_cb, pc_sync_all_cb, pc_unpin_host_cb, placement_dev_dispatch_cb,
+    placement_ffn_batch_cb, placement_preload_hint_cb, placement_reclaim_post_cb,
+    placement_reclaim_pre_cb, placement_resident_cb, DispatchCtx, EngineRuntime, ProfileDeltas,
+    RunView,
 };
 use aff_cli::server_mode::run_server;
 use aff_core::{pin_thread_numa0, quant_info_u32, K_SPEC_TOK};
@@ -29,12 +30,12 @@ use aff_engine::{
     BlockOut, DenseOps, DraftOps, Model, SeqState, VramLedger,
 };
 use aff_gpu::{
-    block_timed, global_api, route_trace_open, route_trace_resident, ui_set_bridge, vram_sample,
-    xrank_compared, AffKvDtype, AffKvPart, AffPlacementStrategy, CppCodebookHandle,
-    CppHostPoolHandle, CppReaderHandle, DenseGpuHandle, GpuKeepalive, HipDeviceInfo,
-    PlacementHandle,
+    block_timed, env_cache_freeze, global_api, route_trace_open, route_trace_resident,
+    ui_set_bridge, vram_sample, xrank_compared, AffHostPoolView, AffKvDtype, AffKvPart,
+    AffPlacementStrategy, DenseGpuHandle, GpuKeepalive, HipDeviceInfo, PlacementHandle,
 };
 use aff_pcache::{KvIo, KvRegion, PrefixCache};
+use aff_placement::HostExpertPool;
 use aff_tokenizer::Tokenizer;
 use aff_ui::{Dashboard, DeviceInfo, Stage, UiMode};
 use aff_vision::ViT;
@@ -45,7 +46,6 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitCode;
-use std::ptr;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Instant;
@@ -239,21 +239,6 @@ fn main() -> ExitCode {
         aff_ui::log::err(&format!("load: {e}\n"));
         return ExitCode::from(1);
     }
-    let mut cpp_reader = match CppReaderHandle::open(&args.model_path) {
-        Ok(r) => r,
-        Err(e) => {
-            aff_ui::log::err(&format!("load (C++ reader): {e}\n"));
-            return ExitCode::from(1);
-        }
-    };
-    let cb = model.codebook();
-    let cpp_codebook = match CppCodebookHandle::new(cb.variants, cb.k, cb.pair, &cb.v) {
-        Ok(c) => c,
-        Err(e) => {
-            aff_ui::log::err(&format!("load (codebook): {e}\n"));
-            return ExitCode::from(1);
-        }
-    };
     vram.mark("dense weights");
 
     let c = model.config().clone();
@@ -294,7 +279,6 @@ fn main() -> ExitCode {
     }
 
     // DSpark draft model load.
-    let mut draft_cpp_reader: Option<CppReaderHandle> = None;
     if c.dspark_block != 0 && args.dspark_on {
         let dsp = if args.dspark_path.is_empty() {
             format!("{}.dspark.aff", drop_ext(&args.model_path))
@@ -307,13 +291,6 @@ fn main() -> ExitCode {
                 c.dspark_block, args.model_path
             ));
             return ExitCode::from(1);
-        }
-        match CppReaderHandle::open(&dsp) {
-            Ok(r) => draft_cpp_reader = Some(r),
-            Err(e) => {
-                aff_ui::log::err(&format!("dspark (C++ reader): {e}\n"));
-                return ExitCode::from(1);
-            }
         }
         let taps: String = c.dspark_taps.iter().map(|t| format!(" {t}")).collect();
         aff_ui::log::out(&format!(
@@ -748,8 +725,8 @@ fn main() -> ExitCode {
     let mut drctx_box: Option<Box<DispatchCtx>> = None;
     let mut draft_wants_pool = false;
     if c.dspark_block != 0 && args.dspark_on {
-        let Some(ref d_cpp_reader) = draft_cpp_reader else {
-            aff_ui::log::err("dspark: internal error: missing draft C++ reader\n");
+        let Some(d_reader) = model.dspark_reader() else {
+            aff_ui::log::err("dspark: internal error: missing draft reader\n");
             dense_gpu.kv_autogrow_stop();
             return ExitCode::from(1);
         };
@@ -763,7 +740,7 @@ fn main() -> ExitCode {
         } else {
             c.n_expert_used
         };
-        let d_stride = model.dspark_reader().map_or(0, |r| r.layer(0).stride);
+        let d_stride = d_reader.layer(0).stride;
         let shard_gib = (d_stride as f64) / (ranks.max(1) as f64) / 1_073_741_824.0;
         let need = shard_gib * (d_n_expert as f64) * (n_stage as f64) * 1.005 + 0.01;
         const K_MIN_DRAFT_SLOTS: u32 = 8;
@@ -788,10 +765,15 @@ fn main() -> ExitCode {
         };
         dp.set_rank_plan(&rank_plan);
         dp.set_route_trace_tag(b'S');
+        let d_view = make_reader_view(d_reader);
+        let cb = model.codebook();
         if let Err(e) = unsafe {
-            dp.init(
-                d_cpp_reader.as_cpp_ptr(),
-                cpp_codebook.as_cpp_ptr(),
+            dp.init_with_views(
+                &d_view,
+                cb.variants,
+                cb.k,
+                cb.pair,
+                &cb.v,
                 want,
                 n_stage,
                 d_n_expert,
@@ -884,14 +866,6 @@ fn main() -> ExitCode {
                 return ExitCode::from(1);
             }
         }
-        if let Err(e) = cpp_reader.set_profile_override(&prof) {
-            aff_ui::log::err(&format!(
-                "fatal: --expert-profile {}: {e}\n",
-                args.expert_profile_path
-            ));
-            dense_gpu.kv_autogrow_stop();
-            return ExitCode::from(1);
-        }
         aff_ui::log::out(&format!(
             "expert profile: {} entries from {}, overriding the container's\n",
             prof.len(),
@@ -917,17 +891,28 @@ fn main() -> ExitCode {
     }
 
     let mut fctx_box: Option<Box<DispatchCtx>> = None;
-    match unsafe {
-        placement.init(
-            cpp_reader.as_cpp_ptr(),
-            cpp_codebook.as_cpp_ptr(),
-            args.gpu_budget_mib / 1024.0,
-            c.n_layer,
-            c.n_expert,
-            dense_gpu.batch_cap(),
-            c.n_expert_used,
-        )
-    } {
+    let init_res = match model.reader() {
+        Some(r) => {
+            let rv = make_reader_view(r);
+            let cb = model.codebook();
+            unsafe {
+                placement.init_with_views(
+                    &rv,
+                    cb.variants,
+                    cb.k,
+                    cb.pair,
+                    &cb.v,
+                    args.gpu_budget_mib / 1024.0,
+                    c.n_layer,
+                    c.n_expert,
+                    dense_gpu.batch_cap(),
+                    c.n_expert_used,
+                )
+            }
+        }
+        None => Err(aff_gpu::GpuError::Api("missing model reader".into())),
+    };
+    match init_res {
         Ok(()) => {
             let ps = placement.stats();
             let pct = if ps.total_experts != 0 {
@@ -1012,13 +997,9 @@ fn main() -> ExitCode {
     {
         let f0 = meminfo_gib("MemFree:");
         let c0 = meminfo_gib("Cached:");
-        let mut asked =
-            model.reader().map_or(0, |r| r.release_cache()) + cpp_reader.release_cache();
+        let mut asked = model.reader().map_or(0, |r| r.release_cache());
         if let Some(dr) = model.dspark_reader() {
             asked += dr.release_cache();
-        }
-        if let Some(ref dcr) = draft_cpp_reader {
-            asked += dcr.release_cache();
         }
         let f1 = meminfo_gib("MemFree:");
         let c1 = meminfo_gib("Cached:");
@@ -1034,9 +1015,9 @@ fn main() -> ExitCode {
     let pool_tf_fn = global_api().map(|a| a.placement_pool_tf);
 
     // Draft host tier (before target host pool).
-    let mut draft_pool: Option<CppHostPoolHandle> = None;
+    let mut draft_pool: Option<Box<HostExpertPool>> = None;
     if draft_wants_pool {
-        if let (Some(dp), Some(dcr)) = (draft_placement.as_mut(), draft_cpp_reader.as_ref()) {
+        if let (Some(dp), Some(dr)) = (draft_placement.as_mut(), model.dspark_reader()) {
             if dp.enabled() {
                 let d_n_expert = if c.dspark_n_expert != 0 {
                     c.dspark_n_expert
@@ -1052,31 +1033,32 @@ fn main() -> ExitCode {
                 let missing = dps.total_experts.saturating_sub(dps.resident_experts);
                 let ring = (c.dspark_block as u64) * (d_n_used as u64);
                 let stride = dp.pool_out_stride();
-                let mut dpool = match CppHostPoolHandle::new() {
-                    Ok(h) => h,
-                    Err(e) => {
-                        aff_ui::log::err(&format!("dspark: draft host tier: {e}\n"));
-                        dense_gpu.kv_autogrow_stop();
-                        return ExitCode::from(1);
-                    }
-                };
-                let init_res = unsafe {
-                    dpool.init(
-                        dcr,
-                        (missing + ring) * stride,
-                        Some(placement_not_resident_cb),
-                        (&mut **dp as *mut PlacementHandle) as *mut c_void,
-                        n_stage,
-                        d_n_expert,
-                        pool_tf_fn,
-                        dp.as_mut_ptr() as *mut c_void,
-                        stride,
-                        ring,
-                        (args.host_pool_reserve_mib * 1_048_576.0) as u64,
-                    )
-                };
+                let mut dpool = Box::new(HostExpertPool::new());
+                let dp_tf_addr = dp.as_mut_ptr() as usize;
+                let dp_ro_addr = dp.as_ptr() as usize;
+                let init_res = dpool.init(
+                    dr,
+                    (missing + ring) * stride,
+                    |l, e| !unsafe { (&*(dp_ro_addr as *const PlacementHandle)).resident(l, e) },
+                    n_stage,
+                    d_n_expert,
+                    pool_tf_fn.map(|tf| {
+                        move |layer: u32, src: &[u8], dst: &mut [u8]| unsafe {
+                            tf(
+                                dp_tf_addr as *mut c_void,
+                                layer,
+                                src.as_ptr(),
+                                dst.as_mut_ptr(),
+                            );
+                        }
+                    }),
+                    stride,
+                    ring,
+                    (args.host_pool_reserve_mib * 1_048_576.0) as u64,
+                );
+                let dpool_view = make_host_pool_view(&mut dpool);
                 match init_res {
-                    Ok(()) if unsafe { dp.set_host_pool(dpool.as_cpp_ptr()) } => {
+                    Ok(()) if unsafe { dp.set_host_pool_view(&dpool_view) } => {
                         let st = dpool.stats();
                         aff_ui::log::out(&format!(
                             "dspark: {} draft experts streamed from {:.2} GiB of RAM ({} on the ssd tier)\n",
@@ -1113,15 +1095,11 @@ fn main() -> ExitCode {
     }
 
     // Target host expert pool.
-    let mut host_pool = match CppHostPoolHandle::new() {
-        Ok(h) => Some(h),
-        Err(e) => {
-            aff_ui::log::err(&format!("warning: host pool alloc: {e}\n"));
-            None
-        }
-    };
+    let mut host_pool: Option<Box<HostExpertPool>> = None;
+    let mut host_pool_view: Option<AffHostPoolView> = None;
     if placement.enabled() && args.host_pool_mib != 0.0 {
-        if let Some(ref mut hp) = host_pool {
+        if let Some(reader) = model.reader() {
+            let mut hp = Box::new(HostExpertPool::new());
             let reserve = (args.host_pool_reserve_mib * 1_048_576.0) as u64;
             let avail = memavailable_bytes();
             let ceiling = avail.saturating_sub(reserve);
@@ -1158,28 +1136,34 @@ fn main() -> ExitCode {
                 },
                 -1.0,
             );
-            let pred = if want_full {
-                Some(always_wanted_cb as unsafe extern "C" fn(*mut c_void, u32, u32) -> bool)
-            } else {
-                Some(placement_not_resident_cb as unsafe extern "C" fn(*mut c_void, u32, u32) -> bool)
-            };
             let n_stage_pool = if want_full { 0 } else { c.n_expert as u64 };
             let stride = placement.pool_out_stride();
-            match unsafe {
-                hp.init(
-                    &cpp_reader,
-                    budget,
-                    pred,
-                    (&mut *placement as *mut PlacementHandle) as *mut c_void,
-                    c.n_layer,
-                    c.n_expert,
-                    pool_tf_fn,
-                    placement.as_mut_ptr() as *mut c_void,
-                    stride,
-                    n_stage_pool,
-                    reserve,
-                )
-            } {
+            let plc_tf_addr = placement.as_mut_ptr() as usize;
+            let plc_ro_addr = placement.as_ptr() as usize;
+            let hp_res = hp.init(
+                reader,
+                budget,
+                |l, e| {
+                    want_full
+                        || !unsafe { (&*(plc_ro_addr as *const PlacementHandle)).resident(l, e) }
+                },
+                c.n_layer,
+                c.n_expert,
+                pool_tf_fn.map(|tf| {
+                    move |layer: u32, src: &[u8], dst: &mut [u8]| unsafe {
+                        tf(
+                            plc_tf_addr as *mut c_void,
+                            layer,
+                            src.as_ptr(),
+                            dst.as_mut_ptr(),
+                        );
+                    }
+                }),
+                stride,
+                n_stage_pool,
+                reserve,
+            );
+            match hp_res {
                 Ok(()) => {
                     let hst = hp.stats();
                     let thp_pct = if hst.bytes != 0 {
@@ -1195,9 +1179,12 @@ fn main() -> ExitCode {
                         hst.load_gbps,
                         hst.ssd
                     ));
+                    let view = make_host_pool_view(&mut hp);
                     unsafe {
-                        placement.set_host_pool(hp.as_cpp_ptr());
+                        placement.set_host_pool_view(&view);
                     }
+                    host_pool_view = Some(view);
+                    host_pool = Some(hp);
                 }
                 Err(e) => {
                     aff_ui::log::out(&format!(
@@ -1222,10 +1209,7 @@ fn main() -> ExitCode {
         args.pcfg.strategy = AffPlacementStrategy::Static as u8;
     }
     {
-        let hp_mut_ptr = host_pool
-            .as_mut()
-            .map_or(ptr::null_mut(), |h| h.as_cpp_mut_ptr());
-        if let Err(e) = unsafe { placement.engine_init(hp_mut_ptr, &args.pcfg) } {
+        if let Err(e) = unsafe { placement.engine_init_view(host_pool_view.as_ref(), &args.pcfg) } {
             aff_ui::log::err(&format!("placement engine: {e}\n"));
             dense_gpu.kv_autogrow_stop();
             return ExitCode::from(1);
@@ -1258,6 +1242,8 @@ fn main() -> ExitCode {
             }
         }
     }
+    // Deferred NUMA-1 background Engram warming runs after NUMA-0 host_pool allocation settles.
+    model.start_engram_warm_numa1();
 
     vram.mark("placement engine (shadow slots)");
     vram.report();
@@ -1334,9 +1320,6 @@ fn main() -> ExitCode {
         _drctx: drctx_box,
         model,
         dense_gpu: UnsafeCell::new(dense_gpu),
-        _draft_cpp_reader: draft_cpp_reader,
-        _cpp_reader: cpp_reader,
-        _cpp_codebook: cpp_codebook,
         tok,
         vit,
         args,
@@ -1344,6 +1327,7 @@ fn main() -> ExitCode {
         ema_buckets: new_spec_ema_buckets(),
         suffix_pool: SuffixSessionPool::new(),
         run_view: Mutex::new(RunView::default()),
+        plane_snap_cache: Mutex::new(None),
         serve_addr: Mutex::new(String::new()),
         placement_saved_at: Mutex::new(None),
         profile_deltas: Mutex::new(ProfileDeltas::default()),
@@ -1358,6 +1342,7 @@ fn main() -> ExitCode {
 
     rt.publish_run(0, 0, 0, 0, 0.0, 0.0, 0.0);
     dash.stage(Stage::Ready, "loaded", -1.0);
+    env_cache_freeze(true);
 
     // ---- Offline mode 1: --dump-logits / --tokens ----
     if rt.args.dump_topk > 0 {

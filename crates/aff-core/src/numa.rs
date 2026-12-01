@@ -164,6 +164,37 @@ pub fn detect_gpu_numa_node() -> i32 {
     }
 }
 
+/// Sets the calling thread's NUMA memory policy to `MPOL_PREFERRED` for `node`
+/// without altering CPU affinity (`sched_setaffinity`).
+pub fn set_thread_mempolicy_preferred(node: i32) -> Result<(), i32> {
+    #[cfg(target_os = "linux")]
+    {
+        if !(0..63).contains(&node) {
+            return Err(libc::EINVAL);
+        }
+        const MPOL_PREFERRED: libc::c_int = 1;
+        let nodemask: libc::c_ulong = 1u64 << (node as u32);
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_set_mempolicy,
+                MPOL_PREFERRED,
+                &nodemask as *const libc::c_ulong,
+                64usize,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(unsafe { *libc::__errno_location() })
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = node;
+        Err(libc::ENOSYS)
+    }
+}
+
 /// Applies `SYS_mbind(..., MPOL_PREFERRED, ...)` on `[ptr, ptr + len)` targeting `node`.
 ///
 /// # Safety
@@ -227,5 +258,11 @@ mod tests {
             let _ = mbind_preferred_node(ptr, len, 0);
             libc::munmap(ptr, len);
         }
+    }
+
+    #[test]
+    fn set_thread_mempolicy_rejects_invalid_node() {
+        assert_eq!(set_thread_mempolicy_preferred(-1), Err(libc::EINVAL));
+        assert_eq!(set_thread_mempolicy_preferred(63), Err(libc::EINVAL));
     }
 }

@@ -28,6 +28,7 @@
 
 #include "ui/log.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -569,24 +570,101 @@ __device__ __forceinline__ void store_nt(T* p, T v) {
 }
 #endif
 
+// Test-safe runtime env-cache freeze control. Unit tests mutate AFF_* env vars via
+// setenv/unsetenv at runtime while env_cache_frozen() is false; the production binary calls
+// set_env_cache_frozen(true) after startup so subsequent lookups are a single relaxed load.
+inline std::atomic<bool>& env_cache_freeze_state() {
+  static std::atomic<bool> frozen{false};
+  return frozen;
+}
+inline bool env_cache_frozen() {
+  return env_cache_freeze_state().load(std::memory_order_relaxed);
+}
+inline void set_env_cache_frozen(bool on) {
+  env_cache_freeze_state().store(on, std::memory_order_release);
+}
+
+template <typename Fn>
+inline bool cached_env_bool(std::atomic<int>& slot, Fn&& eval) {
+  if (!env_cache_frozen()) return eval();
+  int v = slot.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = eval() ? 1 : 0;
+    slot.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+inline bool cached_env_bool(std::atomic<int>& slot, bool /*def*/, bool (*eval)()) {
+  if (!env_cache_frozen()) return eval();
+  int v = slot.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = eval() ? 1 : 0;
+    slot.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+template <typename Fn>
+inline uint32_t cached_env_u32(std::atomic<uint64_t>& slot, Fn&& eval) {
+  if (!env_cache_frozen()) return static_cast<uint32_t>(eval());
+  uint64_t v = slot.load(std::memory_order_relaxed);
+  if (v == ~uint64_t{0}) {
+    const uint32_t val = static_cast<uint32_t>(eval());
+    v = static_cast<uint64_t>(val);
+    slot.store(v, std::memory_order_relaxed);
+  }
+  return static_cast<uint32_t>(v);
+}
+
+template <typename Fn>
+inline size_t cached_env_size(std::atomic<bool>& init, std::atomic<size_t>& slot, Fn&& eval) {
+  if (!env_cache_frozen()) return eval();
+  if (!init.load(std::memory_order_acquire)) {
+    const size_t val = eval();
+    slot.store(val, std::memory_order_relaxed);
+    init.store(true, std::memory_order_release);
+    return val;
+  }
+  return slot.load(std::memory_order_relaxed);
+}
+
+#define AFF_CACHED_ENV_BOOL(name, expr)                                                          \
+  ([&]() -> bool {                                                                               \
+    static std::atomic<int> aff_env_##name##_{-1};                                               \
+    return ::aff::cached_env_bool(aff_env_##name##_, [&]() -> bool { return (expr); });          \
+  }())
+
+#define AFF_CACHED_ENV_U32(name, expr)                                                           \
+  ([&]() -> uint32_t {                                                                           \
+    static std::atomic<uint64_t> aff_env_##name##_{~uint64_t{0}};                                \
+    return ::aff::cached_env_u32(aff_env_##name##_, [&]() -> uint32_t { return (expr); });       \
+  }())
+
+#define AFF_CACHED_ENV_SIZE(name, expr)                                                          \
+  ([&]() -> size_t {                                                                             \
+    static std::atomic<bool> aff_env_init_##name##_{false};                                      \
+    static std::atomic<size_t> aff_env_val_##name##_{0u};                                        \
+    return ::aff::cached_env_size(aff_env_init_##name##_, aff_env_val_##name##_,                 \
+                                  [&]() -> size_t { return (expr); });                           \
+  }())
+
 // Host-cached gate for non-temporal loads on dense/GEMV decode weight/scale streams (default OFF
 // to preserve gfx1201 64 MiB MALL + 8 MiB L2 reuse; opt-in with `AFF_DENSE_NT_LOAD=1`).
 inline bool dense_nt_load_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(dense_nt_load, [] {
     const char* s = std::getenv("AFF_DENSE_NT_LOAD");
     return s && *s && !(s[0] == '0' && s[1] == '\0');
-  }();
-  return on;
+  }());
 }
 
 // Host-cached gate for gfx1201 two-level V# buffer cache hints (`TH_LOAD_NT_RT`/`TH_LOAD_NT_HT`;
 // default OFF after Wave 5b ablation, opt-in via `AFF_GFX12_CACHE_HINTS=1`).
 inline bool gfx12_cache_hints_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(gfx12_cache_hints, [] {
     const char* s = std::getenv("AFF_GFX12_CACHE_HINTS");
     return s && *s && !(s[0] == '0' && s[1] == '\0');
-  }();
-  return on;
+  }());
 }
 
 // Guards persistent / block-bounded launches against the gfx1201 full-card wave-slot cliff:

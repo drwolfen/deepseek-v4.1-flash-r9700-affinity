@@ -711,23 +711,25 @@ static uint32_t flash_split_slices(uint32_t n_tok, uint32_t head_tiles, uint32_t
                                    const FlashSplit* sp) {
   if (!sp || !sp->o || !sp->ml || !sp->slots || n_tok > sp->tok_cap) return 1u;
   constexpr uint32_t kTargetBlocks = 128u;
-  const uint32_t env_min_tiles = [] {
+  const uint32_t env_min_tiles = AFF_CACHED_ENV_U32(flash_min_tiles, []() -> uint32_t {
     const char* s = std::getenv("AFF_FLASH_MIN_TILES");
     if (!s || !*s) return 0u;
     const long v = std::strtol(s, nullptr, 10);
     return v > 0 ? (uint32_t)v : 1u;
-  }();
-  static const bool split_v2 = [] {
+  }());
+  const bool split_v2 = AFF_CACHED_ENV_BOOL(flash_split_v2, []() {
     const char* v = std::getenv("AFF_FLASH_SPLIT_V2");
     return v && *v && std::strcmp(v, "0") != 0;
-  }();
+  }());
   const uint32_t min_tiles =
       env_min_tiles ? env_min_tiles : (n_tok <= 16u ? (split_v2 ? 2u : 1u) : 4u);
   const uint32_t nat = n_tok * head_tiles;
   if (!nat || nat >= kTargetBlocks) return 1u;
   const uint32_t tiles = (n_keys + kKT - 1u) / kKT;
-  const char* lowm = std::getenv("AFF_FLASH_LOWM_NOSPLIT");
-  const bool lowm_on = !lowm || !*lowm || std::strcmp(lowm, "0") != 0;
+  const bool lowm_on = AFF_CACHED_ENV_BOOL(flash_lowm_nosplit, []() {
+    const char* lowm = std::getenv("AFF_FLASH_LOWM_NOSPLIT");
+    return !lowm || !*lowm || std::strcmp(lowm, "0") != 0;
+  }());
   if (lowm_on && (tiles <= 2u || (n_tok >= 4u && tiles <= 4u))) return 1u;
   uint32_t s = std::min(kTargetBlocks / nat, sp->slots);
   s = std::min(s, kMaxSlices);
@@ -736,26 +738,34 @@ static uint32_t flash_split_slices(uint32_t n_tok, uint32_t head_tiles, uint32_t
 }
 
 inline bool flash_longctx_nt_enabled() {
-  const char* s = std::getenv("AFF_FLASH_LONGCTX_NT");
-  return !s || !*s || std::strcmp(s, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(flash_longctx_nt, []() {
+    const char* s = std::getenv("AFF_FLASH_LONGCTX_NT");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
 }
 
 inline uint64_t flash_nt_threshold_mib() {
-  const char* s = std::getenv("AFF_FLASH_NT_MIB");
-  if (!s || !*s) return 32ull;
-  char* end = nullptr;
-  const unsigned long long v = std::strtoull(s, &end, 10);
-  return (end != s) ? (uint64_t)v : 32ull;
+  return (uint64_t)AFF_CACHED_ENV_SIZE(flash_nt_mib, []() -> size_t {
+    const char* s = std::getenv("AFF_FLASH_NT_MIB");
+    if (!s || !*s) return 32ull;
+    char* end = nullptr;
+    const unsigned long long v = std::strtoull(s, &end, 10);
+    return (end != s) ? (size_t)v : 32ull;
+  }());
 }
 
 static inline bool flash_exp2_enabled() {
-  const char* s = std::getenv("AFF_FLASH_EXP2");
-  return !(s && s[0] == '0' && s[1] == '\0');
+  return AFF_CACHED_ENV_BOOL(flash_exp2, []() {
+    const char* s = std::getenv("AFF_FLASH_EXP2");
+    return !(s && s[0] == '0' && s[1] == '\0');
+  }());
 }
 
 static inline bool flash_klate_enabled() {
-  const char* s = std::getenv("AFF_FLASH_KLATE");
-  return !(s && s[0] == '0' && s[1] == '\0');
+  return AFF_CACHED_ENV_BOOL(flash_klate, []() {
+    const char* s = std::getenv("AFF_FLASH_KLATE");
+    return !(s && s[0] == '0' && s[1] == '\0');
+  }());
 }
 
 void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
@@ -781,10 +791,10 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   float* po = nsp > 1u ? split->o : nullptr;
   float* pm = nsp > 1u ? split->ml : nullptr;
   const uint32_t ptok = nsp > 1u ? split->tok_cap : 0u;
-  static const bool resolve_4w = [] {
+  const bool resolve_4w = AFF_CACHED_ENV_BOOL(flash_4wave_resolve, []() {
     const char* r4v = std::getenv("AFF_FLASH_4WAVE_RESOLVE");
     return !r4v || !*r4v || !(r4v[0] == '0' && r4v[1] == '\0');
-  }();
+  }());
   const bool exp2 = flash_exp2_enabled();
   const bool klate = flash_klate_enabled();
   const bool nt_kv = (n == 1u) && flash_longctx_nt_enabled() &&

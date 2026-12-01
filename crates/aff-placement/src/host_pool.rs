@@ -622,8 +622,27 @@ impl HostExpertPool {
     }
 
     #[inline]
+    pub fn base_mut(&mut self) -> *mut u8 {
+        self.base
+    }
+
+    #[inline]
     pub fn bytes(&self) -> u64 {
         self.alloc_bytes
+    }
+
+    #[inline]
+    pub fn stage0(&self) -> u64 {
+        self.stage0
+    }
+
+    #[inline]
+    pub fn slots_ptr(&self) -> *const i64 {
+        if self.slot.is_empty() {
+            ptr::null()
+        } else {
+            self.slot.as_ptr()
+        }
     }
 
     /// Synchronous SSD-tier expert pread into `dst` (must be at least `stride()` bytes).

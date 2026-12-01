@@ -9,4 +9,5 @@ aff-core = { workspace = true }
 aff-quant = { workspace = true }
 libc = { workspace = true }
 rayon = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }

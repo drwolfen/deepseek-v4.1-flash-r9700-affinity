@@ -6,6 +6,35 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash-1017 (`.aff`, 2.875 bpw FP4 experts, DSpark draft, Engram)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.2.0] — 2026-12-01 — "Holistic Engine & Engram NUMA-1 Optimization, Single-Owner Rust FFI & `aff-proxy` (`979.7 / 55.48` `l4k`, `135.50 ms/blk` DSpark, `99.84%` N1 Engram)"
+
+Holistic optimization release that eliminates duplicate C++ `AffReader` / `AffCodebook` / `HostExpertPool` host ownership via borrowed Rust views, parallelizes NUMA-1 Engram table warming across 8 scoped workers, overlaps half-depth `aff-pcache::publish()` writes, fixes `<128`-row FP8 scale rounding and format bugs in `gfx1201` HIP kernels while validating `tp_ar*` / `hcn_v41_collapse_sq_kernel`, adds a multithreaded Rust TCP cutover proxy (`aff-proxy`), and completes Stage 4A–4D verification (including A/B rejection of regressing opt-in flags).
+
+### Added & Changed
+- **Parallel NUMA-1 Engram Warming & Bounds Hardening (`crates/aff-engram/src/lib.rs`, `crates/aff-cli/src/runtime.rs`):**
+  - Fixed `AFF_ENGRAM_WARM` (`!= "0"`), added safetensors header/bounds validation, switched circular index wrap to `rem_euclid`, added trailing prefetch and `truncate_to`, and moved warm start after `host_pool` settle.
+  - Parallelized `start_background_warm_numa1()` with an `aff-engram-warm` coordinator binding regions via `mbind_preferred_node(..., 1)` and 8 scoped `aff-engram-warm-w` workers issuing `set_thread_mempolicy_preferred(1)` + `MADV_WILLNEED` + `4 KiB` page touch across `64 MiB` chunks.
+  - Warmed **`188.83 GiB` in `158.55 s`** (down from `231.45 s`), reaching **`97.46%`** (`model-00047`) and **`99.84%`** (`model-00048`) Node-1 residency (vs `1.36%` / `1.41%` prior) with `0` Node-0 eviction (`98.6 GiB` Node 0 free; `8/8` `aff-engram` tests PASS).
+- **Single-Owner Rust Runtime & Placement FFI (`crates/aff-engine/src/{model,load,prefill,decode,lib}.rs`, `crates/aff-placement/src/host_pool.rs`, `crates/aff-gpu/src/{sys,placement,bridge,lib}.rs`, `crates/aff-cli/src/{runtime,server_mode,bin/affinity}.rs`, `src/gpu/{static_placement,aff_gpu_capi}.{h,hip}`):**
+  - Eliminated duplicate C++ `AffReader`, `AffCodebook`, and `HostExpertPool`; switched GPU init to borrowed view APIs (`init_with_views`, `set_host_pool_view`, `engine_init_view`) backed by Rust `model.reader()`, `model.dspark_reader()`, and `Box<HostExpertPool>`.
+  - Wired single-FFI `aff_gpu_placement_run_batch_from_dense` + `aff_gpu_env_cache_freeze(true)`, `>= 250 ms` `plane_snap_cache`, single-slot `sync_devices()` skip, `last_ev_dn` + top-64 `loan_cand_cache`, and concurrent `reclaim_vram_loan`.
+  - Rust `16`-thread `host_pool` loaded `182.4 GiB` in `33.5 s` (`5.85–6.01 GB/s`), `0` SSD, `100%` `2 MiB` THP, `NUMA N0 = 100.0%` (`47,804,160 / 47,804,160`); static placement `3754/15360` experts (`44.5 GiB` in `12.5–12.7 s`), `+436` `vram_loan` (`1,325.1 MiB/card`).
+- **Prefix Cache Staging Overlap & Multithreaded Rust Proxy (`crates/aff-pcache/src/lib.rs`, `crates/aff-tools/src/bin/aff_proxy.rs`):**
+  - Added half-depth `publish()` staging overlap (`flush_batch = (queue_depth / 2).max(1)`), cutting `64,054`-token publish latency **`-24.6%`** (`22.4 ms → 16.9 ms`), keeping `index.bin` at mode `0o644` (`nblk=60505`, `nck=1793`, `fp=0x733de762fee543e6`, `0` SSD blocks).
+  - Added `crates/aff-tools/src/bin/aff_proxy.rs` (`aff-proxy`, `--listen <host:port>`, `--target <host:port>`, `TCP_NODELAY`, half-close shutdown; `3/3` tests PASS) replacing Python port-cutover proxying.
+- **`gfx1201` HIP Kernel Hardening & Bug Fixes (`src/gpu/*.hip`, `tests/test_v513_kernels.hip`):**
+  - Kept `hcn_v41_collapse_sq_kernel` within `84–125` VGPRs and verified `tp_ar*` with `flat_load=0`, `ds_bpermute=0`, `scratch=0`, and `legacy_waitcnt=0`.
+  - Fixed `src/gpu/static_placement.hip` (`tp_parts_` missing format arg), `src/gpu/dense_gpu.hip` (`((s.nrows + 127) / 128) * sh_sc_cols` & `hipMemcpy2D` height for `<128`-row FP8 tensors such as 32-row `idx_proj`), and `tests/test_v513_kernels.hip` (`ca.norm`, `max_mid = 4096u`, `attn_init`, `w_oa`, `v_kn`).
+  - Removed buggy `AFF_ENGRAM_P2P_BF16` from `src/gpu/dense_gpu.hip`, and rejected `AFF_OVERLAP_SHEXP=1` and `AFF_KV_SKIP_DEAD_NCOMP=1` after Stage 4B A/B benchmarks showed decode/prefill/teardown regressions.
+
+### Benchmarks & Verification (`v6.1.0` vs `v6.2.0`, `c8192`)
+- `l4k` (`4,031` tok): **`pp1=979.7` (`+10.12%`)**, **`tg1=28.49` (`+2.26%`)**, **`tg2=55.48` (`+16.29%`)**; no-elastic `l4k`: `pp1=995.2`, `pp2=1227.8`, `tg1=27.37`, `tg2=50.42`.
+- `l16k` (`16,104` tok): **`pp1=2052.0` (`+2.88%`)**, **`pp2=2114.9` (`+0.25%`)**, `tg1=43.29`, `tg2=47.40`.
+- `l64k` (`63,863` tok): **`pp1=2181.3` (`+0.86%`)**, **`pp2=4501.7` (`+0.56%`)**, `tg1=48.85`, `tg2=51.65`.
+- `code_edit` (`6,819` tok): **`pp1=1247.5` (`+12.86%`)**, `pp2=1378.2`, `tg1=30.22`, **`tg2=45.78` (`+0.20%`, `87.1%` acc)**.
+- `step_c` 4-prompt DSpark: `24.63 tok/s` mean (`math_proof=24.54`, `cpp_bug=24.48`, `json_schema=28.23`, `logic_puzzle=21.28`), **`135.50 ms/blk` weighted (`-1.82%` faster)**, **`141.92 ms/blk` unweighted (`-2.51%` faster)**, `711/999 = 71.17%` acc, `3.192 drf/blk`.
+- Audits & gates: `16/16` GPU container CTests PASS (`27.62 s`), `36,800` `gfx1201` kernels (`14` code objects, `0` spills/scratch, `buffer_load_b96 count: 30`), `0` CPU/AVX ISA leaks across 12 targets, `30/30` multi-turn BOS (`0` hits), `DRY 3/3`, `func_verify`, `probe_bug567`, live `/v1/vram` shrink/regrow, KFD teardown `9.237–9.302 s`, `hip_error_count=0`.
+
 ## [6.1.0] — 2026-11-30 — "GFX1201 Cache-Aware HIP Coalescing, Rust Hot-Path & I/O Optimizations (`2,162.6` / `4,476.6` `l64k` PP, `54.58` `tg1`, `138.01 ms/blk` DSpark)"
 
 Performance, memory-hierarchy, and documentation release that closes the `v6.0.0` vs `v5.13.0` decode/DSpark forensics, audits Rust GPU toolchains vs RDNA 4 HIP C++ (retaining `100%` of GPU kernels in HIP C++ behind the typed C ABI), consolidates repository forks onto `main`, adds `H1`–`H5` `gfx1201` coalescing/LDS/staging optimizations and `R1`–`R2` Rust hot-path/I/O optimizations, and reorganizes `README.md` with performance progression under the ToC plus a Docker quickstart.

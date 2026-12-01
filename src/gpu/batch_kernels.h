@@ -337,7 +337,7 @@ void batch_hc_fused_narrow_hip(const uint16_t* hc, const float* mix, const float
                                float* comb, float* cur, float* norm, float* part, uint8_t* q8,
                                float* qs, uint32_t n_embd, uint32_t n_hc, uint32_t nb,
                                uint32_t iters, float hc_eps, float rms_eps, int has_control,
-                               void* stream, const float* pre_in);
+                               void* stream, const float* pre_in, uint32_t live = kNarrowTok);
 
 // The same family at the END of the stream: gate the four lanes, sum them into one vector, rms_norm
 // it against `nw`. No post gate, no Sinkhorn, and `mix` is [n_hc][nb] rather than the sublayer's
@@ -355,7 +355,8 @@ void batch_hc_norm_v41_only_hip(const float* cur, const float* mix, const float*
                                 const float* base, const float* nw, float* pre, float* post,
                                 float* comb, float* norm, float* part, uint8_t* q8, float* qs,
                                 uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t n_part,
-                                uint32_t iters, float hc_eps, float rms_eps, void* stream);
+                                uint32_t iters, float hc_eps, float rms_eps, void* stream,
+                                uint32_t live = kNarrowTok);
 void batch_hc_head_norm_only_hip(const float* cur, const float* nw, float* norm, float* norm_tm,
                                  float* part, uint32_t n_embd, uint32_t nb, uint32_t n_part,
                                  float rms_eps, void* stream);

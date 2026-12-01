@@ -137,8 +137,9 @@ __device__ inline float wave_reduce_add(float v) {
 // SwiGLU over EVERY expert's intermediate in one launch. The scratch layout is
 // [expert][gate|up][inter], so gate for expert k sits at 2*k*inter and up at (2*k+1)*inter — a
 // single flat index maps onto it, and n_experts launches collapse to one.
-__global__ void swiglu_all_kernel(float* __restrict__ scratch, uint32_t n_experts,
-                                  uint32_t inter, aff::FastDivU32 inter_fd, float limit) {
+__global__ __launch_bounds__(256) void swiglu_all_kernel(float* __restrict__ scratch,
+                                                       uint32_t n_experts, uint32_t inter,
+                                                       aff::FastDivU32 inter_fd, float limit) {
   const uint32_t total = n_experts * inter;
   for (uint32_t t = blockIdx.x * blockDim.x + threadIdx.x; t < total;
        t += gridDim.x * blockDim.x) {
@@ -840,10 +841,13 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   for (uint32_t c0 = 0; c0 < cols; c0 += 128) {
     if constexpr (TR) {
       if (c0 + 128 < cols) {
-        const size_t gn = (size_t)((c0 + 128u) / kEK) * rows + m0;
-        const size_t row_bytes = (size_t)(MT * kEWaves * 16u) * (kEK / 16u * 5u);
-        const int cl = (int)((row_bytes + 127u) >> 7);
-        s_prefetch_data_u(data + gn * (kEK / 16u * 5u), cl > 31 ? 31 : (cl > 0 ? cl : 1));
+        const uint32_t w_row = m0 + wave_uniform(wave) * (kEM / 4u);
+        if (w_row < rows) {
+          const size_t gn = (size_t)((c0 + 128u) / kEK) * rows + w_row;
+          constexpr uint32_t kWavePrefBytes = (kEM / 4u) * (kEK / 16u * 5u);
+          constexpr int cl = (int)((kWavePrefBytes + 63u) >> 6);
+          s_prefetch_data_u(data + gn * (kEK / 16u * 5u), cl > 31 ? 31 : (cl > 0 ? cl : 1));
+        }
       }
     }
     aff::lds_barrier();
@@ -938,7 +942,7 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
     const uint16_t* __restrict__ g, const uint16_t* __restrict__ u, const float* __restrict__ w,
     uint8_t* __restrict__ out, float* __restrict__ scales, uint32_t dim, uint32_t total,
     float limit) {
-  __shared__ float tile[128][kSQTok + 1];
+  __shared__ float tile[128][kSQTok];
   __shared__ float part[8][kSQTok];
   __shared__ float smax[kSQTok];
 
@@ -969,7 +973,7 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
         constexpr uint32_t kSignMask = 0x96696996u ^ 0xA53C965Au;
         if ((kSignMask >> (k & 31u)) & 1u) v = -v;
       }
-      tile[k][tt] = v;
+      tile[k][tt ^ ((k >> 4) & 7u)] = v;
       if constexpr (!Hadamard32) m = fmaxf(m, fabsf(v));
     }
     if constexpr (Hadamard32) {
@@ -979,9 +983,11 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
         for (uint32_t b32 = 0; b32 < 4u; ++b32) {
           for (uint32_t pair_idx = kk; pair_idx < 16u; pair_idx += 8u) {
             const uint32_t base = b32 * 32u + (pair_idx / stride) * (2u * stride) + (pair_idx % stride);
-            const float a = tile[base][tt], b = tile[base + stride][tt];
-            tile[base][tt] = a + b;
-            tile[base + stride][tt] = a - b;
+            const uint32_t c_a = tt ^ ((base >> 4) & 7u);
+            const uint32_t c_b = tt ^ (((base + stride) >> 4) & 7u);
+            const float a = tile[base][c_a], b = tile[base + stride][c_b];
+            tile[base][c_a] = a + b;
+            tile[base + stride][c_b] = a - b;
           }
         }
         aff::lds_barrier();
@@ -989,8 +995,9 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
 #pragma unroll
       for (uint32_t i = 0; i < 16; ++i) {
         const uint32_t k = kk + i * 8;
-        const float v = tile[k][tt] * 0.17677669529663689f;
-        tile[k][tt] = v;
+        const uint32_t c_k = tt ^ ((k >> 4) & 7u);
+        const float v = tile[k][c_k] * 0.17677669529663689f;
+        tile[k][c_k] = v;
         m = fmaxf(m, fabsf(v));
       }
     }
@@ -1006,6 +1013,7 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
     aff::lds_barrier();
 
     const uint32_t wt = tid >> 3, wk = (tid & 7u) * 16;
+    const uint32_t swz_wt = wt ^ ((wk >> 4) & 7u);
     if (t0 + wt < total) {
       const float inv = 1.0f / smax[wt];
       uint32_t wo[4];
@@ -1017,7 +1025,7 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
         // than saturating -- so the block's own maximum is the element that breaks.
 #pragma unroll
         for (uint32_t j = 0; j < 4; ++j)
-          v[j] = fminf(fmaxf(tile[wk + q * 4 + j][wt] * inv, -448.0f), 448.0f);
+          v[j] = fminf(fmaxf(tile[wk + q * 4 + j][swz_wt] * inv, -448.0f), 448.0f);
         int pk = 0;
         pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[0], v[1], pk, false);
         pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[2], v[3], pk, true);
@@ -1147,11 +1155,9 @@ __global__ __launch_bounds__(kScatterDecCoalThreads) void expert_scatter_slots_d
 
 // Decode scatter fallback (nb_tok in 17..32, total > 192, or AFF_MOE_SCATTER_COAL=0): one WG of
 // 64 dims per token so `run[t]`, `run[t+1]`, and `ord[i]` are wave-uniform across 64 dims.
-__global__ void expert_scatter_slots_dec_kernel(const uint16_t* __restrict__ y,
-                                                float* __restrict__ block,
-                                                const uint32_t* __restrict__ ord,
-                                                const uint32_t* __restrict__ run, uint32_t dim,
-                                                uint32_t nb_stride, uint32_t total) {
+__global__ __launch_bounds__(64) void expert_scatter_slots_dec_kernel(
+    const uint16_t* __restrict__ y, float* __restrict__ block, const uint32_t* __restrict__ ord,
+    const uint32_t* __restrict__ run, uint32_t dim, uint32_t nb_stride, uint32_t total) {
   const uint32_t d = blockIdx.x * 64u + threadIdx.x;
   if (d >= dim) return;
   const uint32_t t = blockIdx.y;
@@ -1166,12 +1172,10 @@ __global__ void expert_scatter_slots_dec_kernel(const uint16_t* __restrict__ y,
 // Prefill scatter: each WG of 256 threads owns `D` adjacent dims so `run[t]`, `run[t+1]`, and
 // `ord[i]` are loaded once across `D` rows while token stores remain coalesced.
 template <uint32_t D>
-__global__ void expert_scatter_slots_wide_kernel(const uint16_t* __restrict__ y,
-                                                 float* __restrict__ block,
-                                                 const uint32_t* __restrict__ ord,
-                                                 const uint32_t* __restrict__ run, uint32_t dim,
-                                                 uint32_t nb_tok, uint32_t nb_stride,
-                                                 uint32_t total) {
+__global__ __launch_bounds__(256) void expert_scatter_slots_wide_kernel(
+    const uint16_t* __restrict__ y, float* __restrict__ block, const uint32_t* __restrict__ ord,
+    const uint32_t* __restrict__ run, uint32_t dim, uint32_t nb_tok, uint32_t nb_stride,
+    uint32_t total) {
   const uint32_t d0 = blockIdx.x * D;
   for (uint32_t t = threadIdx.x; t < nb_tok; t += blockDim.x) {
     const uint32_t a = run[t], b = run[t + 1];
@@ -1193,11 +1197,10 @@ __global__ void expert_scatter_slots_wide_kernel(const uint16_t* __restrict__ y,
   }
 }
 
-__global__ void expert_scatter_slots_summed_kernel(const uint16_t* __restrict__ y, float* __restrict__ block,
-                                                   const uint32_t* __restrict__ ord,
-                                                   const uint32_t* __restrict__ run,
-                                                   uint32_t nb_tok, uint32_t nb_stride,
-                                                   uint32_t total, bool first_pass) {
+__global__ __launch_bounds__(256) void expert_scatter_slots_summed_kernel(
+    const uint16_t* __restrict__ y, float* __restrict__ block, const uint32_t* __restrict__ ord,
+    const uint32_t* __restrict__ run, uint32_t nb_tok, uint32_t nb_stride, uint32_t total,
+    bool first_pass) {
   const uint16_t* __restrict__ row = y + (size_t)blockIdx.x * total;
   for (uint32_t t = threadIdx.x; t < nb_tok; t += blockDim.x) {
     const uint32_t a = run[t], b = run[t + 1];
@@ -2186,7 +2189,7 @@ __device__ __forceinline__ float rms_inv_256(const float* __restrict__ x, uint32
   float acc = 0.0f;
   for (uint32_t i = tid; i < n; i += nt) { const float v = x[i]; acc += v * v; }
   const uint32_t lane = tid & 31, warp = tid >> 5;
-  for (int o = 16; o; o >>= 1) acc += __shfl_down(acc, o);
+  acc = aff::wave_reduce_add_dpp(acc);
   if (lane == 0) red[warp] = acc;
   aff::lds_barrier();
   if (tid == 0) {
@@ -3129,9 +3132,12 @@ void expert_ffn_hip(const DeviceExpert* experts, const float* weights, uint32_t 
   //
   // The split kernel stores rather than accumulates, which also retires the memset that had to zero
   // the whole scratch buffer first.
-  std::vector<DeviceMatrix> gu(2 * (size_t)n_experts);
-  std::vector<const float*> gu_x(2 * (size_t)n_experts, x);
-  std::vector<float*> gu_y(2 * (size_t)n_experts);
+  thread_local std::vector<DeviceMatrix> gu;
+  thread_local std::vector<const float*> gu_x;
+  thread_local std::vector<float*> gu_y;
+  gu.resize(2 * (size_t)n_experts);
+  gu_x.assign(2 * (size_t)n_experts, x);
+  gu_y.resize(2 * (size_t)n_experts);
   for (uint32_t k = 0; k < n_experts; ++k) {
     float* g = scratch + (size_t)(2 * k) * inter;
     gu[2 * k] = experts[k].gate;     gu_y[2 * k] = g;
@@ -3157,8 +3163,10 @@ void expert_ffn_hip(const DeviceExpert* experts, const float* weights, uint32_t 
                        scratch, n_experts, inter, inter_fd, swiglu_limit);
     AFF_HIP_CHECK(hipGetLastError());
   }
-  std::vector<DeviceMatrix> downs(n_experts);
-  std::vector<const float*> acts(n_experts);
+  thread_local std::vector<DeviceMatrix> downs;
+  thread_local std::vector<const float*> acts;
+  downs.resize(n_experts);
+  acts.resize(n_experts);
   for (uint32_t k = 0; k < n_experts; ++k) {
     downs[k] = experts[k].down;
     acts[k] = scratch + (size_t)(2 * k) * inter;
@@ -3187,10 +3195,14 @@ void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* 
   const uint32_t slot_blocks = (total + kSQTok - 1) / kSQTok;
   const uint32_t bands = dim >> 7;
   const uint32_t gy = bands ? std::min(bands, std::max(1u, 64u / std::max(1u, slot_blocks))) : 1u;
-  const char* had_s = std::getenv("AFF_HADAMARD_ROT");
-  const bool had = had_s && *had_s && *had_s != '0';
-  const char* dpp_s = std::getenv("AFF_EXPERT_HAD32_DPP");
-  const bool had_dpp = !(dpp_s && dpp_s[0] == '0' && dpp_s[1] == '\0');
+  const bool had = AFF_CACHED_ENV_BOOL(hadamard_rot, [] {
+    const char* had_s = std::getenv("AFF_HADAMARD_ROT");
+    return had_s && *had_s && *had_s != '0';
+  }());
+  const bool had_dpp = AFF_CACHED_ENV_BOOL(expert_had32_dpp, [] {
+    const char* dpp_s = std::getenv("AFF_EXPERT_HAD32_DPP");
+    return !(dpp_s && dpp_s[0] == '0' && dpp_s[1] == '\0');
+  }());
   if (had && had_dpp) {
     hipLaunchKernelGGL(expert_swiglu_quant_dpp_kernel, dim3(slot_blocks, gy), dim3(kSQThreads),
                        0, (hipStream_t)stream, g, u, w, out, scales, dim, total, limit);
@@ -3210,10 +3222,10 @@ void expert_scatter_slots_hip(const uint16_t* y, float* block, const uint32_t* o
                               const uint32_t* run, uint32_t dim, uint32_t nb_tok,
                               uint32_t nb_stride, uint32_t total, void* stream) {
   if (!dim || !nb_tok || !total) return;
-  static const bool coal = [] {
+  const bool coal = AFF_CACHED_ENV_BOOL(moe_scatter_coal, [] {
     const char* s = std::getenv("AFF_MOE_SCATTER_COAL");
     return s && *s && std::strcmp(s, "0") != 0;
-  }();
+  }());
   if (nb_tok <= 16u && total <= kScatterDecCoalMaxTotal && coal) {
     hipLaunchKernelGGL(expert_scatter_slots_dec_coal_kernel,
                        dim3((dim + kScatterDecCoalD - 1u) / kScatterDecCoalD),
@@ -3232,21 +3244,19 @@ void expert_scatter_slots_hip(const uint16_t* y, float* block, const uint32_t* o
 }
 
 bool moe_summed_down_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(moe_summed_down, [] {
     const char* s = std::getenv("AFF_MOE_SUMMED_DOWN");
     return s && *s && std::strcmp(s, "0") != 0;
-  }();
-  return on;
+  }());
 }
 
 bool moe_tail_skip_enabled(uint32_t n_tokens) {
   // Avalon 9e4f26f: disable TAIL_SKIP whenever n_tokens > 16
   if (n_tokens > 16u) return false;
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(moe_tail_skip, [] {
     const char* s = std::getenv("AFF_MOE_TAIL_SKIP");
     return !s || !*s || std::strcmp(s, "0") != 0;
-  }();
-  return on;
+  }());
 }
 
 void expert_scatter_slots_summed_hip(const uint16_t* y, float* block, const uint32_t* ord,
@@ -3443,19 +3453,18 @@ static int g_recon_tiles = -1;
 void expert_set_recon_tiles(uint32_t max_tiles) { g_recon_tiles = (int)max_tiles; }
 
 uint32_t expert_recon_tiles() {
-  if (g_recon_tiles < 0) {
+  if (g_recon_tiles >= 0) return (uint32_t)g_recon_tiles;
+  return AFF_CACHED_ENV_U32(moe_recon_tiles, []() -> uint32_t {
     const char* s = std::getenv("AFF_MOE_RECON_TILES");
-    g_recon_tiles = (s && *s) ? std::max(0, std::atoi(s)) : 0;
-  }
-  return (uint32_t)g_recon_tiles;
+    return (s && *s) ? (uint32_t)std::max(0, std::atoi(s)) : 0u;
+  }());
 }
 
 inline bool expert_decode_v2_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(expert_decode_v2, [] {
     const char* s = std::getenv("AFF_EXPERT_DECODE_V2");
     return s && *s && !(s[0] == '0' && s[1] == '\0');
-  }();
-  return on;
+  }());
 }
 
 void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
@@ -3464,10 +3473,10 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
                           bool allow_recon, const ExpertTile* tiles2) {
   if (!n_tiles) return;
   const uint32_t ntiles = (max_nt + 15) / 16;
-  static const bool recon_devplan = [] {
+  const bool recon_devplan = AFF_CACHED_ENV_BOOL(moe_recon_devplan, [] {
     const char* s = std::getenv("AFF_MOE_RECON_DEVPLAN");
     return s && *s && std::strcmp(s, "0") != 0;
-  }();
+  }());
   const uint32_t rcap = (allow_recon || recon_devplan) ? expert_recon_tiles() : 0u;
   // Gate tile-chunking on ntiles > 1 (wide prefill buckets). At decode (max_nt <= 16, ntiles == 1),
   // moe_plan pads n_tiles to cap (e.g. 36) with nt == 0 dummy tiles, so splitting at rcap == 32

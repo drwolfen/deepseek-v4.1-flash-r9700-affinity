@@ -562,8 +562,9 @@ fn handle_request(
     }
 
     let raw_mode = rt.args.raw_completions && req.raw_prompt;
-    let mut ids = if req_image_b64.is_empty() && req.has_preencoded_ids {
-        req.preencoded_ids.clone()
+    let use_preencoded = req_image_b64.is_empty() && req.has_preencoded_ids;
+    let mut owned_ids = if use_preencoded {
+        Vec::new()
     } else {
         let prompt = if raw_mode {
             req.prompt.clone()
@@ -584,16 +585,22 @@ fn handle_request(
     let mut pv_start = 0u32;
     let mut pv_count = 0u32;
     if !req_image_b64.is_empty() && n_vision_tokens > 0 && rt.vit.is_some() {
-        if let Some(img_idx) = ids.iter().position(|&id| id == 129264) {
-            let mut new_ids = Vec::with_capacity(ids.len() + (n_vision_tokens as usize) - 1);
-            new_ids.extend_from_slice(&ids[..img_idx]);
+        if let Some(img_idx) = owned_ids.iter().position(|&id| id == 129264) {
+            let mut new_ids = Vec::with_capacity(owned_ids.len() + (n_vision_tokens as usize) - 1);
+            new_ids.extend_from_slice(&owned_ids[..img_idx]);
             new_ids.resize(new_ids.len() + (n_vision_tokens as usize), 129264);
-            new_ids.extend_from_slice(&ids[img_idx + 1..]);
-            ids = new_ids;
+            new_ids.extend_from_slice(&owned_ids[img_idx + 1..]);
+            owned_ids = new_ids;
             pv_start = img_idx as u32;
             pv_count = n_vision_tokens;
         }
     }
+    let ids: &[u32] = if use_preencoded {
+        &req.preencoded_ids
+    } else {
+        &owned_ids
+    };
+    let prompt_len = ids.len();
     let pv_opt = if pv_count > 0 {
         Some(PrefillVision {
             embeddings: &vision_embeddings,
@@ -605,16 +612,16 @@ fn handle_request(
     };
 
     let max_kv = rt.args.max_kv_positions;
-    if (ids.len() as u64) + 32 >= max_kv {
+    if (prompt_len as u64) + 32 >= max_kv {
         res.error = format!(
             "context_length_exceeded: the prompt is {} tokens and this engine serves at most {} (--kv-size {max_kv})",
-            ids.len(),
+            prompt_len,
             max_kv.saturating_sub(32)
         );
         return res;
     }
 
-    let ctx_room = max_kv.saturating_sub((ids.len() as u64) + 32);
+    let ctx_room = max_kv.saturating_sub((prompt_len as u64) + 32);
     let no_budget = std::env::var("AFF_NOBUDGET_MAX_TOKENS")
         .ok()
         .and_then(|s| s.trim().parse::<u64>().ok())
@@ -631,8 +638,7 @@ fn handle_request(
     let mut st = SeqState::default();
     rt.weight_verify("pre-request");
     rt.model
-        .init_state(&mut st, (ids.len() as u64) + (total_budget as u64) + 8);
-    let mut hist = ids.clone();
+        .init_state(&mut st, (prompt_len as u64) + (total_budget as u64) + 8);
 
     let mut blk = BlockOut {
         per_position_head: false,
@@ -665,7 +671,7 @@ fn handle_request(
                 rt.kv_reserve_for((hit as u64) + 2);
                 match pc.restore(&ids[..n_pre as usize], hit) {
                     Ok(()) => {
-                        rt.model.restore_state(&mut st, hit, Some(&ids));
+                        rt.model.restore_state(&mut st, hit, Some(ids));
                         from = hit;
                         last_ckpt_pos = hit;
                     }
@@ -703,7 +709,7 @@ fn handle_request(
         let mut dry_hint = SamplerConfig::default();
         dry_hint.dry_delta = if dry_requested { 1.0 } else { 0.0 };
         dry_hint.dry_ngram = rt.args.sample_cfg.dry_ngram;
-        launch_suffix_acquire(&rt.suffix_pool, &ids, Some(&dry_hint))
+        launch_suffix_acquire(&rt.suffix_pool, ids, Some(&dry_hint))
     } else {
         None
     };
@@ -749,9 +755,13 @@ fn handle_request(
                 )
             };
             unsafe {
-                rt.dense_mut().sync_devices();
                 if rt.dense_ref().n_slots() > 1 {
+                    rt.dense_mut().sync_devices();
                     rt.dense_mut().tp_reset_seq();
+                } else if !ok {
+                    // Single-slot: `pc.publish` queues `save_async` on `D.stream` after prefill
+                    // kernels and calls `sync_all`, so a pre-publish `sync_devices()` is redundant.
+                    rt.dense_mut().sync_devices();
                 }
             }
             rt.watch_prefill(false);
@@ -853,14 +863,19 @@ fn handle_request(
                     pv_opt.as_ref(),
                 )
             };
+            let will_publish = ok && target < n_pre && pcache_ready;
             unsafe {
-                rt.dense_mut().sync_devices();
                 if rt.dense_ref().n_slots() > 1 {
+                    rt.dense_mut().sync_devices();
                     rt.dense_mut().tp_reset_seq();
+                } else if !will_publish {
+                    // Single-slot: `pc.publish` queues `save_async` on `D.stream` strictly ordered
+                    // after prefill kernels, then `sync_all`, so `sync_devices()` is redundant.
+                    rt.dense_mut().sync_devices();
                 }
             }
             rt.watch_prefill(false);
-            if ok && target < n_pre && pcache_ready {
+            if will_publish {
                 let mut pc = rt.prefix_cache.lock();
                 if let Err(e) = pc.publish(&ids[..target as usize]) {
                     aff_ui::log::err(&format!("prefix cache: {e}\n"));
@@ -1108,12 +1123,13 @@ fn handle_request(
     let think_ckpt_on = env_bool_default_on("AFF_PCACHE_THINK_CKPT");
     let mut think_ckpt_armed =
         think_ckpt_on && pcache_ready && !raw_mode && gen_tm == ThinkingMode::Thinking && pv_count == 0;
+    let think_ckpt_was_armed = think_ckpt_armed;
     let think_ckpt_pending = Arc::new(AtomicBool::new(false));
     let think_ckpt_pending_chk = Arc::clone(&think_ckpt_pending);
     let dry_reset_on_think_close = env_bool_default_on("AFF_DRY_RESET_ON_THINK_CLOSE");
-    let dry_floor_val = Arc::new(AtomicU64::new(hist.len() as u64));
+    let dry_floor_val = Arc::new(AtomicU64::new(prompt_len as u64));
     let dry_floor_emit = Arc::clone(&dry_floor_val);
-    let hist_len_tracker = Arc::new(AtomicU64::new(hist.len() as u64));
+    let hist_len_tracker = Arc::new(AtomicU64::new(prompt_len as u64));
     let hist_len_emit = Arc::clone(&hist_len_tracker);
 
     let mut raw = String::new();
@@ -1126,9 +1142,9 @@ fn handle_request(
     let mut counted_think_tokens = 0u32;
 
     *rt.run_view.lock() = RunView {
-        prompt_tokens: ids.len() as u64,
+        prompt_tokens: prompt_len as u64,
         target: total_budget as u64,
-        base_hist: hist.len(),
+        base_hist: prompt_len,
         prefill_rate: 0.0,
         t0: Instant::now(),
     };
@@ -1143,7 +1159,16 @@ fn handle_request(
     let hist_for_ckpt: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
     let hist_for_ckpt_emit = Arc::clone(&hist_for_ckpt);
     let rt_ckpt = Arc::clone(rt);
-    let base_ids_for_ckpt = ids.clone();
+    let base_ids_for_ckpt: Option<Arc<[u32]>> = if think_ckpt_was_armed {
+        Some(Arc::from(ids))
+    } else {
+        None
+    };
+    let mut hist = if use_preencoded {
+        req.preencoded_ids.clone()
+    } else {
+        owned_ids
+    };
 
     let made = spec_decode(
         &rt.model,
@@ -1161,7 +1186,9 @@ fn handle_request(
         req.ignore_eos,
         |id| {
             let cur_hist_len = hist_len_emit.fetch_add(1, Ordering::Relaxed) + 1;
-            hist_for_ckpt_emit.lock().push(id);
+            if think_ckpt_armed {
+                hist_for_ckpt_emit.lock().push(id);
+            }
             if eos_id >= 0 && id == eos_id as u32 && !req.ignore_eos {
                 return false;
             }
@@ -1311,27 +1338,45 @@ fn handle_request(
         Some(&sc),
         None,
         budget_opt.as_mut(),
-        Some(move || think_ckpt_pending_chk.swap(false, Ordering::AcqRel)),
-        Some(move |pub_pos: u32| {
-            if pub_pos == 0 {
-                return;
-            }
-            let mut full = base_ids_for_ckpt.clone();
-            full.extend_from_slice(&hist_for_ckpt.lock());
-            let len = (pub_pos as usize).min(full.len());
-            if len == 0 {
-                return;
-            }
-            let mut pc = rt_ckpt.prefix_cache.lock();
-            if let Err(e) = pc.publish(&full[..len]) {
-                aff_ui::log::err(&format!("prefix cache: {e}\n"));
-            } else {
-                last_ckpt_cb.store(len as u64, Ordering::Relaxed);
-                aff_ui::log::err(&format!(
-                    "prefix cache: think-close checkpoint at {len} tokens\n"
-                ));
-            }
-        }),
+        if think_ckpt_was_armed {
+            Some(move || think_ckpt_pending_chk.swap(false, Ordering::AcqRel))
+        } else {
+            None
+        },
+        if think_ckpt_was_armed {
+            Some(move |pub_pos: u32| {
+                if pub_pos == 0 {
+                    return;
+                }
+                let Some(ref base) = base_ids_for_ckpt else {
+                    return;
+                };
+                let gen = std::mem::take(&mut *hist_for_ckpt.lock());
+                let len = (pub_pos as usize).min(base.len() + gen.len());
+                if len == 0 {
+                    return;
+                }
+                let mut pc = rt_ckpt.prefix_cache.lock();
+                let pub_res = if len <= base.len() {
+                    pc.publish(&base[..len])
+                } else {
+                    let mut full = Vec::with_capacity(len);
+                    full.extend_from_slice(base);
+                    full.extend_from_slice(&gen[..len - base.len()]);
+                    pc.publish(&full)
+                };
+                if let Err(e) = pub_res {
+                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                } else {
+                    last_ckpt_cb.store(len as u64, Ordering::Relaxed);
+                    aff_ui::log::err(&format!(
+                        "prefix cache: think-close checkpoint at {len} tokens\n"
+                    ));
+                }
+            })
+        } else {
+            None
+        },
         Some(dry_floor_val.as_ref()),
         sfx_handle,
     );
@@ -1346,7 +1391,7 @@ fn handle_request(
             ));
         }
     }
-    res.prompt_tokens = ids.len() as u32;
+    res.prompt_tokens = prompt_len as u32;
     res.completion_tokens = made;
     res.reasoning_tokens = budget_opt
         .as_ref()
@@ -1357,7 +1402,7 @@ fn handle_request(
     if pcache_ready && !hist.is_empty() {
         let post_sse = env_bool_default_on("AFF_PCACHE_POST_SSE");
         let cache_end = if raw_mode && total_budget == 1 {
-            ids.len()
+            prompt_len
         } else {
             hist.len()
         };

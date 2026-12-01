@@ -6,11 +6,12 @@ use aff_draft::SuffixSessionPool;
 use aff_engine::{phase_rows, Model, SpecDecodeHost, SpecEmaBuckets};
 use aff_gpu::{
     block_site_count, block_site_read, block_timed, drain_count, drain_max_at, drain_max_ns,
-    drain_reset_peaks, drain_slow, pin_host, unpin_host, AffKvPart, AffRouteDev, CppCodebookHandle,
-    CppHostPoolHandle, CppReaderHandle, DenseGpuHandle, GpuKeepalive, PlacementHandle,
-    AFF_GPU_MAX_DEVICES,
+    drain_reset_peaks, drain_slow, pin_host, unpin_host, AffHostPoolView, AffKvPart,
+    AffReaderView, DenseGpuHandle, GpuKeepalive, PlacementHandle, PlaneSnapshot,
 };
+use aff_format::AffReader;
 use aff_pcache::{KvRegion, PrefixCache};
+use aff_placement::HostExpertPool;
 use aff_tokenizer::Tokenizer;
 use aff_ui::{Dashboard, PhaseRow, Stage, K_MAX_SPEC_POS};
 use aff_vision::ViT;
@@ -165,6 +166,81 @@ pub fn kv_part_from_u8(v: u8) -> Option<AffKvPart> {
     }
 }
 
+pub unsafe extern "C" fn reader_expert_offset_cb(
+    ctx: *const c_void,
+    layer: u32,
+    expert: u32,
+) -> u64 {
+    if ctx.is_null() {
+        return 0;
+    }
+    (&*(ctx as *const AffReader)).expert_file_offset(layer, expert)
+}
+
+pub unsafe extern "C" fn reader_advise_cb(
+    ctx: *const c_void,
+    layer: u32,
+    expert: u32,
+    want: bool,
+) {
+    if !ctx.is_null() {
+        (&*(ctx as *const AffReader)).advise_expert(layer, expert, want);
+    }
+}
+
+pub fn make_reader_view(r: &AffReader) -> AffReaderView {
+    let layers = r.layers();
+    let prof = r.profile();
+    AffReaderView {
+        ctx: (r as *const AffReader) as *const c_void,
+        fd: r.raw_fd(),
+        n_layer: layers.len() as u32,
+        layers: layers.as_ptr() as *const c_void,
+        profile: prof.map_or(ptr::null(), |p| p.as_ptr()),
+        expert_offset: Some(reader_expert_offset_cb),
+        advise_expert: Some(reader_advise_cb),
+    }
+}
+
+pub unsafe extern "C" fn pool_fetch_cb(
+    ctx: *const c_void,
+    layer: u32,
+    expert: u32,
+    dst: *mut u8,
+    dst_cap: usize,
+) -> bool {
+    if ctx.is_null() || dst.is_null() {
+        return false;
+    }
+    let slice = std::slice::from_raw_parts_mut(dst, dst_cap);
+    (&*(ctx as *const HostExpertPool)).fetch(layer, expert, slice)
+}
+
+pub unsafe extern "C" fn pool_bind_cb(ctx: *mut c_void, layer: u32, expert: u32, slot: i64) {
+    if !ctx.is_null() {
+        (&mut *(ctx as *mut HostExpertPool)).bind(layer, expert, slot);
+    }
+}
+
+pub fn make_host_pool_view(p: &mut HostExpertPool) -> AffHostPoolView {
+    let ctx = (p as *mut HostExpertPool) as *mut c_void;
+    AffHostPoolView {
+        ctx,
+        base: p.base_mut(),
+        bytes: p.bytes(),
+        stride: p.stride(),
+        out_stride: p.out_stride(),
+        slots: p.slots(),
+        stage0: p.stage0(),
+        n_stage: p.stage_slots(),
+        n_layer: p.n_layer(),
+        n_expert: p.n_expert(),
+        slots_ro: p.slots_ptr(),
+        fetch: Some(pool_fetch_cb),
+        bind: Some(pool_bind_cb),
+    }
+}
+
 // ---- Placement C-ABI trampolines ----
 
 pub unsafe extern "C" fn placement_ffn_batch_cb(
@@ -180,52 +256,18 @@ pub unsafe extern "C" fn placement_ffn_batch_cb(
     let g = &mut *f.dense_gpu;
     let c = &mut *f.placement;
     let cfg = &*f.cfg;
-    let ranks = g.ranks().min(AFF_GPU_MAX_DEVICES);
-    let mut d_x = [ptr::null::<f32>(); AFF_GPU_MAX_DEVICES];
-    let mut d_blk = [ptr::null_mut::<f32>(); AFF_GPU_MAX_DEVICES];
-    let mut st = [ptr::null_mut::<c_void>(); AFF_GPU_MAX_DEVICES];
-    let mut rt = [AffRouteDev::default(); AFF_GPU_MAX_DEVICES];
-    let mut bwev = [ptr::null_mut::<c_void>(); AFF_GPU_MAX_DEVICES];
-    let mut bwdone = [0u8; AFF_GPU_MAX_DEVICES];
-
-    for r in 0..ranks {
-        let bp = c.batch_ptrs(g, r);
-        d_x[r] = bp.d_x;
-        d_blk[r] = bp.d_block;
-        st[r] = bp.stream;
-        if d_x[r].is_null() || d_blk[r].is_null() {
-            return 0;
-        }
-        if bp.has_route {
-            rt[r] = bp.route;
-        }
-        bwev[r] = bp.block_wait_ev;
-    }
-
-    let ret = c.run_batch_device(
+    c.run_batch_from_dense(
+        g,
         layer,
         sel,
         w,
         nb_tok,
         k,
-        &d_x[..ranks],
-        &d_blk[..ranks],
-        g.batch_nb(),
         cfg.n_embd,
         cfg.moe_inter,
         cfg.swiglu_limit,
-        &st[..ranks],
         handled,
-        Some(&rt[..ranks]),
-        Some(&bwev[..ranks]),
-        bwdone.as_mut_ptr(),
-    );
-    for (r, &done) in bwdone[..ranks].iter().enumerate() {
-        if done != 0 {
-            g.clear_batch_shexp_event(r);
-        }
-    }
-    ret
+    )
 }
 
 pub unsafe extern "C" fn placement_resident_cb(v: *mut c_void, l: u32, e: u32) -> bool {
@@ -261,8 +303,8 @@ pub unsafe extern "C" fn placement_preload_hint_cb(
     let f = &*(v as *const DispatchCtx);
     let g = &*f.dense_gpu;
     let c = &mut *f.placement;
-    let ranks = g.ranks().min(AFF_GPU_MAX_DEVICES);
-    let mut st = [ptr::null_mut::<c_void>(); AFF_GPU_MAX_DEVICES];
+    let ranks = g.ranks().min(aff_gpu::AFF_GPU_MAX_DEVICES);
+    let mut st = [ptr::null_mut::<c_void>(); aff_gpu::AFF_GPU_MAX_DEVICES];
     for (r, slot) in st[..ranks].iter_mut().enumerate() {
         *slot = g.stream(r);
     }
@@ -304,17 +346,13 @@ pub struct EngineRuntime {
 
     pub draft_placement: Option<Box<PlacementHandle>>,
     pub placement: UnsafeCell<Box<PlacementHandle>>,
-    pub draft_pool: Option<CppHostPoolHandle>,
-    pub host_pool: Option<CppHostPoolHandle>,
+    pub draft_pool: Option<Box<HostExpertPool>>,
+    pub host_pool: Option<Box<HostExpertPool>>,
 
     pub _fctx: Option<Box<DispatchCtx>>,
     pub _drctx: Option<Box<DispatchCtx>>,
     pub model: Model,
     pub dense_gpu: UnsafeCell<Box<DenseGpuHandle>>,
-
-    pub _draft_cpp_reader: Option<CppReaderHandle>,
-    pub _cpp_reader: CppReaderHandle,
-    pub _cpp_codebook: CppCodebookHandle,
 
     pub tok: Option<Tokenizer>,
     pub vit: Option<ViT>,
@@ -324,6 +362,7 @@ pub struct EngineRuntime {
     pub ema_buckets: SpecEmaBuckets,
     pub suffix_pool: Arc<SuffixSessionPool>,
     pub run_view: Mutex<RunView>,
+    pub plane_snap_cache: Mutex<Option<(Instant, PlaneSnapshot)>>,
     pub serve_addr: Mutex<String>,
     pub placement_saved_at: Mutex<Option<Instant>>,
     pub profile_deltas: Mutex<ProfileDeltas>,
@@ -493,7 +532,23 @@ impl EngineRuntime {
         }
         let p = self.model.profile();
         let es = self.placement_ref().engine_stats();
-        let snap = self.placement_ref().snapshot_plane();
+        let snap = {
+            let now = Instant::now();
+            let mut cache = self.plane_snap_cache.lock();
+            if let Some((ts, ref prev)) = *cache {
+                if now.duration_since(ts) < Duration::from_millis(250) {
+                    prev.clone()
+                } else {
+                    let s = self.placement_ref().snapshot_plane();
+                    *cache = Some((now, s.clone()));
+                    s
+                }
+            } else {
+                let s = self.placement_ref().snapshot_plane();
+                *cache = Some((now, s.clone()));
+                s
+            }
+        };
         let pool_gib = self
             .host_pool
             .as_ref()
