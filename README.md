@@ -14,17 +14,17 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 - **1017 revision:** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw)
 - **Legacy 0925 revision:** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw)
 
-**Documentation & Release Links:** [**`CHANGELOG.md`**](CHANGELOG.md) | **Releases:** [**`v6.2.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.2.0) (Latest) · [**`v6.1.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.1.0) · [**`v6.0.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.0.0) · [**`v5.13.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.13.0) · [**`v5.12.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.1) · [**`v5.12.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.0) · [**`v5.11.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.11.0) · [**`v5.10.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.10.0) · [**`v5.9.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.9.0) · [**`v5.8.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.8.0) · [**`v5.7.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.7.0) · [**`v5.6.2`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.2) · [**`v5.6.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.1) · [**`v5.6.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.0) · [**`v5.5.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.5.0) · [**`v5.4.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.4.0) · [**`v5.3.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.3.0) | **Benchmark Reports:** [**`v6.2.0 Holistic & Engram N1`**](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md) · [**`v6.1.0 gfx1201 Cache & Rust Opt`**](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md) · [**`v6.0.0 Rust Engine Rewrite`**](docs/v6.0.0-rust-engine-rewrite-benchmark.md) · [**`v5.13.0 Prefill & Elastic VRAM`**](docs/v5.13.0-prefill-elastic-vram-benchmark.md) · [**`v5.12.0/v5.12.1 Decode/Prefill/Radiance2.3`**](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md) · [**`v5.11.0 gfx1201 Slab/Cache/AVX`**](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md) · [**`v5.10.0 KV/Radiance2.2/DSpark`**](docs/v5.10.0-kv-radiance22-dspark-benchmark.md) · [**`v5.9.0 gfx1201 Transfer/VRAM & code_edit`**](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md) · [**`v5.8.0 gfx1201 Rust/ASM/Cache`**](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md) · [**`v5.7.0 Wave 2 DSpark, FP8 & PCIe`**](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md) · [**`v5.6.2 DSpark Bugfix & Quick Wins`**](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md) · [**`v5.6.1 SuffixGate 4-Arm`**](docs/v5.6.1-suffix-gate-benchmark.md) · [**`v5.6.0 FP8 E4M3 Optimization`**](docs/v5.6.0-fp8-e4m3-benchmark.md) · [**`v5.5.0 Radiance Ports`**](docs/v5.5.0-radiance-port-benchmark.md) · [**`v5.4.0 Optimization & Engine Assessment`**](docs/v5.4.0-optimization-and-engine-assessment.md) · [**`v5.3.0 HIP Optimization`**](docs/v5.3.0-hip-kernel-optimization-benchmark.md) · [**`v5.2.0 Optimization`**](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md) · [**`v5.1.0 & MoonMath-1017`**](docs/benchmarks/2026-11-16-v5.1-and-moonmath-1017-bakeoff.md) · [**`v5.0.0 & Radiance v2.1`**](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md)
+**Documentation & Release Links:** [**`CHANGELOG.md`**](CHANGELOG.md) | **Releases:** [**`v6.3.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.3.0) (Latest) · [**`v6.2.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.2.0) · [**`v6.1.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.1.0) · [**`v6.0.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.0.0) · [**`v5.13.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.13.0) · [**`v5.12.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.1) · [**`v5.12.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.0) · [**`v5.11.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.11.0) · [**`v5.10.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.10.0) · [**`v5.9.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.9.0) · [**`v5.8.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.8.0) · [**`v5.7.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.7.0) · [**`v5.6.2`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.2) · [**`v5.6.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.1) · [**`v5.6.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.0) · [**`v5.5.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.5.0) · [**`v5.4.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.4.0) · [**`v5.3.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.3.0) | **Benchmark Reports:** [**`v6.3.0 PCIe Prefill & N1 Engram`**](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md) · [**`v6.2.0 Holistic & Engram N1`**](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md) · [**`v6.1.0 gfx1201 Cache & Rust Opt`**](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md) · [**`v6.0.0 Rust Engine Rewrite`**](docs/v6.0.0-rust-engine-rewrite-benchmark.md) · [**`v5.13.0 Prefill & Elastic VRAM`**](docs/v5.13.0-prefill-elastic-vram-benchmark.md) · [**`v5.12.0/v5.12.1 Decode/Prefill/Radiance2.3`**](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md) · [**`v5.11.0 gfx1201 Slab/Cache/AVX`**](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md) · [**`v5.10.0 KV/Radiance2.2/DSpark`**](docs/v5.10.0-kv-radiance22-dspark-benchmark.md) · [**`v5.9.0 gfx1201 Transfer/VRAM & code_edit`**](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md) · [**`v5.8.0 gfx1201 Rust/ASM/Cache`**](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md) · [**`v5.7.0 Wave 2 DSpark, FP8 & PCIe`**](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md) · [**`v5.6.2 DSpark Bugfix & Quick Wins`**](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md) · [**`v5.6.1 SuffixGate 4-Arm`**](docs/v5.6.1-suffix-gate-benchmark.md) · [**`v5.6.0 FP8 E4M3 Optimization`**](docs/v5.6.0-fp8-e4m3-benchmark.md) · [**`v5.5.0 Radiance Ports`**](docs/v5.5.0-radiance-port-benchmark.md) · [**`v5.4.0 Optimization & Engine Assessment`**](docs/v5.4.0-optimization-and-engine-assessment.md) · [**`v5.3.0 HIP Optimization`**](docs/v5.3.0-hip-kernel-optimization-benchmark.md) · [**`v5.2.0 Optimization`**](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md) · [**`v5.1.0 & MoonMath-1017`**](docs/benchmarks/2026-11-16-v5.1-and-moonmath-1017-bakeoff.md) · [**`v5.0.0 & Radiance v2.1`**](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md)
 
 ---
 
 ## Table of Contents
 
-1. [Measured Performance Progression (`v4.2` → `v6.2.0`)](#measured-performance-progression-v42--v620)
+1. [Measured Performance Progression (`v4.2` → `v6.3.0`)](#measured-performance-progression-v42--v630)
 2. [Step-by-Step Quickstart: Download & Run via Docker](#step-by-step-quickstart-download--run-via-docker)
-3. [Release Highlights (`v4.3` → `v6.2.0`)](#release-highlights-v43--v620)
+3. [Release Highlights (`v4.3` → `v6.3.0`)](#release-highlights-v43--v630)
 4. [Architecture, Memory Topology & Hardware Platform](#architecture-memory-topology--hardware-platform)
-5. [What's New in `v6.2.0`, `v6.1.0`, `v6.0.0`, `v5.13.0`, `v5.12.0`, `v5.11.0`, `v5.10.0` & `v5.9.0`](#whats-new-in-v620-holistic-engine-engram-numa-1--aff-proxy)
+5. [What's New in `v6.3.0`, `v6.2.0`, `v6.1.0`, `v6.0.0`, `v5.13.0`, `v5.12.0`, `v5.11.0`, `v5.10.0` & `v5.9.0`](#whats-new-in-v630-pcie-prefill-db_y-staging-l20-split-wide-dspark--numa-1-engram)
    - [`v5.13.0`: Prefill Chunk `8192`, Expanded `vram_loan` & Elastic VRAM](#whats-new-in-v5130-prefill-chunk-8192-expanded-vram_loan--elastic-vram)
    - [`v5.12.0`: Decode Recovery, Prefill Throughput, Radiance `v2.3.0` & VRAM Loan](#whats-new-in-v5120-decode-recovery-prefill-throughput-radiance-v230--vram-loan)
    - [`v5.11.0`: `gfx1201` Slab, Cache, ISA & Portable AVX](#whats-new-in-v5110-gfx1201-slab-cache-isa--portable-avx)
@@ -40,20 +40,20 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 13. [What's New in `v5.3.0`: RDNA 4 (`gfx1201`) HIP Kernel Deep Dive](#whats-new-in-v530-rdna-4-gfx1201-hip-kernel-deep-dive)
 14. [`v5.3.0` 3-Arm Paired Benchmark & ROCm 10.1 vs 10.2 Evaluation](#v530-3-arm-paired-benchmark--rocm-101-vs-102-evaluation)
 15. [Wave 4 Bake-Off: `affinity` vs `StillDeadcode/radiance v2.1.0`](#wave-4-bake-off-affinity-vs-stilldeadcoderadiance-v210)
-16. [Rework and Patches (`v1.0.0` → `v6.2.0`)](#rework-and-patches-v100--v620)
+16. [Rework and Patches (`v1.0.0` → `v6.3.0`)](#rework-and-patches-v100--v630)
 17. [Production Safety Invariants & Environment Variable Reference](#production-safety-invariants--environment-variable-reference)
 18. [Build, Test & Deploy Guide](#build-test--deploy-guide)
 19. [Credits](#credits)
 
 ---
 
-## Measured Performance Progression (`v4.2` → `v6.2.0`)
+## Measured Performance Progression (`v4.2` → `v6.3.0`)
 
 ![Prefill (pp / tp) and Decode (tg) Progression Across Releases](docs/assets/performance-progression.svg)
 
-> **Reading the chart:** Top panel plots token generation (**`tg`**, tok/s) — warm `l64k`/`l4k` decode and 4-prompt `temp=0.0` DSpark streaming. Bottom panel plots prompt processing / prefill throughput (**`pp` / `tp`**, tok/s) — cold uncached `l64k`/`l16k` `pp1` and stride-resumed `l64k` `pp2`. Releases left of the dashed divider (`v4.2.0–v5.0.0`) used the legacy median harness; `v5.1.2–v6.2.0` use the standardized paired `bench_pp_tg.py` + 4-prompt DSpark suite on dual R9700 (`gfx1201`) (note `v5.10.0` plots paired FAST-regime `l4k`/`l16k`/`4p` with dashed bridges across unmeasured `64k`; `v5.11.0`–`v5.13.0` plot `final_v511`–`final_v513`, `v6.0.0` plots `d63a173`, `v6.1.0` plots `a74d794`, and **`v6.2.0`** plots `v6.2.0` (`l4k tg2` `55.48` elastic / `50.42` no-elastic)).
+> **Reading the chart:** Top panel plots token generation (**`tg`**, tok/s) — warm `l64k`/`l4k` decode and 4-prompt `temp=0.0` DSpark streaming. Bottom panel plots prompt processing / prefill throughput (**`pp` / `tp`**, tok/s) — cold uncached `l64k`/`l16k` `pp1` and stride-resumed `l64k` `pp2`. Releases left of the dashed divider (`v4.2.0–v5.0.0`) used the legacy median harness; `v5.1.2–v6.3.0` use the standardized paired `bench_pp_tg.py` + 4-prompt DSpark suite on dual R9700 (`gfx1201`) (note `v5.10.0` plots paired FAST-regime `l4k`/`l16k`/`4p` with dashed bridges across unmeasured `64k`; `v5.11.0`–`v5.13.0` plot `final_v511`–`final_v513`, `v6.0.0` plots `d63a173`, `v6.1.0` plots `a74d794`, `v6.2.0` plots `58eb5bc`, and **`v6.3.0`** plots `d7520e2` (`l4k tg2` `49.22` elastic / `51.57` no-elastic)).
 
-Full historical methodology and charts are in [`docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md`](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md), [`docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md`](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md), [`docs/v6.0.0-rust-engine-rewrite-benchmark.md`](docs/v6.0.0-rust-engine-rewrite-benchmark.md), [`docs/v5.13.0-prefill-elastic-vram-benchmark.md`](docs/v5.13.0-prefill-elastic-vram-benchmark.md), [`docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md`](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md), [`docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md`](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md), [`docs/v5.10.0-kv-radiance22-dspark-benchmark.md`](docs/v5.10.0-kv-radiance22-dspark-benchmark.md), [`docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md`](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md), [`docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md`](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md), [`docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md`](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md), [`docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md`](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md), [`docs/v5.6.1-suffix-gate-benchmark.md`](docs/v5.6.1-suffix-gate-benchmark.md), [`docs/v5.6.0-fp8-e4m3-benchmark.md`](docs/v5.6.0-fp8-e4m3-benchmark.md), [`docs/v5.5.0-radiance-port-benchmark.md`](docs/v5.5.0-radiance-port-benchmark.md), [`docs/v5.4.0-optimization-and-engine-assessment.md`](docs/v5.4.0-optimization-and-engine-assessment.md), [`docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md`](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md), and [`docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md`](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md).
+Full historical methodology and charts are in [`docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md`](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md), [`docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md`](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md), [`docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md`](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md), [`docs/v6.0.0-rust-engine-rewrite-benchmark.md`](docs/v6.0.0-rust-engine-rewrite-benchmark.md), [`docs/v5.13.0-prefill-elastic-vram-benchmark.md`](docs/v5.13.0-prefill-elastic-vram-benchmark.md), [`docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md`](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md), [`docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md`](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md), [`docs/v5.10.0-kv-radiance22-dspark-benchmark.md`](docs/v5.10.0-kv-radiance22-dspark-benchmark.md), [`docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md`](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md), [`docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md`](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md), [`docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md`](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md), [`docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md`](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md), [`docs/v5.6.1-suffix-gate-benchmark.md`](docs/v5.6.1-suffix-gate-benchmark.md), [`docs/v5.6.0-fp8-e4m3-benchmark.md`](docs/v5.6.0-fp8-e4m3-benchmark.md), [`docs/v5.5.0-radiance-port-benchmark.md`](docs/v5.5.0-radiance-port-benchmark.md), [`docs/v5.4.0-optimization-and-engine-assessment.md`](docs/v5.4.0-optimization-and-engine-assessment.md), [`docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md`](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md), and [`docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md`](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md).
 
 ### Progression Summary Table
 
@@ -85,6 +85,7 @@ Full historical methodology and charts are in [`docs/v6.2.0-holistic-gfx1201-eng
 | **[v6.0.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.0.0) (Rust Engine & CLI Rewrite)** | `d63a173` | **52.35–52.57 tok/s** (`52.57` `l16k` **`+11.7%`**, `52.35` `l64k`, `45.23` `l4k`, `45.11` `code_edit`, **`37.46`** `p4k` **`+88.3%`**) | **`25.13` tok/s** (`73.95%` acc, `3.738 tok/blk`, `+0.3%`) | **`2,073.2` tok/s** cold (`+1.1%`) / **`4,434.8`** `pp2`; **`2,011.1`** `l16k` (`+2.0%`) / **`963.3`** `p4k` (`+22.1%`) | **3,775 base + 436 loan (`4,211` dec; `~24.2 GiB` elastic shrink)** | **0/30 `temp=1.0` BOS + Func + DRY 3/3 + probe + pcache + Elastic 12 GiB shrink/grow PASS** | **88/88 Rust + 16/16 CTest (`13` GPU + `3` CPU) + `13.2×` `aff-quantize` + 36,464 ELF (`0` ISA/spills, `kfd=6`)** |
 | **[v6.1.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.1.0) (`gfx1201` Cache / Coalescing & Rust Opt)** | `a74d794` | **54.58 `l64k tg1` (`+5.0%`), 52.55 `l64k tg2`, 49.47 `l16k`, 45.69 `code_edit`, 47.71 `l4k` (`+5.5%` elastic / `52.98` no-elastic)** | **`25.20` tok/s** (**`138.01 ms/blk` w**, `73.22%` acc, `3.692 tok/blk`) | **`2,162.6` tok/s** cold (**`+4.3%`**) / **`4,476.6`** `pp2`; **`2,109.7`** `l16k pp2` / **`1,379.9`** `code_edit pp2` | **3,734–3,756 base + 436 loan (`4,170+` dec; `~24.2 GiB` elastic shrink)** | **0/30 `temp=1.0` BOS + Func + DRY 3/3 + probe + `pcache` `0644` (`10.6/22.4 ms`) + Elastic 12 GiB PASS** | **90/90 Rust + 7/7 dual-ISA CPU + 16/16 container CTest (`13` GPU + `3` CPU) + 36,604 ELF (`0` ISA/spills)** |
 | **[v6.2.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.2.0) (Holistic Engine, Engram N1 & `aff-proxy`)** | `v6.2.0` | **`55.48` `l4k tg2` (`+16.29%`, `50.42` no-elastic), `51.65` `l64k tg2`, `47.40` `l16k`, `45.78` `code_edit` (`+0.20%`)** | **`24.63` tok/s** (**`135.50 ms/blk` w `-1.82%`**, `141.92` unwt `-2.51%`, `71.17%` acc) | **`2,181.3` tok/s** cold (**`+0.86%`**) / **`4,501.7`** `pp2` (**`+0.56%`**); **`2,052.0`** `l16k pp1` (`+2.88%`) / **`1,247.5`** `code_edit pp1` (`+12.86%`) | **3,754 base + 436 loan (`4,190` dec) + `97.46% / 99.84%` N1 Engram (`158.55 s`)** | **0/30 `temp=1.0` BOS + Func + DRY 3/3 + probe + `pcache` `0644` (`16.9 ms`, `-24.6%`) + Elastic 12 GiB PASS** | **100/100 Rust + 16/16 container CTest + 36,800 ELF (`0` spills/ISA leaks) + `0` `hipError`** |
+| **[v6.3.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.3.0) (PCIe Prefill `D.b_y`, `L20` Split, Wide DSpark & N1 Engram)** | `d7520e2` | **`53.20` `l64k tg2` (`+3.00%`), `50.41` `l64k tg1` (`+3.19%`), `49.22` `l4k` (`51.57` no-elastic), `46.41` `code_edit` (`+1.38%`)** | **`24.17` tok/s** agg / `24.40` mean (**`126.10 ms/blk` w `-6.94%`**, `134.99` unwt `-4.88%`, **`72.04%`** acc) | **`2,419.1` tok/s** cold (**`+10.90%`**) / **`5,031.0`** `pp2` (**`+11.76%`**); **`2,245.2`** `l16k pp1` (`+9.42%`) / **`1,440.9`** `code_edit pp1` (`+15.50%`) | **3,722 base + 436 loan (`4,158` dec) + `99.84% / 99.84%` N1 Engram (`111.14–115.80 s`)** | **0/30 `temp=1.0` BOS + Func + DRY 3/3 + probe + `pcache` `0644` (`19.1 ms`) + Elastic 12 GiB PASS** | **Rust + 6/6 CPU + 16/16 GPU+CPU CTest (`30.31 s`) + 37,207 ELF (`0` spills/ISA leaks) + `0` `hipError`** |
 
 ### Wave 3 / Wave 4 Long-Context Sparse Indexer (`v5.0.0`)
 
@@ -204,7 +205,9 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ---
 
-## Release Highlights (`v4.3` → `v6.2.0`)
+## Release Highlights (`v4.3` → `v6.3.0`)
+
+- **[`v6.3.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.3.0)** (`d7520e2`, PCIe Prefill `D.b_y` Staging, `L20` Split, Wide DSpark & NUMA-1 Engram): Fixes `vram_loan_reclaimed_` state tracking (`src/gpu/dense_gpu.{h,hip}`) so `D.b_y` loan bounds clear reliably on prefill entry, unlocking `AFF_PREF_BY_STAGE=1` (`AFF_PREF_BY_MIN_TOK=129`, staging hot pooled experts into `D.b_y` via `moe_pref_arena()`) and wide `step=128` DSpark seeding (`draft_proj`/`draft_kv` with `K_SPEC_TOK` fallback); splits `L20` `replay_cut` attention (`batch_attn_kv_tail`, `batch_attn_q_only`, `batch_slice_tail(..., skip_q=true)`) to eliminate dead 64-head Q and `21×` redundant `kv_commit` ring overwrites; adds `quant_act_tail`, `begin_ids_uva` (`AFF_BEGIN_IDS_UVA=1`), and device-side `last_tok_head`; adds cpuset-aware NUMA-1 Engram pinning (`init_process_cpuset`, `numa1_cpu_count`, `pin_thread_numa1`, `--cpuset-cpus=0-95` warming **`188.83 GiB` in `111.14–115.80 s`** at `99.84% / 99.84%` N1 residency while keeping `HostExpertPool` **`100.0%` Node 0**); and lands `PingPongPrefill` (`AFF_GEMM_PREFILL_PP=1`) + `float4` split-K reduction in `batch_kernels.hip` plus `AFF_TP_AR_SPILL_INPLACE=1` in `tp_allreduce.hip` (verifying all 4 `/btw` design errors). Reaches **`2,419.1 / 5,031.0 tok/s` `l64k pp1/pp2` (`+10.90% / +11.76%`)**, **`2,245.2 / 2,314.6` `l16k pp1/pp2` (`+9.42% / +9.44%`)**, **`1,078.9 / 1,254.9` `l4k pp1/pp2`**, **`1,440.9 / 1,541.4` `code_edit pp1/pp2` (`+15.50% / +11.84%`)**, **`50.41 / 53.20` `l64k tg1/tg2` (`+3.19% / +3.00%`)**, and **`126.10 ms/blk` weighted (`-6.94%`) / `134.99 ms/blk` unweighted (`-4.88%`)** `step_c` (`72.04%` acc), passing Rust release tests, `6/6` offline CPU CTests (`0.10 s`), **`16/16` GPU+CPU container CTests (`30.31 s`)**, `37,207` `gfx1201` ELF kernels (`0` spills/ISA leaks), **`0/30`** `BOS`, `DRY 3/3`, `func_verify`, `probe_bug567`, live `/v1/vram` shrink/regrow, and `0` `hipError`. See [`docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md`](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md).
 
 - **[`v6.2.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.2.0)** (Holistic Engine, Engram NUMA-1 & `aff-proxy`): Eliminates duplicate C++ `AffReader`/`AffCodebook`/`HostExpertPool` ownership via borrowed Rust view APIs (`init_with_views`, `set_host_pool_view`, `engine_init_view`), parallelizes NUMA-1 Engram table warming across 8 scoped workers (`mbind(..., 1)` + `set_thread_mempolicy_preferred(1)` + `MADV_WILLNEED` + 4 KiB touch across `64 MiB` chunks, warming **`188.83 GiB` in `158.55 s`** and lifting Node-1 residency to **`97.46%` (`model-00047`) / `99.84%` (`model-00048`)** with `0` Node-0 eviction), adds half-depth `aff-pcache::publish()` flush overlap (**`-24.6%` publish latency**, `22.4 ms → 16.9 ms`), fixes `<128`-row FP8 scale rounding/`hipMemcpy2D` height in `dense_gpu.hip` and `tp_parts_` formatting in `static_placement.hip` while removing unstable `AFF_ENGRAM_P2P_BF16` and A/B-rejecting regressing opt-in flags, and adds multithreaded Rust TCP cutover proxy `aff-proxy`. Reaches **`979.7 / 55.48 tok/s` `l4k pp1/tg2` (`+10.12% / +16.29%`)**, **`1,247.5 / 45.78` `code_edit pp1/tg2` (`+12.86% / +0.20%`)**, **`2,052.0 / 2,114.9` `l16k pp1/pp2`**, **`2,181.3 / 4,501.7` `l64k pp1/pp2`**, and **`135.50 ms/blk` weighted (`-1.82%`) / `141.92 ms/blk` unweighted (`-2.51%`)** `step_c`, passing **`100/100`** Rust workspace tests, **`16/16`** container CTests (`27.62 s`), `36,800` `gfx1201` kernels (`0` spills/ISA leaks), **`0/30`** `BOS`, `DRY 3/3`, `func_verify`, `probe_bug567`, live `/v1/vram` shrink/regrow, and `0` `hipError`. See [`docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md`](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md).
 
@@ -262,7 +265,7 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 | PCIe Interconnect | GPUs negotiate **Gen5 ×16**, switched host/peer uplink runs at **Gen3 ×16 (8.0 GT/s)** |
 | Host OS | **Ubuntu 24.04.5 LTS** (Noble Numbat), kernel 7.0 |
 | Container Base | **ROCm `10.1.0-full`** (`docker.io/rocm/dev-ubuntu-24.04:10.1.0-full`, `gfx1201`) + **Rust `1.99.0`** (`--profile minimal`) |
-| Image Tag | `deepseek-affinity:v6.2.0` |
+| Image Tag | `deepseek-affinity:v6.3.0` |
 | Serving Topology | OpenAI-compatible HTTP/SSE container on `:8000` (with optional local reverse proxy on `:8080`) |
 
 ### DeepSeek-V4.1-Flash Memory & Placement Architecture
@@ -304,6 +307,15 @@ DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token),
 > **Practical Platform Note:** While any `AVX1` CPU executes the binary cleanly without illegal-instruction traps, serving full `DeepSeek-V4.1-Flash` (`191.32 GiB` hybrid MoE + `188.8 GiB` Engram + `32`-layer CPU ViT) alongside the `~200 GiB RAM` pool practically favors multi-channel DDR4/DDR5 ECC server or workstation platforms with **`>= 24–32+` physical cores** and dedicated PCIe x16 slots per R9700 (e.g., dual `Xeon E5 v3/v4`, `Xeon Scalable`, `AMD EPYC 7002/7003/9004/9005`, or `Threadripper`).
 
 ---
+
+## What's New in `v6.3.0`: PCIe Prefill `D.b_y` Staging, `L20` Split, Wide DSpark & NUMA-1 Engram
+
+Full `/btw` 4-error verification, Radiance alignment, ELF/ISA forensics (`rc1/rc2 -> rc3 -> rc4`), and paired `v6.2.0` vs `v6.3.0` Wave 3B/3C benchmarks are in [`docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md`](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md).
+
+- **`vram_loan_reclaimed_` & `D.b_y` Expert Staging (`src/gpu/{dense_gpu,moe_plan,static_placement}.{h,hip}`):** Fixed `vram_loan_reclaimed_` state tracking (`reclaim_vram_loan_for_prefill()`, `release_vram_loan_for_decode()`, `loan_range_clear()`) so prefill clears `D.b_y` loan checks under `AFF_VRAM_LOAN=1`, enabling `AFF_PREF_BY_STAGE=1` (`AFF_PREF_BY_MIN_TOK=129`, `MoePlanStatus::n_pref`, `moe_pref_arena()`) pooled expert staging across PCIe and wide `step=128` DSpark seeding (`crates/aff-engine/src/dspark.rs`).
+- **`L20` `replay_cut` Split, `quant_act_tail`, `begin_ids_uva` & `last_tok_head` (`crates/aff-engine/src/{ops_abi.rs,prefill.rs}`, `src/engine/model.h`, `src/gpu/dense_gpu.{h,hip}`):** Split `replay_cut` attention (`batch_attn_kv_tail`, `batch_attn_q_only`, `batch_slice_tail(..., skip_q=true)`) to eliminate dead 64-head Q projections and redundant ring overwrites; added `quant_act_tail`, `batch_begin_ids_uva` (`AFF_BEGIN_IDS_UVA=1`), and device-side `batch_last_tok_head`.
+- **Cpuset-Aware NUMA-1 Engram & `gfx1201` Kernels (`crates/aff-core/src/numa.rs`, `src/gpu/{batch_kernels,tp_allreduce}.hip`, `deploy/`):** Intersected Node-1 cpulists with container cpuset (`init_process_cpuset()`, `numa1_cpu_count()`, `pin_thread_numa1()`, `--cpuset-cpus=0-95`), warming `188.83 GiB` in **`111.14–115.80 s`** (`99.84% / 99.84%` N1 residency, `100.0%` N0 `HostExpertPool`); added `PingPongPrefill` (`AFF_GEMM_PREFILL_PP=1`) + `float4` split-K reduction and gated `tp_ar_fp8_staged_kernel` in-place spill behind `AFF_TP_AR_SPILL_INPLACE=1`.
+- **Verified Benchmarks & Gates (`d7520e2`, `c8192`):** **`2,419.1 / 5,031.0` `l64k pp1/pp2` (`+10.90% / +11.76%`)**, **`2,245.2 / 2,314.6` `l16k pp1/pp2` (`+9.42% / +9.44%`)**, **`1,078.9 / 1,254.9` `l4k pp1/pp2`**, **`1,440.9 / 1,541.4` `code_edit pp1/pp2`**, **`50.41 / 53.20` `l64k tg1/tg2`**, **`126.10 ms/blk` weighted `step_c` (`-6.94%`, `72.04%` acc)**, Rust release tests + `6/6` CPU CTests + **`16/16` GPU+CPU CTests (`30.31 s`)**, `37,207` `gfx1201` ELF kernels (`0` spills/ISA leaks), `0/30` `BOS`, `DRY 3/3`, `func_verify`, `probe_bug567`, live `/v1/vram` shrink/regrow, `pcache` (`19.1 ms`, `0o644`), and `0` `hipError`.
 
 ## What's New in `v6.2.0`: Holistic Engine, Engram NUMA-1 & `aff-proxy`
 
@@ -632,11 +644,18 @@ Offline evaluation of upstream `StillDeadcode/radiance v2.1.0` (`2a2b756`) on RO
 
 ---
 
-## Rework and Patches (`v1.0.0` → `v6.2.0`)
+## Rework and Patches (`v1.0.0` → `v6.3.0`)
 
 > **Every commit below is traceable.** Click any short SHA or release tag to inspect its full diff on GitHub.
 
 All historical forks (`StillDeadcode/affinity`, `neuromaniacMD/affinity`) and feature branches are unified on `main`.
+
+### v6.3.0 Patches (PCIe Prefill `D.b_y` Staging, `L20` Split, Wide DSpark, NUMA-1 Engram & `gfx1201` Kernels)
+
+| Patch / Tag | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`v6.3.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.3.0) (`d7520e2`) | **`vram_loan_reclaimed_`, `D.b_y` Staging & Wide DSpark (`src/gpu/{dense_gpu,moe_plan,static_placement}.{h,hip}`, `crates/aff-engine/src/dspark.rs`)**: Added explicit `vram_loan_reclaimed_` / `loan_range_clear()` tracking so prefill clears `D.b_y` loan checks under `AFF_VRAM_LOAN=1`, enabling `AFF_PREF_BY_STAGE=1` (`AFF_PREF_BY_MIN_TOK=129`, `MoePlanStatus::n_pref`, `moe_pref_arena()`) pooled expert staging and `step=128` wide `draft_proj`/`draft_kv` seeding | Lifts **`l64k pp1/pp2` `+10.90% / +11.76%`** (`2,419.1 / 5,031.0`), **`l16k pp1/pp2` `+9.42% / +9.44%`** (`2,245.2 / 2,314.6`), **`code_edit pp1/pp2` `+15.50% / +11.84%`**, and weighted `step_c` to **`126.10 ms/blk` (`-6.94%`, `72.04%` acc)** |
+| [`v6.3.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.3.0) (`d7520e2`) | **`L20` Split, UVA/Head Fast Paths, NUMA-1 Cpuset & `gfx1201` Kernels (`crates/aff-engine/src/{ops_abi,prefill}.rs`, `crates/aff-core/src/numa.rs`, `src/gpu/{batch_kernels,tp_allreduce}.hip`, `deploy/*`)**: Split `replay_cut` attention (`batch_attn_kv_tail`, `batch_attn_q_only`, `slice_tail_ex`), added `quant_act_tail` / `begin_ids_uva` / `last_tok_head`, added `init_process_cpuset()` / `pin_thread_numa1()` (`--cpuset-cpus=0-95`), added `PingPongPrefill` (`AFF_GEMM_PREFILL_PP=1`) + `float4` split-K reduction & `AFF_TP_AR_SPILL_INPLACE=1` | Speeds NUMA-1 Engram warm to **`111.14–115.80 s`** (`99.84%` N1, `100.0%` N0 `HostExpertPool`), lifts **`l64k tg1/tg2` `+3.19% / +3.00%`**, and passes Rust + `6/6` CPU + **`16/16` GPU+CPU CTests (`30.31 s`)** + `37,207` ELF (`0` spills/ISA leaks) + `0/30` `BOS` + `0` `hipError` |
 
 ### v6.2.0 Patches (Holistic Engine, Parallel NUMA-1 Engram, Single-Owner Rust FFI & `aff-proxy`)
 
@@ -881,6 +900,15 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 | `AFF_ATTN_LOOKAHEAD` | `0` | Disabled decode KV lookahead |
 | `AFF_PCACHE_DELTA` | `1` | State-only persistent prefix cache delta checkpoints |
 
+### `v6.3.0` PCIe Prefill, `L20` Split, Wide DSpark, NUMA-1 Engram & `gfx1201` Controls
+
+| Variable / Flag | Default Behavior | Description |
+|---|---|---|
+| `AFF_PREF_BY_STAGE` / `AFF_PREF_BY_MIN_TOK` | Enabled (`1`) / `129` | Stages hot pooled experts across PCIe into `D.b_y` via `moe_pref_arena()` ahead of wide prefill MoE tiles once gated token count `>= 129` (`vram_loan_reclaimed_`) |
+| `AFF_BEGIN_IDS_UVA` | Enabled (`1`, `"0"` disables) | Streams text-only chunk token IDs via UVA (`batch_begin_ids_uva`) without redundant host-staging copies |
+| `AFF_GEMM_PREFILL_PP` | Enabled (`1`, `"0"` disables) | Enables `PingPongPrefill` (`NT == 8u`) and aligned `float4` split-K reduction in preshuffled prefill FP8 GEMMs (`gemm_fp8_body`) |
+| `AFF_TP_AR_SPILL_INPLACE` | Enabled (`1`, `"0"` disables) | Enables `tp_ar_fp8_staged_kernel` in-place spill cache with `wave_barrier` when `in == out` |
+
 ### `v5.13.0` Wave 16 Prefill Chunk `8192`, Expanded `vram_loan` & Elastic VRAM Controls
 
 | Variable / Flag | Default Behavior | Description |
@@ -1057,8 +1085,8 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 A full sanitized container image containing engine source (`/opt/affinity-src`), ROCm `10.1.0-full` runtime, prebuilt `gfx1201` + portable **`AFF_CPU_ARCH=avx`** binaries, and all unit/GPU test suites (with zero credentials, API keys, host paths, or non-code local docs) is published on GitHub Container Registry:
 
 ```sh
-docker pull ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.0.0
-docker tag ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.0.0 deepseek-affinity:v6.0.0
+docker pull ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.3.0
+docker tag ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.3.0 deepseek-affinity:v6.3.0
 ```
 
 ### Building the Docker Image & Portable CPU ISA Selection
@@ -1068,9 +1096,9 @@ Default production toolchain is **`docker.io/rocm/dev-ubuntu-24.04:10.1.0-full`*
 ```sh
 SHORT_SHA=$(git rev-parse --short HEAD)
 docker build -f Dockerfile \
-  --build-arg AFF_VERSION=v6.0.0 \
+  --build-arg AFF_VERSION=v6.3.0 \
   --build-arg AFF_GIT_SHA="$SHORT_SHA" \
-  -t deepseek-affinity:v6.0.0 .
+  -t deepseek-affinity:v6.3.0 .
 ```
 
 Optional non-AVX (`portable` x86-64 SSE2) offline CMake build:
@@ -1087,30 +1115,30 @@ Optional ROCm `10.2.0-full` comparison build:
 ```sh
 docker build -f Dockerfile \
   --build-arg BASE_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full \
-  --build-arg AFF_VERSION=v6.0.0 \
+  --build-arg AFF_VERSION=v6.3.0 \
   --build-arg AFF_GIT_SHA="$SHORT_SHA" \
-  -t deepseek-affinity:v6.0.0-rocm10.2 .
+  -t deepseek-affinity:v6.3.0-rocm10.2 .
 ```
 
 ### Verification Commands
 
-Rust workspace tests on host (`88/88` release tests) and CPU / offline container `ctest` (`3/3` CPU tests + ELF link audit, no GPU required):
+Rust workspace tests on host and CPU / offline container `ctest` (`6/6` CPU tests + ELF link audit, no GPU required):
 
 ```sh
 cargo test --workspace --release
-docker run --rm --security-opt label=disable --entrypoint bash deepseek-affinity:v6.0.0 -c '
+docker run --rm --security-opt label=disable --entrypoint bash deepseek-affinity:v6.3.0 -c '
   ldd /usr/local/bin/affinity | grep -i "not found" && exit 1 || true
-  ctest --test-dir /opt/affinity-src/build -R "^(expert_heat|server|cpu_dispatch)$" --output-on-failure
+  ctest --test-dir /opt/affinity-src/build -R "^(expert_heat|server|o_fp8_qdq|w4_head|suffix_draft|cpu_dispatch)$" --output-on-failure
 '
 ```
 
-GPU kernel test suites (`13` GPU CTest targets inside `deepseek-affinity:v6.0.0`, requires exclusive GPU access):
+GPU kernel test suites (`deepseek-affinity:v6.3.0`, requires exclusive GPU access):
 
 ```sh
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
   --security-opt label=disable --entrypoint bash -e HSA_ENABLE_COREDUMP=0 \
-  deepseek-affinity:v6.0.0 -c '
-    ctest --test-dir /opt/affinity-src/build -E "^(cargo_workspace|expert_heat|server|cpu_dispatch)$" --output-on-failure
+  deepseek-affinity:v6.3.0 -c '
+    ctest --test-dir /opt/affinity-src/build --output-on-failure
   '
 ```
 
@@ -1123,7 +1151,7 @@ docker run --name deepseek-affinity \
   --security-opt label=disable \
   --cap-add SYS_NICE \
   --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
-  --cpuset-cpus=0-23,48-71 \
+  --cpuset-cpus=0-95 \
   -e AFF_ENGRAM_WARM=1 -e AFF_SPEC_BACKOFF=2 -e AFF_ADAPTIVE_WIDTH=1 \
   -e AFF_BOUNDED_REPLAY=1 -e AFF_FUSE_HC_TAP=1 \
   -e AFF_CACTUS_DELTA=0.35 -e AFF_CACTUS_CAP_R=0.5 -e AFF_CACTUS_ESCAPE=0.25 \
@@ -1134,7 +1162,7 @@ docker run --name deepseek-affinity \
   -e AFF_DRAFT_SKIP_MASKED=1 -e AFF_ATTN_LOOKAHEAD=0 -e AFF_PCACHE_DELTA=1 \
   -p 8000:8000 \
   -v /models:/models \
-  deepseek-affinity:v6.0.0 \
+  deepseek-affinity:v6.3.0 \
     -m /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017.aff \
     --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8/tokenizer.json \
     --host 0.0.0.0 --port 8000 \

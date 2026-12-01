@@ -6,6 +6,33 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash-1017 (`.aff`, 2.875 bpw FP4 experts, DSpark draft, Engram)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.3.0] — 2026-12-01 — "PCIe Prefill `D.b_y` Staging, `L20` Split, Wide DSpark, NUMA-1 Engram & `gfx1201` Kernels (`5,031.0` `l64k pp2`, `2,419.1` `l64k pp1`, `126.10 ms/blk` DSpark)"
+
+PCIe prefill and dataflow release that fixes `vram_loan_reclaimed_` tracking to unlock `D.b_y` pooled expert staging (`AFF_PREF_BY_STAGE=1`, `AFF_PREF_BY_MIN_TOK=129`) and wide `step=128` DSpark seeding, splits `L20` `replay_cut` attention to eliminate dead 64-head Q and redundant `kv_commit` overwrites, adds `quant_act_tail` / `begin_ids_uva` / `last_tok_head`, adds cpuset-aware NUMA-1 Engram worker pinning (`--cpuset-cpus=0-95`), upgrades prefill FP8 GEMMs and in-place `tp_allreduce` (`AFF_TP_AR_SPILL_INPLACE=1`), verifies the 4 `/btw` (`b5797e3b`) design errors, and delivers double-digit prefill gains across every depth.
+
+### Added & Changed
+- **`vram_loan_reclaimed_` Tracking & `D.b_y` Pooled Expert Staging (`src/gpu/dense_gpu.{h,hip}`, `src/gpu/moe_plan.{h,hip}`, `src/gpu/static_placement.{h,hip}`):**
+  - Added explicit `vram_loan_reclaimed_` tracking (`reclaim_vram_loan_for_prefill()`, `release_vram_loan_for_decode()`, `loan_range_clear()`) so `D.b_y` loan bounds clear reliably on prefill entry under `AFF_VRAM_LOAN=1` without silent fallback.
+  - Enabled `AFF_PREF_BY_STAGE=1` (`AFF_PREF_BY_MIN_TOK=129`, `MoePlanStatus::n_pref`, `moe_pref_arena()`) to stage hot pooled experts across PCIe into `D.b_y` before wide MoE tile execution.
+- **`L20` `replay_cut` Split Tail, `quant_act_tail`, `begin_ids_uva` & `last_tok_head` (`crates/aff-engine/src/{ops_abi.rs,prefill.rs}`, `src/engine/model.h`, `src/gpu/dense_gpu.{h,hip}`):**
+  - Added `batch_attn_kv_tail`, `batch_attn_q_only`, and `batch_slice_tail(..., skip_q=true)` (`slice_tail_ex`) so non-attending `replay_cut` layers skip dead 64-head Q projections and `21×` redundant ring overwrites on non-surviving prefix tokens.
+  - Added `quant_act_tail` across `batch_attn_q_norm_proj`, `batch_indexer_q`, and `build_v41_keys`, `batch_begin_ids_uva` (`AFF_BEGIN_IDS_UVA=1`) for UVA chunk token streaming, and `batch_last_tok_head` for device-side final-token logit projection across all head quant formats.
+- **Wide DSpark Seeding & Cpuset-Aware NUMA-1 Engram (`crates/aff-engine/src/dspark.rs`, `crates/aff-core/src/numa.rs`, `crates/aff-engine/src/prefill.rs`, `deploy/`):**
+  - Switched `dspark_seed` to `step = 128` wide `draft_proj`/`draft_kv` launches with automatic `K_SPEC_TOK` fallback.
+  - Added `init_process_cpuset()`, `numa1_cpu_count()`, and `pin_thread_numa1()`, intersecting `/sys/devices/system/node/node1/cpulist` with container affinity and widening `deploy/` to `--cpuset-cpus=0-95`. Engram background warming completes **`188.83 GiB` in `111.14–115.80 s`** (`99.84%` / `99.84%` N1 residency) while keeping `HostExpertPool` **`100.0%` Node 0**.
+- **`gfx1201` HIP Kernels & `/btw` Verification (`src/gpu/batch_kernels.hip`, `src/gpu/tp_allreduce.hip`):**
+  - Added `PingPongPrefill` (`AFF_GEMM_PREFILL_PP=1`, `NT == 8u`) and aligned `float4` split-K reduction (`vec4_ok`) in `gemm_fp8_body`, and gated `tp_ar_fp8_staged_kernel` in-place spill cache behind `AFF_TP_AR_SPILL_INPLACE=1` with `wave_barrier` (closing all 4 `/btw` design errors).
+  - Reverted regressing `rc1`/`rc2` edits (`expert_kernel`, `static_placement`, `rms_stripe_sum_sq`) after ELF/ISA and Wave 3 ablation (`0` spills/scratch across `37,207` `gfx1201` kernels).
+
+### Benchmarks & Verification (`v6.2.0` vs `v6.3.0`, `c8192`)
+- `l4k` (`4,031` tok): **`pp1=1,078.9` (`+10.13%`)**, **`pp2=1,254.9` (`+3.00%`)**, `tg1=28.51`, `tg2=49.22`; no-elastic `l4k`: `pp1=1,075.3`, `pp2=1,264.4`, `tg1=26.98`, `tg2=51.57`.
+- `l16k` (`16,104` tok): **`pp1=2,245.2` (`+9.42%`)**, **`pp2=2,314.6` (`+9.44%`)**, `tg1=45.54`, `tg2=44.46`.
+- `l64k` (`63,863` tok): **`pp1=2,419.1` (`+10.90%`)**, **`pp2=5,031.0` (`+11.76%`)**, **`tg1=50.41` (`+3.19%`)**, **`tg2=53.20` (`+3.00%`)**.
+- `code_edit` (`6,819` tok): **`pp1=1,440.9` (`+15.50%`)**, **`pp2=1,541.4` (`+11.84%`)**, `tg1=30.59`, **`tg2=46.41` (`+1.38%`, `87.7%/87.4%` acc)**.
+- `p4k` (`3,810` tok): **`pp1=932.2`**, **`pp2=1,034.5`**, `tg1=14.53`, `tg2=18.21`.
+- `step_c` 4-prompt DSpark: `24.17 tok/s` agg (`24.40 tok/s` mean: `math_proof=24.48`, `cpp_bug=23.47`, `json_schema=28.87`, `logic_puzzle=21.84`), **`126.10 ms/blk` weighted (`-6.94%` vs `v6.2.0`)**, **`134.99 ms/blk` unweighted (`-4.88%`)**, **`72.04%` acc (`688/955`)**, `2.842 drf/blk`.
+- Audits & gates: Cargo workspace release tests PASS, `6/6` offline CPU CTests (`0.10 s`), **`16/16` GPU+CPU container CTests (`30.31 s`)**, `37,207` `gfx1201` kernels (`14` code objects, `0` spills/scratch, `buffer_load_b96 count: 30`), `0` AVX leaks (`12` targets), `30/30` BOS (`0` hits), `DRY 3/3`, `func_verify`, `probe_bug567`, `pcache` (`19.1 ms`, `0o644`), live `/v1/vram` shrink/regrow, KFD teardown `9.614–9.635 s`, `hip_error_count=0`.
+
 ## [6.2.0] — 2026-12-01 — "Holistic Engine & Engram NUMA-1 Optimization, Single-Owner Rust FFI & `aff-proxy` (`979.7 / 55.48` `l4k`, `135.50 ms/blk` DSpark, `99.84%` N1 Engram)"
 
 Holistic optimization release that eliminates duplicate C++ `AffReader` / `AffCodebook` / `HostExpertPool` host ownership via borrowed Rust views, parallelizes NUMA-1 Engram table warming across 8 scoped workers, overlaps half-depth `aff-pcache::publish()` writes, fixes `<128`-row FP8 scale rounding and format bugs in `gfx1201` HIP kernels while validating `tp_ar*` / `hcn_v41_collapse_sq_kernel`, adds a multithreaded Rust TCP cutover proxy (`aff-proxy`), and completes Stage 4A–4D verification (including A/B rejection of regressing opt-in flags).
