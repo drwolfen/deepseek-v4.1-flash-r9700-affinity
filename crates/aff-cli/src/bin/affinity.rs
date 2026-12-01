@@ -113,6 +113,11 @@ fn main() -> ExitCode {
             (Some(ef), Some(ed)) => {
                 if let Err(e) = model.set_engram(ef, ed) {
                     aff_ui::log::err(&format!("fatal: engram: {e}\n"));
+                    aff_ui::log::err(
+                        "hint: check host-to-container volume mounts; --engram expects the ~507 KiB .engram index file \
+                         and --engram-tables expects the directory containing model-00047-of-00048.safetensors \
+                         and model-00048-of-00048.safetensors\n",
+                    );
                     return ExitCode::from(1);
                 }
                 aff_ui::log::out(&format!(

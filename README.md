@@ -122,22 +122,34 @@ docker tag ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:latest deepseek-a
 
 ### 2. Download Model Weights & Base Tokenizer / Engram Tables
 
-Choose a local directory with sufficient storage (`.aff` container + `.dspark.aff` + `.engram` + base FP8 checkpoint for `tokenizer.json` and Engram n-gram tables) and download the artifacts via `huggingface-cli` (or `hf download`):
+Choose a local directory with sufficient storage (`.aff` container + `.dspark.aff` + `.engram` + base FP8 `tokenizer.json` and Engram n-gram shards), download the artifacts via `hf download` (or `huggingface-cli`), and reassemble the split `.aff` container:
 
 ```sh
 export AFF_DATA_DIR="${PWD}/deepseek-v41-data"
 mkdir -p "${AFF_DATA_DIR}/moonmath-aff" "${AFF_DATA_DIR}/base-fp8" "${AFF_DATA_DIR}/pcache"
 
-# 1) Quantized MoonMath-1017 container (.aff, .dspark.aff, .engram)
+# 1) Quantized MoonMath-1017 container parts, DSpark, and Engram index
 hf download Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff \
   --local-dir "${AFF_DATA_DIR}/moonmath-aff"
 
-# 2) Base checkpoint for tokenizer.json and Engram n-gram tables
-hf download deepseek-ai/DeepSeek-V4.1-Flash \
+# Verify SHA-256 sums and reassemble model-moonmath-1017.aff
+(cd "${AFF_DATA_DIR}/moonmath-aff" && sha256sum -c SHA256SUMS.parts && cat model-moonmath-1017.aff.part-* > model-moonmath-1017.aff)
+
+# 2) Tokenizer and required Engram n-gram tables (+ optional ViT vision shards 00001/00002)
+hf download MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored \
+  tokenizer.json \
+  model-00047-of-00048.safetensors \
+  model-00048-of-00048.safetensors \
+  model-00001-of-00048.safetensors \
+  model-00002-of-00048.safetensors \
   --local-dir "${AFF_DATA_DIR}/base-fp8"
 ```
 
-*(If using an older `huggingface_hub` CLI, replace `hf download` with `huggingface-cli download`.)*
+> **Notes:**
+> - `model-moonmath-1017.engram` is ~507 KiB (`518,148` bytes) by design: it is the Engram index and prime table pointing to the 188.8 GiB MXFP8 tables inside `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors`.
+> - `model-00001-of-00048.safetensors` and `model-00002-of-00048.safetensors` are optional if you do not need DeepSeek ViT vision.
+> - Inside Docker, CLI flags (`-m`, `--engram`, `--engram-tables`, `--tokenizer`) must use container paths (`/data/...`), not host paths (`deploy/run.sh` mounts host directories directly and validates all required files pre-flight).
+> - *(If using an older `huggingface_hub` CLI, replace `hf download` with `huggingface-cli download`.)*
 
 ### 3. Run the Docker Container
 
@@ -1211,8 +1223,9 @@ curl -sS -X POST http://127.0.0.1:8000/v1/vram \
 ## Credits
 
 - DeepSeek for the base model architecture and reference code.
-- Yoshi Exeler / StillDeadcode for affinity and Radiance algorithmic foundations.
+- Yoshi Exeler / StillDeadcode for Affinity and Radiance algorithmic foundations.
 - Lucebox AI ([Luce-Org/lucebox](https://github.com/Luce-Org/lucebox)) for bounded replay, adaptive verify width, and evaluation corpus.
 - 05yuki ([05yuki/deepseek-v4.1-flash-1017-ktransformers](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)) for INT4 LM head and tool namespace specs.
 - `dealignai` and `pqhaz` for the uncensored and abliterated weights.
-- Transformation of affinity into this R9700-tweaked engine was executed with DeepSeek-V4.1-Flash, Gemini Neon, Gemini 4 Carbon, Gemini 4 Argon, and Gemini 4 Hydrogen.
+- [MoonMath-ai](https://huggingface.co/MoonMath-ai) for the edited DeepSeek-V4.1-Flash-1017 model used by this engine.
+- Transformation of Affinity into this R9700-tweaked engine was executed with DeepSeek-V4.1-Flash, Gemini Neon, Gemini 4 Carbon, Gemini 4 Argon, and Gemini 4 Hydrogen.
