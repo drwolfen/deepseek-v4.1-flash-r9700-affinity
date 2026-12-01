@@ -242,6 +242,14 @@ void aff_gpu_dense_moe_ext_arenas(const AffDenseGpu* g, size_t rank,
                           ba8_narrow_ptr, ba8_narrow_bytes);
 }
 
+void aff_gpu_dense_moe_pref_arena(const AffDenseGpu* g, size_t rank,
+                                  void** ptr, size_t* bytes) {
+  if (ptr) *ptr = nullptr;
+  if (bytes) *bytes = 0;
+  if (!g) return;
+  g->inner.moe_pref_arena(rank, ptr, bytes);
+}
+
 size_t aff_gpu_dense_vram_loan_ranges(const AffDenseGpu* g, size_t rank,
                                       AffVramLoanRange* out, size_t cap) {
   if (!g) return 0u;
@@ -607,6 +615,10 @@ uint32_t aff_gpu_placement_run_batch_from_dense(AffPlacement* p, AffDenseGpu* g,
       any_route = true;
     }
     bwev[r] = g->inner.batch_shexp_event(r);
+    void* by_ptr = nullptr;
+    size_t by_bytes = 0;
+    g->inner.moe_pref_arena(r, &by_ptr, &by_bytes);
+    p->inner.set_pref_by_arena(r, by_ptr, by_bytes);
   }
 
   const uint32_t ret = p->inner.run_batch_device(

@@ -39,6 +39,7 @@ int main() {
   aff::MoePlanStatus h_st{};
   h_st.n_res = 3;
   h_st.n_uniq = 5; // 2 pooled experts -> should copy slots 0 and 1
+  h_st.n_pref = 2;
   AFF_HIP_CHECK(hipMemcpy(d_st, &h_st, sizeof(h_st), hipMemcpyHostToDevice));
 
   aff::moe_prefetch_pack_hip(d_pref_slab, d_pref_src, d_st, stride, pref_cap, nullptr);
@@ -52,6 +53,20 @@ int main() {
       std::memcmp(got1.data(), h_pool1.data(), stride) != 0) {
     std::fprintf(stderr, "FAIL: moe_prefetch_pack_hip did not copy pooled shards accurately\n");
     return 1;
+  }
+
+  // Verify count-filtered suppression: n_pref = 0 must skip packing even when n_uniq > n_res.
+  AFF_HIP_CHECK(hipMemset(d_pref_slab, 0, (size_t)pref_cap * stride));
+  h_st.n_pref = 0;
+  AFF_HIP_CHECK(hipMemcpy(d_st, &h_st, sizeof(h_st), hipMemcpyHostToDevice));
+  aff::moe_prefetch_pack_hip(d_pref_slab, d_pref_src, d_st, stride, pref_cap, nullptr);
+  AFF_HIP_CHECK(hipDeviceSynchronize());
+  AFF_HIP_CHECK(hipMemcpy(got0.data(), d_pref_slab, stride, hipMemcpyDeviceToHost));
+  for (uint32_t i = 0; i < stride; ++i) {
+    if (got0[i] != 0) {
+      std::fprintf(stderr, "FAIL: moe_prefetch_pack_hip wrote bytes when n_pref == 0\n");
+      return 1;
+    }
   }
 
   (void)hipFree(d_pool0); (void)hipFree(d_pool1);

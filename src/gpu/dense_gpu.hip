@@ -67,6 +67,85 @@ __global__ __launch_bounds__(256) void slice_tail_pack_kernel(const T* __restric
       (col < keep) ? src[(size_t)row * old_nb + off + col] : T(0);
 }
 
+__global__ __launch_bounds__(256) void batch_gather_embed_bf16_kernel(
+    const uint16_t* __restrict__ embed_uva, uint64_t embed_elems,
+    const uint32_t* __restrict__ ids, uint16_t* __restrict__ dst_bf16,
+    uint32_t n_live, uint32_t n_embd) {
+  const uint32_t b = blockIdx.y;
+  const uint32_t p = blockIdx.x * blockDim.x + threadIdx.x;
+  const uint32_t pairs = n_embd >> 1;
+  if (b >= n_live || p >= pairs) return;
+  const uint32_t tok = ids[b];
+  const uint64_t base = (uint64_t)tok * n_embd;
+  uint32_t v = 0u;
+  if (base + n_embd <= embed_elems) {
+    v = reinterpret_cast<const uint32_t*>(embed_uva + base)[p];
+  }
+  reinterpret_cast<uint32_t*>(dst_bf16 + (size_t)b * n_embd)[p] = v;
+}
+
+__global__ __launch_bounds__(256) void last_tok_collapse_kernel(
+    const uint16_t* __restrict__ b_hc, const float* __restrict__ pre_in,
+    const float* __restrict__ mix, const float* __restrict__ scale,
+    const float* __restrict__ base, const float* __restrict__ nw,
+    float* __restrict__ out, uint32_t n_embd, uint32_t n_hc, uint32_t nb,
+    uint32_t tok_idx, float hc_eps, float rms_eps) {
+  __shared__ float s_pre[8];
+  __shared__ float red[8];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t warp = tid >> 5u;
+  if (pre_in) {
+    if (tid < n_hc) s_pre[tid] = pre_in[(size_t)tid * nb + tok_idx];
+  } else {
+    float acc_hc = 0.0f;
+    for (uint32_t h = 0u; h < n_hc; ++h) {
+      const uint16_t* row = b_hc + (size_t)h * n_embd * nb + tok_idx;
+      for (uint32_t d = tid; d < n_embd; d += blockDim.x) {
+        const float v = wmma::bf16_to_f32(row[(size_t)d * nb]);
+        acc_hc += v * v;
+      }
+    }
+    acc_hc = aff::wave_reduce_add_dpp(acc_hc);
+    if (lane == 0u) red[warp] = acc_hc;
+    aff::lds_barrier();
+    if (tid == 0u) {
+      float tot = 0.0f;
+      for (uint32_t w = 0u; w < 8u; ++w) tot += red[w];
+      red[0] = rsqrtf(tot / (float)((uint64_t)n_embd * n_hc) + rms_eps);
+    }
+    aff::lds_barrier();
+    if (tid < n_hc) {
+      const float z = mix[tid] * red[0] * scale[0] + base[tid];
+      s_pre[tid] = 1.0f / (1.0f + __expf(-z)) + hc_eps;
+    }
+  }
+  aff::lds_barrier();
+  float acc = 0.0f;
+  for (uint32_t d = tid; d < n_embd; d += blockDim.x) {
+    float o = 0.0f;
+    for (uint32_t h = 0u; h < n_hc; ++h) {
+      const float v = wmma::bf16_to_f32(b_hc[((size_t)h * n_embd + d) * nb + tok_idx]);
+      o += v * s_pre[h];
+    }
+    out[d] = o;
+    acc += o * o;
+  }
+  acc = aff::wave_reduce_add_dpp(acc);
+  if (lane == 0u) red[warp] = acc;
+  aff::lds_barrier();
+  if (tid == 0u) {
+    float tot = 0.0f;
+    for (uint32_t w = 0u; w < 8u; ++w) tot += red[w];
+    red[0] = rsqrtf(tot / (float)n_embd + rms_eps);
+  }
+  aff::lds_barrier();
+  const float inv = red[0];
+  for (uint32_t d = tid; d < n_embd; d += blockDim.x) {
+    out[d] = out[d] * inv * (nw ? nw[d] : 1.0f);
+  }
+}
+
 __global__ __launch_bounds__(256) void rope_tail_kernel(float* __restrict__ x, uint32_t n_head,
                                                         uint32_t head_dim, uint32_t n_rot,
                                                         uint32_t pos, float freq_scale,
@@ -757,6 +836,8 @@ struct DenseGpu::Impl {
     // Separate from h_y: the deferred `norm` copy stays in flight across the device router, and the
     // router lands its logits in h_y.
     float* h_norm = nullptr;
+    float* h_last_head = nullptr;
+    size_t h_last_head_cap = 0;
     // Bumped by AFF_DRAIN. See the macro for why this is cheaper than asking HIP.
     uint64_t drained = 0;
     struct Stage { float* h = nullptr; hipEvent_t ev = nullptr; };
@@ -1102,7 +1183,7 @@ inline bool tp_scratch_fp8_enabled() {
 inline uint32_t engram_tile_max_cfg() {
   return AFF_CACHED_ENV_U32(engram_tile_max, []() -> uint32_t {
     const char* v = std::getenv("AFF_ENGRAM_TILE_MAX");
-    if (!v || !*v) return 1408u;
+    if (!v || !*v) return 4096u;
     const int t = std::atoi(v);
     return t > 0 ? (uint32_t)t : 1u;
   }());
@@ -1122,6 +1203,13 @@ inline bool moe_cross_alias_enabled() {
     return !v || !*v || std::strcmp(v, "0") != 0;
   }();
   return on;
+}
+
+inline bool overlap_shexp_enabled() {
+  return AFF_CACHED_ENV_BOOL(overlap_shexp, []() {
+    const char* s = std::getenv("AFF_OVERLAP_SHEXP");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
 }
 
 inline bool idx_vmem_enabled() {
@@ -1737,6 +1825,7 @@ DenseGpu::~DenseGpu() {
     D.tok.free();
     if (D.h_y) (void)hipHostFree(D.h_y);
     if (D.h_norm) (void)hipHostFree(D.h_norm);
+    if (D.h_last_head) (void)hipHostFree(D.h_last_head);
     if (D.h_tm) (void)hipHostFree(D.h_tm);
     free_rt(D.b_allow);
     norm_q8_invalidate_dev(D.id);
@@ -5786,6 +5875,18 @@ void DenseGpu::moe_ext_arenas(size_t rank, void** bydn_ptr, size_t* bydn_bytes, 
   }
 }
 
+void DenseGpu::moe_pref_arena(size_t rank, void** ptr, size_t* bytes) const {
+  if (ptr) *ptr = nullptr;
+  if (bytes) *bytes = 0;
+  if (!impl_ || rank >= impl_->dev.size() || !b_cap_) return;
+  const Impl::Dev& D = impl_->dev[rank];
+  if (b_live_ > kNarrowTok && D.b_y && D.b_y_bytes &&
+      loan_range_clear(D.b_y_loan_lo, D.b_y_loan_hi) && !overlap_shexp_enabled()) {
+    if (ptr) *ptr = D.b_y;
+    if (bytes) *bytes = D.b_y_bytes;
+  }
+}
+
 // Everything the DSpark draft allocates, in one place and once, after batch_init and before static
 // placement — the same rule every other dense allocation here follows, because placement decides
 // how many expert shards fit by asking the driver what is free.
@@ -5900,7 +6001,7 @@ bool DenseGpu::ensure_by(uint32_t need_rows, std::string* err) {
       return false;
     }
   }
-  if (prefill_reclaim_pre_cb_) prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
+  reclaim_vram_loan_for_prefill();
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
     AFF_HIP_CHECK(hipSetDevice(D.id));
@@ -6198,6 +6299,22 @@ bool DenseGpu::q_slot(size_t r, uint32_t dim) {
   return true;
 }
 
+bool DenseGpu::quant_act_tail(size_t r, uint32_t dim, uint32_t col_stride, uint8_t** q8_out,
+                              float** qs_out) {
+  if (!q8_out || !qs_out || !dim || (dim % 128u) != 0u) return false;
+  const Impl::Dev& D = impl_->dev[r];
+  if (!D.q8 || !D.qs || !b_norm_rows_ || (b_norm_rows_ % 128u) != 0u) return false;
+  if (D.q8_src != D.b_norm || D.q_dim != b_norm_rows_) return false;
+  const size_t q8_off = (size_t)b_nb_ * b_norm_rows_;
+  const size_t qs_off = (size_t)b_nb_ * (b_norm_rows_ / 128u);
+  if (q8_off + (size_t)col_stride * dim > (size_t)b_cap_ * D.q_cap) return false;
+  if (qs_off + (size_t)col_stride * (dim / 128u) > (size_t)b_cap_ * (D.q_cap / 128u))
+    return false;
+  *q8_out = D.q8 + q8_off;
+  *qs_out = D.qs + qs_off;
+  return true;
+}
+
 bool DenseGpu::q_slot_sw(size_t r, uint32_t dim) {
   Impl::Dev& D = impl_->dev[r];
   if (dim % 128u) return false;
@@ -6300,6 +6417,8 @@ bool DenseGpu::batch_begin(uint32_t n_live, uint32_t pos0, const float* emb, uin
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
   b_kvn_pending_ = false;
+  b_kvn_nb_ = 0;
+  draft_seed_dm_in_by_ = false;
   b_idx_q_split_ = false;
   b_idx_q_live_ = 0;
   // The SAME function batch_init sized the arena with, deliberately. As a second copy of the
@@ -6315,9 +6434,8 @@ bool DenseGpu::batch_begin(uint32_t n_live, uint32_t pos0, const float* emb, uin
                  nb, b_cap_);
     std::abort();
   }
-  if (nb > kNarrowTok && prefill_reclaim_pre_cb_) prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
-  else if (nb <= kNarrowTok && prefill_reclaim_post_cb_)
-    prefill_reclaim_post_cb_(prefill_reclaim_ctx_);
+  if (nb > kNarrowTok) reclaim_vram_loan_for_prefill();
+  else release_vram_loan_for_decode();
   b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
@@ -6366,6 +6484,8 @@ bool DenseGpu::batch_begin_bf16(uint32_t n_live, uint32_t pos0, const uint16_t* 
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
   b_kvn_pending_ = false;
+  b_kvn_nb_ = 0;
+  draft_seed_dm_in_by_ = false;
   b_idx_q_split_ = false;
   b_idx_q_live_ = 0;
   const uint32_t nb = batch_round(n_live);
@@ -6374,9 +6494,8 @@ bool DenseGpu::batch_begin_bf16(uint32_t n_live, uint32_t pos0, const uint16_t* 
                    nb, b_cap_);
     std::abort();
   }
-  if (nb > kNarrowTok && prefill_reclaim_pre_cb_) prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
-  else if (nb <= kNarrowTok && prefill_reclaim_post_cb_)
-    prefill_reclaim_post_cb_(prefill_reclaim_ctx_);
+  if (nb > kNarrowTok) reclaim_vram_loan_for_prefill();
+  else release_vram_loan_for_decode();
   b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
@@ -6420,6 +6539,8 @@ bool DenseGpu::batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
   b_kvn_pending_ = false;
+  b_kvn_nb_ = 0;
+  draft_seed_dm_in_by_ = false;
   b_idx_q_split_ = false;
   b_idx_q_live_ = 0;
   const uint32_t nb = batch_round(n_live);
@@ -6428,9 +6549,8 @@ bool DenseGpu::batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint
                    n_live, nb, b_cap_);
     std::abort();
   }
-  if (nb > kNarrowTok && prefill_reclaim_pre_cb_) prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
-  else if (nb <= kNarrowTok && prefill_reclaim_post_cb_)
-    prefill_reclaim_post_cb_(prefill_reclaim_ctx_);
+  if (nb > kNarrowTok) reclaim_vram_loan_for_prefill();
+  else release_vram_loan_for_decode();
   b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
@@ -6473,6 +6593,72 @@ bool DenseGpu::batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint
     batch_hc_seed_draft_bf16_hip(dst_bf16, D.b_noise_bf16, D.b_hc,
                                  shift_pre_ ? D.b_pre_prev : nullptr, n_embd, n_hc, n_live, nb,
                                  D.stream);
+    D.q8_src = nullptr;
+    norm_q8_invalidate(D.id, D.b_norm);
+  }
+  return true;
+}
+
+bool DenseGpu::batch_begin_ids_uva(uint32_t n_live, uint32_t pos0, const uint32_t* ids,
+                                   uint32_t n_embd, uint32_t n_hc) {
+  AFF_TRACE(20);
+  if (!b_cap_ || !n_live || !ids || !impl_ || !impl_->d_embed_uva ||
+      n_embd != impl_->embed_n_embd || (n_embd & 1u) != 0u || n_live > 65535u) {
+    return false;
+  }
+  for (const Impl::Dev& D : impl_->dev) {
+    if (!D.b_ncomp) return false;
+  }
+  b_idx_layer_[slot_] = -1;
+  b_cand_src_[slot_] = -1;
+  b_kvn_pending_ = false;
+  b_kvn_nb_ = 0;
+  draft_seed_dm_in_by_ = false;
+  b_idx_q_split_ = false;
+  b_idx_q_live_ = 0;
+  const uint32_t nb = batch_round(n_live);
+  if (nb > b_cap_) {
+    aff::ui::fatal("batch_begin_ids_uva: %u live -> stride %u exceeds the %u-token arena\n",
+                   n_live, nb, b_cap_);
+    std::abort();
+  }
+  if (nb > kNarrowTok) reclaim_vram_loan_for_prefill();
+  else release_vram_loan_for_decode();
+  b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
+  b_ar_pending_ = 0;
+  pending_pf0_ = -1;
+  pending_pf1_ = -1;
+  const size_t ids_bytes = (size_t)n_live * sizeof(uint32_t);
+  const size_t fit_bytes =
+      (nb <= kNarrowTok) ? ((size_t)kNarrowTok * sizeof(uint32_t)) : ids_bytes;
+  SharedStageRing& ring = (nb <= kNarrowTok) ? impl_->emb_dec_shared : impl_->emb_shared;
+  if (!ring.fit(fit_bytes, kRingPlaneBudget, impl_->dev)) return false;
+  uint32_t es = 0;
+  uint8_t* const pin = ring.claim(&es);
+  AFF_BLOCK_AT(aff::BlockSite::Begin, AFF_HIP_CHECK(ring.wait(es)));
+  std::memcpy(pin, ids, ids_bytes);
+  const uint64_t embed_elems = (uint64_t)impl_->embed_bytes / sizeof(uint16_t);
+  const uint32_t pairs = n_embd >> 1;
+  const dim3 gx((pairs + 255u) / 256u, n_live);
+  for (size_t d = 0; d < impl_->dev.size(); ++d) {
+    Impl::Dev& D = impl_->dev[d];
+    D.b_shexp_ev = false;
+    D.b_ar_precollapsed = false;
+    D.b_ar_npart = 0;
+    AFF_HIP_CHECK(hipSetDevice(D.id));
+    keepalive_notify_active(D.id);
+    if (nb <= kNarrowTok) {
+      D.check_by_loan_write("batch_begin_ids_uva(b_emb)", d, D.b_emb,
+                            (size_t)n_live * n_embd * sizeof(uint16_t));
+    }
+    AFF_HIP_CHECK(hipMemcpyAsync(D.b_ncomp, pin, ids_bytes, hipMemcpyHostToDevice, D.stream));
+    AFF_HIP_CHECK(ring.done(es, d, D.stream));
+    uint16_t* const dst_bf16 = reinterpret_cast<uint16_t*>(D.b_emb);
+    hipLaunchKernelGGL(batch_gather_embed_bf16_kernel, gx, dim3(256), 0, D.stream,
+                       impl_->d_embed_uva, embed_elems, D.b_ncomp, dst_bf16, n_live, n_embd);
+    AFF_HIP_CHECK(hipGetLastError());
+    batch_hc_seed_bf16_hip(dst_bf16, D.b_hc, n_embd, n_hc, n_live, nb, D.stream);
+    if (shift_pre_) seed_pre_identity(D.b_pre_prev, n_hc, nb, D.stream);
     D.q8_src = nullptr;
     norm_q8_invalidate(D.id, D.b_norm);
   }
@@ -6587,6 +6773,65 @@ bool DenseGpu::batch_hc_pre(int32_t fn, int32_t sv, int32_t bv, int32_t nw, uint
   return true;
 }
 
+bool DenseGpu::batch_attn_q_norm_proj(size_t d, int32_t qb, int32_t qnorm, uint64_t qr,
+                                      float eps, bool q8) {
+  Impl::Dev& D = impl_->dev[d];
+  const uint64_t nq = ent_[qb].sh[d].nrows;
+  bool qr_q8 = false;
+  uint8_t* tail_q8 = nullptr;
+  float* tail_qs = nullptr;
+  if (q8 && quant_act_tail(d, (uint32_t)qr, b_nb_, &tail_q8, &tail_qs)) {
+    qr_q8 = batch_rms_norm_q8_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, tail_q8, tail_qs,
+                                  (uint32_t)qr, b_nb_, eps, D.stream);
+    if (!qr_q8) {
+      batch_rms_norm_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, (uint32_t)qr, b_nb_, eps, D.stream);
+      batch_quant_fp8_hip(D.b_qr, tail_q8, tail_qs, (uint32_t)qr, b_nb_, 0u, D.stream);
+      qr_q8 = true;
+    }
+    D.q8_act = tail_q8; D.qs_act = tail_qs; D.q_active_dim = (uint32_t)qr;
+  } else {
+    if (q8 && q_slot(d, (uint32_t)qr))
+      qr_q8 = batch_rms_norm_q8_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, D.q8, D.qs,
+                                    (uint32_t)qr, b_nb_, eps, D.stream);
+    if (qr_q8) {
+      D.q8_src = D.b_qr;
+      D.q8_act = D.q8; D.qs_act = D.qs; D.q_active_dim = (uint32_t)qr;
+      norm_q8_invalidate(D.id, D.b_norm);
+    } else {
+      batch_rms_norm_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, (uint32_t)qr, b_nb_, eps,
+                         D.stream);
+    }
+  }
+  if (q8 && (qr_q8 || quant_act(d, D.b_qr, (uint32_t)qr)))
+    batch_gemm_ent_q8(d, qb, D.b_q, nq, qr);
+  else
+    batch_gemm_ent(d, qb, D.b_qr, D.b_q, nq, qr);
+  return true;
+}
+
+bool DenseGpu::batch_attn_q_rope_tr(size_t d, uint32_t nh, uint32_t width, uint32_t n_rot,
+                                    RopeDerived rope, float eps, bool use_q_e4m3,
+                                    const char* caller) {
+  Impl::Dev& D = impl_->dev[d];
+  const size_t q8_aligned = (((size_t)nh * width * b_nb_) + 15u) & ~size_t(15u);
+  const size_t q8_need = q8_aligned + (size_t)nh * b_nb_ * sizeof(float);
+  const bool q_as_e4m3 = use_q_e4m3 && q8_need <= D.b_q_floats * sizeof(uint16_t);
+  if (b_nb_ <= kNarrowTok) {
+    D.check_qtm_loan_write(caller, d, D.b_qtm,
+                           q_as_e4m3 ? q8_need : ((size_t)nh * width * b_nb_ * sizeof(uint16_t)));
+  }
+  if (q_as_e4m3 &&
+      batch_head_rope_q8_tr_hip(D.b_q, reinterpret_cast<uint8_t*>(D.b_qtm),
+                                b_qtm_qscales(D.b_qtm, nh, width, b_nb_), nh, width, n_rot,
+                                b_pos0_, rope, b_nb_, D.stream)) {
+    D.b_qtm_e4m3 = true;
+  } else if (!batch_head_rms_rope_tr_hip(D.b_q, D.b_qtm, D.b_hinv, nh, width, n_rot, b_pos0_,
+                                         rope, eps, b_nb_, D.stream, !no_qrms_)) {
+    return false;
+  }
+  return true;
+}
+
 bool DenseGpu::batch_attn_qkv(int32_t qa, int32_t qb, int32_t qnorm, int32_t kv, int32_t kvnorm,
                               uint64_t hidden, uint64_t qr, uint32_t n_head, uint32_t width,
                               uint32_t n_rot, RopeDerived rope, float eps, float* qrnorm_host,
@@ -6659,24 +6904,10 @@ bool DenseGpu::batch_attn_qkv(int32_t qa, int32_t qb, int32_t qnorm, int32_t kv,
     }
     {
       AFF_TRACE(40);
-      // The q-lora norm emits its own E4M3 when it can: one block a token at this width, holding
-      // every dim of that token, so the scale blocks are local and the quantise launch goes.
-      bool qr_q8 = false;
-      if (q8 && q_slot(d, (uint32_t)qr))
-        qr_q8 = batch_rms_norm_q8_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, D.q8, D.qs,
-                                      (uint32_t)qr, b_nb_, eps, D.stream);
-      if (qr_q8) {
-        D.q8_src = D.b_qr;
-        D.q8_act = D.q8; D.qs_act = D.qs; D.q_active_dim = (uint32_t)qr;
-        norm_q8_invalidate(D.id, D.b_norm);
-      } else {
-        batch_rms_norm_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, (uint32_t)qr, b_nb_, eps,
-                           D.stream);
+      if (!batch_attn_q_norm_proj(d, qb, qnorm, qr, eps, q8)) {
+        b_kvn_pending_ = false;
+        return false;
       }
-      if (q8 && (qr_q8 || quant_act(d, D.b_qr, (uint32_t)qr)))
-        batch_gemm_ent_q8(d, qb, D.b_q, nq, qr);
-      else
-        batch_gemm_ent(d, qb, D.b_qr, D.b_q, nq, qr);
     }
     {
       AFF_TRACE(41);
@@ -6692,24 +6923,12 @@ bool DenseGpu::batch_attn_qkv(int32_t qa, int32_t qb, int32_t qnorm, int32_t kv,
       // Per-head RMS, the rope tail and the dim-major -> token-major transpose attention needs, in
       // two passes over b_q rather than five. b_q is left unscaled: this transpose was its only
       // reader, and b_q is b_htm, which mqa_attend overwrites next.
-      const size_t q8_aligned = (((size_t)nh * width * b_nb_) + 15u) & ~size_t(15u);
-      const size_t q8_need = q8_aligned + (size_t)nh * b_nb_ * sizeof(float);
-      const bool q_as_e4m3 = use_q_e4m3 && q8_need <= D.b_q_floats * sizeof(uint16_t);
-      if (b_nb_ <= kNarrowTok) {
-        if (ykv == D.b_u) {
-          D.check_qtm_loan_write("batch_attn_qkv(b_u)", d, D.b_u,
-                                 (size_t)width * b_nb_ * sizeof(float));
-        }
-        D.check_qtm_loan_write("batch_attn_qkv(b_qtm)", d, D.b_qtm,
-                               q_as_e4m3 ? q8_need : ((size_t)nh * width * b_nb_ * sizeof(uint16_t)));
+      if (b_nb_ <= kNarrowTok && ykv == D.b_u) {
+        D.check_qtm_loan_write("batch_attn_qkv(b_u)", d, D.b_u,
+                               (size_t)width * b_nb_ * sizeof(float));
       }
-      if (q_as_e4m3 &&
-          batch_head_rope_q8_tr_hip(D.b_q, reinterpret_cast<uint8_t*>(D.b_qtm),
-                                    b_qtm_qscales(D.b_qtm, nh, width, b_nb_), nh, width, n_rot,
-                                    b_pos0_, rope, b_nb_, D.stream)) {
-        D.b_qtm_e4m3 = true;
-      } else if (!batch_head_rms_rope_tr_hip(D.b_q, D.b_qtm, D.b_hinv, nh, width, n_rot, b_pos0_,
-                                             rope, eps, b_nb_, D.stream, !no_qrms_)) {
+      if (!batch_attn_q_rope_tr(d, nh, width, n_rot, rope, eps, use_q_e4m3,
+                                "batch_attn_qkv(b_qtm)")) {
         b_kvn_pending_ = false;
         return false;
       }
@@ -6733,6 +6952,108 @@ bool DenseGpu::batch_attn_qkv(int32_t qa, int32_t qb, int32_t qnorm, int32_t kv,
     batch_stage_out(0, D.b_qr, (uint32_t)qr, 0);
     AFF_DRAIN(D);
     std::memcpy(qrnorm_host, D.h_tm, (size_t)b_live_ * qr * sizeof(float));
+  }
+  ++st_.calls;
+  return true;
+}
+
+bool DenseGpu::batch_attn_kv_tail(int32_t kv, int32_t kvnorm, uint32_t tok_start,
+                                  uint32_t tok_count, uint64_t hidden, uint32_t width,
+                                  uint32_t n_rot, RopeDerived rope, float eps) {
+  if (!b_nb_ || !tok_count || tok_start + tok_count > b_live_) return false;
+  if (kv < 0 || (size_t)kv >= ent_.size() || kvnorm < 0 || (size_t)kvnorm >= n_vec_) return false;
+  if (width > b_u_cap_) return false;
+  const Entry& K = ent_[kv];
+  if (K.split != Split::Rep || !q8_ok(kv, hidden)) return false;
+  const uint32_t nb_tail = batch_round(tok_count);
+  if (tok_start + nb_tail > b_nb_ || tok_start + nb_tail > b_cap_) return false;
+  const bool defer_bkvn = kv_fuse_batch_norm_enabled() && attn_ok_ && a_ring_ &&
+                          (nb_tail <= kNarrowTok || kv_fuse_batch_norm_prefill_enabled()) &&
+                          width == a_width_ && n_rot == a_rot_ &&
+                          width >= 256u && width <= 1024u && (width % 64u) == 0u &&
+                          (n_rot % 2u) == 0u && n_rot <= width;
+  if (!defer_bkvn && !ensure_b_kv(width)) { b_kvn_pending_ = false; return false; }
+  for (size_t d = 0; d < impl_->dev.size(); ++d) {
+    const Impl::Dev& D = impl_->dev[d];
+    if (!D.b_u || !D.vec[kvnorm]) { b_kvn_pending_ = false; return false; }
+    if (b_nb_ <= kNarrowTok && D.b_u == reinterpret_cast<float*>(D.b_qtm)) {
+      D.check_qtm_loan_write("batch_attn_kv_tail(b_u)", d, D.b_u,
+                             (size_t)width * nb_tail * sizeof(float));
+    }
+  }
+  AFF_TRACE(22);
+  for (size_t d = 0; d < impl_->dev.size(); ++d) {
+    Impl::Dev& D = impl_->dev[d];
+    AFF_HIP_CHECK(hipSetDevice(D.id));
+    if (!(D.q8_src == D.b_norm && D.q_dim == (uint32_t)hidden)) {
+      if (!quant_act(d, D.b_norm, (uint32_t)hidden)) {
+        b_kvn_pending_ = false;
+        return false;
+      }
+    }
+    batch_gemm_fp8_hip((const uint8_t*)K.sh[d].data, K.sh[d].scales,
+                       D.q8 + (size_t)tok_start * hidden,
+                       D.qs + (size_t)tok_start * (hidden / 128u),
+                       D.b_u, width, (uint32_t)hidden, nb_tail, 0u, 0u, D.stream,
+                       K.sh[d].ps, (uint32_t)hidden, (uint32_t)(hidden / 128u));
+    if (defer_bkvn) {
+      b_kvn_src_[d] = D.b_u;
+      b_kvn_w_[d] = D.vec[kvnorm];
+    } else {
+      batch_rms_norm_rope_hip(D.b_u, D.vec[kvnorm], D.b_kv, width, n_rot, b_pos0_ + tok_start,
+                              rope, eps, nb_tail, D.stream);
+    }
+  }
+  b_kvn_pending_ = defer_bkvn;
+  b_kvn_eps_ = eps;
+  b_kvn_pos0_ = b_pos0_ + tok_start;
+  b_kvn_nb_ = nb_tail;
+  b_kvn_rope_ = rope;
+  ++st_.calls;
+  return true;
+}
+
+bool DenseGpu::batch_attn_q_only(int32_t qa, int32_t qb, int32_t qnorm, uint64_t hidden,
+                                 uint64_t qr, uint32_t n_head, uint32_t width, uint32_t n_rot,
+                                 RopeDerived rope, float eps, bool allow_q_e4m3) {
+  (void)n_head;
+  if (!b_nb_) return false;
+  AFF_TRACE(22);
+  if (qa < 0 || qb < 0 || qnorm < 0) return false;
+  if ((size_t)qa >= ent_.size() || (size_t)qb >= ent_.size() || (size_t)qnorm >= n_vec_)
+    return false;
+  if (qr > b_qr_cap_ || qr > b_g_cap_) return false;
+  const Entry& A = ent_[qa]; const Entry& B = ent_[qb];
+  if (A.split != Split::Rep || B.split != Split::Row) return false;
+  for (size_t d = 0; d < impl_->dev.size(); ++d)
+    if (B.sh[d].row0 % width || B.sh[d].nrows % width) return false;
+
+  const bool use_q_e4m3 = allow_q_e4m3 && attn_ok_ && no_qrms_ && a_dt_ == KvDtype::FP8R &&
+                          a_width_ == kFlashWidth && (a_hpr_ % 16u) == 0u &&
+                          width == kFlashWidth && (n_rot % 64u) == 0u &&
+                          flash_q_e4m3_enabled();
+
+  for (size_t d = 0; d < impl_->dev.size(); ++d) {
+    Impl::Dev& D = impl_->dev[d];
+    D.b_qtm_e4m3 = false;
+    if (D.b_g == D.b_block) D.b_qr = D.b_block + (size_t)2048u * b_nb_;
+    const uint64_t nq = B.sh[d].nrows;
+    const uint32_t nh = (uint32_t)(nq / width);
+    AFF_HIP_CHECK(hipSetDevice(D.id));
+    if (!no_qrms_ && !D.b_hinv) {
+      if (hipMalloc(&D.b_hinv, (size_t)nh * b_cap_ * sizeof(float)) != hipSuccess) return false;
+    }
+    const bool q8 = q8_ok(qa, hidden) && q8_ok(qb, qr) &&
+                    quant_act(d, D.b_norm, (uint32_t)hidden);
+    if (q8)
+      batch_gemm_ent_q8(d, qa, D.b_g, qr, hidden);
+    else
+      batch_gemm_ent(d, qa, D.b_norm, D.b_g, qr, hidden);
+    if (!batch_attn_q_norm_proj(d, qb, qnorm, qr, eps, q8)) return false;
+    if (!batch_attn_q_rope_tr(d, nh, width, n_rot, rope, eps, use_q_e4m3,
+                              "batch_attn_q_only(b_qtm)")) {
+      return false;
+    }
   }
   ++st_.calls;
   return true;
@@ -6851,8 +7172,8 @@ bool DenseGpu::batch_kv_commit(uint32_t layer, uint32_t b0, uint32_t n, uint32_t
         batch_rms_norm_rope_hip(b_kvn_src_[d], b_kvn_w_[d], D.b_kv, width, n_rot, b_kvn_pos0_,
                                 b_kvn_rope_, b_kvn_eps_, b_kvn_nb_, D.stream);
       }
-      kv_commit_batch_hip(a_dt_, D.b_kv, b_nb_, b0, n, D.a_raw_s[slot_][layer], pos0, a_ring_,
-                          width, n_rot, D.stream);
+      kv_commit_batch_hip(a_dt_, D.b_kv, b_kvn_nb_ ? b_kvn_nb_ : b_nb_, b0, n,
+                          D.a_raw_s[slot_][layer], pos0, a_ring_, width, n_rot, D.stream);
     }
   }
   if (any_fallback) b_kvn_pending_ = false;
@@ -6983,7 +7304,19 @@ bool DenseGpu::batch_indexer_q(int32_t h, uint64_t rows, uint64_t cols, uint32_t
     if (!idx_grow(&D, b_live_, n_head, dim)) return false;
     const uint32_t rank_t0 = tp_split_q ? ((d == 0u) ? 0u : half) : 0u;
     const uint32_t rank_n = tp_split_q ? ((d == 0u) ? half : (b_live_ - half)) : b_nb_;
-    if (idx_wqb_fp8_enabled() && q8_ok(h, cols) && quant_act(d, D.b_qr, (uint32_t)cols)) {
+    bool qr_q8 = false;
+    if (idx_wqb_fp8_enabled() && q8_ok(h, cols)) {
+      uint8_t* tq8 = nullptr;
+      float* tqs = nullptr;
+      if (quant_act_tail(d, (uint32_t)cols, b_nb_, &tq8, &tqs)) {
+        batch_quant_fp8_hip(D.b_qr, tq8, tqs, (uint32_t)cols, b_nb_, 0u, D.stream);
+        D.q8_act = tq8; D.qs_act = tqs; D.q_active_dim = (uint32_t)cols;
+        qr_q8 = true;
+      } else if (quant_act(d, D.b_qr, (uint32_t)cols)) {
+        qr_q8 = true;
+      }
+    }
+    if (qr_q8) {
       if (tp_split_q) {
         const uint8_t* const x8 = D.q8_act ? D.q8_act : D.q8;
         const float* const xs = D.qs_act ? D.qs_act : D.qs;
@@ -7214,14 +7547,25 @@ void DenseGpu::build_v41_keys(void* devp, size_t rank, const Model::CompressArgs
   const Entry& e = ent_[a.h_idx_wk];
   // Dim-major [width][n_out] in, dim-major [idx_dim][n_out] out — compress_kernel wrote the latent
   // in the layout this reads precisely so that no transpose sits between them.
-  if (comp_idx_w8a8_enabled() && n_out > 1u && b_cap_ >= n_out && q8_ok(a.h_idx_wk, a.width) &&
-      q_slot(rank, a.width)) {
-    D.q8_src = nullptr;
-    norm_q8_invalidate(D.id, D.b_norm);
-    batch_quant_fp8_hip(D.c_lat, D.q8, D.qs, a.width, n_out, 0u, st);
-    batch_gemm_fp8_hip((const uint8_t*)e.sh[rank].data, e.sh[rank].scales, D.q8, D.qs, D.ci_ky,
-                       a.idx_dim, a.width, n_out, 0u, 0u, st, e.sh[rank].ps, a.width,
-                       a.width / 128u);
+  if (comp_idx_w8a8_enabled() && n_out > 1u && b_cap_ >= n_out && q8_ok(a.h_idx_wk, a.width)) {
+    uint8_t* tq8 = nullptr;
+    float* tqs = nullptr;
+    if (quant_act_tail(rank, a.width, n_out, &tq8, &tqs)) {
+      batch_quant_fp8_hip(D.c_lat, tq8, tqs, a.width, n_out, 0u, st);
+      batch_gemm_fp8_hip((const uint8_t*)e.sh[rank].data, e.sh[rank].scales, tq8, tqs, D.ci_ky,
+                         a.idx_dim, a.width, n_out, 0u, 0u, st, e.sh[rank].ps, a.width,
+                         a.width / 128u);
+    } else if (q_slot(rank, a.width)) {
+      D.q8_src = nullptr;
+      norm_q8_invalidate(D.id, D.b_norm);
+      batch_quant_fp8_hip(D.c_lat, D.q8, D.qs, a.width, n_out, 0u, st);
+      batch_gemm_fp8_hip((const uint8_t*)e.sh[rank].data, e.sh[rank].scales, D.q8, D.qs, D.ci_ky,
+                         a.idx_dim, a.width, n_out, 0u, 0u, st, e.sh[rank].ps, a.width,
+                         a.width / 128u);
+    } else {
+      batch_gemm_hip(e.quant, shard_rows(e.sh[rank], e.quant, 0), shard_scales(e.sh[rank], 0),
+                     D.c_lat, D.ci_ky, a.idx_dim, a.width, n_out, st);
+    }
   } else {
     batch_gemm_hip(e.quant, shard_rows(e.sh[rank], e.quant, 0), shard_scales(e.sh[rank], 0),
                    D.c_lat, D.ci_ky, a.idx_dim, a.width, n_out, st);
@@ -7511,8 +7855,8 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
       if (all_fit) tile = cand_tile;
     }
   }
-  if (tile > kNarrowTok && prefill_reclaim_pre_cb_) {
-    prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
+  if (tile > kNarrowTok) {
+    reclaim_vram_loan_for_prefill();
   }
   const uint32_t hc_stride = batched ? b_nb_ : n;
   const size_t token_bytes = raw_mxfp8 ? ((size_t)in_dim + (size_t)(in_dim / 32u))
@@ -9274,10 +9618,7 @@ bool DenseGpu::batch_shexp(int32_t hg, int32_t hu, int32_t hd, uint64_t hidden, 
     max_li = std::max<uint64_t>(max_li, G.sh[d].nrows);
   }
   if (g_is_blk && !ensure_by((uint32_t)(shexp_off + 2ull * max_li))) return false;
-  const bool overlap_shexp = AFF_CACHED_ENV_BOOL(overlap_shexp, []() {
-    const char* s = std::getenv("AFF_OVERLAP_SHEXP");
-    return s && *s && std::strcmp(s, "0") != 0;
-  }());
+  const bool overlap_shexp = overlap_shexp_enabled();
   const bool want_overlap = overlap_shexp && !impl_->draft_graph_capturing;
 
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
@@ -10223,6 +10564,169 @@ bool DenseGpu::batch_head(int32_t h, uint64_t vocab, uint64_t n_embd, uint32_t n
                                  /*require_full_vocab=*/false, /*head_sample_site=*/false, ids);
 }
 
+bool DenseGpu::batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t sv, int32_t bv,
+                                   uint32_t tok_idx, uint64_t vocab, uint64_t n_embd,
+                                   uint32_t n_hc, float hc_eps, float rms_eps,
+                                   float* logits_out) {
+  if (!impl_ || !b_nb_ || tok_idx >= b_live_ || !logits_out) return false;
+  if (head < 0 || (size_t)head >= ent_.size()) return false;
+  if (nw < 0 || (size_t)nw >= n_vec_) return false;
+  if (!n_hc || n_hc > 8u || !n_embd || !vocab) return false;
+  const Entry& H = ent_[head];
+  if (H.split == Split::Col || H.cols != n_embd) return false;
+  if (!shift_pre_) {
+    if (fn < 0 || (size_t)fn >= ent_.size() || sv < 0 || (size_t)sv >= n_vec_ ||
+        bv < 0 || (size_t)bv >= n_vec_) {
+      return false;
+    }
+    const Entry& F = ent_[fn];
+    if (F.split != Split::Rep || F.rows != n_hc || F.cols != (uint64_t)n_embd * n_hc)
+      return false;
+    if ((size_t)b_embd_ * b_cap_ < (size_t)n_embd * n_hc) return false;
+  }
+  const size_t R = impl_->dev.size();
+  const size_t n_run = (H.split == Split::Rep) ? 1u : R;
+  uint64_t r0[kMaxRanks] = {};
+  uint64_t nr[kMaxRanks] = {};
+  uint64_t covered = 0;
+  for (size_t d = 0; d < n_run; ++d) {
+    row_band(H.sh[d], vocab, &r0[d], &nr[d]);
+    covered += nr[d];
+  }
+  if (covered != vocab) return false;
+
+  const bool lmhead_int4 = lmhead_int4_enabled();
+  float* head_dsts[kMaxRanks] = {};
+  for (size_t d = 0; d < n_run; ++d) {
+    if (!nr[d]) continue;
+    Impl::Dev& D = impl_->dev[d];
+    if (!D.b_hc || !D.b_emb || !D.vec[nw]) return false;
+    if (shift_pre_) {
+      if (!D.b_pre_prev) return false;
+    } else {
+      const Entry& F = ent_[fn];
+      if (F.sh[d].ps || (F.quant != AFF_FP8_E4M3 && F.quant != AFF_BF16)) return false;
+      if (!D.b_norm || !D.b_mix || !D.vec[sv] || !D.vec[bv]) return false;
+    }
+    const bool use_fp8 = !lmhead_int4 && !H.sh[d].data && H.sh[d].fp8_data &&
+                         H.sh[d].fp8_scales && (n_embd % 256u) == 0u;
+    const bool use_w4 =
+        (lmhead_int4 || (!H.sh[d].data && !H.sh[d].b12_sm && !H.sh[d].fp8_data)) &&
+        H.sh[d].w4_data && H.sh[d].w4_scales && (n_embd % 256u) == 0u;
+    const bool use_b12 = !use_w4 && !use_fp8 && !H.sh[d].data && H.sh[d].b12_sm &&
+                         (n_embd % 256u) == 0u;
+    if (!use_w4 && !use_fp8 && !use_b12) {
+      if (!H.sh[d].data || H.sh[d].ps || (H.quant != AFF_FP8_E4M3 && H.quant != AFF_BF16)) {
+        return false;
+      }
+    }
+    const size_t u_cap_floats =
+        (D.b_u == reinterpret_cast<float*>(D.b_qtm))
+            ? (D.b_qtm_bytes / sizeof(float))
+            : (dense_arena_alias_enabled()
+                   ? std::max<size_t>((size_t)b_u_cap_ * b_cap_, (size_t)b_vocab_ * kNarrowTok)
+                   : ((size_t)b_u_cap_ * b_cap_));
+    float* const dst =
+        (D.b_u && u_cap_floats >= nr[d])
+            ? D.b_u
+            : ((D.b_head && vocab <= b_vocab_) ? D.b_head : nullptr);
+    if (!dst) return false;
+    head_dsts[d] = dst;
+    if (D.h_last_head_cap < nr[d]) {
+      AFF_HIP_CHECK(hipSetDevice(D.id));
+      if (D.h_last_head) {
+        (void)hipHostFree(D.h_last_head);
+        D.h_last_head = nullptr;
+        D.h_last_head_cap = 0;
+      }
+      if (hipHostMalloc(&D.h_last_head, (size_t)nr[d] * sizeof(float), hipHostMallocDefault) !=
+          hipSuccess) {
+        return false;
+      }
+      D.h_last_head_cap = nr[d];
+    }
+  }
+
+  for (size_t d = 0; d < n_run; ++d) {
+    if (!nr[d]) continue;
+    Impl::Dev& D = impl_->dev[d];
+    float* const head_dst = head_dsts[d];
+    AFF_HIP_CHECK(hipSetDevice(D.id));
+    if (b_nb_ <= kNarrowTok) {
+      D.check_by_loan_write("batch_last_tok_head(b_emb)", d, D.b_emb,
+                            (size_t)n_embd * sizeof(float));
+      if (head_dst == reinterpret_cast<float*>(D.b_qtm) || head_dst == D.b_head) {
+        D.check_qtm_loan_write("batch_last_tok_head(head_dst)", d, head_dst,
+                               (size_t)nr[d] * sizeof(float));
+      }
+    }
+    if (!shift_pre_) {
+      const Entry& F = ent_[fn];
+      batch_column_bf16_hip(D.b_hc, D.b_norm, (uint32_t)(n_hc * n_embd), b_nb_, tok_idx,
+                            D.stream);
+      launch_mv({F.sh[d].data, F.sh[d].scales, F.quant, F.sh[d].ps}, D.b_norm, n_hc,
+                (uint32_t)(n_hc * n_embd), D.b_mix, D.stream);
+      D.q8_src = nullptr;
+      norm_q8_invalidate(D.id, D.b_norm);
+    }
+    hipLaunchKernelGGL(last_tok_collapse_kernel, dim3(1), dim3(256), 0, D.stream, D.b_hc,
+                       shift_pre_ ? D.b_pre_prev : nullptr, shift_pre_ ? nullptr : D.b_mix,
+                       shift_pre_ ? nullptr : D.vec[sv], shift_pre_ ? nullptr : D.vec[bv],
+                       D.vec[nw], D.b_emb, (uint32_t)n_embd, n_hc, b_nb_, tok_idx, hc_eps,
+                       rms_eps);
+    AFF_HIP_CHECK(hipGetLastError());
+
+    const uint64_t off = r0[d] - H.sh[d].row0;
+    const bool use_fp8 = !lmhead_int4 && !H.sh[d].data && H.sh[d].fp8_data &&
+                         H.sh[d].fp8_scales && (n_embd % 256u) == 0u;
+    const bool use_w4 =
+        (lmhead_int4 || (!H.sh[d].data && !H.sh[d].b12_sm && !H.sh[d].fp8_data)) &&
+        H.sh[d].w4_data && H.sh[d].w4_scales && (n_embd % 256u) == 0u;
+    const bool use_b12 = !use_w4 && !use_fp8 && !H.sh[d].data && H.sh[d].b12_sm &&
+                         (n_embd % 256u) == 0u;
+    if (use_w4) {
+      if (!matvec_w4_multix_hip(H.sh[d].w4_data + off * (n_embd / 2),
+                                H.sh[d].w4_scales + off * (n_embd / 128), D.b_emb, head_dst,
+                                (uint32_t)nr[d], (uint32_t)n_embd, 1u, (uint32_t)nr[d],
+                                /*out_token_major=*/1, D.stream))
+        return false;
+    } else if (use_fp8) {
+      if (!matvec_fp8_g128_multix_hip(static_cast<const uint8_t*>(H.sh[d].fp8_data) + off * n_embd,
+                                      H.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb, head_dst,
+                                      (uint32_t)nr[d], (uint32_t)n_embd, 1u, (uint32_t)nr[d],
+                                      /*out_token_major=*/1, D.stream))
+        return false;
+    } else if (use_b12) {
+      if (!matvec_bf16x12_multix_hip(
+              H.sh[d].b12_sm + off * n_embd,
+              H.sh[d].b12_exp4 + off * (n_embd / 2),
+              H.sh[d].b12_mexp + off * (n_embd / 32),
+              H.sh[d].b12_esc_off ? (H.sh[d].b12_esc_off + off) : nullptr,
+              H.sh[d].b12_esc_col, H.sh[d].b12_esc_val, D.b_emb, head_dst, (uint32_t)nr[d],
+              (uint32_t)n_embd, 1u, (uint32_t)nr[d], /*out_token_major=*/1, D.stream))
+        return false;
+    } else if (H.quant == AFF_FP8_E4M3) {
+      matvec_fp8_hip((const uint8_t*)shard_rows(H.sh[d], H.quant, off),
+                     shard_scales(H.sh[d], off), D.b_emb, (uint32_t)nr[d], (uint32_t)n_embd,
+                     head_dst, D.stream);
+    } else {
+      matvec_bf16_hip((const uint16_t*)shard_rows(H.sh[d], H.quant, off), D.b_emb, (uint32_t)nr[d],
+                      (uint32_t)n_embd, head_dst, D.stream);
+    }
+    AFF_HIP_CHECK(hipMemcpyAsync(D.h_last_head, head_dst, (size_t)nr[d] * sizeof(float),
+                                 hipMemcpyDeviceToHost, D.stream));
+  }
+  for (size_t d = 0; d < n_run; ++d) {
+    if (!nr[d]) continue;
+    Impl::Dev& D = impl_->dev[d];
+    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_DRAIN_AT(D, aff::BlockSite::Head);
+    std::memcpy(logits_out + r0[d], D.h_last_head, (size_t)nr[d] * sizeof(float));
+  }
+  ++st_.calls;
+  return true;
+}
+
 // ==================================================================================================
 // The DSpark draft
 // ==================================================================================================
@@ -10238,11 +10742,14 @@ bool DenseGpu::batch_head(int32_t h, uint64_t vocab, uint64_t n_embd, uint32_t n
 //   draft_attend  the flat, non-causal window a jointly-predicted block wants.
 //   draft_head    the vocabulary head, then the serial Markov correction.
 
-// main_norm(main_proj(tap)) for `n` positions, left in b_dm for the stages to read.
+// main_norm(main_proj(tap)) for `n` positions, left in b_dm (or b_y when n > kNarrowTok) for the stages to read.
 bool DenseGpu::draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t cols, uint32_t n,
                           uint32_t tap_row0, float eps) {
-  if (!n || n > kNarrowTok || h < 0 || (size_t)h >= ent_.size() || norm_w < 0) return false;
+  if (!n || n > 128u || h < 0 || (size_t)h >= ent_.size() || norm_w < 0) return false;
   if (cols > b_tapin_) return false;
+  const bool wide = (n > kNarrowTok);
+  const uint32_t nb = wide ? batch_round(n) : kNarrowTok;
+  if (wide && b_cap_ < 128u) return false;
   const Entry& e = ent_[h];
   const size_t R = impl_->dev.size();
   // `Rep` keeps every rank independent; `Col` shards the wide tap GEMM across ranks and
@@ -10254,70 +10761,95 @@ bool DenseGpu::draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t col
   if (e.split == Split::Col && R > 1 && !impl_->tp.ready) return false;
   for (size_t d = 0; d < R; ++d) {
     const Impl::Dev& D = impl_->dev[d];
-    if (!D.b_dx || !D.b_dm || slot_ >= D.b_tap_s.size() || !D.b_tap_s[slot_] || !D.vec[norm_w]) {
-      return false;
-    }
+    if (slot_ >= D.b_tap_s.size() || !D.b_tap_s[slot_] || !D.vec[norm_w]) return false;
     if ((size_t)(tap_row0 + n) * cols * sizeof(float) > D.tap_bytes_s[slot_]) return false;
     if (e.split == Split::Col && (size_t)e.sh[d].col0 + e.sh[d].ncols > cols) return false;
+    if (wide) {
+      if (!D.b_y || b_y_cap_ < rows || !D.b_q ||
+          D.b_q_floats * sizeof(float) < (size_t)cols * 128u * sizeof(float) || !D.b_u) {
+        return false;
+      }
+    } else {
+      if (!D.b_dx || !D.b_dm) return false;
+    }
   }
-  b_nb_ = kNarrowTok; b_live_ = n;
+  if (wide) {
+    reclaim_vram_loan_for_prefill();
+    for (size_t d = 0; d < R; ++d) {
+      const Impl::Dev& D = impl_->dev[d];
+      if (!loan_range_clear(D.b_y_loan_lo, D.b_y_loan_hi) ||
+          !loan_range_clear(D.b_q_loan_lo, D.b_q_loan_hi) ||
+          !loan_range_clear(D.b_qtm_loan_lo, D.b_qtm_loan_hi)) {
+        return false;
+      }
+    }
+  }
+  b_nb_ = nb; b_live_ = n;
+  draft_seed_dm_in_by_ = wide;
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     AFF_HIP_CHECK(hipSetDevice(D.id));
+    float* const dx_buf = wide ? D.b_q : D.b_dx;
+    float* const dm_buf = wide ? D.b_y : D.b_dm;
     const float* const tap_src = D.b_tap_s[slot_] + (size_t)tap_row0 * cols;
     const uint32_t scols = (e.split == Split::Col) ? (uint32_t)e.sh[d].ncols : (uint32_t)cols;
     const uint32_t col0 = (e.split == Split::Col) ? (uint32_t)e.sh[d].col0 : 0u;
     if ((e.sh[d].ps || mtp_proj_fp8_enabled()) && e.quant == AFF_FP8_E4M3 &&
         e.sh[d].scales != nullptr && (scols % 128u) == 0u) {
-      uint8_t* const eq8 = reinterpret_cast<uint8_t*>(D.b_dx);
-      const size_t qs_off = ((size_t)kNarrowTok * scols + 15u) & ~size_t(15);
+      uint8_t* const eq8 = reinterpret_cast<uint8_t*>(dx_buf);
+      const size_t qs_off = ((size_t)nb * scols + 15u) & ~size_t(15);
       float* const eqs = reinterpret_cast<float*>(eq8 + qs_off);
-      batch_quant_tm_fp8_hip(tap_src, eq8, eqs, scols, kNarrowTok, D.stream, n, col0,
+      batch_quant_tm_fp8_hip(tap_src, eq8, eqs, scols, nb, D.stream, n, col0,
                              (uint32_t)cols);
-      batch_gemm_fp8_hip((const uint8_t*)e.sh[d].data, e.sh[d].scales, eq8, eqs, D.b_dm,
-                         (uint32_t)rows, scols, kNarrowTok, 0u, 0u, D.stream,
+      batch_gemm_fp8_hip((const uint8_t*)e.sh[d].data, e.sh[d].scales, eq8, eqs, dm_buf,
+                         (uint32_t)rows, scols, nb, 0u, 0u, D.stream,
                          e.sh[d].ps);
     } else {
       hipLaunchKernelGGL(draft_transpose_pad_kernel,
-                         dim3((scols + 31u) / 32u, (kNarrowTok + 31u) / 32u), dim3(256),
-                         0, D.stream, tap_src, D.b_dx, n, kNarrowTok, scols, col0,
+                         dim3((scols + 31u) / 32u, (nb + 31u) / 32u), dim3(256),
+                         0, D.stream, tap_src, dx_buf, n, nb, scols, col0,
                          (uint32_t)cols);
       AFF_HIP_CHECK(hipGetLastError());
-      batch_gemm_ent(d, h, D.b_dx, D.b_dm, rows, scols);
+      batch_gemm_ent(d, h, dx_buf, dm_buf, rows, scols);
     }
   }
   if (e.split == Split::Col && R > 1) {
     const uint32_t n_ar = (n + 3u) & ~3u;
-    if (n_ar < kNarrowTok && rows <= b_tapin_) {
+    if (n_ar < nb && (wide || rows <= b_tapin_)) {
       const uint32_t row_vec4 = n_ar >> 2;
       const uint32_t n_vec4 = (uint32_t)rows * row_vec4;
       float* dx_p[kMaxRanks]{};
       for (size_t d = 0; d < R; ++d) {
         Impl::Dev& D = impl_->dev[d];
+        float* const dx_buf = wide ? D.b_q : D.b_dx;
+        float* const dm_buf = wide ? D.b_y : D.b_dm;
         AFF_HIP_CHECK(hipSetDevice(D.id));
         hipLaunchKernelGGL(draft_pack_f4_kernel, dim3((n_vec4 + 255u) / 256u), dim3(256), 0,
-                           D.stream, D.b_dm, D.b_dx, n_vec4, row_vec4, kNarrowTok >> 2);
+                           D.stream, dm_buf, dx_buf, n_vec4, row_vec4, nb >> 2);
         AFF_HIP_CHECK(hipGetLastError());
-        dx_p[d] = D.b_dx;
+        dx_p[d] = dx_buf;
       }
       tp_all_reduce(impl_->tp, dx_p, dx_p, (size_t)rows * n_ar, TpReduce::Exact);
       for (size_t d = 0; d < R; ++d) {
         Impl::Dev& D = impl_->dev[d];
+        float* const dx_buf = wide ? D.b_q : D.b_dx;
+        float* const dm_buf = wide ? D.b_y : D.b_dm;
         AFF_HIP_CHECK(hipSetDevice(D.id));
         hipLaunchKernelGGL(draft_scatter_f4_kernel, dim3((n_vec4 + 255u) / 256u), dim3(256), 0,
-                           D.stream, D.b_dx, D.b_dm, n_vec4, row_vec4, kNarrowTok >> 2);
+                           D.stream, dx_buf, dm_buf, n_vec4, row_vec4, nb >> 2);
         AFF_HIP_CHECK(hipGetLastError());
       }
     } else {
       float* dm_p[kMaxRanks]{};
-      for (size_t d = 0; d < R; ++d) dm_p[d] = impl_->dev[d].b_dm;
-      tp_all_reduce(impl_->tp, dm_p, dm_p, (size_t)rows * kNarrowTok, TpReduce::Exact);
+      for (size_t d = 0; d < R; ++d) dm_p[d] = wide ? impl_->dev[d].b_y : impl_->dev[d].b_dm;
+      tp_all_reduce(impl_->tp, dm_p, dm_p, (size_t)rows * nb, TpReduce::Exact);
     }
   }
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
+    float* const dm_buf = wide ? D.b_y : D.b_dm;
     AFF_HIP_CHECK(hipSetDevice(D.id));
-    batch_rms_norm_hip(D.b_dm, D.vec[norm_w], nullptr, D.b_dm, (uint32_t)rows, kNarrowTok, eps,
+    batch_rms_norm_hip(dm_buf, D.vec[norm_w], nullptr, dm_buf, (uint32_t)rows, nb, eps,
                        D.stream);
   }
   ++st_.calls;
@@ -10381,16 +10913,36 @@ uint64_t DenseGpu::tap_hash_debug() {
 bool DenseGpu::draft_kv(uint32_t layer, int32_t kv, int32_t kvnorm, uint32_t n, uint32_t pos0,
                         uint64_t hidden, uint32_t width, uint32_t n_rot, RopeDerived rope,
                         float eps) {
-  if (!n || n > kNarrowTok || kv < 0 || (size_t)kv >= ent_.size() || kvnorm < 0) return false;
+  if (!n || n > 128u || kv < 0 || (size_t)kv >= ent_.size() || kvnorm < 0) return false;
   if (!attn_ok_ || layer >= impl_->dev[0].a_raw_s[slot_].size()) return false;
-  b_nb_ = kNarrowTok; b_live_ = n;
+  const bool wide = (n > kNarrowTok);
+  if (wide && (!draft_seed_dm_in_by_ || b_cap_ < 128u)) return false;
+  const uint32_t nb = wide ? batch_round(n) : kNarrowTok;
+  if (width > b_u_cap_) return false;
+  for (size_t d = 0; d < impl_->dev.size(); ++d) {
+    const Impl::Dev& D = impl_->dev[d];
+    if (!D.vec[kvnorm] || !D.b_u) return false;
+    if (wide) {
+      if (!D.b_y || b_y_cap_ < hidden ||
+          !loan_range_clear(D.b_y_loan_lo, D.b_y_loan_hi) ||
+          !loan_range_clear(D.b_qtm_loan_lo, D.b_qtm_loan_hi)) {
+        return false;
+      }
+    } else {
+      if (!D.b_dm) return false;
+      if (D.b_u == reinterpret_cast<float*>(D.b_qtm)) {
+        D.check_qtm_loan_write("draft_kv(b_u)", d, D.b_u, (size_t)width * nb * sizeof(float));
+      }
+    }
+  }
+  b_nb_ = nb; b_live_ = n;
   const bool defer_bkvn = kv_fuse_batch_norm_enabled() && a_ring_ && width == a_width_ &&
                           n_rot == a_rot_ && width >= 256u && width <= 1024u &&
                           (width % 64u) == 0u && (n_rot % 2u) == 0u && n_rot <= width;
   if (!defer_bkvn && !ensure_b_kv(width)) { b_kvn_pending_ = false; return false; }
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    if (!D.b_dm || !D.vec[kvnorm]) return false;
+    float* const dm_buf = wide ? D.b_y : D.b_dm;
     AFF_HIP_CHECK(hipSetDevice(D.id));
     // Still the bf16 kernel, which dequants this E4M3 weight through an LDS LUT and so runs the
     // matrix core at half rate on operands that are already fp8. W8A8 here is flat on ms a cycle and
@@ -10399,27 +10951,27 @@ bool DenseGpu::draft_kv(uint32_t layer, int32_t kv, int32_t kvnorm, uint32_t n, 
     // target emits is not drafting. Kept opt-in via AFF_DRAFT_KV_FP8_WMMA=1 for A/B testing.
     bool used_q8 = false;
     if (draft_kv_fp8_wmma_enabled() && q8_ok(kv, hidden)) {
-      // PITFALL: D.b_dm is overwritten per draft stage; clear D.q8_src so quant_act never reuses a stale stage's E4M3.
+      // PITFALL: dm_buf is overwritten per draft stage; clear D.q8_src so quant_act never reuses a stale stage's E4M3.
       D.q8_src = nullptr;
-      if (quant_act(d, D.b_dm, (uint32_t)hidden)) {
+      if (quant_act(d, dm_buf, (uint32_t)hidden)) {
         batch_gemm_ent_q8(d, kv, D.b_u, width, hidden);
         D.q8_src = nullptr;
         used_q8 = true;
       }
     }
-    if (!used_q8) batch_gemm_ent(d, kv, D.b_dm, D.b_u, width, hidden);
+    if (!used_q8) batch_gemm_ent(d, kv, dm_buf, D.b_u, width, hidden);
     if (defer_bkvn) {
       b_kvn_src_[d] = D.b_u;
       b_kvn_w_[d] = D.vec[kvnorm];
     } else {
       batch_rms_norm_rope_hip(D.b_u, D.vec[kvnorm], D.b_kv, width, n_rot, pos0, rope, eps,
-                              kNarrowTok, D.stream);
+                              nb, D.stream);
     }
   }
   b_kvn_pending_ = defer_bkvn;
   b_kvn_eps_ = eps;
   b_kvn_pos0_ = pos0;
-  b_kvn_nb_ = kNarrowTok;
+  b_kvn_nb_ = nb;
   b_kvn_rope_ = rope;
   return batch_kv_commit(layer, 0, n, pos0, width, n_rot);
 }
@@ -10877,7 +11429,7 @@ bool DenseGpu::draft_confidence(int32_t cw, int32_t h_w1, uint32_t n_embd, uint3
 }
 
 bool DenseGpu::batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, uint32_t n_hc,
-                                uint32_t n_head, uint32_t width, uint32_t qr_dim) {
+                                uint32_t n_head, uint32_t width, uint32_t qr_dim, bool skip_q) {
   if (!impl_ || !b_nb_ || !keep || off + keep > b_live_) return false;
   const uint32_t old_nb = b_nb_;
   const uint32_t new_nb = batch_round(keep);
@@ -10913,55 +11465,60 @@ bool DenseGpu::batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, ui
     pack_rows_to(D.b_post, D.b_post, n_hc);
     pack_rows_to(D.b_comb, D.b_comb, n_hc * n_hc);
     pack_rows_to(D.b_norm, D.b_norm, n_embd);
-    if (D.b_qr && qr_dim) {
-      const uint32_t qr_rows = std::min(qr_dim, b_qr_cap_);
-      const bool qr_in_blk =
-          D.b_g && D.b_g == D.b_block && D.b_qr == D.b_block + (size_t)2048u * old_nb;
-      float* const qr_dst = qr_in_blk ? (D.b_block + (size_t)2048u * new_nb) : D.b_qr;
-      pack_rows_to(D.b_qr, qr_dst, qr_rows);
-      D.b_qr = qr_dst;
-    }
-    pack_rows_to(D.b_q, D.b_q, nh_r * width);
-    pack_rows_to(D.b_hinv, D.b_hinv, nh_r);
-    if (D.b_qtm && nh_r && width) {
-      const size_t nq_r = (size_t)nh_r * width;
-      const size_t elem_b = D.b_qtm_e4m3 ? sizeof(uint8_t) : sizeof(uint16_t);
-      const size_t live_b = (size_t)keep * nq_r * elem_b;
-      uint8_t* const qtm8 = reinterpret_cast<uint8_t*>(D.b_qtm);
-      if (off > 0u) {
-        const size_t src_off = (size_t)off * nq_r * elem_b;
-        for (size_t done = 0; done < live_b; done += stg_bytes) {
-          const size_t chunk = std::min(stg_bytes, live_b - done);
-          AFF_HIP_CHECK(hipMemcpyAsync(D.b_y, qtm8 + src_off + done, chunk,
-                                       hipMemcpyDeviceToDevice, st));
-          AFF_HIP_CHECK(hipMemcpyAsync(qtm8 + done, D.b_y, chunk, hipMemcpyDeviceToDevice, st));
-        }
+    if (!skip_q) {
+      if (D.b_qr && qr_dim) {
+        const uint32_t qr_rows = std::min(qr_dim, b_qr_cap_);
+        const bool qr_in_blk =
+            D.b_g && D.b_g == D.b_block && D.b_qr == D.b_block + (size_t)2048u * old_nb;
+        float* const qr_dst = qr_in_blk ? (D.b_block + (size_t)2048u * new_nb) : D.b_qr;
+        pack_rows_to(D.b_qr, qr_dst, qr_rows);
+        D.b_qr = qr_dst;
       }
-      if (new_nb > keep) {
-        AFF_HIP_CHECK(hipMemsetAsync(qtm8 + live_b, 0, (size_t)(new_nb - keep) * nq_r * elem_b, st));
-      }
-      if (D.b_qtm_e4m3) {
-        // dst_qs is token-major [nb, nh_r] floats (batch_head_rope_q8_tr_kernel: wtok * n_head + h).
-        const uint8_t* const sc_src =
-            reinterpret_cast<const uint8_t*>(b_qtm_qscales(D.b_qtm, nh_r, width, old_nb));
-        uint8_t* const sc_dst =
-            reinterpret_cast<uint8_t*>(b_qtm_qscales(D.b_qtm, nh_r, width, new_nb));
-        const size_t qs_live_b = (size_t)keep * nh_r * sizeof(float);
-        const size_t qs_src_off = (size_t)off * nh_r * sizeof(float);
-        if (sc_dst != sc_src || qs_src_off != 0u) {
-          for (size_t done = 0; done < qs_live_b; done += stg_bytes) {
-            const size_t chunk = std::min(stg_bytes, qs_live_b - done);
-            AFF_HIP_CHECK(hipMemcpyAsync(D.b_y, sc_src + qs_src_off + done, chunk,
+      pack_rows_to(D.b_q, D.b_q, nh_r * width);
+      pack_rows_to(D.b_hinv, D.b_hinv, nh_r);
+      if (D.b_qtm && nh_r && width) {
+        const size_t nq_r = (size_t)nh_r * width;
+        const size_t elem_b = D.b_qtm_e4m3 ? sizeof(uint8_t) : sizeof(uint16_t);
+        const size_t live_b = (size_t)keep * nq_r * elem_b;
+        uint8_t* const qtm8 = reinterpret_cast<uint8_t*>(D.b_qtm);
+        if (off > 0u) {
+          const size_t src_off = (size_t)off * nq_r * elem_b;
+          for (size_t done = 0; done < live_b; done += stg_bytes) {
+            const size_t chunk = std::min(stg_bytes, live_b - done);
+            AFF_HIP_CHECK(hipMemcpyAsync(D.b_y, qtm8 + src_off + done, chunk,
                                          hipMemcpyDeviceToDevice, st));
-            AFF_HIP_CHECK(
-                hipMemcpyAsync(sc_dst + done, D.b_y, chunk, hipMemcpyDeviceToDevice, st));
+            AFF_HIP_CHECK(hipMemcpyAsync(qtm8 + done, D.b_y, chunk, hipMemcpyDeviceToDevice, st));
           }
         }
         if (new_nb > keep) {
-          AFF_HIP_CHECK(hipMemsetAsync(sc_dst + qs_live_b, 0,
-                                       (size_t)(new_nb - keep) * nh_r * sizeof(float), st));
+          AFF_HIP_CHECK(
+              hipMemsetAsync(qtm8 + live_b, 0, (size_t)(new_nb - keep) * nq_r * elem_b, st));
+        }
+        if (D.b_qtm_e4m3) {
+          // dst_qs is token-major [nb, nh_r] floats (batch_head_rope_q8_tr_kernel: wtok * n_head + h).
+          const uint8_t* const sc_src =
+              reinterpret_cast<const uint8_t*>(b_qtm_qscales(D.b_qtm, nh_r, width, old_nb));
+          uint8_t* const sc_dst =
+              reinterpret_cast<uint8_t*>(b_qtm_qscales(D.b_qtm, nh_r, width, new_nb));
+          const size_t qs_live_b = (size_t)keep * nh_r * sizeof(float);
+          const size_t qs_src_off = (size_t)off * nh_r * sizeof(float);
+          if (sc_dst != sc_src || qs_src_off != 0u) {
+            for (size_t done = 0; done < qs_live_b; done += stg_bytes) {
+              const size_t chunk = std::min(stg_bytes, qs_live_b - done);
+              AFF_HIP_CHECK(hipMemcpyAsync(D.b_y, sc_src + qs_src_off + done, chunk,
+                                           hipMemcpyDeviceToDevice, st));
+              AFF_HIP_CHECK(
+                  hipMemcpyAsync(sc_dst + done, D.b_y, chunk, hipMemcpyDeviceToDevice, st));
+            }
+          }
+          if (new_nb > keep) {
+            AFF_HIP_CHECK(hipMemsetAsync(sc_dst + qs_live_b, 0,
+                                         (size_t)(new_nb - keep) * nh_r * sizeof(float), st));
+          }
         }
       }
+    } else {
+      D.b_qtm_e4m3 = false;
     }
     D.q8_src = nullptr;
     norm_q8_invalidate(D.id, D.b_norm);
@@ -10970,6 +11527,8 @@ bool DenseGpu::batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, ui
   b_nb_ = new_nb;
   b_pos0_ += off;
   b_kvn_pending_ = false;
+  b_kvn_nb_ = 0;
+  draft_seed_dm_in_by_ = false;
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
   pending_pf1_ = -1;
@@ -11141,10 +11700,35 @@ Model::BatchOps DenseGpu::batch_ops() {
   o.draft_graph_end = [](void* c, uint32_t B, uint32_t stage, bool with_collapse, bool body_ok) {
     return static_cast<DenseGpu*>(c)->draft_graph_end(B, stage, with_collapse, body_ok);
   };
+  o.begin_ids_uva = [](void* c, uint32_t nl, uint32_t p0, const uint32_t* ids, uint32_t ne,
+                       uint32_t nh) {
+    return static_cast<DenseGpu*>(c)->batch_begin_ids_uva(nl, p0, ids, ne, nh);
+  };
+  o.attn_kv_tail = [](void* c, int32_t kv, int32_t kvn, uint32_t ts, uint32_t tc, uint64_t hid,
+                      uint32_t w, uint32_t nr, RopeDerived rp, float eps) {
+    return static_cast<DenseGpu*>(c)->batch_attn_kv_tail(kv, kvn, ts, tc, hid, w, nr, rp, eps);
+  };
+  o.attn_q_only = [](void* c, int32_t qa, int32_t qb, int32_t qn, uint64_t hid, uint64_t qr,
+                     uint32_t nh, uint32_t w, uint32_t nr, RopeDerived rp, float eps,
+                     bool allow_q_e4m3) {
+    return static_cast<DenseGpu*>(c)->batch_attn_q_only(qa, qb, qn, hid, qr, nh, w, nr, rp, eps,
+                                                        allow_q_e4m3);
+  };
+  o.slice_tail_ex = [](void* c, uint32_t off, uint32_t keep, uint32_t ne, uint32_t nh,
+                       uint32_t nhead, uint32_t w, uint32_t qr, bool skip_q) {
+    return static_cast<DenseGpu*>(c)->batch_slice_tail(off, keep, ne, nh, nhead, w, qr, skip_q);
+  };
+  o.last_tok_head = [](void* c, int32_t head, int32_t nw, int32_t fn, int32_t sv, int32_t bv,
+                       uint32_t tok_idx, uint64_t vocab, uint64_t ne, uint32_t nh, float he,
+                       float re, float* logits_out) {
+    return static_cast<DenseGpu*>(c)->batch_last_tok_head(head, nw, fn, sv, bv, tok_idx, vocab,
+                                                          ne, nh, he, re, logits_out);
+  };
   return o;
 }
 
 void DenseGpu::set_prefill_reclaim_cb(void (*pre_cb)(void*), void (*post_cb)(void*), void* ctx) {
+  vram_loan_reclaimed_ = false;
   prefill_reclaim_pre_cb_ = pre_cb;
   prefill_reclaim_post_cb_ = post_cb;
   prefill_reclaim_ctx_ = ctx;

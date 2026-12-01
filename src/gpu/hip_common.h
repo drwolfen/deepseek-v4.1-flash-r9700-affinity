@@ -293,7 +293,7 @@ __device__ __forceinline__ uint32_t dpp_xor_lane(uint32_t v) {
     return (uint32_t)__builtin_amdgcn_update_dpp(0, (int)v, 0x160 | (int)Lane, 0xf, 0xf, true);
   } else {
     return (uint32_t)__builtin_amdgcn_permlanex16((int)v, (int)v, 0x76543210u, 0xFEDCBA98u,
-                                                  false, false);
+                                                  true, false);
   }
 #else
   return (uint32_t)__shfl_xor((int)v, (int)Lane, kWave);

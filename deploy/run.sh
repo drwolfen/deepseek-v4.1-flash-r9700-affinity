@@ -14,7 +14,7 @@ exec docker run --rm --name "$NAME" \
   --security-opt label=disable \
   --cap-add SYS_NICE \
   --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
-  --cpuset-cpus=0-23,48-71 \
+  --cpuset-cpus=0-95 \
   -e AFF_ENGRAM_WARM=1 \
   -e AFF_SPEC_BACKOFF=2 \
   -e AFF_ADAPTIVE_WIDTH=1 \

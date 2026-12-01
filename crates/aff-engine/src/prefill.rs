@@ -6,7 +6,7 @@ use crate::model::{
     BlockOut, LayerState, Model, PhaseTimer, PrefillVision, SeqState, K_COMPRESSOR_ROT,
 };
 use crate::ops_abi::{CompressArgs, IndexArgs, PosDraw};
-use aff_core::{pin_thread_numa0, rope_derive, AffQuant, K_ATTN_BATCH, K_SPEC_TOK};
+use aff_core::{numa1_cpu_count, pin_thread_numa1, rope_derive, AffQuant, K_ATTN_BATCH, K_SPEC_TOK};
 use aff_cpu_ops::{
     build_indexer_chunk_metadata, expert_gemv_scaled_mt, hc_reduce, indexer_short_seq_skip,
     matvec_bf16, rms_norm, rms_norm_noweight, route_topk, slice_indexer_subchunk, sqrtsoftplus,
@@ -23,6 +23,11 @@ use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
 type EngramTask = Box<dyn FnOnce() + Send + 'static>;
+
+fn begin_ids_uva_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_BEGIN_IDS_UVA"))
+}
 
 struct EngramBgState {
     task: Option<EngramTask>,
@@ -42,7 +47,8 @@ impl EngramBgWorker {
         let hc = thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);
-        let mut nthr = (hc / 2).clamp(2, 8);
+        let n1 = numa1_cpu_count();
+        let mut nthr = if n1 >= 16 { 16 } else { (hc / 2).clamp(2, 8) };
         if let Ok(s) = std::env::var("AFF_ENGRAM_THREADS") {
             if let Ok(v) = s.trim().parse::<usize>() {
                 if v > 0 {
@@ -54,7 +60,7 @@ impl EngramBgWorker {
             .num_threads(nthr)
             .thread_name(|i| format!("aff-engram-{i}"))
             .start_handler(|_| {
-                let _ = pin_thread_numa0();
+                let _ = pin_thread_numa1();
             })
             .build()
             .unwrap_or_else(|_| {
@@ -62,7 +68,7 @@ impl EngramBgWorker {
                     .num_threads(2)
                     .thread_name(|i| format!("aff-engram-{i}"))
                     .start_handler(|_| {
-                        let _ = pin_thread_numa0();
+                        let _ = pin_thread_numa1();
                     })
                     .build()
                     .unwrap()
@@ -79,7 +85,7 @@ impl EngramBgWorker {
         let th = thread::Builder::new()
             .name("aff-engram-bg".into())
             .spawn(move || {
-                let _ = pin_thread_numa0();
+                let _ = pin_thread_numa1();
                 loop {
                     let task = {
                         let (mu, cv) = &*st_bg;
@@ -600,9 +606,21 @@ impl Model {
             };
             let eu = e as usize;
 
-            if !chunk_has_vision && self.bops.begin_bf16.is_some() && begin_bf16_enabled() {
+            let chunk_ids = &ids[base as usize..(base + live) as usize];
+            let mut began = false;
+            if !chunk_has_vision && begin_bf16_enabled() && begin_ids_uva_enabled() {
+                if let Some(begin_ids_uva) = self.bops.begin_ids_uva {
+                    began = unsafe {
+                        begin_ids_uva(self.bops.ctx, live, pos0, chunk_ids.as_ptr(), e, hc)
+                    };
+                }
+            }
+            if !began
+                && !chunk_has_vision
+                && self.bops.begin_bf16.is_some()
+                && begin_bf16_enabled()
+            {
                 ensure_vec_len(&mut sc.emb_bf16, (live as usize) * eu);
-                let chunk_ids = &ids[base as usize..(base + live) as usize];
                 for (b, &tid) in chunk_ids.iter().enumerate() {
                     let row = unsafe {
                         std::slice::from_raw_parts(src_emb.add((tid as usize) * eu), eu)
@@ -624,9 +642,10 @@ impl Model {
                     ));
                     std::process::abort();
                 }
-            } else {
+                began = true;
+            }
+            if !began {
                 let src_p = SendConstPtr(src_emb);
-                let chunk_ids = &ids[base as usize..(base + live) as usize];
                 let vis_copy = vision.copied();
                 let gather_row = |b: usize, dst: &mut [f32]| {
                     let g = base + (b as u32);
@@ -896,31 +915,83 @@ impl Model {
 
                     let need_raw_kv = (base as u64) + (live as u64) + (self.cfg.sliding as u64)
                         > (replay_from as u64);
+                    let mut replay_kv_committed = false;
                     if need_raw_kv {
                         let rd = rope_derive(&w.rope, rot);
-                        if !unsafe {
-                            self.bops.attn_qkv.unwrap()(
-                                self.bops.ctx,
-                                w.wq_a.gpu,
-                                w.wq_b.gpu,
-                                w.q_norm_gpu,
-                                w.wkv.gpu,
-                                w.kv_norm_gpu,
-                                e as u64,
-                                qr as u64,
-                                nh,
-                                w_qk,
-                                rot,
-                                rd,
-                                self.cfg.rms_eps,
-                                ptr::null_mut(),
-                                true,
-                            )
-                        } {
-                            return false;
-                        }
-                        if prof_on {
-                            pt.record(&mut self.prof.lock().attn_proj);
+                        let tok_start = live.saturating_sub(self.cfg.sliding);
+                        let tok_count = live - tok_start;
+                        let used_kv_tail = if let Some(attn_kv_tail) = self.bops.attn_kv_tail {
+                            if unsafe {
+                                attn_kv_tail(
+                                    self.bops.ctx,
+                                    w.wkv.gpu,
+                                    w.kv_norm_gpu,
+                                    tok_start,
+                                    tok_count,
+                                    e as u64,
+                                    w_qk,
+                                    rot,
+                                    rd,
+                                    self.cfg.rms_eps,
+                                )
+                            } {
+                                if prof_on {
+                                    pt.record(&mut self.prof.lock().attn_proj);
+                                }
+                                let mut g0 = 0u32;
+                                while g0 < tok_count {
+                                    let gn = K_ATTN_BATCH.min(tok_count - g0);
+                                    if !unsafe {
+                                        self.bops.kv_commit.unwrap()(
+                                            self.bops.ctx,
+                                            l,
+                                            g0,
+                                            gn,
+                                            pos0 + tok_start + g0,
+                                            w_qk,
+                                            rot,
+                                        )
+                                    } {
+                                        return false;
+                                    }
+                                    g0 += K_ATTN_BATCH;
+                                }
+                                if prof_on {
+                                    pt.record(&mut self.prof.lock().attention);
+                                }
+                                replay_kv_committed = true;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !used_kv_tail {
+                            if !unsafe {
+                                self.bops.attn_qkv.unwrap()(
+                                    self.bops.ctx,
+                                    w.wq_a.gpu,
+                                    w.wq_b.gpu,
+                                    w.q_norm_gpu,
+                                    w.wkv.gpu,
+                                    w.kv_norm_gpu,
+                                    e as u64,
+                                    qr as u64,
+                                    nh,
+                                    w_qk,
+                                    rot,
+                                    rd,
+                                    self.cfg.rms_eps,
+                                    ptr::null_mut(),
+                                    true,
+                                )
+                            } {
+                                return false;
+                            }
+                            if prof_on {
+                                pt.record(&mut self.prof.lock().attn_proj);
+                            }
                         }
                     }
 
@@ -990,7 +1061,7 @@ impl Model {
                         pt.record(&mut self.prof.lock().compressor);
                     }
 
-                    if need_raw_kv {
+                    if need_raw_kv && !replay_kv_committed {
                         let mut g0 = 0u32;
                         while g0 < live {
                             let gn = K_ATTN_BATCH.min(live - g0);
@@ -1063,29 +1134,36 @@ impl Model {
                 }
 
                 let rd = rope_derive(&w.rope, rot);
-                if !unsafe {
-                    self.bops.attn_qkv.unwrap()(
-                        self.bops.ctx,
-                        w.wq_a.gpu,
-                        w.wq_b.gpu,
-                        w.q_norm_gpu,
-                        w.wkv.gpu,
-                        w.kv_norm_gpu,
-                        e as u64,
-                        qr as u64,
-                        nh,
-                        w_qk,
-                        rot,
-                        rd,
-                        self.cfg.rms_eps,
-                        ptr::null_mut(),
-                        true,
-                    )
-                } {
-                    return false;
-                }
-                if prof_on {
-                    pt.record(&mut self.prof.lock().attn_proj);
+                let can_split_tail = folded_tail
+                    && l == replay_cut
+                    && self.bops.attn_kv_tail.is_some()
+                    && self.bops.attn_q_only.is_some()
+                    && self.bops.slice_tail_ex.is_some();
+                if !can_split_tail {
+                    if !unsafe {
+                        self.bops.attn_qkv.unwrap()(
+                            self.bops.ctx,
+                            w.wq_a.gpu,
+                            w.wq_b.gpu,
+                            w.q_norm_gpu,
+                            w.wkv.gpu,
+                            w.kv_norm_gpu,
+                            e as u64,
+                            qr as u64,
+                            nh,
+                            w_qk,
+                            rot,
+                            rd,
+                            self.cfg.rms_eps,
+                            ptr::null_mut(),
+                            true,
+                        )
+                    } {
+                        return false;
+                    }
+                    if prof_on {
+                        pt.record(&mut self.prof.lock().attn_proj);
+                    }
                 }
 
                 let has_idx = if self.cfg.v41 {
@@ -1161,23 +1239,84 @@ impl Model {
                 let shares_kv = w.ratio != 0 && w.kv_owner != l;
                 let mut sliced_here = false;
                 if folded_tail && l == replay_cut {
-                    let mut g0 = 0u32;
-                    while g0 < live_orig {
-                        let gn = K_ATTN_BATCH.min(live_orig - g0);
-                        if !unsafe {
-                            self.bops.kv_commit.unwrap()(
+                    let mut used_split_tail = false;
+                    if can_split_tail {
+                        let kv_tok_start = tail_off.saturating_sub(self.cfg.sliding);
+                        let kv_tok_count = live_orig - kv_tok_start;
+                        if unsafe {
+                            self.bops.attn_kv_tail.unwrap()(
                                 self.bops.ctx,
-                                l,
-                                g0,
-                                gn,
-                                pos0 + g0,
+                                w.wkv.gpu,
+                                w.kv_norm_gpu,
+                                kv_tok_start,
+                                kv_tok_count,
+                                e as u64,
                                 w_qk,
                                 rot,
+                                rd,
+                                self.cfg.rms_eps,
+                            )
+                        } {
+                            let mut g0 = 0u32;
+                            while g0 < kv_tok_count {
+                                let gn = K_ATTN_BATCH.min(kv_tok_count - g0);
+                                if !unsafe {
+                                    self.bops.kv_commit.unwrap()(
+                                        self.bops.ctx,
+                                        l,
+                                        g0,
+                                        gn,
+                                        pos0 + kv_tok_start + g0,
+                                        w_qk,
+                                        rot,
+                                    )
+                                } {
+                                    return false;
+                                }
+                                g0 += K_ATTN_BATCH;
+                            }
+                            used_split_tail = true;
+                        } else if !unsafe {
+                            self.bops.attn_qkv.unwrap()(
+                                self.bops.ctx,
+                                w.wq_a.gpu,
+                                w.wq_b.gpu,
+                                w.q_norm_gpu,
+                                w.wkv.gpu,
+                                w.kv_norm_gpu,
+                                e as u64,
+                                qr as u64,
+                                nh,
+                                w_qk,
+                                rot,
+                                rd,
+                                self.cfg.rms_eps,
+                                ptr::null_mut(),
+                                true,
                             )
                         } {
                             return false;
                         }
-                        g0 += K_ATTN_BATCH;
+                    }
+                    if !used_split_tail {
+                        let mut g0 = 0u32;
+                        while g0 < live_orig {
+                            let gn = K_ATTN_BATCH.min(live_orig - g0);
+                            if !unsafe {
+                                self.bops.kv_commit.unwrap()(
+                                    self.bops.ctx,
+                                    l,
+                                    g0,
+                                    gn,
+                                    pos0 + g0,
+                                    w_qk,
+                                    rot,
+                                )
+                            } {
+                                return false;
+                            }
+                            g0 += K_ATTN_BATCH;
+                        }
                     }
                     let owner_nc = s.layer[w.kv_owner as usize].n_comp;
                     {
@@ -1223,44 +1362,102 @@ impl Model {
                             }
                         }
                     }
-                    if !unsafe {
-                        self.bops.slice_tail.unwrap()(
-                            self.bops.ctx,
-                            tail_off,
-                            tail_keep,
-                            e,
-                            hc,
-                            nh,
-                            w_qk,
-                            qr,
-                        )
-                    } {
-                        return false;
-                    }
-                    live = tail_keep;
-                    pos0 += tail_off;
-                    base_cur += tail_off;
-                    sliced_here = true;
-                    if !unsafe {
-                        self.bops.attn_qkv.unwrap()(
-                            self.bops.ctx,
-                            w.wq_a.gpu,
-                            w.wq_b.gpu,
-                            w.q_norm_gpu,
-                            w.wkv.gpu,
-                            w.kv_norm_gpu,
-                            e as u64,
-                            qr as u64,
-                            nh,
-                            w_qk,
-                            rot,
-                            rd,
-                            self.cfg.rms_eps,
-                            ptr::null_mut(),
-                            true,
-                        )
-                    } {
-                        return false;
+                    if used_split_tail {
+                        if !unsafe {
+                            self.bops.slice_tail_ex.unwrap()(
+                                self.bops.ctx,
+                                tail_off,
+                                tail_keep,
+                                e,
+                                hc,
+                                nh,
+                                w_qk,
+                                qr,
+                                true,
+                            )
+                        } {
+                            return false;
+                        }
+                        live = tail_keep;
+                        pos0 += tail_off;
+                        base_cur += tail_off;
+                        sliced_here = true;
+                        if !unsafe {
+                            self.bops.attn_q_only.unwrap()(
+                                self.bops.ctx,
+                                w.wq_a.gpu,
+                                w.wq_b.gpu,
+                                w.q_norm_gpu,
+                                e as u64,
+                                qr as u64,
+                                nh,
+                                w_qk,
+                                rot,
+                                rd,
+                                self.cfg.rms_eps,
+                                true,
+                            )
+                        } && !unsafe {
+                            self.bops.attn_qkv.unwrap()(
+                                self.bops.ctx,
+                                w.wq_a.gpu,
+                                w.wq_b.gpu,
+                                w.q_norm_gpu,
+                                w.wkv.gpu,
+                                w.kv_norm_gpu,
+                                e as u64,
+                                qr as u64,
+                                nh,
+                                w_qk,
+                                rot,
+                                rd,
+                                self.cfg.rms_eps,
+                                ptr::null_mut(),
+                                true,
+                            )
+                        } {
+                            return false;
+                        }
+                    } else {
+                        if !unsafe {
+                            self.bops.slice_tail.unwrap()(
+                                self.bops.ctx,
+                                tail_off,
+                                tail_keep,
+                                e,
+                                hc,
+                                nh,
+                                w_qk,
+                                qr,
+                            )
+                        } {
+                            return false;
+                        }
+                        live = tail_keep;
+                        pos0 += tail_off;
+                        base_cur += tail_off;
+                        sliced_here = true;
+                        if !unsafe {
+                            self.bops.attn_qkv.unwrap()(
+                                self.bops.ctx,
+                                w.wq_a.gpu,
+                                w.wq_b.gpu,
+                                w.q_norm_gpu,
+                                w.wkv.gpu,
+                                w.kv_norm_gpu,
+                                e as u64,
+                                qr as u64,
+                                nh,
+                                w_qk,
+                                rot,
+                                rd,
+                                self.cfg.rms_eps,
+                                ptr::null_mut(),
+                                true,
+                            )
+                        } {
+                            return false;
+                        }
                     }
                 }
 
@@ -2151,6 +2348,42 @@ impl Model {
         let e = self.cfg.n_embd;
         let hc = self.cfg.hc_mult;
         let eu = e as usize;
+        if let Some(last_tok_head) = self.bops.last_tok_head {
+            let hc_head_ok = if self.hc_head_fn.is_present() {
+                self.hc_head_fn.gpu >= 0
+                    && self.hc_head_scale_gpu >= 0
+                    && self.hc_head_base_gpu >= 0
+            } else {
+                self.cfg.v41
+            };
+            if self.head.is_present()
+                && self.head.gpu >= 0
+                && self.out_norm_gpu >= 0
+                && hc_head_ok
+            {
+                logits.clear();
+                logits.resize(self.cfg.vocab as usize, 0.0);
+                if unsafe {
+                    last_tok_head(
+                        self.bops.ctx,
+                        self.head.gpu,
+                        self.out_norm_gpu,
+                        self.hc_head_fn.gpu,
+                        self.hc_head_scale_gpu,
+                        self.hc_head_base_gpu,
+                        live - 1,
+                        self.cfg.vocab as u64,
+                        e as u64,
+                        hc,
+                        self.cfg.rms_eps,
+                        self.cfg.hc_eps,
+                        logits.as_mut_ptr(),
+                    )
+                } {
+                    return true;
+                }
+            }
+        }
         let Some(hc_read) = self.bops.hc_read else {
             return false;
         };

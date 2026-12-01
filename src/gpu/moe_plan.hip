@@ -369,30 +369,42 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     if (L.tc[i]) atomicAdd(&s_gtot[i / NE], L.tc[i]);
   aff::lds_barrier();
   wg_excl_scan(L.tc, L.tmp, NE, 8u);
-  if (!threadIdx.x)
+  __shared__ uint32_t s_npref, s_elig;
+  if (!threadIdx.x) {
+    s_npref = 0u;
+    s_elig = 0u;
     for (uint32_t cls = 0; cls < 2; ++cls)
       s_ntile[cls] = s_gtot[cls * 4] + s_gtot[cls * 4 + 1] + s_gtot[cls * 4 + 2] +
                      s_gtot[cls * 4 + 3];
+  }
   aff::lds_barrier();
 
   const uint32_t cap = a.tile_cap;
   const bool custom_caps = a.plane_stride > 0u;
   const uint32_t pstride = custom_caps ? a.plane_stride : 8u * cap;
-  const bool rank_pref = (a.pref_slab && a.pref_src && a.pref_cap > 0u &&
-                          n_uniq > n_res && (n_uniq - n_res) > a.pref_cap);
+  const bool pref_on = (a.pref_slab && a.pref_src && a.pref_cap > 0u && n_uniq > n_res);
+  const bool rank_pref = pref_on && (a.pref_min_tok > 0u || (n_uniq - n_res) > a.pref_cap);
   if (rank_pref) {
     for (uint32_t j = n_res + threadIdx.x; j < n_uniq; j += kPlanThreads) {
       const uint32_t e = L.uniq[j];
       const uint32_t ce = L.counts[e];
+      if (ce < a.pref_min_tok) {
+        L.fill[e] = kNone;
+        continue;
+      }
+      atomicAdd(&s_elig, 1u);
       uint32_t r = 0u;
       for (uint32_t k = n_res; k < n_uniq; ++k) {
         const uint32_t ek = L.uniq[k];
         const uint32_t ck = L.counts[ek];
-        if (ck > ce || (ck == ce && ek < e)) ++r;
+        if (ck >= a.pref_min_tok && (ck > ce || (ck == ce && ek < e))) ++r;
       }
       L.fill[e] = (r < a.pref_cap) ? r : kNone;
     }
     aff::lds_barrier();
+    if (!threadIdx.x) s_npref = s_elig < a.pref_cap ? s_elig : a.pref_cap;
+  } else if (pref_on) {
+    if (!threadIdx.x) s_npref = n_uniq - n_res;
   }
   for (uint32_t j = threadIdx.x; j < n_uniq; j += kPlanThreads) {
     const uint32_t e = L.uniq[j], c = L.counts[e], cls = (j < n_res) ? 0u : 1u;
@@ -402,7 +414,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     const uint32_t q = c / wmax, r = c % wmax;
     const uint64_t pv = plc[e];
     uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
-    if (cls == 1u && a.pref_slab && a.pref_src) {
+    if (cls == 1u && a.pref_slab && a.pref_src && a.pref_cap > 0u) {
       const uint32_t pidx = rank_pref ? L.fill[e] : (j - n_res);
       if (pidx < a.pref_cap) {
         a.pref_src[pidx] = base;
@@ -526,6 +538,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     a.status->n_res = n_res;
     a.status->n_uniq = n_uniq;
     a.status->n_tiles = s_ntile[0] + s_ntile[1];
+    a.status->n_pref = s_npref;
     for (uint32_t b = 0; b < 8u; ++b) a.counts[b] = s_gtot[b];
     // An overflowing class is a bug in the host's bound, and it has already silently dropped tiles
     // by the time anyone can read this — so it is recorded beside `bad` rather than clamped, and
@@ -782,7 +795,8 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     const uint32_t e = L.uniq[j], c = L.counts[e], cls = (j < n_res) ? 0u : 1u;
     const uint64_t pv = plc[e];
     uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
-    if (cls == 1u && a.pref_slab && a.pref_src && (j - n_res) < a.pref_cap) {
+    if (cls == 1u && a.pref_slab && a.pref_src && a.pref_min_tok == 0u &&
+        (j - n_res) < a.pref_cap) {
       const uint32_t pidx = j - n_res;
       a.pref_src[pidx] = base;
       base = a.pref_slab + (size_t)pidx * a.shard.stride;
@@ -919,6 +933,10 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
       n_tiles += s_gtot[b];
     }
     a.status->n_tiles = n_tiles;
+    const uint32_t n_pool = (n_uniq > n_res) ? (n_uniq - n_res) : 0u;
+    a.status->n_pref = (a.pref_slab && a.pref_src && a.pref_cap > 0u && a.pref_min_tok == 0u)
+                           ? (n_pool < a.pref_cap ? n_pool : a.pref_cap)
+                           : 0u;
     for (uint32_t g = 0u; g < 8u; ++g) {
       const uint32_t gcap = custom_caps ? a.group_cap[g] : cap;
       if (s_gtot[g] > gcap) a.status->over = 1u;
@@ -977,7 +995,10 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
     const char* s = std::getenv("AFF_MOE_PLAN_NARROW");
     return !s || !*s || std::strcmp(s, "0") != 0;
   }());
-  if (narrow_on && a.nb_tok <= kMoePlanNarrowMaxTok &&
+  const bool pref_needs_rank =
+      (a.pref_slab && a.pref_src && a.pref_cap > 0u && a.pref_min_tok > 0u &&
+       a.pref_min_tok <= a.nb_tok);
+  if (narrow_on && !pref_needs_rank && a.nb_tok <= kMoePlanNarrowMaxTok &&
       (uint64_t)a.nb_tok * a.k <= kMoePlanNarrowMaxSlots) {
     const size_t dyn_lds = moe_plan_narrow_lds_bytes(a.n_expert, a.nb_tok);
     constexpr size_t kNarrowStaticLds = kMoePlanNarrowMaxSlots * sizeof(uint32_t) + 256u;
@@ -1021,8 +1042,7 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
 __global__ __launch_bounds__(256) void moe_prefetch_pack_kernel(
     uint8_t* __restrict__ pref_slab, const uint8_t* const* __restrict__ pref_src,
     const MoePlanStatus* __restrict__ status, uint32_t stride, uint32_t pref_cap) {
-  const uint32_t n_pool = status->n_uniq > status->n_res ? (status->n_uniq - status->n_res) : 0u;
-  const uint32_t n = n_pool < pref_cap ? n_pool : pref_cap;
+  const uint32_t n = status->n_pref < pref_cap ? status->n_pref : pref_cap;
   const uint32_t pidx = blockIdx.y;
   if (pidx >= n) return;
   const uint8_t* __restrict__ src = pref_src[pidx];
@@ -1033,7 +1053,7 @@ __global__ __launch_bounds__(256) void moe_prefetch_pack_kernel(
   uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
   for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < n_vec;
        i += gridDim.x * blockDim.x) {
-    d4[i] = s4[i];
+    d4[i] = aff::load_uint4_nt<true>(&s4[i]);
   }
 }
 

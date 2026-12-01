@@ -608,7 +608,7 @@ struct GemmJobsArgs {
 // same reason: a grouped wrapper maps blockIdx.x through a job table so several weight matrices
 // sharing an activation are one launch, and this is far too much staging code to keep two of.
 template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, uint32_t MTW = 1u,
-          int CACHE_MODE = 0>
+          int CACHE_MODE = 0, bool PingPongPrefill = true>
 __device__ __forceinline__ void gemm_fp8_body(
     const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Sw, const uint8_t* __restrict__ Xp,
     const float* __restrict__ Sx, float* __restrict__ Y, float* __restrict__ FinalY,
@@ -620,7 +620,7 @@ __device__ __forceinline__ void gemm_fp8_body(
   constexpr int kCacheMode = (NT == 1u) ? CACHE_MODE : 0;
   constexpr bool kNtLoad = (kCacheMode == 1);
   constexpr bool kBufV2 = (kCacheMode == 2);
-  constexpr bool kPingPong = PS && (NT == 1u) && kBufV2;
+  constexpr bool kPingPong = PS && (((NT == 1u) && kBufV2) || (PingPongPrefill && (NT == 8u)));
   constexpr uint32_t kMWaves = (MTW == 2u) ? 4u : MW;
   constexpr uint32_t kNWaves = (MTW == 2u) ? 2u : 1u;
   constexpr uint32_t kMWTiles = MTW;
@@ -909,25 +909,73 @@ __device__ __forceinline__ void gemm_fp8_body(
         if (rlo < rhi && clo < chi) {
           const size_t plane = (size_t)ws_rows * nb;
           const uint32_t ksplit = gridDim.z;
-          const uint32_t total_el = (rhi - rlo) * ncols;
-          for (uint32_t idx = tid; idx < total_el; idx += MW * kWave) {
-            const uint32_t r = rlo + idx / ncols;
-            const uint32_t col = clo + idx % ncols;
-            const size_t o = (size_t)r * nb + col;
-            const float* __restrict__ p = Y + o;
-            constexpr uint32_t U = 8;
-            float acc = 0.0f;
-            uint32_t z = 0;
-            for (; z + U <= ksplit; z += U) {
-              float v[U];
+          const uint32_t nrows = rhi - rlo;
+          const uint32_t vec_cols = ncols & ~3u;
+          const bool vec4_ok = (ncols >= 4u) && ((nb & 3u) == 0u) && ((plane & 3u) == 0u) &&
+                               ((clo & 3u) == 0u) && (((uintptr_t)Y & 15u) == 0u) &&
+                               (((uintptr_t)FinalY & 15u) == 0u);
+          if (vec4_ok) {
+            const uint32_t nvec = vec_cols >> 2;
+            const uint32_t total_v = nrows * nvec;
+            for (uint32_t idx = tid; idx < total_v; idx += MW * kWave) {
+              const uint32_t r = rlo + idx / nvec;
+              const uint32_t col = clo + (idx % nvec) * 4u;
+              const size_t o = (size_t)r * nb + col;
+              const float* __restrict__ p = Y + o;
+              constexpr uint32_t U = 8;
+              float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+              uint32_t z = 0;
+              for (; z + U <= ksplit; z += U) {
+                float4 v[U];
 #pragma unroll
-              for (uint32_t u = 0; u < U; ++u) v[u] = p[(size_t)(z + u) * plane];
+                for (uint32_t u = 0; u < U; ++u) v[u] = *(const float4*)(p + (size_t)(z + u) * plane);
 #pragma unroll
-              for (uint32_t u = 0; u < U; ++u) acc += v[u];
+                for (uint32_t u = 0; u < U; ++u) {
+                  acc.x += v[u].x;
+                  acc.y += v[u].y;
+                  acc.z += v[u].z;
+                  acc.w += v[u].w;
+                }
+              }
+              for (; z < ksplit; ++z) {
+                const float4 v = *(const float4*)(p + (size_t)z * plane);
+                acc.x += v.x;
+                acc.y += v.y;
+                acc.z += v.z;
+                acc.w += v.w;
+              }
+              if (accum) {
+                const float4 cur = *(const float4*)(FinalY + o);
+                *(float4*)(FinalY + o) =
+                    make_float4(cur.x + acc.x, cur.y + acc.y, cur.z + acc.z, cur.w + acc.w);
+              } else {
+                *(float4*)(FinalY + o) = acc;
+              }
             }
-            for (; z < ksplit; ++z) acc += p[(size_t)z * plane];
-            if (accum) FinalY[o] += acc;
-            else       FinalY[o]  = acc;
+          }
+          const uint32_t tail_cols = vec4_ok ? (ncols - vec_cols) : ncols;
+          if (tail_cols > 0u) {
+            const uint32_t tail_clo = vec4_ok ? (clo + vec_cols) : clo;
+            const uint32_t total_el = nrows * tail_cols;
+            for (uint32_t idx = tid; idx < total_el; idx += MW * kWave) {
+              const uint32_t r = rlo + idx / tail_cols;
+              const uint32_t col = tail_clo + idx % tail_cols;
+              const size_t o = (size_t)r * nb + col;
+              const float* __restrict__ p = Y + o;
+              constexpr uint32_t U = 8;
+              float acc = 0.0f;
+              uint32_t z = 0;
+              for (; z + U <= ksplit; z += U) {
+                float v[U];
+#pragma unroll
+                for (uint32_t u = 0; u < U; ++u) v[u] = p[(size_t)(z + u) * plane];
+#pragma unroll
+                for (uint32_t u = 0; u < U; ++u) acc += v[u];
+              }
+              for (; z < ksplit; ++z) acc += p[(size_t)z * plane];
+              if (accum) FinalY[o] += acc;
+              else       FinalY[o]  = acc;
+            }
           }
         }
       }
@@ -946,7 +994,7 @@ inline uint32_t gemm_swizzle_group_m() {
 }
 
 template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, uint32_t MTW = 1u,
-          int CACHE_MODE = 0>
+          int CACHE_MODE = 0, bool PingPongPrefill = true>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((NT == 8u && MW == 8u && FK == 64u) ? 8 : 1,
                                    (NT == 8u && MW == 8u && FK == 64u) ? 8 : 16)))
@@ -973,14 +1021,14 @@ __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_kernel(
   const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
   const uint32_t ws_rows = ck ? rows : 0u;
   const uint32_t tile_id = by * gridDim.x + bx;
-  gemm_fp8_body<Full, PS, NT, MW, FK, MTW, CACHE_MODE>(
+  gemm_fp8_body<Full, PS, NT, MW, FK, MTW, CACHE_MODE, PingPongPrefill>(
       Wp, Sw, Xp, Sx, Y, FinalY, Ctr, rows, cols, nb, sc_cols, x_off, w_row_off, x_ld, sx_ld,
       accum, bx, by, kbeg, kend, ws_rows, tile_id);
 }
 
 // Several fp8 weight matrices against one activation, one launch. See batch_gemm_multi_kernel.
 template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, int CACHE_MODE = 0,
-          uint32_t MTW = 1u>
+          uint32_t MTW = 1u, bool PingPongPrefill = true>
 __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_multi_kernel(
     GemmJobsArgs J, const uint8_t* __restrict__ Xp, const float* __restrict__ Sx,
     float* __restrict__ FinalY0, unsigned int* __restrict__ Ctr, uint32_t cols, uint32_t nb,
@@ -994,7 +1042,7 @@ __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_multi_kernel(
   const size_t band_off = (size_t)(y_job - (const float*)J.y[0]);
   float* const final_job = (ck && FinalY0) ? (FinalY0 + band_off) : nullptr;
   const uint32_t tile_id = blockIdx.y * gridDim.x + blockIdx.x;
-  gemm_fp8_body<Full, PS, NT, MW, FK, MTW, CACHE_MODE>(
+  gemm_fp8_body<Full, PS, NT, MW, FK, MTW, CACHE_MODE, PingPongPrefill>(
       (const uint8_t*)J.w[j], J.s[j], Xp, Sx, y_job, final_job, Ctr, J.rows[j], cols, nb, sc_cols,
       J.xoff[j], J.woff[j], x_ld, sx_ld, 0, blockIdx.x - tbeg, blockIdx.y, kbeg, kend,
       ck ? total : 0u, tile_id);
@@ -5301,6 +5349,13 @@ inline bool fp8_prefill_4x2_enabled() {
   return on;
 }
 
+inline bool aff_gemm_prefill_pp_enabled() {
+  return AFF_CACHED_ENV_BOOL(gemm_prefill_pp, []() {
+    const char* s = std::getenv("AFF_GEMM_PREFILL_PP");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
+}
+
 inline bool fp8_split_inline_enabled() {
   static const bool on = [] {
     const char* s = std::getenv("AFF_FP8_SPLIT_INLINE");
@@ -5408,20 +5463,21 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
   const hipStream_t st = (hipStream_t)stream;
   float* const final_y0 = ksplit > 1 ? jobs[0].y : nullptr;
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
+  const bool prefill_pp = !narrow && preshuffled && aff_gemm_prefill_pp_enabled();
   const int cache_mode = narrow
       ? (aff::dense_nt_load_enabled()
              ? 1
              : ((buf_fit && fp8_gemm_v2_enabled() && aff::gfx12_cache_hints_enabled()) ? 2 : 0))
       : 0;
-#define AFF_F8M_MTW(f, ps, nt_, mw_, fk_, cm, mtw_)                                                \
-  AFF_BLAUNCH((batch_gemm_fp8_multi_kernel<f, ps, nt_, mw_, fk_, cm, mtw_>), grid,                \
+#define AFF_F8M_MTW(f, ps, nt_, mw_, fk_, cm, mtw_, pp_)                                           \
+  AFF_BLAUNCH((batch_gemm_fp8_multi_kernel<f, ps, nt_, mw_, fk_, cm, mtw_, pp_>), grid,            \
               dim3(mw_ * kWave), 0, st, J, X, Sx, final_y0, ctr_buf, cols, nb, sc_cols, x_ld,     \
               sx_ld, ck, total)
 #define AFF_F8M(f, ps, mw_, fk_)                                                                   \
   do {                                                                                             \
-    if (cache_mode == 2)      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 2, 1u);                             \
-    else if (cache_mode == 1) AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 1, 1u);                             \
-    else                      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 0, 1u);                             \
+    if (cache_mode == 2)      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 2, 1u, false);                      \
+    else if (cache_mode == 1) AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 1, 1u, false);                      \
+    else                      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 0, 1u, false);                      \
   } while (0)
 #define AFF_F8M_FK(f, ps, mw_)                                                                     \
   do {                                                                                             \
@@ -5431,8 +5487,13 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
 #define AFF_F8M_MW(f, ps)                                                                          \
   do {                                                                                             \
     if (!narrow) {                                                                                 \
-      if (prefill_4x2) AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 2u);                          \
-      else             AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 1u);                          \
+      if (ps && prefill_pp) {                                                                      \
+        if (prefill_4x2) AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 2u, true);                  \
+        else             AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 1u, true);                  \
+      } else {                                                                                     \
+        if (prefill_4x2) AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 2u, false);                 \
+        else             AFF_F8M_MTW(f, ps, kFNTiles, kFWaves, kFK, 0, 1u, false);                 \
+      }                                                                                            \
     }                                                                                              \
     else if (mw == 1u) AFF_F8M_FK(f, ps, 1u);                                                      \
     else if (mw == 2u) AFF_F8M_FK(f, ps, 2u);                                                      \
@@ -5519,21 +5580,22 @@ void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, c
   const bool full = (rows % fm == 0) && (nb % fn == 0) && (cols % 128 == 0);
   if (narrow && (cols % kFKNarrow) != 0) { aff::ui::fatal("batch_gemm_fp8: cols=%u is not a multiple of %u\n", cols, kFKNarrow); std::abort(); }
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
+  const bool prefill_pp = !narrow && preshuffled && aff_gemm_prefill_pp_enabled();
   const bool v2_ok = narrow && fp8_gemm_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
                      ((uint64_t)(w_row_off + rows) * cols <= 0xffffff00ull);
   const int cache_mode = narrow ? (aff::dense_nt_load_enabled() ? 1 : (v2_ok ? 2 : 0)) : 0;
   const uint32_t group_m = gemm_swizzle_group_m();
 // FK: a whole 256-byte cacheline a row when cols % 256 == 0, 128 for odd multiples of 128, and 64
 // for the wide prefill instantiation.
-#define AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, mtw_, cm_)                                          \
-  AFF_BLAUNCH((batch_gemm_fp8_kernel<f, ps, nt_, mw_, fk_, mtw_, cm_>), grid, dim3(mw_ * kWave),   \
-              0, (hipStream_t)stream, W, Sw, X, Sx, dst, final_y, ctr_buf, rows, cols, nb,         \
-              sc_cols, x_off, w_row_off, x_ld, sx_ld, accum ? 1 : 0, ck, group_m)
+#define AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, mtw_, cm_, pp_)                                      \
+  AFF_BLAUNCH((batch_gemm_fp8_kernel<f, ps, nt_, mw_, fk_, mtw_, cm_, pp_>), grid,                 \
+              dim3(mw_ * kWave), 0, (hipStream_t)stream, W, Sw, X, Sx, dst, final_y, ctr_buf,      \
+              rows, cols, nb, sc_cols, x_off, w_row_off, x_ld, sx_ld, accum ? 1 : 0, ck, group_m)
 #define AFF_GEMM_F8(f, ps, nt_, mw_, fk_)                                                          \
   do {                                                                                             \
-    if (cache_mode == 2)      AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 2);                        \
-    else if (cache_mode == 1) AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 1);                        \
-    else                      AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 0);                        \
+    if (cache_mode == 2)      AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 2, false);                 \
+    else if (cache_mode == 1) AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 1, false);                 \
+    else                      AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 0, false);                 \
   } while (0)
 #define AFF_GEMM_F8_FK(f, ps, nt_, mw_)                                                           \
   do {                                                                                            \
@@ -5542,10 +5604,15 @@ void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, c
   } while (0)
 #define AFF_GEMM_F8_MW(f, ps)                                                                     \
   do {                                                                                            \
-    if (!narrow) {                                                                                \
-      if (prefill_4x2) AFF_GEMM_F8_MTW(f, ps, kFNTiles, kFWaves, kFK, 2u, 0);                     \
-      else             AFF_GEMM_F8_MTW(f, ps, kFNTiles, kFWaves, kFK, 1u, 0);                     \
-    }                                                                                             \
+    if (!narrow) {                                                                                 \
+      if (ps && prefill_pp) {                                                                      \
+        if (prefill_4x2) AFF_GEMM_F8_MTW(f, ps, kFNTiles, kFWaves, kFK, 2u, 0, true);              \
+        else             AFF_GEMM_F8_MTW(f, ps, kFNTiles, kFWaves, kFK, 1u, 0, true);              \
+      } else {                                                                                     \
+        if (prefill_4x2) AFF_GEMM_F8_MTW(f, ps, kFNTiles, kFWaves, kFK, 2u, 0, false);             \
+        else             AFF_GEMM_F8_MTW(f, ps, kFNTiles, kFWaves, kFK, 1u, 0, false);             \
+      }                                                                                            \
+    }                                                                                              \
     else if (mw == 1u)  AFF_GEMM_F8_FK(f, ps, 1u, 1u);                                            \
     else if (mw == 2u)  AFF_GEMM_F8_FK(f, ps, 1u, 2u);                                            \
     else if (mw == 4u)  AFF_GEMM_F8_FK(f, ps, 1u, 4u);                                            \

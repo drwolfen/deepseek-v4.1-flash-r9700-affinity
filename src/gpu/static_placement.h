@@ -345,6 +345,11 @@ public:
     ext_ba8_narrow_[dv] = ba8_narrow;
     ext_ba8_narrow_bytes_[dv] = bytes;
   }
+  void set_pref_by_arena(size_t dv, void* ptr, size_t bytes) {
+    if (dv >= 8) return;
+    pref_by_ptr_[dv] = ptr;
+    pref_by_bytes_[dv] = bytes;
+  }
 
   // W4: Decode-only VRAM loan over idle prefill arena tails + bounded prefill SDMA stager.
   struct LoanRange { void* ptr = nullptr; size_t bytes = 0; };
@@ -707,6 +712,8 @@ private:
   uint8_t* d_pref_slab_[8] = {};
   const uint8_t** d_pref_src_[8] = {};
   uint32_t pref_cap_ = 0;
+  void* pref_by_ptr_[8] = {};
+  size_t pref_by_bytes_[8] = {};
   std::vector<uint64_t> loan_addr_;           // [dv * n_total + idx] -> ptr (256-aligned) or 0
   bool loan_eligible_ = false;
   bool loan_any_active_ = false;

@@ -474,6 +474,58 @@ pub struct BatchOps {
         Option<unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32, u32) -> bool>,
     pub draft_graph_begin: Option<unsafe extern "C" fn(*mut c_void, u32, u32, bool) -> bool>,
     pub draft_graph_end: Option<unsafe extern "C" fn(*mut c_void, u32, u32, bool, bool) -> bool>,
+    pub begin_ids_uva:
+        Option<unsafe extern "C" fn(*mut c_void, u32, u32, *const u32, u32, u32) -> bool>,
+    pub attn_kv_tail: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            i32,
+            i32,
+            u32,
+            u32,
+            u64,
+            u32,
+            u32,
+            RopeDerived,
+            f32,
+        ) -> bool,
+    >,
+    pub attn_q_only: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            u64,
+            u64,
+            u32,
+            u32,
+            u32,
+            RopeDerived,
+            f32,
+            bool,
+        ) -> bool,
+    >,
+    pub slice_tail_ex: Option<
+        unsafe extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32, u32, bool) -> bool,
+    >,
+    pub last_tok_head: Option<
+        unsafe extern "C" fn(
+            *mut c_void,
+            i32,
+            i32,
+            i32,
+            i32,
+            i32,
+            u32,
+            u64,
+            u64,
+            u32,
+            f32,
+            f32,
+            *mut f32,
+        ) -> bool,
+    >,
     pub ctx: *mut c_void,
 }
 
@@ -552,6 +604,6 @@ mod tests {
         assert_eq!(size_of::<CompressArgs>(), 144);
         assert_eq!(size_of::<IndexArgs>(), 120);
         assert_eq!(size_of::<DenseOps>(), 39 * size_of::<*const ()>());
-        assert_eq!(size_of::<BatchOps>(), 44 * size_of::<*const ()>());
+        assert_eq!(size_of::<BatchOps>(), 49 * size_of::<*const ()>());
     }
 }

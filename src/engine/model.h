@@ -766,6 +766,19 @@ public:
     bool (*draft_graph_begin)(void* ctx, uint32_t B, uint32_t stage, bool with_collapse) = nullptr;
     bool (*draft_graph_end)(void* ctx, uint32_t B, uint32_t stage, bool with_collapse,
                             bool body_ok) = nullptr;
+    bool (*begin_ids_uva)(void* ctx, uint32_t n_live, uint32_t pos0, const uint32_t* ids,
+                          uint32_t n_embd, uint32_t n_hc) = nullptr;
+    bool (*attn_kv_tail)(void* ctx, int32_t kv, int32_t kvnorm, uint32_t tok_start,
+                         uint32_t tok_count, uint64_t hidden, uint32_t width, uint32_t n_rot,
+                         RopeDerived rope, float eps) = nullptr;
+    bool (*attn_q_only)(void* ctx, int32_t qa, int32_t qb, int32_t qnorm, uint64_t hidden,
+                        uint64_t qr, uint32_t n_head, uint32_t width, uint32_t n_rot,
+                        RopeDerived rope, float eps, bool allow_q_e4m3) = nullptr;
+    bool (*slice_tail_ex)(void* ctx, uint32_t off, uint32_t keep, uint32_t n_embd, uint32_t n_hc,
+                          uint32_t n_head, uint32_t width, uint32_t qr_dim, bool skip_q) = nullptr;
+    bool (*last_tok_head)(void* ctx, int32_t head, int32_t nw, int32_t fn, int32_t sv, int32_t bv,
+                          uint32_t tok_idx, uint64_t vocab, uint64_t n_embd, uint32_t n_hc,
+                          float hc_eps, float rms_eps, float* logits_out) = nullptr;
     void* ctx = nullptr;
   };
   void set_batch_ops(const BatchOps& b) { bops_ = b; }

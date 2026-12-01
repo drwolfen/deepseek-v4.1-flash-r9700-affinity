@@ -160,7 +160,8 @@ public:
   // Compact live tokens [off, off + keep) -> [0, keep) across active batch buffers when prefill
   // slices down to a narrow decode/verify tail mid-forward. Updates b_live_, b_nb_, and b_pos0_.
   bool     batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, uint32_t n_hc,
-                            uint32_t n_head, uint32_t width, uint32_t qr_dim);
+                            uint32_t n_head, uint32_t width, uint32_t qr_dim,
+                            bool skip_q = false);
   static bool slice_tail_cb(void* ctx, uint32_t off, uint32_t keep, uint32_t n_embd,
                             uint32_t n_hc, uint32_t n_head, uint32_t width, uint32_t qr_dim);
 
@@ -333,6 +334,7 @@ public:
   void moe_ext_arenas(size_t rank, void** bydn_ptr, size_t* bydn_bytes, void** ba8_ptr,
                       size_t* ba8_bytes, void** ba8_narrow_ptr = nullptr,
                       size_t* ba8_narrow_bytes = nullptr) const;
+  void moe_pref_arena(size_t rank, void** ptr, size_t* bytes) const;
 
   // Everything the DSpark draft allocates, after batch_init and before static placement. `tap_in`
   // is n_embd * the tap count — main_proj's input width. Until this runs every draft entry point
@@ -657,6 +659,8 @@ private:
   bool     batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint16_t* row0_bf16,
                                   const uint16_t* noise_bf16, uint32_t noise_tok, uint32_t n_embd,
                                   uint32_t n_hc);
+  bool     batch_begin_ids_uva(uint32_t n_live, uint32_t pos0, const uint32_t* ids,
+                               uint32_t n_embd, uint32_t n_hc);
   bool     batch_hc_pre(int32_t fn, int32_t sv, int32_t bv, int32_t nw, uint32_t n_embd,
                         uint32_t n_hc, uint32_t iters, float hc_eps, float rms_eps,
                         float* norm_host);
@@ -664,6 +668,17 @@ private:
                           uint64_t hidden, uint64_t qr, uint32_t n_head, uint32_t width,
                           uint32_t n_rot, RopeDerived rope, float eps, float* qrnorm_host,
                           bool allow_q_e4m3 = false);
+  bool     batch_attn_kv_tail(int32_t kv, int32_t kvnorm, uint32_t tok_start, uint32_t tok_count,
+                              uint64_t hidden, uint32_t width, uint32_t n_rot, RopeDerived rope,
+                              float eps);
+  bool     batch_attn_q_only(int32_t qa, int32_t qb, int32_t qnorm, uint64_t hidden, uint64_t qr,
+                             uint32_t n_head, uint32_t width, uint32_t n_rot, RopeDerived rope,
+                             float eps, bool allow_q_e4m3 = false);
+  bool     batch_attn_q_norm_proj(size_t d, int32_t qb, int32_t qnorm, uint64_t qr,
+                                  float eps, bool q8);
+  bool     batch_attn_q_rope_tr(size_t d, uint32_t nh, uint32_t width, uint32_t n_rot,
+                                RopeDerived rope, float eps, bool use_q_e4m3,
+                                const char* caller);
   bool     batch_mv_host(int src, const int32_t* h, const uint64_t* rows, uint64_t cols, uint32_t n,
                          float* const* y);
   bool     batch_kv_commit(uint32_t layer, uint32_t b0, uint32_t n, uint32_t pos0, uint32_t width,
@@ -789,6 +804,9 @@ private:
                              uint32_t n_dry_ids, float dry_delta, Model::PosDraw* out);
   bool     batch_head(int32_t h, uint64_t vocab, uint64_t n_embd, uint32_t n, const float* x,
                       uint32_t* ids);
+  bool     batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t sv, int32_t bv,
+                               uint32_t tok_idx, uint64_t vocab, uint64_t n_embd, uint32_t n_hc,
+                               float hc_eps, float rms_eps, float* logits_out);
   bool     draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t cols, uint32_t n,
                       uint32_t tap_row0, float eps);
   bool     draft_kv(uint32_t layer, int32_t kv, int32_t kvnorm, uint32_t n, uint32_t pos0,
@@ -835,6 +853,8 @@ private:
   // quantisation reads.
   bool     quant_act_swiglu(size_t r, const float* g, const float* u, uint32_t dim, float limit);
   bool     q_slot(size_t r, uint32_t dim);      // the destination the three of them share
+  bool     quant_act_tail(size_t r, uint32_t dim, uint32_t col_stride, uint8_t** q8_out,
+                          float** qs_out);
   bool     q_slot_sw(size_t r, uint32_t dim);   // dedicated narrow SwiGLU FP8 buffer preserving norm q8
   // `accum` makes the epilogue add rather than store — the shared expert's down projection writing
   // straight into the sublayer block instead of through a scratch.
@@ -853,9 +873,26 @@ private:
   size_t b_nq_ = 0;
   uint32_t b_vocab_ = 0;                        // 0 until batch_init
   uint32_t b_tapin_ = 0;                        // 0 until draft_init
+  bool     draft_seed_dm_in_by_ = false;
+  bool     vram_loan_reclaimed_ = false;
   void (*prefill_reclaim_pre_cb_)(void*) = nullptr;
   void (*prefill_reclaim_post_cb_)(void*) = nullptr;
   void* prefill_reclaim_ctx_ = nullptr;
+  void reclaim_vram_loan_for_prefill() {
+    if (prefill_reclaim_pre_cb_) {
+      prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
+      vram_loan_reclaimed_ = true;
+    }
+  }
+  void release_vram_loan_for_decode() {
+    if (prefill_reclaim_post_cb_) {
+      vram_loan_reclaimed_ = false;
+      prefill_reclaim_post_cb_(prefill_reclaim_ctx_);
+    }
+  }
+  bool loan_range_clear(size_t lo, size_t hi) const {
+    return (hi == lo) || vram_loan_reclaimed_;
+  }
   bool try_tp_ar_fp8_hc_expand(bool has_control, uint32_t n_embd, uint32_t n_hc);
 };
 

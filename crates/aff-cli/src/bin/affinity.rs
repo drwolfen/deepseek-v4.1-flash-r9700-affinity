@@ -22,7 +22,7 @@ use aff_cli::runtime::{
     RunView,
 };
 use aff_cli::server_mode::run_server;
-use aff_core::{pin_thread_numa0, quant_info_u32, K_SPEC_TOK};
+use aff_core::{init_process_cpuset, pin_thread_numa0, quant_info_u32, K_SPEC_TOK};
 use aff_draft::SuffixSessionPool;
 use aff_engine::model::env_bool_default_on;
 use aff_engine::{
@@ -79,6 +79,7 @@ fn main() -> ExitCode {
         }
     };
 
+    let _ = init_process_cpuset();
     let _ = pin_thread_numa0();
 
     // Early --dump-tokens: needs only the tokenizer, not the 101 GiB container or GPUs.

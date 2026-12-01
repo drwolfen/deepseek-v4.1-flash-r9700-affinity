@@ -41,9 +41,10 @@ impl Model {
         let prof_on = profiling();
         let mut pt = PhaseTimer::begin(prof_on);
 
+        let mut step = 128u32;
         let mut o = 0u32;
         while o < n {
-            let nn = K_SPEC_TOK.min(n - o);
+            let nn = step.min(n - o);
             if !unsafe {
                 draft_proj(
                     self.bops.ctx,
@@ -56,8 +57,13 @@ impl Model {
                     self.cfg.rms_eps,
                 )
             } {
+                if nn > K_SPEC_TOK {
+                    step = K_SPEC_TOK;
+                    continue;
+                }
                 return false;
             }
+            let mut kv_ok = true;
             for st in 0..ns {
                 let w = &d.stage[st as usize];
                 if !unsafe {
@@ -75,10 +81,18 @@ impl Model {
                         self.cfg.rms_eps,
                     )
                 } {
-                    return false;
+                    kv_ok = false;
+                    break;
                 }
             }
-            o += K_SPEC_TOK;
+            if !kv_ok {
+                if nn > K_SPEC_TOK {
+                    step = K_SPEC_TOK;
+                    continue;
+                }
+                return false;
+            }
+            o += nn;
         }
         if prof_on {
             pt.record(&mut self.prof.lock().draft_kv);

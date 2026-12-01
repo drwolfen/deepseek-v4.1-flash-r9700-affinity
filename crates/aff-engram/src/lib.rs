@@ -872,6 +872,7 @@ impl EngramTables {
                 use std::sync::atomic::{AtomicU64, AtomicUsize};
 
                 let t0 = Instant::now();
+                let _ = aff_core::pin_thread_numa1();
                 let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
                 for &(addr, len) in &regions {
                     if stop.load(Ordering::Acquire) {
@@ -904,6 +905,7 @@ impl EngramTables {
                         let _ = std::thread::Builder::new()
                             .name("aff-engram-warm-w".into())
                             .spawn_scoped(scope, move || {
+                                let _ = aff_core::pin_thread_numa1();
                                 let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
                                 loop {
                                     if stop_ref.load(Ordering::Relaxed) {
@@ -1098,7 +1100,7 @@ impl EngramTables {
         };
 
         let total_cols = n_tokens * n_cols;
-        if total_cols < 48 {
+        if total_cols < 48 || rayon::current_thread_index().is_some() {
             for t in 0..n_tokens {
                 let tok_ptr = unsafe { dst.as_mut_ptr().add(t * stride) };
                 let t_ids = unsafe { ids.as_ptr().add(t * n_cols) };

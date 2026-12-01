@@ -35,29 +35,93 @@ pub fn parse_cpulist(text: &str) -> Option<Vec<usize>> {
 }
 
 #[cfg(target_os = "linux")]
-fn node0_mask() -> Option<&'static libc::cpu_set_t> {
-    static MASK: OnceLock<Option<libc::cpu_set_t>> = OnceLock::new();
-    MASK.get_or_init(|| {
-        let text = fs::read_to_string("/sys/devices/system/node/node0/cpulist").ok()?;
-        let cpus = parse_cpulist(&text)?;
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut set);
-            let mut any = false;
-            for cpu in cpus {
-                if cpu < libc::CPU_SETSIZE as usize {
-                    libc::CPU_SET(cpu, &mut set);
-                    any = true;
-                }
-            }
-            if any {
-                Some(set)
-            } else {
-                None
+fn read_node_mask(cpulist_path: &str) -> Option<libc::cpu_set_t> {
+    let text = fs::read_to_string(cpulist_path).ok()?;
+    let cpus = parse_cpulist(&text)?;
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        let mut any = false;
+        for cpu in cpus {
+            if cpu < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(cpu, &mut set);
+                any = true;
             }
         }
-    })
-    .as_ref()
+        if any {
+            Some(set)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn node0_mask() -> Option<&'static libc::cpu_set_t> {
+    static MASK: OnceLock<Option<libc::cpu_set_t>> = OnceLock::new();
+    MASK.get_or_init(|| read_node_mask("/sys/devices/system/node/node0/cpulist"))
+        .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+fn node1_mask() -> Option<&'static libc::cpu_set_t> {
+    static MASK: OnceLock<Option<libc::cpu_set_t>> = OnceLock::new();
+    MASK.get_or_init(|| read_node_mask("/sys/devices/system/node/node1/cpulist"))
+        .as_ref()
+}
+
+#[cfg(target_os = "linux")]
+fn read_process_cpuset() -> Option<libc::cpu_set_t> {
+    unsafe {
+        let mut cur: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut cur);
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut cur) != 0 {
+            return None;
+        }
+        if libc::CPU_COUNT(&cur) > 0 {
+            Some(cur)
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn process_cpuset() -> Option<&'static libc::cpu_set_t> {
+    static MASK: OnceLock<Option<libc::cpu_set_t>> = OnceLock::new();
+    MASK.get_or_init(read_process_cpuset).as_ref()
+}
+
+/// Captures the initial process CPU affinity mask before any thread narrows its mask.
+pub fn init_process_cpuset() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        process_cpuset().is_some()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn intersect_affinity(node_mask: &libc::cpu_set_t) -> Option<(libc::cpu_set_t, usize)> {
+    let base = process_cpuset()?;
+    unsafe {
+        let mut target: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut target);
+        for cpu in 0..(libc::CPU_SETSIZE as usize) {
+            if libc::CPU_ISSET(cpu, base) && libc::CPU_ISSET(cpu, node_mask) {
+                libc::CPU_SET(cpu, &mut target);
+            }
+        }
+        let count = libc::CPU_COUNT(&target);
+        if count <= 0 {
+            None
+        } else {
+            Some((target, count as usize))
+        }
+    }
 }
 
 #[inline]
@@ -79,22 +143,46 @@ pub fn pin_thread_numa0() -> bool {
         let Some(node0) = node0_mask() else {
             return false;
         };
+        let Some((target, _)) = intersect_affinity(node0) else {
+            return false;
+        };
         unsafe {
-            let mut cur: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut cur);
-            if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut cur) != 0 {
-                return false;
-            }
-            let mut target: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut target);
-            for cpu in 0..(libc::CPU_SETSIZE as usize) {
-                if libc::CPU_ISSET(cpu, &cur) && libc::CPU_ISSET(cpu, node0) {
-                    libc::CPU_SET(cpu, &mut target);
-                }
-            }
-            if libc::CPU_COUNT(&target) <= 0 {
-                return false;
-            }
+            libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &target) == 0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// Returns the number of NUMA node 1 CPUs permitted by the calling thread's current affinity mask.
+pub fn numa1_cpu_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(node1) = node1_mask() else {
+            return 0;
+        };
+        intersect_affinity(node1).map_or(0, |(_, count)| count)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Pins the calling thread's CPU affinity to the intersection of its current allowed CPUs
+/// and NUMA node 1. Returns `false` if node 1 has no allowed CPUs or pinning fails.
+pub fn pin_thread_numa1() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(node1) = node1_mask() else {
+            return false;
+        };
+        let Some((target, _)) = intersect_affinity(node1) else {
+            return false;
+        };
+        unsafe {
             libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &target) == 0
         }
     }
@@ -264,5 +352,55 @@ mod tests {
     fn set_thread_mempolicy_rejects_invalid_node() {
         assert_eq!(set_thread_mempolicy_preferred(-1), Err(libc::EINVAL));
         assert_eq!(set_thread_mempolicy_preferred(63), Err(libc::EINVAL));
+    }
+
+    #[test]
+    fn pin_thread_numa1_matches_allowed_node1_cpus() {
+        let _ = init_process_cpuset();
+        std::thread::spawn(|| {
+            let count = numa1_cpu_count();
+            let _ = pin_thread_numa0();
+            assert_eq!(numa1_cpu_count(), count);
+            std::thread::spawn(move || {
+                let pinned = pin_thread_numa1();
+                #[cfg(target_os = "linux")]
+                {
+                    if count == 0 {
+                        assert!(!pinned);
+                    } else {
+                        assert!(pinned);
+                        assert_eq!(numa1_cpu_count(), count);
+                        let node1 = node1_mask().expect("node1 mask must exist when count > 0");
+                        unsafe {
+                            let mut cur: libc::cpu_set_t = std::mem::zeroed();
+                            libc::CPU_ZERO(&mut cur);
+                            assert_eq!(
+                                libc::sched_getaffinity(
+                                    0,
+                                    std::mem::size_of::<libc::cpu_set_t>(),
+                                    &mut cur
+                                ),
+                                0
+                            );
+                            assert_eq!(libc::CPU_COUNT(&cur) as usize, count);
+                            for cpu in 0..(libc::CPU_SETSIZE as usize) {
+                                if libc::CPU_ISSET(cpu, &cur) {
+                                    assert!(libc::CPU_ISSET(cpu, node1));
+                                }
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    assert_eq!(count, 0);
+                    assert!(!pinned);
+                }
+            })
+            .join()
+            .unwrap();
+        })
+        .join()
+        .unwrap();
     }
 }

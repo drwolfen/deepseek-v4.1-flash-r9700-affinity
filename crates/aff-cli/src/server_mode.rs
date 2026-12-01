@@ -750,7 +750,7 @@ fn handle_request(
                     &mut st,
                     None,
                     true,
-                    Some(&mut blk),
+                    None,
                     None,
                 )
             };
@@ -859,7 +859,7 @@ fn handle_request(
                     &mut st,
                     None,
                     true,
-                    Some(&mut blk),
+                    if target == n_pre { Some(&mut blk) } else { None },
                     pv_opt.as_ref(),
                 )
             };

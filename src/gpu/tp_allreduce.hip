@@ -755,6 +755,8 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_staged_kernel(const float* __re
         } else if (spill_out && lo + kTpFp8Group <= n) {
           pk = __float_as_uint(out[lo + lane]);
           mine_scale = out[lo + 32];
+          __builtin_amdgcn_wave_barrier();
+          asm volatile("" ::: "memory");
         } else {
           quant_group(g, mine_scale, pk, false);
         }
@@ -2367,6 +2369,13 @@ static inline bool tp_ar_parity_enabled() {
   }());
 }
 
+static inline bool tp_ar_spill_inplace_enabled() {
+  return AFF_CACHED_ENV_BOOL(tp_ar_spill_inplace, [] {
+    const char* v = std::getenv("AFF_TP_AR_SPILL_INPLACE");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }());
+}
+
 static inline uint32_t tp_ar_flags_cfg() {
   uint32_t f = 0u;
   if (tp_ar_fast_rel_enabled()) f |= kTpArFlagFastRel;
@@ -2471,7 +2480,7 @@ void tp_launch_fp8(TpContext& ctx, float* const* in, float* const* out, int n, i
           push.flags[0] = ctx.flags[q];
           push.wake[0] = ctx.flags[q] + kTpFlagStride;
           set_device(ctx.dev[r]);
-          const bool spill_out = (in[r] != out[r]);
+          const bool spill_out = (in[r] != out[r]) || tp_ar_spill_inplace_enabled();
           if (cache_stage) {
             hipLaunchKernelGGL((tp_ar_fp8_staged_kernel<true>), dim3(nb), dim3(256), 0,
                                (hipStream_t)ctx.stream[r], in[r], push,

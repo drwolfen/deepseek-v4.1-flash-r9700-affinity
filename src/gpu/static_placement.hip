@@ -112,6 +112,17 @@ inline bool sp_hadamard_rot_enabled() {
 inline bool sp_moe_fuse_gu_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_moe_fuse_gu, env_default_on("AFF_MOE_FUSE_GU_LAUNCH"));
 }
+inline bool sp_pref_by_stage_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_pref_by_stage, env_default_on("AFF_PREF_BY_STAGE"));
+}
+inline uint32_t sp_pref_by_min_tok() {
+  return AFF_CACHED_ENV_U32(sp_pref_by_min_tok, []() -> uint32_t {
+    const char* s = std::getenv("AFF_PREF_BY_MIN_TOK");
+    if (!s || !*s) return 129u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 0u : (uint32_t)v;
+  }());
+}
 } // namespace
 
 bool bonus_d2d_enabled() {
@@ -1374,6 +1385,19 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
                      pref_cap_, (double)pref_cap_ * (double)slot_stride / 1048576.0);
     }
   }
+  if (pref_cap_ == 0 && tp_parts_ > 1 && route_tag_ != 'S') {
+    for (size_t i = 0; i < devs_.size() && i < 8; ++i) {
+      if (d_pref_src_[i]) continue;
+      if (hipSetDevice(devs_[i]) == hipSuccess) {
+        if (hipMalloc((void**)&d_pref_src_[i], size_t{128} * sizeof(uint8_t*)) != hipSuccess) {
+          d_pref_src_[i] = nullptr;
+          (void)hipGetLastError();
+        }
+      } else {
+        (void)hipGetLastError();
+      }
+    }
+  }
 
   std::vector<uint64_t> per_gpu(devs_.size(), 0);
   startup_reserve_bytes_.assign(devs_.size(), 0);
@@ -2615,6 +2639,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     // the dense GEMMs read the same buffer.
     {
       uint32_t n_miss_tiles = 0;
+      uint8_t* by_pref_slab = nullptr;
+      uint32_t by_pref_cap = 0u;
       if (plan_on) {
         // ---- THE DEVICE BUILD ---------------------------------------------------------------------
         //
@@ -2685,9 +2711,20 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         } else {
           A.tile_cap = cap;
         }
-        A.pref_slab = d_pref_slab_[dv];
-        A.pref_src  = d_pref_src_[dv];
-        A.pref_cap  = pref_cap_;
+        if (pref_cap_ > 0u) {
+          A.pref_slab = d_pref_slab_[dv];
+          A.pref_src  = d_pref_src_[dv];
+          A.pref_cap  = pref_cap_;
+        } else if (nb_tok > 16u && d_pref_src_[dv] && sp_pref_by_stage_enabled() &&
+                   pref_by_ptr_[dv] && shard_.stride > 0u &&
+                   pref_by_bytes_[dv] >= shard_.stride) {
+          by_pref_slab = (uint8_t*)pref_by_ptr_[dv];
+          by_pref_cap = std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / shard_.stride));
+          A.pref_slab = by_pref_slab;
+          A.pref_src  = d_pref_src_[dv];
+          A.pref_cap  = by_pref_cap;
+          A.pref_min_tok = sp_pref_by_min_tok();
+        }
         A.hybrid_tile128 = hybrid_tile128;
         A.res_tile128 = res_tile128;
         if (!moe_plan_hip(A, st)) {
@@ -2952,6 +2989,9 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       if (plan_on && pref_cap_ && d_pref_slab_[dv] && d_pref_src_[dv]) {
         moe_prefetch_pack_hip(d_pref_slab_[dv], d_pref_src_[dv], plan_st_[dv],
                               shard_.stride, pref_cap_, hyb);
+      } else if (plan_on && by_pref_cap > 0u && by_pref_slab && d_pref_src_[dv]) {
+        moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
+                              shard_.stride, by_pref_cap, hyb);
       }
       for (uint32_t b = 4; b < 8; ++b) {
         if (!GRP.n[b]) continue;

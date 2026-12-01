@@ -241,6 +241,8 @@ void aff_gpu_dense_moe_ext_arenas(const AffDenseGpu* g, size_t rank,
                                   void** bydn_ptr, size_t* bydn_bytes,
                                   void** ba8_ptr, size_t* ba8_bytes,
                                   void** ba8_narrow_ptr, size_t* ba8_narrow_bytes);
+void aff_gpu_dense_moe_pref_arena(const AffDenseGpu* g, size_t rank,
+                                  void** ptr, size_t* bytes);
 size_t aff_gpu_dense_vram_loan_ranges(const AffDenseGpu* g, size_t rank,
                                       AffVramLoanRange* out, size_t cap);
 

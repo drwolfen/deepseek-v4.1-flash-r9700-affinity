@@ -54,6 +54,7 @@ struct MoePlanStatus {
   uint32_t n_tiles;      // tiles emitted, both classes
   uint32_t bad;          // slots whose expert has no address: the SSD tier. Fatal, read lazily.
   uint32_t over;         // a class needed more tiles than `tile_cap`. Fatal: tiles were dropped.
+  uint32_t n_pref = 0;   // pooled experts staged into `pref_slab`
 };
 
 // ---- THE ACTIVATION RING: what the cards tell the CPU about routing ------------------------------
@@ -193,6 +194,7 @@ struct MoePlanArgs {
   uint8_t*        pref_slab = nullptr;
   const uint8_t** pref_src  = nullptr;
   uint32_t        pref_cap  = 0;
+  uint32_t        pref_min_tok = 0;
   bool            hybrid_tile128 = false;
   bool            res_tile128 = false;
 };

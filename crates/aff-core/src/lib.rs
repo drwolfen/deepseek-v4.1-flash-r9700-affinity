@@ -22,7 +22,10 @@ pub use instrument::{
     block_record, block_site_name, block_stats, block_timed, drain_count, drain_max_at,
     drain_max_ns, drain_ns, drain_ns_now, drain_slow, BlockSite, BlockStat,
 };
-pub use numa::{detect_gpu_numa_node, mbind_preferred_node, pin_thread_numa0};
+pub use numa::{
+    detect_gpu_numa_node, init_process_cpuset, mbind_preferred_node, numa1_cpu_count,
+    pin_thread_numa0, pin_thread_numa1,
+};
 pub use ops::{
     rope_derive, yarn_corr_dim, yarn_ramp, AttnConfig, RopeDerived, RopeParams, SamplerConfig,
     K_ATTN_BATCH, K_MAX_TOP_K, K_SPEC_TOK,
