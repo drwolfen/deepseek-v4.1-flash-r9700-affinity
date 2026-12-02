@@ -526,6 +526,7 @@ pub struct BatchOps {
             *mut f32,
         ) -> bool,
     >,
+    pub engram_stage_claim: Option<unsafe extern "C" fn(*mut c_void, usize, usize) -> *mut u8>,
     pub ctx: *mut c_void,
 }
 
@@ -604,6 +605,6 @@ mod tests {
         assert_eq!(size_of::<CompressArgs>(), 144);
         assert_eq!(size_of::<IndexArgs>(), 120);
         assert_eq!(size_of::<DenseOps>(), 39 * size_of::<*const ()>());
-        assert_eq!(size_of::<BatchOps>(), 49 * size_of::<*const ()>());
+        assert_eq!(size_of::<BatchOps>(), 50 * size_of::<*const ()>());
     }
 }

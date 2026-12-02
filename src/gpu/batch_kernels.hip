@@ -4613,14 +4613,15 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_kernel(
     const uint16_t* __restrict__ w1, const uint16_t* __restrict__ w2,
     const uint32_t* __restrict__ ids, const float* __restrict__ logits,
     unsigned long long* __restrict__ best, uint32_t rows, uint32_t row0, uint32_t w2_row0,
-    uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs) {
+    uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
+    uint32_t first_id = 0u, int use_first_id = 0) {
   __shared__ float s_e[kMarkovRankMax];
   __shared__ unsigned long long s_best;
   // Step `col`'s input token is step `col-1`'s winner, and it is read HERE rather than passed as a
   // launch argument. That is the whole of what made the chain serial through the host: a kernel
   // argument has to be a host value, so every step had to wait for the previous one's argmax to
   // come back. `ids[0]` is the block's first token and `ids[col+1]` is what this step will win.
-  const uint32_t token = ids[col];
+  const uint32_t token = use_first_id ? first_id : ids[col];
   for (uint32_t i = threadIdx.x; i < rank; i += kMarkovThr)
     s_e[i] = wmma::bf16_to_f32(w1[(size_t)token * rank + i]);
   if (!threadIdx.x) s_best = 0ull;
@@ -4657,13 +4658,15 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_kernel(
 // makes the rank count free here, where a float sum would have needed a fixed order.
 __global__ __launch_bounds__(64) void markov_combine_kernel(
     const unsigned long long* __restrict__ a, const unsigned long long* __restrict__ peers,
-    uint32_t npeer, uint32_t* __restrict__ ids, uint32_t col) {
+    uint32_t npeer, uint32_t* __restrict__ ids, uint32_t col,
+    uint32_t first_id = 0u, int write_first = 0) {
   if (threadIdx.x) return;
   uint64_t k = *a;
   for (uint32_t j = 0; j < npeer; ++j) {
     const uint64_t kb = peers[j];
     k = k > kb ? k : kb;
   }
+  if (write_first && col == 0u) ids[0] = first_id;
   ids[col + 1] = ~(uint32_t)(k & 0xffffffffu);
 }
 
@@ -4672,10 +4675,11 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_fp8_g128_kernel(
     const uint16_t* __restrict__ w1, const uint8_t* __restrict__ w2_fp8,
     const uint16_t* __restrict__ w2_scales, const uint32_t* __restrict__ ids,
     const float* __restrict__ logits, unsigned long long* __restrict__ best, uint32_t rows,
-    uint32_t row0, uint32_t rank, uint32_t col, uint32_t l_rs, uint32_t l_cs) {
+    uint32_t row0, uint32_t rank, uint32_t col, uint32_t l_rs, uint32_t l_cs,
+    uint32_t first_id = 0u, int use_first_id = 0) {
   __shared__ float s_e[kMarkovRankMax];
   __shared__ unsigned long long s_best;
-  const uint32_t token = ids[col];
+  const uint32_t token = use_first_id ? first_id : ids[col];
   for (uint32_t i = threadIdx.x; i < rank; i += kMarkovThr)
     s_e[i] = wmma::bf16_to_f32(w1[(size_t)token * rank + i]);
   if (!threadIdx.x) s_best = 0ull;
@@ -4769,7 +4773,7 @@ __device__ __forceinline__ void markov_step_pruned_body(
     const uint32_t* __restrict__ ids, const float* __restrict__ logits,
     const float* __restrict__ amx, unsigned long long* __restrict__ best, uint32_t rows,
     uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
-    DotFn&& dot_fn) {
+    DotFn&& dot_fn, uint32_t first_id = 0u, int use_first_id = 0) {
   constexpr uint32_t kWaves = kMarkovThr / kWave;
   __shared__ float s_e[kMarkovRankMax];
   __shared__ float s_ew[kWaves];
@@ -4780,7 +4784,7 @@ __device__ __forceinline__ void markov_step_pruned_body(
 
   const uint32_t tid = threadIdx.x;
   const uint32_t lane = tid & (kWave - 1u), wave = tid / kWave;
-  const uint32_t token = ids[col];
+  const uint32_t token = use_first_id ? first_id : ids[col];
   float e_sq = 0.0f;
   for (uint32_t i = tid; i < rank; i += kMarkovThr) {
     const float ev = wmma::bf16_to_f32(w1[(size_t)token * rank + i]);
@@ -4853,12 +4857,13 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_pruned_kernel(
     const float* __restrict__ w2_norm, const uint32_t* __restrict__ ids,
     const float* __restrict__ logits, const float* __restrict__ amx,
     unsigned long long* __restrict__ best, uint32_t rows, uint32_t row0, uint32_t rank,
-    uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs) {
+    uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
+    uint32_t first_id = 0u, int use_first_id = 0) {
   const aff::gfx12_rsrc_t rsrc_w2 = aff::make_gfx12_rsrc(w2);
   markov_step_pruned_body(w1, w2_norm, ids, logits, amx, best, rows, row0, rank, nb, col, l_rs,
                           l_cs, [&](const float* s_e, uint32_t r, uint32_t lane) {
                             return markov_bf16_dot_wave<CACHE_MODE>(w2, rsrc_w2, s_e, r, rank, lane);
-                          });
+                          }, first_id, use_first_id);
 }
 
 template <int CACHE_MODE = 1>
@@ -4867,7 +4872,8 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_pruned_fp8_g128_kernel
     const uint16_t* __restrict__ w2_scales, const float* __restrict__ w2_norm,
     const uint32_t* __restrict__ ids, const float* __restrict__ logits,
     const float* __restrict__ amx, unsigned long long* __restrict__ best, uint32_t rows,
-    uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs) {
+    uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
+    uint32_t first_id = 0u, int use_first_id = 0) {
   const aff::gfx12_rsrc_t rsrc_w2 = aff::make_gfx12_rsrc(w2_fp8);
   const aff::gfx12_rsrc_t rsrc_sc = aff::make_gfx12_rsrc(w2_scales);
   const uint32_t sc_cols = rank >> 7;
@@ -4876,16 +4882,17 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_pruned_fp8_g128_kernel
                             return markov_fp8_g128_dot_wave<CACHE_MODE>(w2_fp8, w2_scales, rsrc_w2,
                                                                         rsrc_sc, s_e, r, rank,
                                                                         sc_cols, lane);
-                          });
+                          }, first_id, use_first_id);
 }
 
 __global__ __launch_bounds__(32) void markov_combine_p2p_kernel(
-    const unsigned long long* __restrict__ own, MarkovP2PTargets targets,
+    unsigned long long* __restrict__ own, MarkovP2PTargets targets,
     const unsigned long long* __restrict__ wait_fg, const unsigned int* __restrict__ wait_flag,
     uint32_t* __restrict__ ids, uint32_t col, uint32_t tag, uint32_t push_n, uint32_t wait_n,
-    int write_id) {
+    int write_id, int clear_own = 0, uint32_t first_id = 0u, int write_first = 0) {
   if (threadIdx.x) return;
   const unsigned long long my_best = *own;
+  if (clear_own) *own = 0ull;
   for (uint32_t j = 0u; j < push_n; ++j) *targets.fg[j] = my_best;
   if (push_n) {
     asm volatile("s_wait_storecnt 0x0" ::: "memory");
@@ -4902,7 +4909,7 @@ __global__ __launch_bounds__(32) void markov_combine_p2p_kernel(
       if ((int)(v - tag) < 0) {
         do {
 #ifdef __HIP_DEVICE_COMPILE__
-          __builtin_amdgcn_s_sleep(1);
+          if (z > 1ull) __builtin_amdgcn_s_sleep(1);
 #endif
           v = __hip_atomic_load(&wait_flag[j], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM);
         } while ((int)(v - tag) < 0 && ++z <= kMarkovSpinMax);
@@ -4918,7 +4925,10 @@ __global__ __launch_bounds__(32) void markov_combine_p2p_kernel(
       if (v > best) best = v;
     }
   }
-  if (write_id) ids[col + 1u] = ~(uint32_t)(best & 0xffffffffu);
+  if (write_id) {
+    if (write_first && col == 0u) ids[0] = first_id;
+    ids[col + 1u] = ~(uint32_t)(best & 0xffffffffu);
+  }
 }
 
 // The two cards' per-position argmaxes, combined without either plane coming back to the host.
@@ -7069,10 +7079,11 @@ void batch_argmax_hip(const float* y, float* out, uint32_t rows, uint32_t nb, ui
               rows, nb, row0, y_token_major ? 1u : nb, y_token_major ? rows : 1u);
 }
 
-void markov_step_hip(const uint16_t* w1, const uint16_t* w2, const uint32_t* ids,
-                     const float* logits, uint64_t* best, uint32_t rows, uint32_t row0,
-                     uint32_t rank, uint32_t nb, uint32_t col, void* stream,
-                     int logits_token_major, bool reset_best, int w2_sharded) {
+void markov_step_first_hip(const uint16_t* w1, const uint16_t* w2, const uint32_t* ids,
+                           const float* logits, uint64_t* best, uint32_t rows, uint32_t row0,
+                           uint32_t rank, uint32_t nb, uint32_t col, uint32_t first_id,
+                           int use_first_id, void* stream, int logits_token_major,
+                           bool reset_best, int w2_sharded) {
   if (!rows || !best || rank > kMarkovRankMax) return;
   const uint32_t l_rs = logits_token_major ? 1u : nb;
   const uint32_t l_cs = logits_token_major ? rows : 1u;
@@ -7097,21 +7108,33 @@ void markov_step_hip(const uint16_t* w1, const uint16_t* w2, const uint32_t* ids
                      : 0);
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_kernel<2>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1, w2,
-                ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs);
+                ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs, first_id,
+                use_first_id);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_kernel<1>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1, w2,
-                ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs);
+                ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs, first_id,
+                use_first_id);
   } else {
     AFF_BLAUNCH(markov_step_kernel<0>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
-                w2, ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs);
+                w2, ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs, first_id,
+                use_first_id);
   }
 }
 
-void markov_step_fp8_g128_hip(const uint16_t* w1, const uint8_t* w2_fp8,
-                              const uint16_t* w2_scales, const uint32_t* ids,
-                              const float* logits, uint64_t* best, uint32_t rows,
-                              uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col,
-                              void* stream, int logits_token_major, bool reset_best) {
+void markov_step_hip(const uint16_t* w1, const uint16_t* w2, const uint32_t* ids,
+                     const float* logits, uint64_t* best, uint32_t rows, uint32_t row0,
+                     uint32_t rank, uint32_t nb, uint32_t col, void* stream,
+                     int logits_token_major, bool reset_best, int w2_sharded) {
+  markov_step_first_hip(w1, w2, ids, logits, best, rows, row0, rank, nb, col, 0u, 0, stream,
+                        logits_token_major, reset_best, w2_sharded);
+}
+
+void markov_step_fp8_g128_first_hip(const uint16_t* w1, const uint8_t* w2_fp8,
+                                    const uint16_t* w2_scales, const uint32_t* ids,
+                                    const float* logits, uint64_t* best, uint32_t rows,
+                                    uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col,
+                                    uint32_t first_id, int use_first_id, void* stream,
+                                    int logits_token_major, bool reset_best) {
   if (!rows || !best || !w1 || !w2_fp8 || !w2_scales || !ids || !logits ||
       rank > kMarkovRankMax || (rank % 128u) != 0u)
     return;
@@ -7133,16 +7156,25 @@ void markov_step_fp8_g128_hip(const uint16_t* w1, const uint8_t* w2_fp8,
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_fp8_g128_kernel<2>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, ids, logits, b64, rows, row0, rank,
-                col, l_rs, l_cs);
+                col, l_rs, l_cs, first_id, use_first_id);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_fp8_g128_kernel<1>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, ids, logits, b64, rows, row0, rank,
-                col, l_rs, l_cs);
+                col, l_rs, l_cs, first_id, use_first_id);
   } else {
     AFF_BLAUNCH(markov_step_fp8_g128_kernel<0>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, ids, logits, b64, rows, row0, rank,
-                col, l_rs, l_cs);
+                col, l_rs, l_cs, first_id, use_first_id);
   }
+}
+
+void markov_step_fp8_g128_hip(const uint16_t* w1, const uint8_t* w2_fp8,
+                              const uint16_t* w2_scales, const uint32_t* ids,
+                              const float* logits, uint64_t* best, uint32_t rows,
+                              uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col,
+                              void* stream, int logits_token_major, bool reset_best) {
+  markov_step_fp8_g128_first_hip(w1, w2_fp8, w2_scales, ids, logits, best, rows, row0, rank, nb,
+                                 col, 0u, 0, stream, logits_token_major, reset_best);
 }
 
 void markov_w2_norm_bf16_hip(const uint16_t* w2, float* out_norm, uint32_t rows, uint32_t rank,
@@ -7163,11 +7195,11 @@ void markov_w2_norm_fp8_g128_hip(const uint8_t* w2_fp8, const uint16_t* w2_scale
               w2_fp8, w2_scales, out_norm, rows, rank);
 }
 
-void markov_step_pruned_hip(const uint16_t* w1, const uint16_t* w2, const float* w2_norm,
-                            const uint32_t* ids, const float* logits, const float* amx,
-                            uint64_t* best, uint32_t rows, uint32_t row0, uint32_t rank,
-                            uint32_t nb, uint32_t col, void* stream,
-                            int logits_token_major, bool reset_best) {
+void markov_step_pruned_first_hip(const uint16_t* w1, const uint16_t* w2, const float* w2_norm,
+                                  const uint32_t* ids, const float* logits, const float* amx,
+                                  uint64_t* best, uint32_t rows, uint32_t row0, uint32_t rank,
+                                  uint32_t nb, uint32_t col, uint32_t first_id, int use_first_id,
+                                  void* stream, int logits_token_major, bool reset_best) {
   if (!rows || !best || !w2_norm || !amx || rank > kMarkovRankMax || (rank % 256u) != 0u) return;
   const uint32_t l_rs = logits_token_major ? 1u : nb;
   const uint32_t l_cs = logits_token_major ? rows : 1u;
@@ -7189,22 +7221,35 @@ void markov_step_pruned_hip(const uint16_t* w1, const uint16_t* w2, const float*
                      : 0);
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_pruned_kernel<2>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
-                w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs);
+                w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs,
+                first_id, use_first_id);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_pruned_kernel<1>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
-                w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs);
+                w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs,
+                first_id, use_first_id);
   } else {
     AFF_BLAUNCH(markov_step_pruned_kernel<0>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
-                w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs);
+                w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs,
+                first_id, use_first_id);
   }
 }
 
-void markov_step_pruned_fp8_g128_hip(const uint16_t* w1, const uint8_t* w2_fp8,
-                                     const uint16_t* w2_scales, const float* w2_norm,
-                                     const uint32_t* ids, const float* logits, const float* amx,
-                                     uint64_t* best, uint32_t rows, uint32_t row0, uint32_t rank,
-                                     uint32_t nb, uint32_t col, void* stream,
-                                     int logits_token_major, bool reset_best) {
+void markov_step_pruned_hip(const uint16_t* w1, const uint16_t* w2, const float* w2_norm,
+                            const uint32_t* ids, const float* logits, const float* amx,
+                            uint64_t* best, uint32_t rows, uint32_t row0, uint32_t rank,
+                            uint32_t nb, uint32_t col, void* stream,
+                            int logits_token_major, bool reset_best) {
+  markov_step_pruned_first_hip(w1, w2, w2_norm, ids, logits, amx, best, rows, row0, rank, nb, col,
+                               0u, 0, stream, logits_token_major, reset_best);
+}
+
+void markov_step_pruned_fp8_g128_first_hip(const uint16_t* w1, const uint8_t* w2_fp8,
+                                           const uint16_t* w2_scales, const float* w2_norm,
+                                           const uint32_t* ids, const float* logits,
+                                           const float* amx, uint64_t* best, uint32_t rows,
+                                           uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col,
+                                           uint32_t first_id, int use_first_id, void* stream,
+                                           int logits_token_major, bool reset_best) {
   if (!rows || !best || !w1 || !w2_fp8 || !w2_scales || !w2_norm || !ids || !logits || !amx ||
       rank > kMarkovRankMax || (rank % 128u) != 0u)
     return;
@@ -7226,31 +7271,59 @@ void markov_step_pruned_fp8_g128_hip(const uint16_t* w1, const uint8_t* w2_fp8,
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_pruned_fp8_g128_kernel<2>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, w2_norm, ids, logits, amx, b64, rows,
-                row0, rank, nb, col, l_rs, l_cs);
+                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_pruned_fp8_g128_kernel<1>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, w2_norm, ids, logits, amx, b64, rows,
-                row0, rank, nb, col, l_rs, l_cs);
+                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id);
   } else {
     AFF_BLAUNCH(markov_step_pruned_fp8_g128_kernel<0>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, w2_norm, ids, logits, amx, b64, rows,
-                row0, rank, nb, col, l_rs, l_cs);
+                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id);
   }
+}
+
+void markov_step_pruned_fp8_g128_hip(const uint16_t* w1, const uint8_t* w2_fp8,
+                                     const uint16_t* w2_scales, const float* w2_norm,
+                                     const uint32_t* ids, const float* logits, const float* amx,
+                                     uint64_t* best, uint32_t rows, uint32_t row0, uint32_t rank,
+                                     uint32_t nb, uint32_t col, void* stream,
+                                     int logits_token_major, bool reset_best) {
+  markov_step_pruned_fp8_g128_first_hip(w1, w2_fp8, w2_scales, w2_norm, ids, logits, amx, best,
+                                        rows, row0, rank, nb, col, 0u, 0, stream,
+                                        logits_token_major, reset_best);
+}
+
+void markov_combine_p2p_first_hip(uint64_t* own, const MarkovP2PTargets& targets,
+                                  const uint64_t* wait_fg, const unsigned int* wait_flag,
+                                  uint32_t* ids, uint32_t col, uint32_t tag, uint32_t push_n,
+                                  uint32_t wait_n, bool write_id, bool clear_own,
+                                  uint32_t first_id, bool write_first, void* stream) {
+  AFF_BLAUNCH(markov_combine_p2p_kernel, dim3(1), dim3(32), 0, (hipStream_t)stream,
+              (unsigned long long*)own, targets, (const unsigned long long*)wait_fg, wait_flag,
+              ids, col, tag, push_n, wait_n, write_id ? 1 : 0, clear_own ? 1 : 0, first_id,
+              write_first ? 1 : 0);
 }
 
 void markov_combine_p2p_hip(const uint64_t* own, const MarkovP2PTargets& targets,
                             const uint64_t* wait_fg, const unsigned int* wait_flag,
                             uint32_t* ids, uint32_t col, uint32_t tag,
                             uint32_t push_n, uint32_t wait_n, bool write_id, void* stream) {
-  AFF_BLAUNCH(markov_combine_p2p_kernel, dim3(1), dim3(32), 0, (hipStream_t)stream,
-              (const unsigned long long*)own, targets, (const unsigned long long*)wait_fg,
-              wait_flag, ids, col, tag, push_n, wait_n, write_id ? 1 : 0);
+  markov_combine_p2p_first_hip(const_cast<uint64_t*>(own), targets, wait_fg, wait_flag, ids, col,
+                               tag, push_n, wait_n, write_id, false, 0u, false, stream);
+}
+
+void markov_combine_first_hip(const uint64_t* own, const uint64_t* peers, uint32_t npeer,
+                              uint32_t* ids, uint32_t col, uint32_t first_id, bool write_first,
+                              void* stream) {
+  AFF_BLAUNCH(markov_combine_kernel, dim3(1), dim3(64), 0, (hipStream_t)stream,
+              (const unsigned long long*)own, (const unsigned long long*)peers, npeer, ids, col,
+              first_id, write_first ? 1 : 0);
 }
 
 void markov_combine_hip(const uint64_t* own, const uint64_t* peers, uint32_t npeer, uint32_t* ids,
                         uint32_t col, void* stream) {
-  AFF_BLAUNCH(markov_combine_kernel, dim3(1), dim3(64), 0, (hipStream_t)stream,
-              (const unsigned long long*)own, (const unsigned long long*)peers, npeer, ids, col);
+  markov_combine_first_hip(own, peers, npeer, ids, col, 0u, false, stream);
 }
 
 // One fp32 confidence score a token. `cw` is [n_embd + rank] fp32 (the checkpoint's bf16 upcast at
@@ -7506,10 +7579,10 @@ struct Fp8G128XPtrs {
 constexpr uint32_t kFp8G128Waves = 8;
 constexpr uint32_t kFp8G128Threads = kFp8G128Waves * kWave;
 
-template <uint32_t T, int CACHE_MODE = 0>
+template <uint32_t T, int CACHE_MODE = 0, bool OUT_BF16 = false>
 __global__ __launch_bounds__(kFp8G128Threads) void matvec_fp8_g128_multix_kernel(
     const uint8_t* __restrict__ fp8_data, const uint16_t* __restrict__ fp8_scales_bf16,
-    Fp8G128XPtrs xp, float* __restrict__ y, uint32_t rows, uint32_t cols, uint32_t y_stride,
+    Fp8G128XPtrs xp, void* __restrict__ y, uint32_t rows, uint32_t cols, uint32_t y_stride,
     int out_token_major) {
   const uint32_t lane = threadIdx.x & 31u;
   const uint32_t wave = threadIdx.x >> 5;
@@ -7590,10 +7663,20 @@ __global__ __launch_bounds__(kFp8G128Threads) void matvec_fp8_g128_multix_kernel
     for (uint32_t t = 0; t < T; ++t) {
       const float v = aff::wave_reduce_add_dpp(acc[t]);
       if (lane == 0u) {
-        if (out_token_major)
-          y[(size_t)t * tm_stride + row] = v;
-        else
-          y[(size_t)row * y_stride + t] = v;
+        if constexpr (OUT_BF16) {
+          uint16_t* const yb = static_cast<uint16_t*>(y);
+          const uint16_t bv = wmma::f32_to_bf16(v);
+          if (out_token_major)
+            yb[(size_t)t * tm_stride + row] = bv;
+          else
+            yb[(size_t)row * y_stride + t] = bv;
+        } else {
+          float* const yf = static_cast<float*>(y);
+          if (out_token_major)
+            yf[(size_t)t * tm_stride + row] = v;
+          else
+            yf[(size_t)row * y_stride + t] = v;
+        }
       }
     }
   }
@@ -7606,9 +7689,11 @@ inline bool lmhead_nt_enabled() {
   }());
 }
 
-bool matvec_fp8_g128_multix_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
-                                const float* const* x_ptrs, float* y, uint32_t rows, uint32_t cols,
-                                uint32_t T, uint32_t y_stride, bool out_token_major, void* stream) {
+template <bool OUT_BF16>
+static bool matvec_fp8_g128_multix_impl(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
+                                        const float* const* x_ptrs, void* y, uint32_t rows,
+                                        uint32_t cols, uint32_t T, uint32_t y_stride,
+                                        bool out_token_major, void* stream) {
   if (!fp8_data || !fp8_scales_bf16 || !x_ptrs || !y || !rows || (cols % 128u) != 0u || !T ||
       T > 16u)
     return false;
@@ -7629,9 +7714,9 @@ bool matvec_fp8_g128_multix_hip(const uint8_t* fp8_data, const uint16_t* fp8_sca
                      : ((bytes > (48ull << 20) && lmhead_nt_enabled()) ? 1 : 0));
 #define AFF_FP8_G128_MX(NT_, CM_)                                                                  \
   case NT_:                                                                                        \
-    AFF_BLAUNCH((matvec_fp8_g128_multix_kernel<NT_, CM_>), dim3(blocks), dim3(kFp8G128Threads),    \
-                0, (hipStream_t)stream, fp8_data, fp8_scales_bf16, xp, y, rows, cols, y_stride,    \
-                tm);                                                                               \
+    AFF_BLAUNCH((matvec_fp8_g128_multix_kernel<NT_, CM_, OUT_BF16>), dim3(blocks),                 \
+                dim3(kFp8G128Threads), 0, (hipStream_t)stream, fp8_data, fp8_scales_bf16, xp, y,   \
+                rows, cols, y_stride, tm);                                                         \
     break
 #define AFF_FP8_G128_DISPATCH(CM_)                                                                 \
   do {                                                                                             \
@@ -7655,20 +7740,38 @@ bool matvec_fp8_g128_multix_hip(const uint8_t* fp8_data, const uint16_t* fp8_sca
 }
 
 bool matvec_fp8_g128_multix_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
+                                const float* const* x_ptrs, float* y, uint32_t rows, uint32_t cols,
+                                uint32_t T, uint32_t y_stride, bool out_token_major, void* stream) {
+  return matvec_fp8_g128_multix_impl<false>(fp8_data, fp8_scales_bf16, x_ptrs, y, rows, cols, T,
+                                            y_stride, out_token_major, stream);
+}
+
+bool matvec_fp8_g128_multix_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
                                 const float* x_tm, float* y, uint32_t rows, uint32_t cols,
                                 uint32_t nt, uint32_t out_col_stride, int out_token_major,
                                 void* stream) {
   if (!x_tm || !nt || nt > 16u) return false;
   const float* ptrs[16];
   for (uint32_t t = 0; t < nt; ++t) ptrs[t] = x_tm + (size_t)t * cols;
-  return matvec_fp8_g128_multix_hip(fp8_data, fp8_scales_bf16, ptrs, y, rows, cols, nt,
-                                    out_col_stride, out_token_major != 0, stream);
+  return matvec_fp8_g128_multix_impl<false>(fp8_data, fp8_scales_bf16, ptrs, y, rows, cols, nt,
+                                            out_col_stride, out_token_major != 0, stream);
 }
 
-template <bool NT_LOAD>
+bool matvec_fp8_g128_multix_bf16_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
+                                     const float* x_tm, uint16_t* y, uint32_t rows, uint32_t cols,
+                                     uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                                     void* stream) {
+  if (!x_tm || !nt || nt > 16u) return false;
+  const float* ptrs[16];
+  for (uint32_t t = 0; t < nt; ++t) ptrs[t] = x_tm + (size_t)t * cols;
+  return matvec_fp8_g128_multix_impl<true>(fp8_data, fp8_scales_bf16, ptrs, y, rows, cols, nt,
+                                           out_col_stride, out_token_major != 0, stream);
+}
+
+template <bool NT_LOAD, bool OUT_BF16 = false>
 __global__ __launch_bounds__(256) void lmhead_fp8_g128_wmma_kernel(
     const uint8_t* __restrict__ fp8_data, const uint16_t* __restrict__ fp8_scales_bf16,
-    const float* __restrict__ x_tm, float* __restrict__ y, uint32_t rows, uint32_t cols,
+    const float* __restrict__ x_tm, void* __restrict__ y, uint32_t rows, uint32_t cols,
     uint32_t nt, uint32_t y_stride, int out_token_major) {
   // 8 waves * 16 output rows/wave = 128 output rows per CTA; 16 token columns padded for WMMA.
   // Stride 136 bytes (34 dwords) gives (34 * fc) mod 32 = 2 * fc, avoiding bank conflicts on uint2 reads.
@@ -7768,20 +7871,31 @@ __global__ __launch_bounds__(256) void lmhead_fp8_g128_wmma_kernel(
       for (uint32_t j = 0; j < 8u; ++j) {
         const uint32_t r = row0 + hlf * 8u + j;
         if (r < rows) {
-          if (out_token_major)
-            y[(size_t)fc * tm_stride + r] = acc[j];
-          else
-            y[(size_t)r * y_stride + fc] = acc[j];
+          if constexpr (OUT_BF16) {
+            uint16_t* const yb = static_cast<uint16_t*>(y);
+            const uint16_t bv = wmma::f32_to_bf16(acc[j]);
+            if (out_token_major)
+              yb[(size_t)fc * tm_stride + r] = bv;
+            else
+              yb[(size_t)r * y_stride + fc] = bv;
+          } else {
+            float* const yf = static_cast<float*>(y);
+            if (out_token_major)
+              yf[(size_t)fc * tm_stride + r] = acc[j];
+            else
+              yf[(size_t)r * y_stride + fc] = acc[j];
+          }
         }
       }
     }
   }
 }
 
-bool lmhead_fp8_g128_wmma_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
-                              const float* x_tm, float* y, uint32_t rows, uint32_t cols,
-                              uint32_t nt, uint32_t out_col_stride, int out_token_major,
-                              void* stream) {
+template <bool OUT_BF16>
+static bool lmhead_fp8_g128_wmma_impl(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
+                                      const float* x_tm, void* y, uint32_t rows, uint32_t cols,
+                                      uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                                      void* stream) {
   if (!fp8_data || !fp8_scales_bf16 || !x_tm || !y || !rows || (cols % 128u) != 0u || !nt ||
       nt > 16u)
     return false;
@@ -7790,15 +7904,31 @@ bool lmhead_fp8_g128_wmma_hip(const uint8_t* fp8_data, const uint16_t* fp8_scale
   const bool nt_load = aff::dense_nt_load_enabled() ||
                        (((uint64_t)rows * cols > (48ull << 20)) && lmhead_nt_enabled());
   if (nt_load) {
-    AFF_BLAUNCH((lmhead_fp8_g128_wmma_kernel<true>), dim3(blocks), dim3(256u), 0,
+    AFF_BLAUNCH((lmhead_fp8_g128_wmma_kernel<true, OUT_BF16>), dim3(blocks), dim3(256u), 0,
                 (hipStream_t)stream, fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,
                 out_col_stride, out_token_major);
   } else {
-    AFF_BLAUNCH((lmhead_fp8_g128_wmma_kernel<false>), dim3(blocks), dim3(256u), 0,
+    AFF_BLAUNCH((lmhead_fp8_g128_wmma_kernel<false, OUT_BF16>), dim3(blocks), dim3(256u), 0,
                 (hipStream_t)stream, fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,
                 out_col_stride, out_token_major);
   }
   return true;
+}
+
+bool lmhead_fp8_g128_wmma_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
+                              const float* x_tm, float* y, uint32_t rows, uint32_t cols,
+                              uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                              void* stream) {
+  return lmhead_fp8_g128_wmma_impl<false>(fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,
+                                          out_col_stride, out_token_major, stream);
+}
+
+bool lmhead_fp8_g128_wmma_bf16_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
+                                   const float* x_tm, uint16_t* y, uint32_t rows, uint32_t cols,
+                                   uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                                   void* stream) {
+  return lmhead_fp8_g128_wmma_impl<true>(fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,
+                                         out_col_stride, out_token_major, stream);
 }
 
 void build_bf16x12_esc_host(const uint16_t* bf16_rows, uint32_t nrows, uint32_t cols,

@@ -104,7 +104,16 @@ inline bool sp_moe_single_join_enabled() {
   }());
 }
 inline bool sp_pref_by_split_phase_enabled() {
-  return AFF_CACHED_ENV_BOOL(sp_pref_by_split_phase, env_default_on("AFF_PREF_BY_SPLIT_PHASE"));
+  return AFF_CACHED_ENV_BOOL(sp_pref_by_split_phase, [] {
+    const char* s = std::getenv("AFF_PREF_BY_SPLIT_PHASE");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+}
+inline bool sp_moe_unified_stream_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_moe_unified_stream, env_default_on("AFF_MOE_UNIFIED_STREAM"));
+}
+inline bool sp_moe_interleave_ranks_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_moe_interleave_ranks, env_default_on("AFF_MOE_INTERLEAVE_RANKS"));
 }
 inline uint32_t sp_res_tile128_min() {
   return AFF_CACHED_ENV_U32(sp_res_tile128_min, []() -> uint32_t {
@@ -123,7 +132,7 @@ inline bool sp_lead_gate_nonblock_enabled() {
 inline uint32_t sp_loan_burst_admit() {
   return AFF_CACHED_ENV_U32(sp_loan_burst_admit, []() -> uint32_t {
     const char* s = std::getenv("AFF_LOAN_BURST_ADMIT");
-    if (!s || !*s) return 2u;
+    if (!s || !*s) return 1u;
     const long v = std::strtol(s, nullptr, 10);
     if (v <= 0) return 1u;
     return (uint32_t)std::min<long>(v, 8l);
@@ -132,7 +141,7 @@ inline uint32_t sp_loan_burst_admit() {
 inline uint32_t sp_loan_refill_stride() {
   return AFF_CACHED_ENV_U32(sp_loan_refill_stride, []() -> uint32_t {
     const char* s = std::getenv("AFF_LOAN_REFILL_STRIDE");
-    if (!s || !*s) return 4u;
+    if (!s || !*s) return 8u;
     const long v = std::strtol(s, nullptr, 10);
     return v <= 0 ? 1u : (uint32_t)v;
   }());
@@ -378,7 +387,7 @@ struct StaticPlacement::Impl {
   };
   std::vector<std::vector<PStageSlot>> pstage_slots;
   std::vector<uint64_t> pstage_addr; // [dv * n_total + idx] -> ptr when published in plc_[dv]
-  std::vector<uint32_t> pstage_used_idx;
+  std::vector<uint32_t> pstage_used_idx[kMaxGpuDevices];
 };
 
 static void unregister_host_chunks(std::vector<void*>& chunks) {
@@ -2501,12 +2510,69 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
   struct Groups { ExpertTile* base[8][3] = {}; uint32_t n[8] = {}, max_nt[8] = {}; };
   std::fill_n(I.last_ev_dn.begin(), R, nullptr);
 
-  for (size_t dv = 0; dv < R; ++dv) {
-    if (!d_x[dv] || !d_block[dv] || !streams[dv]) continue;
+  const bool unified_stream =
+      plan_on && sp_moe_unified_stream_enabled() && (hybrid_cu_frac() == 1.0);
+  const bool interleave_ranks = (R > 1u) && sp_moe_interleave_ranks_enabled();
+  const size_t n_total = (size_t)n_layer_ * n_expert_;
+
+  struct RankState {
+    bool active = false;
+    bool split = false;
+    bool single_join = false;
+    bool fuse_gu_launch = false;
+    bool by_pref_split = false;
+    bool has_pooled = false;
+    uint32_t taken = 0u;
+    uint32_t n_miss_tiles = 0u;
+    uint32_t es = 0u;
+    uint32_t pref_min_tok = 0u;
+    uint32_t by_pref_cap = 0u;
+    uint32_t by_pref_cap_dn = 0u;
+    uint8_t* by_pref_slab = nullptr;
+    const uint8_t* q8_ptr = nullptr;
+    const float* qs_ptr = nullptr;
+    hipStream_t st = nullptr;
+    hipStream_t hyb = nullptr;
+    Groups GRP{};
+  };
+  RankState rs[kMaxGpuDevices];
+  bool alloc_failed = false;
+
+  auto restore_pstage_used = [&](size_t dv) {
+    std::vector<uint32_t>& pstage_used_idx = I.pstage_used_idx[dv];
+    if (pstage_used_idx.empty()) return;
+    PlcPatch up_dv;
+    hipStream_t ust = (hipStream_t)streams[dv];
+    auto flush_up = [&] {
+      if (!up_dv.n) return;
+      if (plc_[dv]) plc_publish_hip(plc_[dv], up_dv, ust);
+      up_dv.n = 0;
+    };
+    for (uint32_t idx : pstage_used_idx) {
+      if (dv * n_total + idx < I.pstage_addr.size()) I.pstage_addr[dv * n_total + idx] = 0ull;
+      if (up_dv.n == kPlcPatchMax) flush_up();
+      publish_base_card(dv, idx, &up_dv);
+    }
+    flush_up();
+    for (auto& ps : I.pstage_slots[dv]) {
+      if (!ps.published) continue;
+      ps.published = false;
+      ps.staged = false;
+      ps.owner_idx = UINT32_MAX;
+      ps.pool_slot = -1;
+      if (ps.ev_use) {
+        AFF_HIP_CHECK(hipEventRecord(ps.ev_use, ust));
+        ps.use_pending = true;
+      }
+    }
+    pstage_used_idx.clear();
+  };
+
+  auto run_phase1 = [&](size_t dv) {
+    if (!d_x[dv] || !d_block[dv] || !streams[dv]) return;
     if (dv < I.compute_streams.size()) I.compute_streams[dv] = (hipStream_t)streams[dv];
-    const size_t n_total = (size_t)n_layer_ * n_expert_;
-    I.pstage_used_idx.clear();
-    std::vector<uint32_t>& pstage_used_idx = I.pstage_used_idx;
+    std::vector<uint32_t>& pstage_used_idx = I.pstage_used_idx[dv];
+    pstage_used_idx.clear();
     if (!capturing && nb_tok > 16u && pstage_cap_ > 0u && pool_full_ && sp_prefill_stager_enabled() &&
         dv < I.pstage_slots.size() && !I.pstage_slots[dv].empty()) {
       if (I.pstage_addr.size() != R * n_total) I.pstage_addr.assign(R * n_total, 0ull);
@@ -2537,34 +2603,11 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     // Opened here rather than at the top of the function so a card that is handed nothing does not
     // register a call. Stopped by hand just before the uploads.
     trace::XScope _xbucket((int)dv, 0, nullptr);
-    // Bucket by expert. This is the entire "permutation" — an index list per expert, with the
-    // activation left exactly where it is. vLLM's fused MoE reaches the same conclusion from the
-    // other direction: never move the tokens, only the indices that name them.
-    // ---- H6..H0: the layer's experts, split by WHERE THE BYTES ARE ----------------------------
-    //
-    // Two classes, and the only difference between them is the base pointer a tile carries. A
-    // resident expert's shard is in this card's slab; a missing one's is in the registered host
-    // pool, and the tile names it directly — the GEMM streams those 4.32 MiB over PCIe as it
-    // computes rather than waiting for a copy to land. Everything downstream (the arena, the
-    // SwiGLU, the requantise, the scatter) sees one undifferentiated slot list.
-    //
-    // `uniq` stays ascending WITHIN each class rather than across both, because the classes are
-    // dispatched as two separate grids on two streams and the ordering that matters is the one
-    // `start` prefix-sums in. Resident first: they are the ones that must not wait.
-    // Pass 2 is the SSD tier: an expert with neither a slab offset nor a pool slot gets read off
-    // disk into a staging slot, after which it is a pooled expert in every respect. It is last
-    // because it is the only pass that blocks, so nothing that could have been claimed cheaply is
-    // left behind it.
     uniq.clear();
     uint32_t taken = 0, n_res = 0;
     const bool hybrid = hybrid_ready();
-    // Where the two builds meet. `base[group][plane]` and `n`/`max_nt` are everything the launches
-    // need, and they are the only thing either build produces that the launches read.
     Groups GRP{};
     if (plan_on) {
-      // The device build takes every VALID slot, which is every slot: the router pads a short token
-      // with an out-of-range expert, and the engine's own invariant says no live dispatch reaches
-      // the SSD tier. `status.taken` records what it actually took and the check below reads it.
       taken = (uint32_t)total;
     }
     if (!plan_on)
@@ -2573,22 +2616,11 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       for (size_t i = 0; i < total; ++i) {
         const uint32_t e = sel[i];
         if (e >= n_expert_ || mark[e]) continue;
-        // Sharded, "which card" is not a question for a resident expert: every card holds a piece
-        // of every one of them and must run all of them, which is exactly what balances the two.
-        // For a MISSING one the same is true for a different reason — the pool holds both shards,
-        // so each card streams its own half and the two links work in parallel.
-        // FROM THE PLACEMENT TABLE'S HOST MIRROR, not from `mine_for`/`pool_shard_dev`. Both of
-        // those walk host structures per slot — `pool_->resident()` is a lookup into the pool's map
-        // — and the card that walks them first takes the cache misses the other then finds warm, so
-        // this scope costs one card several times what it costs the other. The mirror answers both
-        // questions with one indexed load of a word this card will read again a few lines below.
         const uint64_t pv = plc_at(dv, layer, e);
         const bool res = (pv & kPlcResident) != 0;
         bool want;
         if (pass == 0) want = res;
         else if (pass == 1) want = hybrid && !res && pv != 0;
-        // Only the SSD tier still asks a function, because a staged expert has no address until the
-        // staging ring gives it one.
         else want = hybrid && !res && pv == 0 && ssd_stage(layer, e, dv) != nullptr;
         if (!want) continue;
         mark[e] = 1u;
@@ -2597,243 +2629,187 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       std::sort(uniq.begin() + first, uniq.end());
       if (pass == 0) n_res = (uint32_t)uniq.size();
     }
-    // ---- the routing trace, card 0 only ---------------------------------------------------------
-    //
-    // Card 0 and card 1 select the same experts — a resident expert has a shard on every card at
-    // the same slab offset, and a missing one has both shards in the same pool slot — so recording
-    // per card would write every dispatch twice with identical contents. The assert that keeps that
-    // true is the tile count: the routed trace prints it per card and they match.
-    //
-    // Placed HERE, after the two membership passes and before anything is launched, because both
-    // halves of the record have to describe the same instant: `sel` is what the router chose and
-    // `uniq[n_res..]` is what placement had failed to have ready for it.
-    auto restore_pstage_used = [&] {
-      if (pstage_used_idx.empty()) return;
-      PlcPatch up_dv;
-      hipStream_t ust = (hipStream_t)streams[dv];
-      auto flush_up = [&] {
-        if (!up_dv.n) return;
-        if (plc_[dv]) plc_publish_hip(plc_[dv], up_dv, ust);
-        up_dv.n = 0;
-      };
-      for (uint32_t idx : pstage_used_idx) {
-        if (dv * n_total + idx < I.pstage_addr.size()) I.pstage_addr[dv * n_total + idx] = 0ull;
-        if (up_dv.n == kPlcPatchMax) flush_up();
-        publish_base_card(dv, idx, &up_dv);
-      }
-      flush_up();
-      for (auto& ps : I.pstage_slots[dv]) {
-        if (!ps.published) continue;
-        ps.published = false;
-        ps.staged = false;
-        ps.owner_idx = UINT32_MAX;
-        ps.pool_slot = -1;
-        if (ps.ev_use) {
-          AFF_HIP_CHECK(hipEventRecord(ps.ev_use, ust));
-          ps.use_pending = true;
-        }
-      }
-      pstage_used_idx.clear();
-    };
     if (!plan_on) {
       if (dv == 0 && route_trace().on())
         route_trace().dispatch(route_tag_, layer, nb_tok, sel, (uint32_t)total, uniq.data() + n_res,
                                (uint32_t)(uniq.size() - n_res));
-      if (uniq.empty()) { restore_pstage_used(); continue; }
+      if (uniq.empty()) { restore_pstage_used(dv); return; }
       for (size_t i = 0; i < total; ++i) {
         const uint32_t e = sel[i];
         if (e < n_expert_ && mark[e]) { ++counts[e]; ++taken; }
       }
       if (!taken) {
         for (uint32_t e : uniq) { mark[e] = 0u; counts[e] = 0u; }
-        restore_pstage_used();
-        continue;
+        restore_pstage_used(dv);
+        return;
       }
     }
 
     AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
     hipStream_t st = (hipStream_t)streams[dv];
-    // The dispatch must not read the selection before it exists on this card. Rank 0's own stream
-    // already orders it; every other rank waits on the event rank 0 records after the peer push.
     if (plan_on && route[dv].ready)
       AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)route[dv].ready, 0));
 
-    // One host-side build and ONE upload for the whole layer, rather than a copy per expert: at 256
-    // experts x 43 layers a per-expert copy would be ~11k synchronous transfers a chunk.
     if (!plan_on) {
       grp.resize(taken);
       gwt.resize(taken);
       { uint32_t acc = 0; for (uint32_t e : uniq) { start[e] = acc; fill[e] = 0u; acc += counts[e]; } }
       for (size_t i = 0; i < total; ++i) {
         const uint32_t e = sel[i];
-        // `counts[e]`, not `mine_for`: membership now covers both classes, and `fill` has just been
-        // reset to serve as the per-expert fill cursor so it can no longer answer the question.
         if (e >= n_expert_ || !counts[e]) continue;
         const uint32_t at = start[e] + fill[e]++;
-        grp[at] = (uint32_t)(i / k);                // which token column of the chunk
+        grp[at] = (uint32_t)(i / k);
         gwt[at] = w[i];
         if (handled) handled[i] = 1;
       }
     } else {
-      // The device build takes every slot the router named, so `handled` is answered here rather
-      // than per slot. The caller's only use of it is the `any_host` abort, and an unhandled slot is
-      // now reported by `status.bad` instead — which is the same fact read off the card.
       if (handled) std::memset(handled, 1, total);
     }
 
-    // ---- the whole layer in seven launches ---------------------------------------------------
-    //
-    // What this replaced issued four kernels per token slice per expert — hundreds of launches a
-    // layer a card, tens of thousands for a prompt — on a GEMM running at a few percent of the
-    // matrix core. `expert_gemm_wmma_hip` takes every expert in the layer as one grid, so both
-    // problems had the same answer.
-    //
-    // Every stage works on ONE arena whose columns are the card's routed (token, expert) slots,
-    // already grouped by expert in `grp`/`gwt` above. A tile's `ld` is the arena width, so a tile
-    // writes its own columns of a shared buffer and the SwiGLU, the requantise and the scatter are
-    // single whole-arena launches rather than one per tile.
-    //
-    //   quantise x        [hidden][nb_stride] f32  ->  [nb_stride][hidden] E4M3 + scales
-    //   gate, up          E4M3 x 2.875-bpw weights ->  [inter][taken] f32   (one launch a bucket)
-    //   swiglu+requant    ->  [taken][inter] E4M3 + scales, router weight folded in
-    //   down              ->  [hidden][taken] f32
-    //   scatter           ->  += into the chunk's [hidden][nb_stride] accumulator
-    //
-    // Only the first quantise is a separate pass over memory, and it is there only until the norm
-    // that produces `d_x` emits E4M3 itself — at which point the activation is fp8 end to end and
-    // the dense GEMMs read the same buffer.
-    {
-      uint32_t n_miss_tiles = 0;
-      uint8_t* by_pref_slab = nullptr;
-      uint32_t by_pref_cap = 0u;
-      uint32_t by_pref_cap_dn = 0u;
-      bool by_pref_split = false;
-      if (plan_on) {
-        // ---- THE DEVICE BUILD ---------------------------------------------------------------------
-        //
-        // One kernel replaces everything the `else` below does. It reads the selection off this
-        // card and the placement table off this card, and writes the slot arena's token list, the
-        // router weights, ord/run and the whole ExpertTile array — so nothing about this layer's
-        // shape reaches the host, and nothing about it has to come back.
-        //
-        // The tile array is laid out [plane][class][tile_cap] rather than packed, because a host
-        // that has not seen the routing cannot know where a packed class would start. `tile_cap` is
-        // a function of nb_tok, k and n_expert, all of which it does know.
-        const bool hybrid_tile128 = hybrid_tile128_enabled();
-        const bool res_tile128 = res_tile128_enabled() && (nb_tok >= sp_res_tile128_min());
-        const bool use_bucket_caps = moe_bucket_caps_enabled();
-        uint32_t gcap[8] = {}, goff[8] = {};
-        uint32_t cap = 0, plane_tiles = 0;
-        if (use_bucket_caps) {
-          plane_tiles =
-              moe_plan_bucket_caps(nb_tok, k, n_expert_, hybrid_tile128, gcap, res_tile128);
-          for (uint32_t g = 1; g < 8u; ++g) goff[g] = goff[g - 1] + gcap[g - 1];
-        } else {
-          cap = moe_plan_tile_cap(nb_tok, k, n_expert_);
-          plane_tiles = 8u * cap;
+    RankState& Rst = rs[dv];
+    Rst.st = st;
+    Rst.taken = taken;
+    uint32_t n_miss_tiles = 0;
+    uint8_t* by_pref_slab = nullptr;
+    uint32_t by_pref_cap = 0u;
+    uint32_t by_pref_cap_dn = 0u;
+    bool by_pref_split = false;
+    bool has_pooled = false;
+    uint32_t pref_min_tok = 0u;
+
+    if (plan_on) {
+      const bool hybrid_tile128 = hybrid_tile128_enabled();
+      const bool res_tile128 = res_tile128_enabled() && (nb_tok >= sp_res_tile128_min());
+      const bool use_bucket_caps = moe_bucket_caps_enabled();
+      uint32_t gcap[8] = {}, goff[8] = {};
+      uint32_t cap = 0, plane_tiles = 0;
+      if (use_bucket_caps) {
+        plane_tiles = moe_plan_bucket_caps(nb_tok, k, n_expert_, hybrid_tile128, gcap, res_tile128,
+                                           unified_stream);
+        for (uint32_t g = 1; g < 8u; ++g) goff[g] = goff[g - 1] + gcap[g - 1];
+      } else {
+        cap = moe_plan_tile_cap(nb_tok, k, n_expert_);
+        plane_tiles = (unified_stream ? 4u : 8u) * cap;
+      }
+      if (!grow_w8a8(dv, taken, plane_tiles, nb_tok, hidden, inter, nb_stride,
+                     /*exact_cap=*/false, /*need_bpin=*/false)) {
+        aff::ui::fatal("fatal: the routed arena would not grow to %u slots and %u tiles on "
+                     "card %zu\n", taken, plane_tiles, dv);
+        std::abort();
+      }
+      if (!plan_scratch(dv, (uint32_t)total)) {
+        aff::ui::fatal("fatal: the plan scratch would not allocate on card %zu\n", dv);
+        std::abort();
+      }
+      if (engine_on_ && !act_ring_ && !act_alloc()) {
+        aff::ui::fatal("fatal: the activation ring would not allocate — the placement "
+                     "engine cannot be fed without it and running it off a stale selection is "
+                     "worse than not running it.\n");
+        std::abort();
+      }
+      auto* const Tg = (ExpertTile*)btiles_[dv];
+      MoePlanArgs A;
+      A.sel = route[dv].sel; A.wt = route[dv].wt; A.plc = plc_[dv];
+      A.layer = layer; A.nb_tok = nb_tok; A.k = k; A.n_expert = n_expert_;
+      A.tok = (uint32_t*)btok_[dv]; A.wt_out = (float*)bwt_[dv];
+      A.ord = (uint32_t*)bord_[dv]; A.run = (uint32_t*)brun_[dv];
+      A.slot_col = plan_col_[dv]; A.tiles = Tg; A.counts = plan_cnt_[dv];
+      A.status = plan_st_[dv];
+      const bool prefill_freeze_plc = sp_prefill_freeze_plc_enabled();
+      const bool act_ring_v2 = sp_act_ring_v2_enabled();
+      const bool freeze_plc = prefill_freeze_plc && nb_tok > 16u;
+      A.act = (!freeze_plc && dv == 0) ? act_dev_ : nullptr;
+      A.act_head = (A.act && act_ring_v2) ? act_dev_head_ : nullptr;
+      A.sparse_act = act_ring_v2;
+      A.shard = shard_;
+      A.bg = (uint16_t*)bg_[dv]; A.bu = (uint16_t*)bu_[dv]; A.bydn = (uint16_t*)bydn_[dv];
+      if (use_bucket_caps) {
+        A.tile_cap = 0u;
+        A.plane_stride = plane_tiles;
+        for (uint32_t g = 0; g < 8u; ++g) {
+          A.group_off[g] = goff[g];
+          A.group_cap[g] = gcap[g];
         }
-        if (!grow_w8a8(dv, taken, plane_tiles, nb_tok, hidden, inter, nb_stride,
-                       /*exact_cap=*/false, /*need_bpin=*/false)) {
-          aff::ui::fatal("fatal: the routed arena would not grow to %u slots and %u tiles on "
-                       "card %zu\n", taken, plane_tiles, dv);
-          std::abort();
-        }
-        if (!plan_scratch(dv, (uint32_t)total)) {
-          aff::ui::fatal("fatal: the plan scratch would not allocate on card %zu\n", dv);
-          std::abort();
-        }
-        // The placement engine's only input, and the last thing the drain was still feeding.
-        if (engine_on_ && !act_ring_ && !act_alloc()) {
-          aff::ui::fatal("fatal: the activation ring would not allocate — the placement "
-                       "engine cannot be fed without it and running it off a stale selection is "
-                       "worse than not running it.\n");
-          std::abort();
-        }
-        auto* const Tg = (ExpertTile*)btiles_[dv];
-        MoePlanArgs A;
-        A.sel = route[dv].sel; A.wt = route[dv].wt; A.plc = plc_[dv];
-        A.layer = layer; A.nb_tok = nb_tok; A.k = k; A.n_expert = n_expert_;
-        A.tok = (uint32_t*)btok_[dv]; A.wt_out = (float*)bwt_[dv];
-        A.ord = (uint32_t*)bord_[dv]; A.run = (uint32_t*)brun_[dv];
-        A.slot_col = plan_col_[dv]; A.tiles = Tg; A.counts = plan_cnt_[dv];
-        A.status = plan_st_[dv];
-        // One card writes the ring. Both select the same experts — a resident expert has a shard on
-        // every card at the same slab offset, and a missing one has both shards in the same pool
-        // slot — so a ring per card would carry every dispatch twice, identically.
-        const bool prefill_freeze_plc = sp_prefill_freeze_plc_enabled();
-        const bool act_ring_v2 = sp_act_ring_v2_enabled();
-        const bool freeze_plc = prefill_freeze_plc && nb_tok > 16u;
-        A.act = (!freeze_plc && dv == 0) ? act_dev_ : nullptr;
-        A.act_head = (A.act && act_ring_v2) ? act_dev_head_ : nullptr;
-        A.sparse_act = act_ring_v2;
-        A.shard = shard_;
-        A.bg = (uint16_t*)bg_[dv]; A.bu = (uint16_t*)bu_[dv]; A.bydn = (uint16_t*)bydn_[dv];
-        if (use_bucket_caps) {
-          A.tile_cap = 0u;
-          A.plane_stride = plane_tiles;
-          for (uint32_t g = 0; g < 8u; ++g) {
-            A.group_off[g] = goff[g];
-            A.group_cap[g] = gcap[g];
-          }
-        } else {
-          A.tile_cap = cap;
-        }
-        if (pref_cap_ > 0u) {
-          A.pref_slab = d_pref_slab_[dv];
-          A.pref_src  = d_pref_src_[dv];
-          A.pref_cap  = pref_cap_;
-        } else if (nb_tok > 16u && d_pref_src_[dv] && sp_pref_by_stage_enabled() &&
-                   pref_by_ptr_[dv] && shard_.stride > 0u) {
-          const bool want_split = sp_pref_by_split_phase_enabled() && shard_.data_off[2] > 0u &&
-                                  shard_.stride > shard_.data_off[2];
-          if (want_split) {
-            const uint32_t gu_stride = shard_.data_off[2];
-            const uint32_t dn_stride = shard_.stride - shard_.data_off[2];
-            if (pref_by_bytes_[dv] >= std::max(gu_stride, dn_stride)) {
-              by_pref_slab = (uint8_t*)pref_by_ptr_[dv];
-              by_pref_cap = std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / gu_stride));
-              by_pref_cap_dn = std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / dn_stride));
-              by_pref_split = true;
-              A.pref_slab = by_pref_slab;
-              A.pref_src  = d_pref_src_[dv];
-              A.pref_cap  = by_pref_cap;
-              A.pref_cap_dn = by_pref_cap_dn;
-              A.pref_min_tok = sp_pref_by_min_tok();
-            }
-          } else if (pref_by_bytes_[dv] >= shard_.stride) {
+      } else {
+        A.tile_cap = cap;
+      }
+      has_pooled =
+          I.pooled_layer_cnt.empty() ||
+          ((dv * n_layer_ + layer) < I.pooled_layer_cnt.size() &&
+           I.pooled_layer_cnt[dv * n_layer_ + layer] > 0u);
+      const uint32_t by_min_tok = sp_pref_by_min_tok();
+      if (pref_cap_ > 0u && has_pooled) {
+        A.pref_slab = d_pref_slab_[dv];
+        A.pref_src  = d_pref_src_[dv];
+        A.pref_cap  = pref_cap_;
+      } else if (has_pooled && nb_tok > 16u && nb_tok >= by_min_tok && d_pref_src_[dv] &&
+                 sp_pref_by_stage_enabled() && pref_by_ptr_[dv] && shard_.stride > 0u) {
+        const uint32_t single_cap =
+            (pref_by_bytes_[dv] >= shard_.stride)
+                ? std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / shard_.stride))
+                : 0u;
+        const uint32_t layer_pooled =
+            ((dv * n_layer_ + layer) < I.pooled_layer_cnt.size())
+                ? I.pooled_layer_cnt[dv * n_layer_ + layer]
+                : n_expert_;
+        const uint32_t n_cand_bound = std::min<uint32_t>(layer_pooled, (uint32_t)total);
+        const bool want_split = !unified_stream && sp_pref_by_split_phase_enabled() &&
+                                nb_tok >= 4096u && n_cand_bound > single_cap &&
+                                shard_.data_off[2] > 0u && shard_.stride > shard_.data_off[2];
+        if (want_split) {
+          const uint32_t gu_stride = shard_.data_off[2];
+          const uint32_t dn_stride = shard_.stride - shard_.data_off[2];
+          if (pref_by_bytes_[dv] >= std::max(gu_stride, dn_stride)) {
             by_pref_slab = (uint8_t*)pref_by_ptr_[dv];
-            by_pref_cap = std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / shard_.stride));
+            by_pref_cap = std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / gu_stride));
+            by_pref_cap_dn = std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / dn_stride));
+            by_pref_split = true;
             A.pref_slab = by_pref_slab;
             A.pref_src  = d_pref_src_[dv];
             A.pref_cap  = by_pref_cap;
-            A.pref_min_tok = sp_pref_by_min_tok();
+            A.pref_cap_dn = by_pref_cap_dn;
+            A.pref_min_tok = by_min_tok;
+            pref_min_tok = by_min_tok;
           }
+        } else if (single_cap > 0u) {
+          by_pref_slab = (uint8_t*)pref_by_ptr_[dv];
+          by_pref_cap = single_cap;
+          A.pref_slab = by_pref_slab;
+          A.pref_src  = d_pref_src_[dv];
+          A.pref_cap  = by_pref_cap;
+          A.pref_min_tok = by_min_tok;
+          pref_min_tok = by_min_tok;
         }
-        A.hybrid_tile128 = hybrid_tile128;
-        A.res_tile128 = res_tile128;
-        if (!moe_plan_hip(A, st)) {
-          aff::ui::fatal("fatal: the plan kernel refused nb_tok %u k %u experts %u on card "
-                       "%zu\n", nb_tok, k, n_expert_, dv);
-          std::abort();
+      }
+      A.hybrid_tile128 = hybrid_tile128;
+      A.res_tile128 = res_tile128;
+      A.unified_stream = unified_stream;
+      if (!moe_plan_hip(A, st)) {
+        aff::ui::fatal("fatal: the plan kernel refused nb_tok %u k %u experts %u on card "
+                     "%zu\n", nb_tok, k, n_expert_, dv);
+        std::abort();
+      }
+      const uint32_t w_res = std::min<uint32_t>(nb_tok, res_tile128 ? 128u : kExpertWmmaTok);
+      const uint32_t last_res = w_res > 64u ? 3u : moe_plan_last_group(nb_tok);
+      const uint32_t w_hyb = std::min<uint32_t>(nb_tok, hybrid_tile128 ? 128u : kExpertWmmaTok);
+      const uint32_t last_hyb = w_hyb > 64u ? 3u : moe_plan_last_group(nb_tok);
+      uint64_t launched_tiles = 0;
+      if (unified_stream) {
+        const uint32_t last_b = has_pooled ? std::max(last_res, last_hyb) : last_res;
+        for (uint32_t b = 0; b <= last_b; ++b) {
+          const uint32_t gn = use_bucket_caps ? gcap[b] : cap;
+          const uint32_t go = use_bucket_caps ? goff[b] : b * cap;
+          GRP.n[b] = gn;
+          GRP.max_nt[b] = moe_plan_group_max_nt(b);
+          launched_tiles += gn;
+          for (uint32_t pl = 0; pl < 3u; ++pl)
+            GRP.base[b][pl] = Tg + (size_t)pl * plane_tiles + go;
         }
-        // The grid the host can size: the worst case per REGION, with the surplus padded to nt = 0.
-        // An over-launch of several times costs nothing here — see the note on the early return in
-        // expert_gemm_wmma_kernel.
-        //
-        // Only the regions `nb_tok` makes reachable, and each with its own bucket's template. At
-        // decode nothing is wider than nb_tok <= 16, so exactly one bucket a class is launched and
-        // the layer costs the same six launches it does today. Launching all four unconditionally
-        // would take that to twenty-four.
-        const uint32_t w_res = std::min<uint32_t>(nb_tok, res_tile128 ? 128u : kExpertWmmaTok);
-        const uint32_t last_res = w_res > 64u ? 3u : moe_plan_last_group(nb_tok);
-        const uint32_t w_hyb = std::min<uint32_t>(nb_tok, hybrid_tile128 ? 128u : kExpertWmmaTok);
-        const uint32_t last_hyb = w_hyb > 64u ? 3u : moe_plan_last_group(nb_tok);
-        const bool has_pooled =
-            I.pooled_layer_cnt.empty() ||
-            ((dv * n_layer_ + layer) < I.pooled_layer_cnt.size() &&
-             I.pooled_layer_cnt[dv * n_layer_ + layer] > 0u);
+        n_miss_tiles = has_pooled
+                           ? (use_bucket_caps ? (gcap[0] + gcap[1] + gcap[2] + gcap[3]) : cap)
+                           : 0u;
+      } else {
         const uint32_t n_cls = has_pooled ? 2u : 1u;
-        uint64_t launched_tiles = 0;
         for (uint32_t cls = 0; cls < n_cls; ++cls) {
           const uint32_t last_b = (cls == 0u) ? last_res : last_hyb;
           for (uint32_t b = 0; b <= last_b; ++b) {
@@ -2850,13 +2826,11 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         n_miss_tiles = has_pooled
                            ? (use_bucket_caps ? (gcap[4] + gcap[5] + gcap[6] + gcap[7]) : cap)
                            : 0u;
-        _xbucket.stop();
-        trace::g_xt.taken[dv] += taken;
-        trace::g_xt.tiles[dv] += launched_tiles;
-      } else {
-      // Tiles, split at the kernel's widest token block and ordered by the NT template they need.
-      // A tile of 8 tokens launched under NT=8 would stage and multiply 128 columns to use 8, so
-      // the buckets exist to keep each launch's template matched to its widest member.
+      }
+      _xbucket.stop();
+      trace::g_xt.taken[dv] += taken;
+      trace::g_xt.tiles[dv] += launched_tiles;
+    } else {
       struct Tile { uint32_t e, off, nt; uint32_t miss; };
       static thread_local std::vector<Tile> tl;
       tl.clear();
@@ -2865,14 +2839,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         for (uint32_t off = 0; off < counts[e]; off += kExpertWmmaTok)
           tl.push_back({e, start[e] + off, std::min<uint32_t>(kExpertWmmaTok, counts[e] - off), m});
       }
-      // `counts` and `mark` are scratch shared across cards and calls, and `uniq` is the only list
-      // of what was touched. Cleared HERE, before anything below can return early.
       for (uint32_t e : uniq) { counts[e] = 0u; mark[e] = 0u; }
       auto bucket = [](uint32_t nt) { return nt <= 16u ? 0u : nt <= 32u ? 1u : nt <= 64u ? 2u : 3u; };
-      // EIGHT groups, not four: the NT template a launch is instantiated for, crossed with which
-      // stream it belongs on. Sorting by (miss, bucket) keeps the two classes contiguous, so the
-      // resident groups can go out on the compute stream and the missing ones on the hybrid stream
-      // without either list being a scatter.
       auto grp8 = [&](const Tile& t) { return t.miss * 4u + bucket(t.nt); };
       std::stable_sort(tl.begin(), tl.end(),
                        [&](const Tile& a, const Tile& b) { return grp8(a) < grp8(b); });
@@ -2885,9 +2853,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         while (b < 8) bbeg[++b] = (uint32_t)tl.size(); }
       const uint32_t nt_tiles = (uint32_t)tl.size();
       n_miss_tiles = nt_tiles - bbeg[4];
+      has_pooled = (n_miss_tiles > 0u);
 
-      // Slots sorted by token, with an nb_tok+1 prefix, so the scatter reduces in a FIXED order
-      // rather than racing atomics into the accumulator.
       h_ord.resize(taken);
       h_run.assign((size_t)nb_tok + 1, 0u);
       for (uint32_t s = 0; s < taken; ++s) ++h_run[grp[s] + 1];
@@ -2896,19 +2863,10 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         fillt.assign(h_run.begin(), h_run.end() - 1);
         for (uint32_t s = 0; s < taken; ++s) h_ord[fillt[grp[s]]++] = s; }
 
-      // Token ids for the gate/up tiles, then 0..taken-1 for the down tiles, whose activation
-      // arena is the SwiGLU output and so is indexed by slot rather than by token.
       h_tok.resize((size_t)taken * 2);
       std::memcpy(h_tok.data(), grp.data(), (size_t)taken * sizeof(uint32_t));
       for (uint32_t s = 0; s < taken; ++s) h_tok[taken + s] = s;
 
-      // Should now be a no-op: init() sized these for nb_tok*k, which bounds `taken`. It stays
-      // because the decode path reaches run_batch_device with chunks init() never saw. SAY SO if it
-      // ever does allocate and fail — falling back silently is what turned an under-reserved
-      // placement into `hipErrorOutOfMemory` reported from an unrelated matvec launch several
-      // kernels later: a failed hipMalloc leaves the sticky error, this path just declines the
-      // work, and the next AFF_HIP_CHECK anywhere in the engine is the one that dies.
-      //
       if (!grow_w8a8(dv, taken, nt_tiles, nb_tok, hidden, inter, nb_stride,
                      /*exact_cap=*/false, /*need_bpin=*/true)) {
         static bool said = false;
@@ -2920,23 +2878,13 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                        "%u, %.0f MiB free): the routed FFN is falling back to the host path.\n",
                        dv, taken, nt_tiles, nb_tok, freeb / 1048576.0);
         }
-        return taken_all;
+        restore_pstage_used(dv);
+        alloc_failed = true;
+        return;
       }
       auto* Tg = (ExpertTile*)btiles_[dv];
       h_tiles.resize((size_t)nt_tiles * 3);
       for (uint32_t i = 0; i < nt_tiles; ++i) {
-        // The ONLY thing that distinguishes a missing expert from a resident one: where its shard
-        // is. Both `pool_shard_dev` and `ssd_stage` hand back a device-visible address inside the
-        // registered host pool, laid out byte for byte as the slab would hold it, so `make_shard`
-        // does not know or care which tier it came from. `ssd_stage` is a lookup here rather than a
-        // read — pass 2 above already claimed the slot and filled it.
-        // FROM THE PLACEMENT TABLE. `plc_[dv][idx]` already IS this address — the table is written
-        // at the three points placement changes, so reading it here removes the last host-side
-        // residency lookup from the dispatch and is the step that lets a kernel do this instead.
-        //
-        // The SSD tier is the one thing the table cannot answer: a staged expert's address is
-        // allocated by the staging ring at the moment of the miss, so it does not exist until asked
-        // for. It stays a call, and it stays the only one.
         const uint64_t pv = plc_at(dv, layer, tl[i].e);
         uint8_t* base = (uint8_t*)(uintptr_t)(pv & kPlcAddrMask);
         if (!base) base = const_cast<uint8_t*>(ssd_stage(layer, tl[i].e, dv));
@@ -2953,9 +2901,6 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
             (const uint32_t*)btok_[dv] + taken + off, (uint16_t*)bydn_[dv] + off);
       }
 
-
-      // The host build's groups: tiles are packed tight, each plane is `nt_tiles` apart, and a
-      // group is a slice named by the prefix.
       for (uint32_t b = 0; b < 8; ++b) {
         GRP.n[b] = bbeg[b + 1] - bbeg[b];
         GRP.max_nt[b] = bmax[b];
@@ -2975,13 +2920,6 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       const size_t n_run = ((size_t)nb_tok + 1) * sizeof(uint32_t);
       const size_t n_tiles_b = h_tiles.size() * sizeof(ExpertTile);
       if (bpin_[dv]) {
-        // Through the pinned ring, and with NO stream synchronise afterwards. Out of the vectors
-        // directly these were pageable, which means the driver stages each one itself and runs a
-        // copyBuffer KERNEL on the compute stream to do it, and the call blocks the host — so the
-        // code had to drain before it could reuse the vectors on the next card — hundreds of blits a
-        // cycle a rank, plus the gaps between them, plus a second full drain per layer per card beside
-        // the router's. From pinned memory it is a DMA that never touches the compute stream's kernel
-        // slots.
         const uint32_t ps = bpin_next_[dv];
         bpin_next_[dv] = (ps + 1) % kPinSlots;
         AFF_BLOCK_AT(aff::BlockSite::PinRing,
@@ -2993,13 +2931,10 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         std::memcpy(slot + PL.ord, h_ord.data(), n_ord);
         std::memcpy(slot + PL.run, h_run.data(), n_run);
         std::memcpy(slot + PL.tiles, h_tiles.data(), n_tiles_b);
-        // ONE copy of the whole slot, padding included: it is ~8 KiB against five dispatches.
         AFF_HIP_CHECK(hipMemcpyAsync(bpack_[dv], slot, PL.tiles + n_tiles_b, hipMemcpyHostToDevice,
                                      st));
         AFF_HIP_CHECK(hipEventRecord((hipEvent_t)bpin_ev_[dv][ps], st));
       } else {
-        // AFF_SKIP_BOUNCE_PIN: bpin_ skipped; copy straight into bpack_ slices and sync before the
-        // thread_local host vectors are reused on the next card.
         if (n_tok) AFF_HIP_CHECK(hipMemcpyAsync(btok_[dv], h_tok.data(), n_tok, hipMemcpyHostToDevice, st));
         if (n_wt) AFF_HIP_CHECK(hipMemcpyAsync(bwt_[dv], gwt.data(), n_wt, hipMemcpyHostToDevice, st));
         if (n_ord) AFF_HIP_CHECK(hipMemcpyAsync(bord_[dv], h_ord.data(), n_ord, hipMemcpyHostToDevice, st));
@@ -3008,222 +2943,222 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         AFF_HIP_CHECK(hipStreamSynchronize(st));
       }
       (void)Tg; }
-      }   // the host build ends here; both paths have filled GRP and stopped the bucket scope
+    }
 
-      // ---- the layer, on two streams -----------------------------------------------------------
-      //
-      // The resident tiles read VRAM; the missing ones read the host pool over PCIe, which is more
-      // than an order of magnitude slower. Those are different pieces of hardware, so the only way a
-      // miss costs nothing is if the two run at the same time — which is what `hyb` is for. The
-      // compute stream never waits on the bus until
-      // it has to, and "has to" is exactly twice: before the SwiGLU, which reads every slot's gate
-      // and up, and before the scatter, which reads every slot's down.
-      //
-      // Three events, all one-directional:
-      //   ev_q   the quantised activation and the tile descriptors are up   (comp -> hyb)
-      //   ev_gu  the missing experts' gate and up have landed               (hyb  -> comp)
-      //   ev_sw  the SwiGLU output is requantised for every slot            (comp -> hyb)
-      //   ev_dn  the missing experts' down has landed                       (hyb  -> comp)
-      // and nothing else crosses. A miss count small enough to fit under the resident chain makes
-      // every one of these already-satisfied on arrival, which is the whole design.
-      const bool split =
-          ((nb_tok <= 16u) || prefill_hyb_split_enabled()) && n_miss_tiles && I.hyb.size() > dv &&
-          I.hyb[dv];
-      hipStream_t hyb = split ? I.hyb[dv] : st;
-      // This dispatch's slot in each of the four rings. Advanced once per (card, layer) so a record
-      // and the wait that reads it are the same object, and no other layer touches it.
-      //
-      // Gated on `split` because that is what says the rings EXIST: a placement with no hybrid
-      // stream — the DSpark draft's, whose experts are all resident — skips the block in init() that
-      // sizes them, and indexing an empty vector here segfaulted inside the draft.
-      const uint32_t es = split ? (uint32_t)(I.ev_seq[dv]++ % Impl::kEvSlots) : 0u;
-      if (imat_on_ && route_tag_ == 'D' && plan_on && dv == 0 && d_imat_w13_ && d_imat_cnt_) {
-        hipLaunchKernelGGL(imatrix_accum_x_kernel, dim3(nb_tok * k), dim3(256), 0, st,
-                           route[0].sel, plan_col_[0], d_x[0], nb_tok, k, n_expert_, hidden,
-                           nb_stride, d_imat_w13_ + (size_t)layer * n_expert_ * hidden,
-                           d_imat_cnt_ + (size_t)layer * n_expert_);
-        AFF_HIP_CHECK(hipGetLastError());
-      }
-      const uint8_t* q8_ptr = nullptr;
-      const float* qs_ptr = nullptr;
-      { AFF_XTRACE((int)dv, 2, st);
-      const bool reuse_norm_q8 = sp_reuse_norm_q8_enabled();
-      const bool had_rot = sp_hadamard_rot_enabled();
-      if (!reuse_norm_q8 || had_rot ||
-          !norm_q8_lookup(devs_[dv], d_x[dv], hidden, nb_stride, &q8_ptr, &qs_ptr)) {
-        batch_quant_fp8_hip(d_x[dv], (uint8_t*)bq8_[dv], (float*)bqs_[dv], hidden, nb_stride, 0, st);
-        q8_ptr = (const uint8_t*)bq8_[dv];
-        qs_ptr = (const float*)bqs_[dv];
-      }
-      }
-      if (split) {
-        AFF_HIP_CHECK(hipEventRecord(I.ev_q[dv][es], st));
-        AFF_HIP_CHECK(hipStreamWaitEvent(hyb, I.ev_q[dv][es], 0));
-      }
-      // The missing tiles go out FIRST. They are the long pole by a factor of twenty, and a stream
-      // that is issued second starts second.
-      //
-      // Both the host build and the device build reach this through `GRP`, which names each group's
-      // three plane bases and its launch width. The two lay their tiles out differently — the host
-      // packs them tight and slices with a prefix, the device puts each class in a fixed region so
-      // the host can name the base without seeing the routing — and this is the ONE place where
-      // that has to stop mattering, because this is where the bits get computed.
-      const bool fuse_gu_launch = sp_moe_fuse_gu_enabled();
-      const bool single_join =
-          split && plan_on && !imat_on_ && sp_moe_single_join_enabled() && barena_narrow_[dv];
-      { AFF_XTRACE((int)dv, 8, hyb);
-      if (plan_on && pref_cap_ && d_pref_slab_[dv] && d_pref_src_[dv]) {
+    const bool split =
+        !unified_stream && ((nb_tok <= 16u) || prefill_hyb_split_enabled()) && n_miss_tiles &&
+        I.hyb.size() > dv && I.hyb[dv];
+    hipStream_t hyb = split ? I.hyb[dv] : st;
+    const uint32_t es = split ? (uint32_t)(I.ev_seq[dv]++ % Impl::kEvSlots) : 0u;
+    if (imat_on_ && route_tag_ == 'D' && plan_on && dv == 0 && d_imat_w13_ && d_imat_cnt_) {
+      hipLaunchKernelGGL(imatrix_accum_x_kernel, dim3(nb_tok * k), dim3(256), 0, st,
+                         route[0].sel, plan_col_[0], d_x[0], nb_tok, k, n_expert_, hidden,
+                         nb_stride, d_imat_w13_ + (size_t)layer * n_expert_ * hidden,
+                         d_imat_cnt_ + (size_t)layer * n_expert_);
+      AFF_HIP_CHECK(hipGetLastError());
+    }
+    const uint8_t* q8_ptr = nullptr;
+    const float* qs_ptr = nullptr;
+    { AFF_XTRACE((int)dv, 2, st);
+    const bool reuse_norm_q8 = sp_reuse_norm_q8_enabled();
+    const bool had_rot = sp_hadamard_rot_enabled();
+    if (!reuse_norm_q8 || had_rot ||
+        !norm_q8_lookup(devs_[dv], d_x[dv], hidden, nb_stride, &q8_ptr, &qs_ptr)) {
+      batch_quant_fp8_hip(d_x[dv], (uint8_t*)bq8_[dv], (float*)bqs_[dv], hidden, nb_stride, 0, st);
+      q8_ptr = (const uint8_t*)bq8_[dv];
+      qs_ptr = (const float*)bqs_[dv];
+    }
+    }
+    if (split) {
+      AFF_HIP_CHECK(hipEventRecord(I.ev_q[dv][es], st));
+      AFF_HIP_CHECK(hipStreamWaitEvent(hyb, I.ev_q[dv][es], 0));
+    }
+    const bool fuse_gu_launch = sp_moe_fuse_gu_enabled();
+    const bool single_join =
+        split && plan_on && !imat_on_ && sp_moe_single_join_enabled() && barena_narrow_[dv];
+
+    { AFF_XTRACE((int)dv, 8, hyb);
+    if (plan_on && has_pooled) {
+      if (pref_cap_ > 0u && d_pref_slab_[dv] && d_pref_src_[dv]) {
         moe_prefetch_pack_hip(d_pref_slab_[dv], d_pref_src_[dv], plan_st_[dv],
                               shard_.stride, pref_cap_, hyb);
-      } else if (plan_on && by_pref_split && by_pref_cap > 0u && by_pref_slab && d_pref_src_[dv]) {
+      } else if (nb_tok >= pref_min_tok && by_pref_split && by_pref_cap > 0u && by_pref_slab &&
+                 d_pref_src_[dv]) {
         moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
                               shard_.data_off[2], by_pref_cap, hyb, 0u, shard_.data_off[2]);
-      } else if (plan_on && by_pref_cap > 0u && by_pref_slab && d_pref_src_[dv]) {
+      } else if (nb_tok >= pref_min_tok && by_pref_cap > 0u && by_pref_slab && d_pref_src_[dv]) {
         moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
                               shard_.stride, by_pref_cap, hyb);
       }
+    }
+    for (uint32_t b = 4; b < 8; ++b) {
+      if (!GRP.n[b]) continue;
+      if (fuse_gu_launch) {
+        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on, GRP.base[b][1]);
+      } else {
+        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on);
+        expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on);
+      }
+    } }
+    { AFF_XTRACE((int)dv, 3, st);
+    for (uint32_t b = 0; b < 4; ++b) {
+      if (!GRP.n[b]) continue;
+      if (fuse_gu_launch) {
+        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on, GRP.base[b][1]);
+      } else {
+        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on);
+        expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on);
+      }
+    } }
+
+    Rst.active = true;
+    Rst.split = split;
+    Rst.single_join = single_join;
+    Rst.fuse_gu_launch = fuse_gu_launch;
+    Rst.by_pref_split = by_pref_split;
+    Rst.has_pooled = has_pooled;
+    Rst.n_miss_tiles = n_miss_tiles;
+    Rst.es = es;
+    Rst.pref_min_tok = pref_min_tok;
+    Rst.by_pref_cap = by_pref_cap;
+    Rst.by_pref_cap_dn = by_pref_cap_dn;
+    Rst.by_pref_slab = by_pref_slab;
+    Rst.q8_ptr = q8_ptr;
+    Rst.qs_ptr = qs_ptr;
+    Rst.hyb = hyb;
+    Rst.GRP = GRP;
+  };
+
+  auto run_phase2 = [&](size_t dv) {
+    RankState& Rst = rs[dv];
+    if (!Rst.active) return;
+    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    hipStream_t st = Rst.st;
+    hipStream_t hyb = Rst.hyb;
+    const uint32_t es = Rst.es;
+    const uint32_t taken = Rst.taken;
+    const Groups& GRP = Rst.GRP;
+
+    if (Rst.single_join) {
+      { AFF_XTRACE((int)dv, 4, hyb);
+      moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                  (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                  inter, plan_st_[dv], 1u, limit, hyb, taken); }
+      { AFF_XTRACE((int)dv, 9, hyb);
+      if (Rst.has_pooled && nb_tok >= Rst.pref_min_tok && Rst.by_pref_split &&
+          Rst.by_pref_cap_dn > 0u && Rst.by_pref_slab && d_pref_src_[dv]) {
+        const uint32_t dn_stride = shard_.stride - shard_.data_off[2];
+        moe_prefetch_pack_hip(Rst.by_pref_slab, d_pref_src_[dv], plan_st_[dv],
+                              dn_stride, Rst.by_pref_cap_dn, hyb, shard_.data_off[2], dn_stride);
+      }
       for (uint32_t b = 4; b < 8; ++b) {
         if (!GRP.n[b]) continue;
-        if (fuse_gu_launch) {
-          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
-                               /*allow_recon=*/!plan_on, GRP.base[b][1]);
-        } else {
-          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
-                               /*allow_recon=*/!plan_on);
-          expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
-                               /*allow_recon=*/!plan_on);
-        }
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, hyb,
+                             /*y_bf16=*/true, /*allow_recon=*/false);
       } }
-      if (single_join) {
-        { AFF_XTRACE((int)dv, 4, hyb);
-        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
-                                    (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
-                                    inter, plan_st_[dv], 1u, limit, hyb, taken); }
-        { AFF_XTRACE((int)dv, 9, hyb);
-        if (by_pref_split && by_pref_cap_dn > 0u && by_pref_slab && d_pref_src_[dv]) {
-          const uint32_t dn_stride = shard_.stride - shard_.data_off[2];
-          moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
-                                dn_stride, by_pref_cap_dn, hyb, shard_.data_off[2], dn_stride);
-        }
-        for (uint32_t b = 4; b < 8; ++b) {
-          if (!GRP.n[b]) continue;
-          expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
-                               (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, hyb,
-                               /*y_bf16=*/true, /*allow_recon=*/false);
-        } }
+      AFF_HIP_CHECK(hipEventRecord(I.ev_dn[dv][es], hyb));
+      if (dv < I.last_ev_dn.size()) I.last_ev_dn[dv] = I.ev_dn[dv][es];
+      { AFF_XTRACE((int)dv, 4, st);
+      moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                  (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                  inter, plan_st_[dv], 0u, limit, st, taken); }
+      { AFF_XTRACE((int)dv, 5, st);
+      for (uint32_t b = 0; b < 4; ++b) {
+        if (!GRP.n[b]) continue;
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                             /*y_bf16=*/true, /*allow_recon=*/false);
+      } }
+      AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_dn[dv][es], 0));
+    } else {
+      if (Rst.split) {
+        AFF_HIP_CHECK(hipEventRecord(I.ev_gu[dv][es], hyb));
+        AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_gu[dv][es], 0));
+      }
+      { AFF_XTRACE((int)dv, 4, st);
+      expert_swiglu_quant_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                              (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv], inter,
+                              taken, limit, st); }
+      if (imat_on_ && route_tag_ == 'D' && plan_on && dv < 8 && d_imat_w2_[dv]) {
+        hipLaunchKernelGGL(imatrix_accum_swiglu_kernel, dim3(nb_tok * k), dim3(256), 0, st,
+                           route[dv].sel, plan_col_[dv], (const uint16_t*)bg_[dv],
+                           (const uint16_t*)bu_[dv], nb_tok, k, n_expert_, inter, taken, limit,
+                           d_imat_w2_[dv] + (size_t)layer * n_expert_ * inter);
+        AFF_HIP_CHECK(hipGetLastError());
+      }
+      // Launch Phase-2 down copy on hyb BEFORE waiting on ev_sw so the PCIe copy overlaps SwiGLU.
+      { AFF_XTRACE((int)dv, 9, hyb);
+      if (plan_on && Rst.has_pooled && nb_tok >= Rst.pref_min_tok && Rst.by_pref_split &&
+          Rst.by_pref_cap_dn > 0u && Rst.by_pref_slab && d_pref_src_[dv]) {
+        const uint32_t dn_stride = shard_.stride - shard_.data_off[2];
+        moe_prefetch_pack_hip(Rst.by_pref_slab, d_pref_src_[dv], plan_st_[dv],
+                              dn_stride, Rst.by_pref_cap_dn, hyb, shard_.data_off[2], dn_stride);
+      }
+      if (Rst.split) {
+        AFF_HIP_CHECK(hipEventRecord(I.ev_sw[dv][es], st));
+        AFF_HIP_CHECK(hipStreamWaitEvent(hyb, I.ev_sw[dv][es], 0));
+      }
+      for (uint32_t b = 4; b < 8; ++b) {
+        if (!GRP.n[b]) continue;
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, hyb, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on);
+      } }
+      { AFF_XTRACE((int)dv, 5, st);
+      for (uint32_t b = 0; b < 4; ++b) {
+        if (!GRP.n[b]) continue;
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st, /*y_bf16=*/true,
+                             /*allow_recon=*/!plan_on);
+      } }
+      if (Rst.split) {
         AFF_HIP_CHECK(hipEventRecord(I.ev_dn[dv][es], hyb));
-        if (dv < I.last_ev_dn.size()) I.last_ev_dn[dv] = I.ev_dn[dv][es];
-        { AFF_XTRACE((int)dv, 3, st);
-        for (uint32_t b = 0; b < 4; ++b) {
-          if (!GRP.n[b]) continue;
-          if (fuse_gu_launch) {
-            expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                                 qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                                 /*allow_recon=*/false, GRP.base[b][1]);
-          } else {
-            expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                                 qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                                 /*allow_recon=*/false);
-            expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                                 qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                                 /*allow_recon=*/false);
-          }
-        } }
-        { AFF_XTRACE((int)dv, 4, st);
-        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
-                                    (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
-                                    inter, plan_st_[dv], 0u, limit, st, taken); }
-        { AFF_XTRACE((int)dv, 5, st);
-        for (uint32_t b = 0; b < 4; ++b) {
-          if (!GRP.n[b]) continue;
-          expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
-                               (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
-                               /*y_bf16=*/true, /*allow_recon=*/false);
-        } }
         AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_dn[dv][es], 0));
-      } else {
-        { AFF_XTRACE((int)dv, 3, st);
-        for (uint32_t b = 0; b < 4; ++b) {
-          if (!GRP.n[b]) continue;
-          if (fuse_gu_launch) {
-            expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                                 qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                                 /*allow_recon=*/!plan_on, GRP.base[b][1]);
-          } else {
-            expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                                 qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                                 /*allow_recon=*/!plan_on);
-            expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                                 qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                                 /*allow_recon=*/!plan_on);
-          }
-        } }
-        if (split) {
-          AFF_HIP_CHECK(hipEventRecord(I.ev_gu[dv][es], hyb));
-          AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_gu[dv][es], 0));
-        }
-        { AFF_XTRACE((int)dv, 4, st);
-        expert_swiglu_quant_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
-                                (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv], inter,
-                                taken, limit, st); }
-        if (imat_on_ && route_tag_ == 'D' && plan_on && dv < 8 && d_imat_w2_[dv]) {
-          hipLaunchKernelGGL(imatrix_accum_swiglu_kernel, dim3(nb_tok * k), dim3(256), 0, st,
-                             route[dv].sel, plan_col_[dv], (const uint16_t*)bg_[dv],
-                             (const uint16_t*)bu_[dv], nb_tok, k, n_expert_, inter, taken, limit,
-                             d_imat_w2_[dv] + (size_t)layer * n_expert_ * inter);
-          AFF_HIP_CHECK(hipGetLastError());
-        }
-        if (split) {
-          AFF_HIP_CHECK(hipEventRecord(I.ev_sw[dv][es], st));
-          AFF_HIP_CHECK(hipStreamWaitEvent(hyb, I.ev_sw[dv][es], 0));
-        }
-        { AFF_XTRACE((int)dv, 9, hyb);
-        if (plan_on && by_pref_split && by_pref_cap_dn > 0u && by_pref_slab && d_pref_src_[dv]) {
-          const uint32_t dn_stride = shard_.stride - shard_.data_off[2];
-          moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
-                                dn_stride, by_pref_cap_dn, hyb, shard_.data_off[2], dn_stride);
-        }
-        for (uint32_t b = 4; b < 8; ++b) {
-          if (!GRP.n[b]) continue;
-          expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
-                               (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, hyb, /*y_bf16=*/true,
-                               /*allow_recon=*/!plan_on);
-        } }
-        { AFF_XTRACE((int)dv, 5, st);
-        for (uint32_t b = 0; b < 4; ++b) {
-          if (!GRP.n[b]) continue;
-          expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
-                               (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st, /*y_bf16=*/true,
-                               /*allow_recon=*/!plan_on);
-        } }
-        if (split) {
-          AFF_HIP_CHECK(hipEventRecord(I.ev_dn[dv][es], hyb));
-          AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_dn[dv][es], 0));
-          if (dv < I.last_ev_dn.size()) I.last_ev_dn[dv] = I.ev_dn[dv][es];
-        }
+        if (dv < I.last_ev_dn.size()) I.last_ev_dn[dv] = I.ev_dn[dv][es];
       }
-      if (block_wait_ev && block_wait_ev[dv]) {
-        AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
-        if (block_wait_done) block_wait_done[dv] = 1u;
-      }
-      { AFF_XTRACE((int)dv, 6, st);
-      if (moe_summed_down_enabled()) {
-        expert_scatter_slots_summed_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
-                                        (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken,
-                                        /*first_pass=*/false, st);
-      } else {
-        expert_scatter_slots_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
-                                 (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken, st);
-      } }
-      trace::g_xt.hyb_tiles[dv] += n_miss_tiles;
-
-      taken_all += taken;
     }
-    restore_pstage_used();
+    if (block_wait_ev && block_wait_ev[dv]) {
+      AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
+      if (block_wait_done) block_wait_done[dv] = 1u;
+    }
+    { AFF_XTRACE((int)dv, 6, st);
+    if (moe_summed_down_enabled()) {
+      expert_scatter_slots_summed_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
+                                      (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken,
+                                      /*first_pass=*/false, st);
+    } else {
+      expert_scatter_slots_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
+                               (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken, st);
+    } }
+    trace::g_xt.hyb_tiles[dv] += Rst.n_miss_tiles;
+
+    taken_all += taken;
+    restore_pstage_used(dv);
+  };
+
+  if (interleave_ranks) {
+    for (size_t dv = 0; dv < R; ++dv) run_phase1(dv);
+    for (size_t dv = 0; dv < R; ++dv) run_phase2(dv);
+  } else {
+    for (size_t dv = 0; dv < R; ++dv) {
+      run_phase1(dv);
+      run_phase2(dv);
+    }
   }
+  if (alloc_failed) return taken_all;
 
   // Cross-layer lookahead SDMA overlap on I.mv[dv] runs after all ranks queue compute kernels.
   if (!capturing && nb_tok > 16u && pstage_cap_ > 0u && pool_full_ && sp_prefill_stager_enabled()) {
@@ -4799,6 +4734,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
   if (loan_addr_.size() != R * n_total) loan_addr_.assign(R * n_total, 0ull);
   if (!ensure_loan_streams_and_stager()) return;
   const uint64_t tick = ++I.loan_calls;
+  bool refreshed_this_tick = false;
   int prev = 0;
   const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
 
@@ -4900,9 +4836,16 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
       for (size_t ci = 0; ci < keep; ++ci) I.loan_cand_cache[dv].push_back(cands[ci].idx);
       I.loan_cand_tick[dv] = tick;
     };
+    constexpr uint64_t kCandRefreshTicks = 256u;
+    constexpr uint64_t kCandFallbackMinTicks = 64u;
+    const bool never_scanned = (I.loan_cand_tick[dv] == 0u);
+    const bool due_refresh = never_scanned || ((tick - I.loan_cand_tick[dv]) >= kCandRefreshTicks);
     const bool need_refresh =
-        I.loan_cand_cache[dv].empty() || (tick - I.loan_cand_tick[dv]) >= 16u;
-    if (need_refresh) refresh_loan_cand_cache();
+        due_refresh && (never_scanned || !refreshed_this_tick || I.loan_cand_cache[dv].empty());
+    if (need_refresh) {
+      refresh_loan_cand_cache();
+      refreshed_this_tick = true;
+    }
     if (n_free > 0u) {
       struct Cand { uint32_t idx; float h; };
       static thread_local std::vector<Cand> top_cands;
@@ -4916,8 +4859,10 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
         }
       };
       gather_from_cache();
-      if (top_cands.empty() && !need_refresh) {
+      if (top_cands.empty() && !need_refresh && !refreshed_this_tick &&
+          (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
         refresh_loan_cand_cache();
+        refreshed_this_tick = true;
         gather_from_cache();
       }
       const size_t want = std::min(std::min(n_free, kMaxAdmitPerTick), top_cands.size());
@@ -4954,8 +4899,10 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
           }
         };
         scan_evict();
-        if (hot_idx == UINT32_MAX && !need_refresh) {
+        if (hot_idx == UINT32_MAX && !need_refresh && !refreshed_this_tick &&
+            (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
           refresh_loan_cand_cache();
+          refreshed_this_tick = true;
           scan_evict();
         }
         if (hot_idx != UINT32_MAX) {

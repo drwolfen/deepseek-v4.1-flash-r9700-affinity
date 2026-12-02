@@ -1,10 +1,13 @@
 //! Single-token forward pass (`Model::forward_token`).
 
 use crate::model::{
-    engram_raw_h2d_enabled, profiling, sigmoid_f32, sparse_indexer_enabled, Model, PhaseTimer,
-    SeqState, K_COMPRESSOR_ROT,
+    engram_async_dec_enabled, engram_raw_h2d_enabled, profiling, sigmoid_f32,
+    sparse_indexer_enabled, Model, PhaseTimer, SeqState, K_COMPRESSOR_ROT,
 };
 use crate::ops_abi::{CompressArgs, IndexArgs};
+use crate::prefill::{
+    launch_engram_layer, EngramBgWorker, EngramWaitGuard, SendConstPtr, SendPtr,
+};
 use aff_core::{rope_derive, AffQuant};
 use aff_cpu_ops::{
     expert_gemv_scaled_mt, hc_control, hc_expand, hc_reduce, head_rms_norm_inplace,
@@ -94,17 +97,81 @@ impl Model {
             }
         }
 
-        if self.eng_on {
-            if let Some(eng_c) = &self.eng_c {
-                if !s.eng_h.ready() {
-                    s.eng_h.init(Arc::clone(eng_c), 0);
+        let eng_n_layer = self.eng_c.as_ref().map_or(0, |c| c.n_layer);
+        let eng_n_cols = self.eng_c.as_ref().map_or(0, |c| c.n_cols);
+        let eng_head_dim = self.eng_c.as_ref().map_or(0, |c| c.head_dim);
+        let eng_in_dim = eng_n_cols * eng_head_dim;
+        let eng_raw_stride = self.eng_t.as_ref().map_or(0, |t| t.raw_mxfp8_stride());
+        let mut use_raw_eng = self.eng_on
+            && eng_n_layer > 0
+            && self.eng_t.is_some()
+            && self.dops.engram_mxfp8.is_some()
+            && engram_raw_h2d_enabled()
+            && eng_raw_stride > 0
+            && eng_in_dim.is_multiple_of(128);
+        if use_raw_eng {
+            let eng_t = self.eng_t.as_ref().unwrap();
+            for i in 0..eng_n_layer as usize {
+                let el = self.cfg.engram_layers[i] as u32;
+                if !eng_t.has_mxfp8(i as u32)
+                    || el >= self.cfg.n_layer
+                    || self.layers[el as usize].engram_wkv.quant != AffQuant::Fp8E4M3 as u32
+                {
+                    use_raw_eng = false;
+                    break;
                 }
-                let mut sc = self.scratch.lock();
-                let ids_len = (eng_c.n_layer as usize) * (eng_c.n_cols as usize);
-                sc.eng_ids.resize(ids_len, 0);
-                let rows_len = (eng_c.n_cols as usize) * (eng_c.head_dim as usize);
-                sc.eng_rows.resize(rows_len, 0.0);
-                s.eng_h.push(&[token_id], pos as u64, &mut sc.eng_ids, None);
+            }
+        }
+        let async_eng = self.eng_on
+            && eng_n_layer > 0
+            && self.eng_t.is_some()
+            && self.dops.engram.is_some()
+            && engram_async_dec_enabled();
+
+        let mut sc_eng_guard = if self.eng_on && eng_n_layer > 0 {
+            Some(self.scratch.lock())
+        } else {
+            None
+        };
+        let mut eng_wait = EngramWaitGuard::new();
+
+        if let (Some(eng_c), Some(sc)) = (&self.eng_c, sc_eng_guard.as_deref_mut()) {
+            if !s.eng_h.ready() {
+                s.eng_h.init(Arc::clone(eng_c), 0);
+            }
+            let ids_len = (eng_n_layer as usize) * (eng_n_cols as usize);
+            sc.eng_ids.resize(ids_len, 0);
+            if use_raw_eng {
+                sc.eng_raw
+                    .resize((eng_n_layer as usize) * (eng_raw_stride as usize), 0);
+            } else {
+                sc.eng_rows
+                    .resize((eng_n_layer as usize) * (eng_in_dim as usize), 0.0);
+            }
+            s.eng_h.push(&[token_id], pos as u64, &mut sc.eng_ids, None);
+
+            if async_eng {
+                let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
+                let raw_l0_ptr = if use_raw_eng {
+                    sc.eng_raw.as_mut_ptr()
+                } else {
+                    ptr::null_mut()
+                };
+                launch_engram_layer(
+                    bg,
+                    Arc::clone(self.eng_t.as_ref().unwrap()),
+                    SendConstPtr(sc.eng_ids.as_ptr()),
+                    SendPtr(raw_l0_ptr),
+                    SendPtr(sc.eng_rows.as_mut_ptr()),
+                    0,
+                    eng_n_layer as usize,
+                    eng_n_cols as usize,
+                    1,
+                    eng_raw_stride as usize,
+                    eng_in_dim as usize,
+                    use_raw_eng,
+                );
+                eng_wait.arm(bg);
             }
         }
 
@@ -140,29 +207,41 @@ impl Model {
             // Engram before block.
             if self.eng_on && self.eng_slot[l as usize] >= 0 && self.dops.engram.is_some() {
                 let i = self.eng_slot[l as usize] as u32;
-                let eng_c = self.eng_c.as_ref().unwrap();
-                let eng_t = self.eng_t.as_ref().unwrap();
-                let eng_in_dim = eng_c.n_cols * eng_c.head_dim;
-                let raw_stride = eng_t.raw_mxfp8_stride();
-                let use_raw = self.dops.engram_mxfp8.is_some()
-                    && engram_raw_h2d_enabled()
-                    && eng_t.has_mxfp8(i)
-                    && w.engram_wkv.quant == AffQuant::Fp8E4M3 as u32
-                    && raw_stride > 0
-                    && eng_in_dim.is_multiple_of(128);
-                let mut sc_guard = self.scratch.lock();
-                let sc = &mut *sc_guard;
-                let id_off = (i as usize) * (eng_c.n_cols as usize);
-                let ids_slice = &sc.eng_ids[id_off..id_off + (eng_c.n_cols as usize)];
-                let eng_ok = if use_raw {
-                    sc.eng_raw.resize(raw_stride as usize, 0);
-                    eng_t.gather_mxfp8(i, ids_slice, &mut sc.eng_raw);
+                let sc = sc_eng_guard.as_deref_mut().unwrap();
+                if async_eng {
+                    eng_wait.sync();
+                } else {
+                    let eng_t = self.eng_t.as_ref().unwrap();
+                    let id_off = (i as usize) * (eng_n_cols as usize);
+                    let ids_slice = &sc.eng_ids[id_off..id_off + (eng_n_cols as usize)];
+                    if use_raw_eng {
+                        let dst_off = (i as usize) * (eng_raw_stride as usize);
+                        eng_t.gather_mxfp8(
+                            i,
+                            ids_slice,
+                            &mut sc.eng_raw[dst_off..dst_off + (eng_raw_stride as usize)],
+                        );
+                    } else {
+                        let dst_off = (i as usize) * (eng_in_dim as usize);
+                        eng_t.gather(
+                            i,
+                            ids_slice,
+                            &mut sc.eng_rows[dst_off..dst_off + (eng_in_dim as usize)],
+                        );
+                    }
+                }
+                let eng_ok = if use_raw_eng {
+                    let ptr_raw = unsafe {
+                        sc.eng_raw
+                            .as_ptr()
+                            .add((i as usize) * (eng_raw_stride as usize))
+                    };
                     unsafe {
                         self.dops.engram_mxfp8.unwrap()(
                             self.dops.ctx,
                             w.engram_wkv.gpu,
                             self.eng_qk[l as usize],
-                            sc.eng_raw.as_ptr(),
+                            ptr_raw,
                             eng_in_dim,
                             e,
                             hc,
@@ -170,13 +249,17 @@ impl Model {
                         )
                     }
                 } else {
-                    eng_t.gather(i, ids_slice, &mut sc.eng_rows);
+                    let ptr_rows = unsafe {
+                        sc.eng_rows
+                            .as_ptr()
+                            .add((i as usize) * (eng_in_dim as usize))
+                    };
                     unsafe {
                         self.dops.engram.unwrap()(
                             self.dops.ctx,
                             w.engram_wkv.gpu,
                             self.eng_qk[l as usize],
-                            sc.eng_rows.as_ptr(),
+                            ptr_rows,
                             eng_in_dim,
                             e,
                             hc,
@@ -189,6 +272,30 @@ impl Model {
                         "fatal: engram refused at layer {l} — the hidden state lives in VRAM and this write is part of the model\n"
                     ));
                     std::process::abort();
+                }
+                if async_eng && i + 1 < eng_n_layer {
+                    let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
+                    let next_si = (i + 1) as usize;
+                    let raw_next_ptr = if use_raw_eng {
+                        unsafe { sc.eng_raw.as_mut_ptr().add(next_si * (eng_raw_stride as usize)) }
+                    } else {
+                        ptr::null_mut()
+                    };
+                    launch_engram_layer(
+                        bg,
+                        Arc::clone(self.eng_t.as_ref().unwrap()),
+                        SendConstPtr(sc.eng_ids.as_ptr()),
+                        SendPtr(raw_next_ptr),
+                        SendPtr(sc.eng_rows.as_mut_ptr()),
+                        next_si,
+                        eng_n_layer as usize,
+                        eng_n_cols as usize,
+                        1,
+                        eng_raw_stride as usize,
+                        eng_in_dim as usize,
+                        use_raw_eng,
+                    );
+                    eng_wait.arm(bg);
                 }
             }
 
@@ -1003,6 +1110,9 @@ impl Model {
                 pt.record(&mut self.prof.lock().hyper);
             }
         }
+
+        drop(eng_wait);
+        drop(sc_eng_guard);
 
         s.pos += 1;
 

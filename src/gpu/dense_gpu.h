@@ -200,6 +200,7 @@ public:
   // reserve AFTER placement had handed the rest to expert shards — 214 MiB at a 1,408 chunk (most
   // of the 261 MiB reserve the pool-poisoning fix depends on), an OOM at 2,816.
   bool engram_reserve(uint32_t tile, uint32_t in_dim, uint32_t out_dim);
+  void* engram_stage_claim(size_t bytes, size_t layer_slot = 0u);
   bool reserve_runtime(uint32_t n_layer, const uint32_t* ratios, uint32_t width, uint32_t idx_dim,
                        uint32_t idx_heads, std::string* err,
                        const uint8_t* key_layers = nullptr, uint32_t cand_block = 0,
@@ -875,6 +876,8 @@ private:
   size_t b_nq_ = 0;
   uint32_t b_vocab_ = 0;                        // 0 until batch_init
   uint32_t b_tapin_ = 0;                        // 0 until draft_init
+  uint32_t e_in_dim_ = 0, e_out_dim_ = 0;
+  bool     e_raw_mxfp8_ = true;
   bool     draft_seed_dm_in_by_ = false;
   bool     vram_loan_reclaimed_ = false;
   bool     vram_loan_by_reclaimed_ = false;
@@ -884,11 +887,16 @@ private:
   void (*prefill_reclaim_range_cb_)(void*, size_t, const VramLoanRange* const*,
                                     const size_t*) = nullptr;
   void* prefill_reclaim_range_ctx_ = nullptr;
+  void reset_vram_loan_reclaimed_hw();
+  void mark_all_vram_loan_reclaimed_hw();
+  void reclaim_vram_loan_for_engram();
+  void reclaim_vram_loan_for_draft_wide(uint64_t cols, uint64_t rows);
   void reclaim_vram_loan_for_prefill() {
     if (prefill_reclaim_pre_cb_) {
       prefill_reclaim_pre_cb_(prefill_reclaim_ctx_);
       vram_loan_reclaimed_ = true;
       vram_loan_by_reclaimed_ = true;
+      mark_all_vram_loan_reclaimed_hw();
     }
   }
   void reclaim_vram_loan_for_prefill_n(uint32_t nb);
@@ -896,11 +904,16 @@ private:
     if (prefill_reclaim_post_cb_) {
       vram_loan_reclaimed_ = false;
       vram_loan_by_reclaimed_ = false;
+      reset_vram_loan_reclaimed_hw();
       prefill_reclaim_post_cb_(prefill_reclaim_ctx_);
     }
   }
-  bool loan_range_clear(size_t lo, size_t hi) const {
-    return (hi == lo) || vram_loan_reclaimed_;
+  bool loan_range_clear(size_t lo, size_t hi, size_t reclaimed_hi = 0u,
+                        size_t need_bytes = SIZE_MAX) const {
+    if (hi <= lo || vram_loan_reclaimed_) return true;
+    if (need_bytes <= lo) return true;
+    const size_t req = (need_bytes == SIZE_MAX) ? hi : need_bytes;
+    return reclaimed_hi >= req;
   }
   bool try_tp_ar_fp8_hc_expand(bool has_control, uint32_t n_embd, uint32_t n_hc);
 };

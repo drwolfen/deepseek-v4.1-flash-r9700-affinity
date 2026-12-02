@@ -65,6 +65,7 @@ constexpr int kTpFp8MaxStages = 8;
 constexpr uint32_t kTpArFlagFastRel   = 1u << 0;
 constexpr uint32_t kTpArFlagWakeEarly = 1u << 1;
 constexpr uint32_t kTpArFlagParity    = 1u << 2;
+constexpr uint32_t kTpArFlagFp8Vec4   = 1u << 3;
 // Per-peer flag stride: [0, kTpMaxBlocks) holds unstaged block flags;
 // [kTpMaxBlocks, (1 + kTpFp8MaxStages) * kTpMaxBlocks) holds per-(stage, block) flags.
 constexpr size_t kTpFlagStride = (size_t)kTpMaxBlocks * (1u + (size_t)kTpFp8MaxStages);
@@ -250,7 +251,7 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
       unsigned int v = load_sys_relaxed(f);
       if ((int)(v - s) < 0) {
         do {
-          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+          if (z > 1ull) __builtin_amdgcn_s_sleep(1);
           v = load_sys_relaxed(f);
         } while ((int)(v - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(v - s) < 0) note_timeout(timeout, s);
@@ -268,7 +269,7 @@ __global__ __launch_bounds__(256) void tp_ar_kernel(const float4* __restrict__ i
         unsigned int v = load_sys_relaxed(f);
         if ((int)(v - s) < 0) {
           do {
-            if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+            if (z > 1ull) __builtin_amdgcn_s_sleep(1);
             v = load_sys_relaxed(f);
           } while ((int)(v - s) < 0 && ++z <= kTpSpinMax);
           if ((int)(v - s) < 0) note_timeout(timeout, s);
@@ -489,7 +490,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+          if (z > 1ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -507,7 +508,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_kernel(const float* __restrict_
         unsigned int fv = load_sys_relaxed(f);
         if ((int)(fv - s) < 0) {
           do {
-            if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+            if (z > 1ull) __builtin_amdgcn_s_sleep(1);
             fv = load_sys_relaxed(f);
           } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
           if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -729,7 +730,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_staged_kernel(const float* __re
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+          if (z > 1ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -834,6 +835,8 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
                           [CacheStage ? kWave : 1];
   __shared__ float s_sc[CacheStage ? 2 : 1][CacheStage ? kStageCacheGroups : 1];
   const uint32_t nb4 = nb >> 2;
+  const bool use_vec4 =
+      ((ar_flags & kTpArFlagFp8Vec4) != 0u) && (((uintptr_t)pb0 & 15u) == 0u);
 
   auto quant_group = [&](int g, float& mine_scale, uint32_t& pk, bool write_peer) {
     const int lo = g * kTpFp8Group;
@@ -856,6 +859,19 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     if (write_peer && lane == 0) p_scale0[g] = mine_scale;
     pk = pack4_e4m3(v[0] * inv, v[1] * inv, v[2] * inv, v[3] * inv);
     if (write_peer) {
+      if (use_vec4) {
+        const int q_lane = lane & ~3;
+        const uint32_t pk1 = (uint32_t)__shfl((int)pk, q_lane + 1, kWave);
+        const uint32_t pk2 = (uint32_t)__shfl((int)pk, q_lane + 2, kWave);
+        const uint32_t pk3 = (uint32_t)__shfl((int)pk, q_lane + 3, kWave);
+        const int quad_base = lo + q_lane * kPerLane;
+        if (quad_base + 15 < n) {
+          if ((lane & 3) == 0) {
+            *(uint4*)(pb0 + quad_base) = make_uint4(pk, pk1, pk2, pk3);
+          }
+          return;
+        }
+      }
       if (base_idx + (kPerLane - 1) < n) {
         *(uint32_t*)(pb0 + base_idx) = pk;
       } else {
@@ -904,7 +920,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+          if (z > 1ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -1245,7 +1261,7 @@ __global__ __launch_bounds__(256) void tp_ar_coded_kernel(
     unsigned int fv = load_sys_relaxed(f);
     if ((int)(fv - s) < 0) {
       do {
-        if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+        if (z > 1ull) __builtin_amdgcn_s_sleep(1);
         fv = load_sys_relaxed(f);
       } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
       if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -1352,7 +1368,7 @@ __global__ __launch_bounds__(256) void tp_ar_coded_staged_kernel(
       unsigned int fv = load_sys_relaxed(f);
       if ((int)(fv - s) < 0) {
         do {
-          if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+          if (z > 1ull) __builtin_amdgcn_s_sleep(1);
           fv = load_sys_relaxed(f);
         } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
         if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -1643,7 +1659,7 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
     unsigned int fv = load_sys_relaxed(f);
     if ((int)(fv - s) < 0) {
       do {
-        if (z > 16ull) __builtin_amdgcn_s_sleep(1);
+        if (z > 1ull) __builtin_amdgcn_s_sleep(1);
         fv = load_sys_relaxed(f);
       } while ((int)(fv - s) < 0 && ++z <= kTpSpinMax);
       if ((int)(fv - s) < 0) note_timeout(timeout, s);
@@ -2353,14 +2369,16 @@ static inline bool tp_ar_fixed_blk_explicit() {
   }());
 }
 
-static inline int tp_ar_narrow_blk_cfg() {
-  return (int)AFF_CACHED_ENV_U32(tp_ar_narrow_blk, []() -> uint32_t {
+static inline int tp_ar_narrow_blk_cfg(bool multi_tok = false) {
+  const int env_blk = (int)AFF_CACHED_ENV_U32(tp_ar_narrow_blk, []() -> uint32_t {
     const char* v = std::getenv("AFF_TP_AR_NARROW_BLK");
-    if (!v || !*v) return 16u;
+    if (!v || !*v) return 0u;
     const int b = std::atoi(v);
     if (b <= 0) return 1u;
     return (uint32_t)(b > kTpMaxBlocks ? kTpMaxBlocks : b);
   }());
+  if (env_blk > 0) return env_blk;
+  return multi_tok ? 32 : 16;
 }
 
 static inline bool tp_ar_narrow_blk_explicit() {
@@ -2400,11 +2418,19 @@ static inline bool tp_ar_spill_inplace_enabled() {
   }());
 }
 
+static inline bool tp_ar_fp8_vec4_enabled() {
+  return AFF_CACHED_ENV_BOOL(tp_ar_fp8_vec4, [] {
+    const char* v = std::getenv("AFF_TP_AR_FP8_VEC4");
+    return !(v && *v && std::strcmp(v, "0") == 0);
+  }());
+}
+
 static inline uint32_t tp_ar_flags_cfg() {
   uint32_t f = 0u;
   if (tp_ar_fast_rel_enabled()) f |= kTpArFlagFastRel;
   if (tp_ar_wake_store_enabled()) f |= kTpArFlagWakeEarly;
   if (tp_ar_parity_enabled()) f |= kTpArFlagParity;
+  if (tp_ar_fp8_vec4_enabled()) f |= kTpArFlagFp8Vec4;
   return f;
 }
 
@@ -2753,7 +2779,7 @@ void tp_all_reduce(TpContext& ctx, float* const* in, float* const* out, size_t n
     // and extra blocks add flag traffic without adding transfer.
     int nb = (int)((n4 + kTpWordsPerBlock - 1) / kTpWordsPerBlock);
     const int fixed_blk = tp_ar_fixed_blk_cfg();
-    const int narrow_blk = tp_ar_narrow_blk_cfg();
+    const int narrow_blk = tp_ar_narrow_blk_cfg(cur > 4096u);
     const bool narrow_payload = (cur <= 65536u);
     const bool use_narrow_blk =
         narrow_payload && (tp_ar_narrow_blk_explicit() || !tp_ar_fixed_blk_explicit());
@@ -2845,7 +2871,7 @@ bool tp_ar_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
   const bool reg_form_env = tp_ar_reg_form_enabled();
   const int max_ar_blk = has_pre_collapse ? kTpHcnMaxBlocks : kTpMaxBlocks;
   const int fixed_blk = tp_ar_fixed_blk_cfg();
-  const int narrow_blk = tp_ar_narrow_blk_cfg();
+  const int narrow_blk = tp_ar_narrow_blk_cfg(live >= 2u);
   const bool narrow_payload = (live_elems * wire_elem_bytes <= 262144u) && (live_elems <= 65536u);
   const bool use_narrow_blk =
       narrow_payload && (tp_ar_narrow_blk_explicit() || !tp_ar_fixed_blk_explicit());

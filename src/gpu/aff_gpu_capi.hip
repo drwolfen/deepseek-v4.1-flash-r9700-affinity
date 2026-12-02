@@ -208,6 +208,10 @@ bool aff_gpu_dense_engram_reserve(AffDenseGpu* g, uint32_t tile, uint32_t in_dim
   return g ? g->inner.engram_reserve(tile, in_dim, out_dim) : false;
 }
 
+void* aff_gpu_dense_engram_stage_claim(AffDenseGpu* g, size_t bytes, size_t layer_slot) {
+  return g ? g->inner.engram_stage_claim(bytes, layer_slot) : nullptr;
+}
+
 namespace {
 void dense_reclaim_range_trampoline(void* ctx, size_t n_ranks,
                                     const aff::DenseGpu::VramLoanRange* const* used_per_rank,

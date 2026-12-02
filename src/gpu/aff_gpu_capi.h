@@ -228,6 +228,7 @@ bool aff_gpu_dense_reserve_runtime(AffDenseGpu* g, uint32_t n_layer, const uint3
                                    const uint8_t* key_layers, uint32_t cand_block,
                                    uint32_t cand_topk_blocks, char* err, size_t err_cap);
 bool aff_gpu_dense_engram_reserve(AffDenseGpu* g, uint32_t tile, uint32_t in_dim, uint32_t out_dim);
+void* aff_gpu_dense_engram_stage_claim(AffDenseGpu* g, size_t bytes, size_t layer_slot);
 void aff_gpu_dense_set_prefill_reclaim_cb(AffDenseGpu* g, void (*pre_cb)(void*),
                                           void (*post_cb)(void*), void* ctx);
 void aff_gpu_dense_set_prefill_reclaim_range_cb(

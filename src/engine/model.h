@@ -779,6 +779,7 @@ public:
     bool (*last_tok_head)(void* ctx, int32_t head, int32_t nw, int32_t fn, int32_t sv, int32_t bv,
                           uint32_t tok_idx, uint64_t vocab, uint64_t n_embd, uint32_t n_hc,
                           float hc_eps, float rms_eps, float* logits_out) = nullptr;
+    uint8_t* (*engram_stage_claim)(void* ctx, size_t bytes, size_t layer_slot) = nullptr;
     void* ctx = nullptr;
   };
   void set_batch_ops(const BatchOps& b) { bops_ = b; }

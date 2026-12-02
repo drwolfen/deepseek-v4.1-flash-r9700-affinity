@@ -7,9 +7,9 @@ use std::ffi::CString;
 use std::fs::File;
 use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -532,6 +532,48 @@ impl Drop for MappedLayer {
     }
 }
 
+struct PackedThpSlab {
+    ptr: *mut u8,
+    len: usize,
+    rows: usize,
+    row_stride: usize,
+}
+
+// SAFETY: Anonymous slab is written exclusively during single-writer construction under write lock, then read-only.
+unsafe impl Send for PackedThpSlab {}
+unsafe impl Sync for PackedThpSlab {}
+
+impl Drop for PackedThpSlab {
+    fn drop(&mut self) {
+        if !self.ptr.is_null() && self.len > 0 {
+            unsafe {
+                libc::munmap(self.ptr as *mut libc::c_void, self.len);
+            }
+        }
+    }
+}
+
+enum EngramBacking {
+    Mmap(MappedLayer),
+    PackedThp(PackedThpSlab),
+}
+
+// SAFETY: Both variants own disjoint OS virtual memory ranges and are synchronized via `RwLock`.
+unsafe impl Send for EngramBacking {}
+unsafe impl Sync for EngramBacking {}
+
+#[derive(Clone)]
+struct LayerSource {
+    shard_path: PathBuf,
+    w_off: u64,
+    s_off: u64,
+    w_bytes: u64,
+    s_bytes: u64,
+    rows: u64,
+    dim: usize,
+    nsc: usize,
+}
+
 /// Returns `true` only when `AFF_ENGRAM_WARM` is set, non-empty after trimming, and not `"0"`.
 pub fn engram_warm_env_enabled() -> bool {
     match std::env::var("AFF_ENGRAM_WARM") {
@@ -541,6 +583,267 @@ pub fn engram_warm_env_enabled() -> bool {
         }
         Err(_) => false,
     }
+}
+
+/// Returns `true` unless `AFF_ENGRAM_THP_PACK` is explicitly set to `"0"`.
+pub fn engram_thp_pack_env_enabled() -> bool {
+    match std::env::var("AFF_ENGRAM_THP_PACK") {
+        Ok(v) => v.trim() != "0",
+        Err(_) => true,
+    }
+}
+
+fn parse_node_avail_bytes(meminfo: &str) -> Option<u64> {
+    let mut mem_free_kb: Option<u64> = None;
+    let mut active_file_kb: Option<u64> = None;
+    let mut inactive_file_kb: Option<u64> = None;
+    let mut file_pages_kb: Option<u64> = None;
+    for line in meminfo.lines() {
+        let Some((lhs, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let key = lhs.trim();
+        let Some(kb) = rest
+            .split_whitespace()
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if key.ends_with("MemFree") {
+            mem_free_kb = Some(kb);
+        } else if key.ends_with("Active(file)") {
+            active_file_kb = Some(kb);
+        } else if key.ends_with("Inactive(file)") {
+            inactive_file_kb = Some(kb);
+        } else if key.ends_with("FilePages") {
+            file_pages_kb = Some(kb);
+        }
+    }
+    let free = mem_free_kb?;
+    let reclaimable = match (active_file_kb, inactive_file_kb) {
+        (Some(a), Some(i)) => a.saturating_add(i),
+        _ => file_pages_kb.unwrap_or(0),
+    };
+    free.saturating_add(reclaimable).checked_mul(1024)
+}
+
+fn node1_has_thp_pack_headroom(total_bytes: u64) -> bool {
+    const K_HEADROOM: u64 = 32 * 1024 * 1024 * 1024;
+    let Ok(text) = std::fs::read_to_string("/sys/devices/system/node/node1/meminfo") else {
+        return false;
+    };
+    let Some(avail) = parse_node_avail_bytes(&text) else {
+        return false;
+    };
+    avail >= total_bytes.saturating_add(K_HEADROOM)
+}
+
+fn alloc_packed_thp_slab(rows: usize, row_stride: usize, numa_node: Option<i32>) -> Option<PackedThpSlab> {
+    const K_HUGE_2M: usize = 2 * 1024 * 1024;
+    let raw_bytes = rows.checked_mul(row_stride)?;
+    if raw_bytes == 0 {
+        return None;
+    }
+    let len = (raw_bytes + K_HUGE_2M - 1) & !(K_HUGE_2M - 1);
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
+    let prot = libc::PROT_READ | libc::PROT_WRITE;
+    let (ptr, alloc_len) = unsafe {
+        let over_ptr = len
+            .checked_add(K_HUGE_2M)
+            .map(|l| libc::mmap(std::ptr::null_mut(), l, prot, flags, -1, 0))
+            .unwrap_or(libc::MAP_FAILED);
+        if over_ptr != libc::MAP_FAILED {
+            let addr = over_ptr as usize;
+            let aligned = (addr + K_HUGE_2M - 1) & !(K_HUGE_2M - 1);
+            let prefix = aligned - addr;
+            if prefix > 0 {
+                libc::munmap(over_ptr, prefix);
+            }
+            let suffix = K_HUGE_2M - prefix;
+            if suffix > 0 {
+                libc::munmap((aligned + len) as *mut libc::c_void, suffix);
+            }
+            (aligned as *mut u8, len)
+        } else {
+            let base = libc::mmap(std::ptr::null_mut(), len, prot, flags, -1, 0);
+            if base == libc::MAP_FAILED {
+                return None;
+            }
+            (base as *mut u8, len)
+        }
+    };
+    if let Some(node) = numa_node {
+        let _ = unsafe { aff_core::mbind_preferred_node(ptr as *mut libc::c_void, alloc_len, node) };
+    }
+    unsafe {
+        libc::madvise(ptr as *mut libc::c_void, alloc_len, libc::MADV_HUGEPAGE);
+    }
+    Some(PackedThpSlab {
+        ptr,
+        len: alloc_len,
+        rows,
+        row_stride,
+    })
+}
+
+fn pack_layer_thp(
+    src: &LayerSource,
+    layer_lock: &RwLock<EngramBacking>,
+    stop: Option<&AtomicBool>,
+    numa_node: Option<i32>,
+) -> Result<(u64, usize), ()> {
+    use std::sync::atomic::AtomicUsize;
+
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(());
+    }
+    let rows = src.rows as usize;
+    let dim = src.dim;
+    let nsc = src.nsc;
+    let row_stride = dim + nsc;
+    if rows == 0 {
+        return Ok((0, 0));
+    }
+    if rows.checked_mul(dim) != Some(src.w_bytes as usize)
+        || rows.checked_mul(nsc) != Some(src.s_bytes as usize)
+    {
+        return Err(());
+    }
+
+    let slab = alloc_packed_thp_slab(rows, row_stride, numa_node).ok_or(())?;
+    let c_path = CString::new(src.shard_path.as_os_str().as_bytes()).map_err(|_| ())?;
+    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
+    if fd < 0 {
+        return Err(());
+    }
+
+    struct FdGuard(libc::c_int);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let _fd_guard = FdGuard(fd);
+
+    // Read scale tensor sequentially in bounded chunks, then drop file page cache behind it.
+    let s_total = src.s_bytes as usize;
+    let mut scale_buf = vec![0u8; s_total];
+    const K_SCALE_CHUNK: usize = 16 * 1024 * 1024;
+    let mut s_done = 0usize;
+    while s_done < s_total {
+        if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+            return Err(());
+        }
+        let step = (s_total - s_done).min(K_SCALE_CHUNK);
+        if pread_exact(
+            fd,
+            src.s_off + s_done as u64,
+            &mut scale_buf[s_done..s_done + step],
+        )
+        .is_err()
+        {
+            return Err(());
+        }
+        s_done += step;
+    }
+    unsafe {
+        libc::posix_fadvise(
+            fd,
+            src.s_off as libc::off_t,
+            src.s_bytes as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        );
+    }
+
+    // Stream-pack weights in 64 MiB chunks across up to 8 workers, interleaving [w[dim] | s[nsc]].
+    const K_W_CHUNK: usize = 64 * 1024 * 1024;
+    let chunk_rows = (K_W_CHUNK / dim).max(1);
+    let n_chunks = rows.div_ceil(chunk_rows);
+    let n_workers = 8usize.min(n_chunks).max(1);
+    let next_chunk = AtomicUsize::new(0);
+    let had_err = AtomicBool::new(false);
+    let slab_addr = slab.ptr as usize;
+
+    std::thread::scope(|scope| {
+        for _ in 0..n_workers {
+            let next_ref = &next_chunk;
+            let err_ref = &had_err;
+            let scale_ref = &scale_buf;
+            let _ = std::thread::Builder::new()
+                .name("aff-engram-pack-w".into())
+                .spawn_scoped(scope, move || {
+                    if numa_node == Some(1) {
+                        let _ = aff_core::pin_thread_numa1();
+                        let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
+                    }
+                    let mut w_buf = vec![0u8; chunk_rows * dim];
+                    loop {
+                        if err_ref.load(Ordering::Relaxed)
+                            || stop.is_some_and(|s| s.load(Ordering::Relaxed))
+                        {
+                            break;
+                        }
+                        let cidx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if cidx >= n_chunks {
+                            break;
+                        }
+                        let row0 = cidx * chunk_rows;
+                        let r_cnt = (rows - row0).min(chunk_rows);
+                        let chunk_off = src.w_off + (row0 * dim) as u64;
+                        let chunk_len = r_cnt * dim;
+                        if pread_exact(fd, chunk_off, &mut w_buf[..chunk_len]).is_err() {
+                            err_ref.store(true, Ordering::Release);
+                            break;
+                        }
+                        unsafe {
+                            libc::posix_fadvise(
+                                fd,
+                                chunk_off as libc::off_t,
+                                chunk_len as libc::off_t,
+                                libc::POSIX_FADV_DONTNEED,
+                            );
+                        }
+                        let dst_base = unsafe { (slab_addr as *mut u8).add(row0 * row_stride) };
+                        for r in 0..r_cnt {
+                            if (r & 4095) == 0 && stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                                return;
+                            }
+                            unsafe {
+                                let dst_row = dst_base.add(r * row_stride);
+                                std::ptr::copy_nonoverlapping(
+                                    w_buf.as_ptr().add(r * dim),
+                                    dst_row,
+                                    dim,
+                                );
+                                std::ptr::copy_nonoverlapping(
+                                    scale_ref.as_ptr().add((row0 + r) * nsc),
+                                    dst_row.add(dim),
+                                    nsc,
+                                );
+                            }
+                        }
+                    }
+                });
+        }
+    });
+
+    if had_err.load(Ordering::Acquire) || stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(());
+    }
+
+    unsafe {
+        let _ = libc::mprotect(slab.ptr as *mut libc::c_void, slab.len, libc::PROT_READ);
+    }
+
+    let packed_bytes = (rows * row_stride) as u64;
+    let Ok(mut wg) = layer_lock.write() else {
+        return Err(());
+    };
+    *wg = EngramBacking::PackedThp(slab);
+    Ok((packed_bytes, n_workers))
 }
 
 fn pread_exact(fd: libc::c_int, mut off: u64, buf: &mut [u8]) -> std::io::Result<()> {
@@ -644,10 +947,13 @@ fn validate_safetensors_table(
     Ok(())
 }
 
-/// Mmapped checkpoint shard tables for Engram lookups.
+const K_PREFETCH_AHEAD: usize = 3;
+
+/// Mmapped or NUMA-1 2 MiB THP-packed checkpoint shard tables for Engram lookups.
 pub struct EngramTables {
     consts: Option<Arc<EngramConsts>>,
-    maps: Vec<MappedLayer>,
+    layers: Vec<Arc<RwLock<EngramBacking>>>,
+    sources: Vec<LayerSource>,
     bytes: u64,
     warm_stop: Arc<AtomicBool>,
     warm_active: Arc<AtomicBool>,
@@ -655,7 +961,7 @@ pub struct EngramTables {
     warm_handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-// SAFETY: Mappings are read-only (`PROT_READ | MAP_PRIVATE`) after construction and unmapped only on drop.
+// SAFETY: Backing storages are immutable after construction/swap and synchronized via `RwLock`.
 unsafe impl Send for EngramTables {}
 unsafe impl Sync for EngramTables {}
 
@@ -683,8 +989,11 @@ impl EngramTables {
         }
         let page_u64 = page as u64;
         let dir_p = dir.as_ref();
-        let mut maps = Vec::with_capacity(consts.n_layer as usize);
+        let mut layers = Vec::with_capacity(consts.n_layer as usize);
+        let mut sources = Vec::with_capacity(consts.n_layer as usize);
         let mut total_bytes = 0u64;
+        let dim = consts.head_dim as usize;
+        let nsc = dim / 32;
 
         for l in 0..consts.n_layer as usize {
             let t = &consts.tables[l];
@@ -804,7 +1113,7 @@ impl EngramTables {
             match (w_mapped, s_mapped) {
                 (Some((wbase, wlen, w)), Some((sbase, slen, s))) => {
                     total_bytes += t.w_bytes + t.s_bytes;
-                    maps.push(MappedLayer {
+                    layers.push(Arc::new(RwLock::new(EngramBacking::Mmap(MappedLayer {
                         w,
                         s,
                         wbase,
@@ -812,6 +1121,16 @@ impl EngramTables {
                         wlen,
                         slen,
                         rows: consts.rows[l],
+                    }))));
+                    sources.push(LayerSource {
+                        shard_path,
+                        w_off: t.w_off,
+                        s_off: t.s_off,
+                        w_bytes: t.w_bytes,
+                        s_bytes: t.s_bytes,
+                        rows: consts.rows[l],
+                        dim,
+                        nsc,
                     });
                 }
                 (w_opt, s_opt) => {
@@ -832,7 +1151,8 @@ impl EngramTables {
 
         Ok(Self {
             consts: Some(consts),
-            maps,
+            layers,
+            sources,
             bytes: total_bytes,
             warm_stop: Arc::new(AtomicBool::new(false)),
             warm_active: Arc::new(AtomicBool::new(false)),
@@ -841,8 +1161,15 @@ impl EngramTables {
         })
     }
 
+    #[cfg(test)]
+    fn pack_layer_thp_for_test(&self, layer: usize) -> Result<(), ()> {
+        let src = self.sources.get(layer).ok_or(())?;
+        let lock = self.layers.get(layer).ok_or(())?;
+        pack_layer_thp(src, lock, None, None).map(|_| ())
+    }
+
     pub fn start_background_warm_numa1(&self) {
-        if !engram_warm_env_enabled() || self.maps.is_empty() {
+        if !engram_warm_env_enabled() || self.layers.is_empty() {
             return;
         }
         if !Path::new("/sys/devices/system/node/node1").exists() {
@@ -854,18 +1181,14 @@ impl EngramTables {
         if self.warm_started.swap(true, Ordering::AcqRel) {
             return;
         }
-        let regions: Vec<(usize, usize)> = self
-            .maps
-            .iter()
-            .flat_map(|m| [(m.wbase as usize, m.wlen), (m.sbase as usize, m.slen)])
-            .filter(|&(_, len)| len > 0)
-            .collect();
-        if regions.is_empty() {
-            return;
-        }
+
+        let layers = self.layers.clone();
+        let sources = self.sources.clone();
+        let total_bytes = self.bytes;
         let stop = Arc::clone(&self.warm_stop);
         let active = Arc::clone(&self.warm_active);
         active.store(true, Ordering::Release);
+
         match std::thread::Builder::new()
             .name("aff-engram-warm".into())
             .spawn(move || {
@@ -874,6 +1197,67 @@ impl EngramTables {
                 let t0 = Instant::now();
                 let _ = aff_core::pin_thread_numa1();
                 let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
+
+                let try_thp_pack =
+                    engram_thp_pack_env_enabled() && node1_has_thp_pack_headroom(total_bytes);
+
+                let mut packed_bytes_total = 0u64;
+                let mut pack_workers = 0usize;
+                let mut fallback_from = 0usize;
+
+                if try_thp_pack {
+                    let mut all_packed = true;
+                    for (li, (src, layer_lock)) in sources.iter().zip(layers.iter()).enumerate() {
+                        if stop.load(Ordering::Acquire) {
+                            active.store(false, Ordering::Release);
+                            return;
+                        }
+                        match pack_layer_thp(src, layer_lock, Some(&stop), Some(1)) {
+                            Ok((b, nw)) => {
+                                packed_bytes_total += b;
+                                pack_workers = pack_workers.max(nw);
+                            }
+                            Err(()) => {
+                                if stop.load(Ordering::Acquire) {
+                                    active.store(false, Ordering::Release);
+                                    return;
+                                }
+                                fallback_from = li;
+                                all_packed = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_packed {
+                        active.store(false, Ordering::Release);
+                        eprintln!(
+                            "engram: background NUMA-1 warm complete ({:.2} GiB packed 2MiB THP in {:.2}s, {} threads)",
+                            (packed_bytes_total as f64) / (1024.0 * 1024.0 * 1024.0),
+                            t0.elapsed().as_secs_f64(),
+                            pack_workers.max(1)
+                        );
+                        return;
+                    }
+                }
+
+                // Fallback: MADV_WILLNEED + page-touch warm on remaining Mmap layers.
+                let mut regions: Vec<(usize, usize)> = Vec::new();
+                for layer_lock in layers.iter().skip(fallback_from) {
+                    if let Ok(rg) = layer_lock.read() {
+                        if let EngramBacking::Mmap(m) = &*rg {
+                            if m.wlen > 0 {
+                                regions.push((m.wbase as usize, m.wlen));
+                            }
+                            if m.slen > 0 {
+                                regions.push((m.sbase as usize, m.slen));
+                            }
+                        }
+                    }
+                }
+                if regions.is_empty() {
+                    active.store(false, Ordering::Release);
+                    return;
+                }
                 for &(addr, len) in &regions {
                     if stop.load(Ordering::Acquire) {
                         active.store(false, Ordering::Release);
@@ -896,6 +1280,7 @@ impl EngramTables {
                 let n_workers = 8usize.min(chunks.len()).max(1);
                 let next_idx = AtomicUsize::new(0);
                 let warmed_bytes = AtomicU64::new(0);
+                let layers_ref = &layers;
                 std::thread::scope(|scope| {
                     for _ in 0..n_workers {
                         let chunks_ref = &chunks;
@@ -915,6 +1300,8 @@ impl EngramTables {
                                     let Some(&(chunk_addr, chunk_len)) = chunks_ref.get(idx) else {
                                         break;
                                     };
+                                    // Hold read locks briefly? Mmap regions from fallback_from.. are never swapped while here.
+                                    let _ = layers_ref;
                                     let chunk_ptr = chunk_addr as *const u8;
                                     unsafe {
                                         libc::madvise(
@@ -981,10 +1368,16 @@ impl EngramTables {
             return false;
         };
         let li = layer as usize;
-        li < self.maps.len()
-            && !self.maps[li].w.is_null()
-            && !self.maps[li].s.is_null()
-            && c.head_dim.is_multiple_of(32)
+        if li >= self.layers.len() || !c.head_dim.is_multiple_of(32) {
+            return false;
+        }
+        let Ok(rg) = self.layers[li].read() else {
+            return false;
+        };
+        match &*rg {
+            EngramBacking::Mmap(m) => !m.w.is_null() && !m.s.is_null(),
+            EngramBacking::PackedThp(p) => !p.ptr.is_null(),
+        }
     }
 
     #[inline]
@@ -1005,26 +1398,49 @@ impl EngramTables {
             return;
         };
         let li = layer as usize;
-        if li >= self.maps.len() {
+        if li >= self.layers.len() {
             return;
         }
-        let m = &self.maps[li];
         let dim = c.head_dim as usize;
         let nsc = dim / 32;
         let n_cols = c.n_cols as usize;
         if ids.len() < n_cols || out.len() < n_cols * dim {
             return;
         }
+        let Ok(rg) = self.layers[li].read() else {
+            return;
+        };
         for col in 0..n_cols {
             let dst = &mut out[col * dim..(col + 1) * dim];
             let id = ids[col];
-            if id < 0 || (id as u64) >= m.rows {
-                dst.fill(0.0);
-                continue;
-            }
-            let row = id as usize;
-            let w = unsafe { std::slice::from_raw_parts(m.w.add(row * dim), dim) };
-            let sc = unsafe { std::slice::from_raw_parts(m.s.add(row * nsc), nsc) };
+            let (w, sc) = match &*rg {
+                EngramBacking::Mmap(m) => {
+                    if id < 0 || (id as u64) >= m.rows {
+                        dst.fill(0.0);
+                        continue;
+                    }
+                    let row = id as usize;
+                    unsafe {
+                        (
+                            std::slice::from_raw_parts(m.w.add(row * dim), dim),
+                            std::slice::from_raw_parts(m.s.add(row * nsc), nsc),
+                        )
+                    }
+                }
+                EngramBacking::PackedThp(p) => {
+                    if id < 0 || (id as usize) >= p.rows {
+                        dst.fill(0.0);
+                        continue;
+                    }
+                    let row_ptr = unsafe { p.ptr.add((id as usize) * p.row_stride) };
+                    unsafe {
+                        (
+                            std::slice::from_raw_parts(row_ptr, dim),
+                            std::slice::from_raw_parts(row_ptr.add(dim), nsc),
+                        )
+                    }
+                }
+            };
             for b in 0..nsc {
                 let s = if sc[b] == 0xFF {
                     0.0f32
@@ -1043,6 +1459,101 @@ impl EngramTables {
         self.gather_mxfp8_batch(layer, ids, 1, dst);
     }
 
+    /// Strided raw MXFP8 gather walking all `n_tokens * n_cols` lookups as one continuous prefetch stream.
+    ///
+    /// For token `t` in `0..n_tokens`, reads `n_cols` IDs starting at `ids[t * id_tok_stride]`,
+    /// writing `[w[n_cols * head_dim] | scale[n_cols * head_dim / 32]]` per token into `out`.
+    pub fn gather_mxfp8_strided(
+        &self,
+        ids: &[i64],
+        id_tok_stride: usize,
+        layer_slot: usize,
+        n_tokens: usize,
+        out: &mut [u8],
+    ) {
+        let Some(c) = &self.consts else {
+            return;
+        };
+        if layer_slot >= self.layers.len() || !c.head_dim.is_multiple_of(32) || n_tokens == 0 {
+            return;
+        }
+        let dim = c.head_dim as usize;
+        let nsc = dim / 32;
+        let n_cols = c.n_cols as usize;
+        let in_dim = n_cols * dim;
+        let s_total = n_cols * nsc;
+        let out_tok_stride = in_dim + s_total;
+        if out.len() < n_tokens * out_tok_stride {
+            return;
+        }
+        let Ok(rg) = self.layers[layer_slot].read() else {
+            return;
+        };
+        let ids_ok = (n_tokens - 1)
+            .checked_mul(id_tok_stride)
+            .and_then(|x| x.checked_add(n_cols))
+            .is_some_and(|need| ids.len() >= need);
+
+        let fill_dead = |buf: &mut [u8]| {
+            for t in 0..n_tokens {
+                let tok_dst = &mut buf[t * out_tok_stride..(t + 1) * out_tok_stride];
+                tok_dst[..in_dim].fill(0x00);
+                tok_dst[in_dim..out_tok_stride].fill(0xFF);
+            }
+        };
+
+        if !ids_ok {
+            fill_dead(out);
+            return;
+        }
+
+        let isa = active_cpu_isa();
+        match &*rg {
+            EngramBacking::PackedThp(p) => {
+                if p.ptr.is_null() {
+                    fill_dead(out);
+                    return;
+                }
+                dispatch_strided::<true>(
+                    p.ptr,
+                    std::ptr::null(),
+                    p.rows as u64,
+                    p.row_stride,
+                    ids.as_ptr(),
+                    id_tok_stride,
+                    n_tokens,
+                    n_cols,
+                    dim,
+                    nsc,
+                    out.as_mut_ptr(),
+                    out_tok_stride,
+                    isa,
+                );
+            }
+            EngramBacking::Mmap(m) => {
+                if m.w.is_null() || m.s.is_null() {
+                    fill_dead(out);
+                    return;
+                }
+                dispatch_strided::<false>(
+                    m.w,
+                    m.s,
+                    m.rows,
+                    dim,
+                    ids.as_ptr(),
+                    id_tok_stride,
+                    n_tokens,
+                    n_cols,
+                    dim,
+                    nsc,
+                    out.as_mut_ptr(),
+                    out_tok_stride,
+                    isa,
+                );
+            }
+        }
+    }
+
     /// Rayon-parallel `(token, col)` raw MXFP8 gather capped at AVX2 (never AVX-512).
     pub fn gather_mxfp8_batch(
         &self,
@@ -1055,10 +1566,9 @@ impl EngramTables {
             return;
         };
         let li = layer as usize;
-        if li >= self.maps.len() || !c.head_dim.is_multiple_of(32) || n_tokens == 0 {
+        if li >= self.layers.len() || !c.head_dim.is_multiple_of(32) || n_tokens == 0 {
             return;
         }
-        let m = &self.maps[li];
         let dim = c.head_dim as usize;
         let nsc = dim / 32;
         let n_cols = c.n_cols as usize;
@@ -1069,7 +1579,16 @@ impl EngramTables {
             return;
         }
 
-        if m.w.is_null() || m.s.is_null() || ids.len() < n_tokens * n_cols {
+        let total_cols = n_tokens * n_cols;
+        if total_cols < 48 || rayon::current_thread_index().is_some() {
+            self.gather_mxfp8_strided(ids, n_cols, li, n_tokens, dst);
+            return;
+        }
+
+        let Ok(rg) = self.layers[li].read() else {
+            return;
+        };
+        if ids.len() < n_tokens * n_cols {
             for t in 0..n_tokens {
                 let tok_dst = &mut dst[t * stride..(t + 1) * stride];
                 tok_dst[..in_dim].fill(0x00);
@@ -1078,36 +1597,32 @@ impl EngramTables {
             return;
         }
 
-        let isa = active_cpu_isa();
-        let mw = m.w as usize;
-        let ms = m.s as usize;
-        let mrows = m.rows;
-        let dispatch_slice = move |t_ids: *const i64, count: usize, w_dst: *mut u8, s_dst: *mut u8| unsafe {
-            let mw_p = mw as *const u8;
-            let ms_p = ms as *const u8;
-            #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-            {
-                if isa >= CpuIsa::Avx2 {
-                    gather_mxfp8_avx2(mw_p, ms_p, mrows, t_ids, count, dim, nsc, w_dst, s_dst);
+        let (is_packed, mw, ms, mrows, row_stride) = match &*rg {
+            EngramBacking::PackedThp(p) => {
+                if p.ptr.is_null() {
+                    for t in 0..n_tokens {
+                        let tok_dst = &mut dst[t * stride..(t + 1) * stride];
+                        tok_dst[..in_dim].fill(0x00);
+                        tok_dst[in_dim..stride].fill(0xFF);
+                    }
                     return;
                 }
-                if isa == CpuIsa::Avx1 {
-                    gather_mxfp8_avx1(mw_p, ms_p, mrows, t_ids, count, dim, nsc, w_dst, s_dst);
-                    return;
-                }
+                (true, p.ptr as usize, 0usize, p.rows as u64, p.row_stride)
             }
-            gather_mxfp8_scalar(mw_p, ms_p, mrows, t_ids, count, dim, nsc, w_dst, s_dst);
+            EngramBacking::Mmap(m) => {
+                if m.w.is_null() || m.s.is_null() {
+                    for t in 0..n_tokens {
+                        let tok_dst = &mut dst[t * stride..(t + 1) * stride];
+                        tok_dst[..in_dim].fill(0x00);
+                        tok_dst[in_dim..stride].fill(0xFF);
+                    }
+                    return;
+                }
+                (false, m.w as usize, m.s as usize, m.rows, dim)
+            }
         };
 
-        let total_cols = n_tokens * n_cols;
-        if total_cols < 48 || rayon::current_thread_index().is_some() {
-            for t in 0..n_tokens {
-                let tok_ptr = unsafe { dst.as_mut_ptr().add(t * stride) };
-                let t_ids = unsafe { ids.as_ptr().add(t * n_cols) };
-                dispatch_slice(t_ids, n_cols, tok_ptr, unsafe { tok_ptr.add(in_dim) });
-            }
-            return;
-        }
+        let isa = active_cpu_isa();
 
         // Parallelize across `(token, col)` chunks while keeping each chunk contiguous inside one token.
         let chunk_cols = 8usize.min(n_cols).max(1);
@@ -1138,56 +1653,232 @@ impl EngramTables {
                 let w_dst = tok_dst.add(col0 * dim);
                 let s_dst = tok_dst.add(in_dim + col0 * nsc);
                 let t_ids = ids_ptr.0.add(t * n_cols + col0);
-                dispatch_slice(t_ids, count, w_dst, s_dst);
+                if is_packed {
+                    dispatch_cols::<true>(
+                        mw as *const u8,
+                        std::ptr::null(),
+                        mrows,
+                        row_stride,
+                        t_ids,
+                        count,
+                        dim,
+                        nsc,
+                        w_dst,
+                        s_dst,
+                        isa,
+                    );
+                } else {
+                    dispatch_cols::<false>(
+                        mw as *const u8,
+                        ms as *const u8,
+                        mrows,
+                        dim,
+                        t_ids,
+                        count,
+                        dim,
+                        nsc,
+                        w_dst,
+                        s_dst,
+                        isa,
+                    );
+                }
             }
         });
     }
 }
 
-#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
-#[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn prefetch_mxfp8_col(
+fn dispatch_strided<const PACKED: bool>(
     mw: *const u8,
     ms: *const u8,
     mrows: u64,
+    row_stride: usize,
     ids: *const i64,
+    id_tok_stride: usize,
+    n_tokens: usize,
+    n_cols: usize,
     dim: usize,
     nsc: usize,
-    k: usize,
+    out: *mut u8,
+    out_tok_stride: usize,
+    isa: CpuIsa,
+) {
+    unsafe {
+        #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+        {
+            if isa >= CpuIsa::Avx2 && std::arch::is_x86_feature_detected!("avx2") {
+                gather_strided_avx2::<PACKED>(
+                    mw,
+                    ms,
+                    mrows,
+                    row_stride,
+                    ids,
+                    id_tok_stride,
+                    n_tokens,
+                    n_cols,
+                    dim,
+                    nsc,
+                    out,
+                    out_tok_stride,
+                );
+                return;
+            }
+            if isa >= CpuIsa::Avx1 && std::arch::is_x86_feature_detected!("avx") {
+                gather_strided_avx1::<PACKED>(
+                    mw,
+                    ms,
+                    mrows,
+                    row_stride,
+                    ids,
+                    id_tok_stride,
+                    n_tokens,
+                    n_cols,
+                    dim,
+                    nsc,
+                    out,
+                    out_tok_stride,
+                );
+                return;
+            }
+        }
+        let _ = isa;
+        gather_strided_scalar::<PACKED>(
+            mw,
+            ms,
+            mrows,
+            row_stride,
+            ids,
+            id_tok_stride,
+            n_tokens,
+            n_cols,
+            dim,
+            nsc,
+            out,
+            out_tok_stride,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn dispatch_cols<const PACKED: bool>(
+    mw: *const u8,
+    ms: *const u8,
+    mrows: u64,
+    row_stride: usize,
+    ids: *const i64,
+    n_cols: usize,
+    dim: usize,
+    nsc: usize,
+    w_base: *mut u8,
+    s_base: *mut u8,
+    isa: CpuIsa,
+) {
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        if isa >= CpuIsa::Avx2 && std::arch::is_x86_feature_detected!("avx2") {
+            gather_mxfp8_avx2::<PACKED>(
+                mw, ms, mrows, row_stride, ids, n_cols, dim, nsc, w_base, s_base,
+            );
+            return;
+        }
+        if isa >= CpuIsa::Avx1 && std::arch::is_x86_feature_detected!("avx") {
+            gather_mxfp8_avx1::<PACKED>(
+                mw, ms, mrows, row_stride, ids, n_cols, dim, nsc, w_base, s_base,
+            );
+            return;
+        }
+    }
+    let _ = isa;
+    gather_mxfp8_scalar::<PACKED>(
+        mw, ms, mrows, row_stride, ids, n_cols, dim, nsc, w_base, s_base,
+    );
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(always)]
+unsafe fn prefetch_row<const PACKED: bool>(
+    mw: *const u8,
+    ms: *const u8,
+    mrows: u64,
+    row_stride: usize,
+    dim: usize,
+    nsc: usize,
+    pid: i64,
 ) {
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
-    let pid = *ids.add(k);
     if pid >= 0 && (pid as u64) < mrows {
-        let pw = mw.add((pid as usize) * dim) as *const i8;
-        let mut off = 0usize;
-        while off < dim {
-            _mm_prefetch(pw.add(off), _MM_HINT_T0);
-            off += 64;
-        }
-        if dim > 0 {
-            _mm_prefetch(pw.add(dim - 1), _MM_HINT_T0);
-        }
-        let ps = ms.add((pid as usize) * nsc) as *const i8;
-        let mut soff = 0usize;
-        while soff < nsc {
-            _mm_prefetch(ps.add(soff), _MM_HINT_T0);
-            soff += 64;
-        }
-        if nsc > 1 {
-            _mm_prefetch(ps.add(nsc - 1), _MM_HINT_T0);
+        if PACKED {
+            let p = mw.add((pid as usize) * row_stride) as *const i8;
+            let mut off = 0usize;
+            while off < row_stride {
+                _mm_prefetch(p.add(off), _MM_HINT_T0);
+                off += 64;
+            }
+            if row_stride > 0 {
+                _mm_prefetch(p.add(row_stride - 1), _MM_HINT_T0);
+            }
+        } else {
+            let pw = mw.add((pid as usize) * dim) as *const i8;
+            let mut off = 0usize;
+            while off < dim {
+                _mm_prefetch(pw.add(off), _MM_HINT_T0);
+                off += 64;
+            }
+            if dim > 0 {
+                _mm_prefetch(pw.add(dim - 1), _MM_HINT_T0);
+            }
+            let ps = ms.add((pid as usize) * nsc) as *const i8;
+            let mut soff = 0usize;
+            while soff < nsc {
+                _mm_prefetch(ps.add(soff), _MM_HINT_T0);
+                soff += 64;
+            }
+            if nsc > 1 {
+                _mm_prefetch(ps.add(nsc - 1), _MM_HINT_T0);
+            }
         }
     }
 }
 
+#[inline(always)]
+unsafe fn src_ptrs<const PACKED: bool>(
+    mw: *const u8,
+    ms: *const u8,
+    row_stride: usize,
+    dim: usize,
+    nsc: usize,
+    id: i64,
+) -> (*const u8, *const u8) {
+    if PACKED {
+        let p = mw.add((id as usize) * row_stride);
+        (p, p.add(dim))
+    } else {
+        (mw.add((id as usize) * dim), ms.add((id as usize) * nsc))
+    }
+}
+
+#[inline(always)]
+unsafe fn copy_bytes_baseline(src: *const u8, dst: *mut u8, n: usize) {
+    if n == 256 {
+        let v = std::ptr::read_unaligned(src as *const [u64; 32]);
+        std::ptr::write_unaligned(dst as *mut [u64; 32], v);
+    } else if n == 8 {
+        let v = std::ptr::read_unaligned(src as *const u64);
+        std::ptr::write_unaligned(dst as *mut u64, v);
+    } else {
+        std::ptr::copy_nonoverlapping(src, dst, n);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-unsafe fn gather_mxfp8_scalar(
+unsafe fn gather_mxfp8_scalar<const PACKED: bool>(
     mw: *const u8,
     ms: *const u8,
     mrows: u64,
+    row_stride: usize,
     ids: *const i64,
     n_cols: usize,
     dim: usize,
@@ -1197,14 +1888,21 @@ unsafe fn gather_mxfp8_scalar(
 ) {
     #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
-        const K_PREFETCH_AHEAD: usize = 16;
         let prime_n = K_PREFETCH_AHEAD.min(n_cols);
         for k in 0..prime_n {
-            prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, k);
+            prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, *ids.add(k));
         }
         for col in 0..n_cols {
             if col + K_PREFETCH_AHEAD < n_cols {
-                prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, col + K_PREFETCH_AHEAD);
+                prefetch_row::<PACKED>(
+                    mw,
+                    ms,
+                    mrows,
+                    row_stride,
+                    dim,
+                    nsc,
+                    *ids.add(col + K_PREFETCH_AHEAD),
+                );
             }
             let w_dst = w_base.add(col * dim);
             let s_dst = s_base.add(col * nsc);
@@ -1214,10 +1912,9 @@ unsafe fn gather_mxfp8_scalar(
                 std::ptr::write_bytes(s_dst, 0xFF, nsc);
                 continue;
             }
-            let w_src = mw.add((id as usize) * dim);
-            let s_src = ms.add((id as usize) * nsc);
-            std::ptr::copy_nonoverlapping(w_src, w_dst, dim);
-            std::ptr::copy_nonoverlapping(s_src, s_dst, nsc);
+            let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
+            copy_bytes_baseline(w_src, w_dst, dim);
+            copy_bytes_baseline(s_src, s_dst, nsc);
         }
         return;
     }
@@ -1231,10 +1928,95 @@ unsafe fn gather_mxfp8_scalar(
             std::ptr::write_bytes(s_dst, 0xFF, nsc);
             continue;
         }
-        let w_src = mw.add((id as usize) * dim);
-        let s_src = ms.add((id as usize) * nsc);
-        std::ptr::copy_nonoverlapping(w_src, w_dst, dim);
-        std::ptr::copy_nonoverlapping(s_src, s_dst, nsc);
+        let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
+        copy_bytes_baseline(w_src, w_dst, dim);
+        copy_bytes_baseline(s_src, s_dst, nsc);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn gather_strided_scalar<const PACKED: bool>(
+    mw: *const u8,
+    ms: *const u8,
+    mrows: u64,
+    row_stride: usize,
+    ids: *const i64,
+    id_tok_stride: usize,
+    n_tokens: usize,
+    n_cols: usize,
+    dim: usize,
+    nsc: usize,
+    out: *mut u8,
+    out_tok_stride: usize,
+) {
+    let in_dim = n_cols * dim;
+    let total = n_tokens * n_cols;
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+    {
+        let prime_n = K_PREFETCH_AHEAD.min(total);
+        for p in 0..prime_n {
+            let pt = p / n_cols;
+            let pc = p % n_cols;
+            let pid = *ids.add(pt * id_tok_stride + pc);
+            prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, pid);
+        }
+        let mut pf_t = if K_PREFETCH_AHEAD < total {
+            K_PREFETCH_AHEAD / n_cols
+        } else {
+            n_tokens
+        };
+        let mut pf_col = if K_PREFETCH_AHEAD < total {
+            K_PREFETCH_AHEAD % n_cols
+        } else {
+            0
+        };
+        for t in 0..n_tokens {
+            let tok_ids = ids.add(t * id_tok_stride);
+            let tok_w = out.add(t * out_tok_stride);
+            let tok_s = tok_w.add(in_dim);
+            for col in 0..n_cols {
+                if pf_t < n_tokens {
+                    let pid = *ids.add(pf_t * id_tok_stride + pf_col);
+                    prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, pid);
+                    pf_col += 1;
+                    if pf_col == n_cols {
+                        pf_col = 0;
+                        pf_t += 1;
+                    }
+                }
+                let w_dst = tok_w.add(col * dim);
+                let s_dst = tok_s.add(col * nsc);
+                let id = *tok_ids.add(col);
+                if id < 0 || (id as u64) >= mrows {
+                    std::ptr::write_bytes(w_dst, 0x00, dim);
+                    std::ptr::write_bytes(s_dst, 0xFF, nsc);
+                    continue;
+                }
+                let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
+                copy_bytes_baseline(w_src, w_dst, dim);
+                copy_bytes_baseline(s_src, s_dst, nsc);
+            }
+        }
+        return;
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "x86")))]
+    for t in 0..n_tokens {
+        let tok_ids = ids.add(t * id_tok_stride);
+        let tok_w = out.add(t * out_tok_stride);
+        let tok_s = tok_w.add(in_dim);
+        for col in 0..n_cols {
+            let w_dst = tok_w.add(col * dim);
+            let s_dst = tok_s.add(col * nsc);
+            let id = *tok_ids.add(col);
+            if id < 0 || (id as u64) >= mrows {
+                std::ptr::write_bytes(w_dst, 0x00, dim);
+                std::ptr::write_bytes(s_dst, 0xFF, nsc);
+                continue;
+            }
+            let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
+            copy_bytes_baseline(w_src, w_dst, dim);
+            copy_bytes_baseline(s_src, s_dst, nsc);
+        }
     }
 }
 
@@ -1242,10 +2024,11 @@ unsafe fn gather_mxfp8_scalar(
 #[inline(never)]
 #[target_feature(enable = "avx")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gather_mxfp8_avx1(
+unsafe fn gather_mxfp8_avx1<const PACKED: bool>(
     mw: *const u8,
     ms: *const u8,
     mrows: u64,
+    row_stride: usize,
     ids: *const i64,
     n_cols: usize,
     dim: usize,
@@ -1258,15 +2041,22 @@ unsafe fn gather_mxfp8_avx1(
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
 
-    const K_PREFETCH_AHEAD: usize = 16;
     let prime_n = K_PREFETCH_AHEAD.min(n_cols);
     for k in 0..prime_n {
-        prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, k);
+        prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, *ids.add(k));
     }
     let vzero = _mm256_setzero_ps();
     for col in 0..n_cols {
         if col + K_PREFETCH_AHEAD < n_cols {
-            prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, col + K_PREFETCH_AHEAD);
+            prefetch_row::<PACKED>(
+                mw,
+                ms,
+                mrows,
+                row_stride,
+                dim,
+                nsc,
+                *ids.add(col + K_PREFETCH_AHEAD),
+            );
         }
         let w_dst = w_base.add(col * dim);
         let s_dst = s_base.add(col * nsc);
@@ -1283,12 +2073,176 @@ unsafe fn gather_mxfp8_avx1(
             std::ptr::write_bytes(s_dst, 0xFF, nsc);
             continue;
         }
-        let w_src = mw.add((id as usize) * dim);
-        let s_src = ms.add((id as usize) * nsc);
+        let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
         let mut off = 0usize;
         while off + 32 <= dim {
             let v = _mm256_loadu_ps(w_src.add(off) as *const f32);
             _mm256_storeu_ps(w_dst.add(off) as *mut f32, v);
+            off += 32;
+        }
+        if off < dim {
+            std::ptr::copy_nonoverlapping(w_src.add(off), w_dst.add(off), dim - off);
+        }
+        if nsc == 8 {
+            let sv = std::ptr::read_unaligned(s_src as *const u64);
+            std::ptr::write_unaligned(s_dst as *mut u64, sv);
+        } else {
+            std::ptr::copy_nonoverlapping(s_src, s_dst, nsc);
+        }
+    }
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(never)]
+#[target_feature(enable = "avx")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gather_strided_avx1<const PACKED: bool>(
+    mw: *const u8,
+    ms: *const u8,
+    mrows: u64,
+    row_stride: usize,
+    ids: *const i64,
+    id_tok_stride: usize,
+    n_tokens: usize,
+    n_cols: usize,
+    dim: usize,
+    nsc: usize,
+    out: *mut u8,
+    out_tok_stride: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+
+    let in_dim = n_cols * dim;
+    let total = n_tokens * n_cols;
+    let prime_n = K_PREFETCH_AHEAD.min(total);
+    for p in 0..prime_n {
+        let pt = p / n_cols;
+        let pc = p % n_cols;
+        let pid = *ids.add(pt * id_tok_stride + pc);
+        prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, pid);
+    }
+    let mut pf_t = if K_PREFETCH_AHEAD < total {
+        K_PREFETCH_AHEAD / n_cols
+    } else {
+        n_tokens
+    };
+    let mut pf_col = if K_PREFETCH_AHEAD < total {
+        K_PREFETCH_AHEAD % n_cols
+    } else {
+        0
+    };
+    let vzero = _mm256_setzero_ps();
+    for t in 0..n_tokens {
+        let tok_ids = ids.add(t * id_tok_stride);
+        let tok_w = out.add(t * out_tok_stride);
+        let tok_s = tok_w.add(in_dim);
+        for col in 0..n_cols {
+            if pf_t < n_tokens {
+                let pid = *ids.add(pf_t * id_tok_stride + pf_col);
+                prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, pid);
+                pf_col += 1;
+                if pf_col == n_cols {
+                    pf_col = 0;
+                    pf_t += 1;
+                }
+            }
+            let w_dst = tok_w.add(col * dim);
+            let s_dst = tok_s.add(col * nsc);
+            let id = *tok_ids.add(col);
+            if id < 0 || (id as u64) >= mrows {
+                let mut off = 0usize;
+                while off + 32 <= dim {
+                    _mm256_storeu_ps(w_dst.add(off) as *mut f32, vzero);
+                    off += 32;
+                }
+                if off < dim {
+                    std::ptr::write_bytes(w_dst.add(off), 0x00, dim - off);
+                }
+                std::ptr::write_bytes(s_dst, 0xFF, nsc);
+                continue;
+            }
+            let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
+            let mut off = 0usize;
+            while off + 32 <= dim {
+                let v = _mm256_loadu_ps(w_src.add(off) as *const f32);
+                _mm256_storeu_ps(w_dst.add(off) as *mut f32, v);
+                off += 32;
+            }
+            if off < dim {
+                std::ptr::copy_nonoverlapping(w_src.add(off), w_dst.add(off), dim - off);
+            }
+            if nsc == 8 {
+                let sv = std::ptr::read_unaligned(s_src as *const u64);
+                std::ptr::write_unaligned(s_dst as *mut u64, sv);
+            } else {
+                std::ptr::copy_nonoverlapping(s_src, s_dst, nsc);
+            }
+        }
+    }
+}
+
+/// Strictly capped at AVX2 (never AVX-512) to prevent Skylake-SP License L2 downclocking.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn gather_mxfp8_avx2<const PACKED: bool>(
+    mw: *const u8,
+    ms: *const u8,
+    mrows: u64,
+    row_stride: usize,
+    ids: *const i64,
+    n_cols: usize,
+    dim: usize,
+    nsc: usize,
+    w_base: *mut u8,
+    s_base: *mut u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    use std::arch::x86_64::*;
+    #[cfg(target_arch = "x86")]
+    use std::arch::x86::*;
+
+    let prime_n = K_PREFETCH_AHEAD.min(n_cols);
+    for k in 0..prime_n {
+        prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, *ids.add(k));
+    }
+    let vzero = _mm256_setzero_si256();
+    for col in 0..n_cols {
+        if col + K_PREFETCH_AHEAD < n_cols {
+            prefetch_row::<PACKED>(
+                mw,
+                ms,
+                mrows,
+                row_stride,
+                dim,
+                nsc,
+                *ids.add(col + K_PREFETCH_AHEAD),
+            );
+        }
+        let w_dst = w_base.add(col * dim);
+        let s_dst = s_base.add(col * nsc);
+        let id = *ids.add(col);
+        if id < 0 || (id as u64) >= mrows {
+            let mut off = 0usize;
+            while off + 32 <= dim {
+                _mm256_storeu_si256(w_dst.add(off) as *mut __m256i, vzero);
+                off += 32;
+            }
+            if off < dim {
+                std::ptr::write_bytes(w_dst.add(off), 0x00, dim - off);
+            }
+            std::ptr::write_bytes(s_dst, 0xFF, nsc);
+            continue;
+        }
+        let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
+        let mut off = 0usize;
+        while off + 32 <= dim {
+            let v = _mm256_loadu_si256(w_src.add(off) as *const __m256i);
+            _mm256_storeu_si256(w_dst.add(off) as *mut __m256i, v);
             off += 32;
         }
         if off < dim {
@@ -1308,63 +2262,90 @@ unsafe fn gather_mxfp8_avx1(
 #[inline(never)]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn gather_mxfp8_avx2(
+unsafe fn gather_strided_avx2<const PACKED: bool>(
     mw: *const u8,
     ms: *const u8,
     mrows: u64,
+    row_stride: usize,
     ids: *const i64,
+    id_tok_stride: usize,
+    n_tokens: usize,
     n_cols: usize,
     dim: usize,
     nsc: usize,
-    w_base: *mut u8,
-    s_base: *mut u8,
+    out: *mut u8,
+    out_tok_stride: usize,
 ) {
     #[cfg(target_arch = "x86_64")]
     use std::arch::x86_64::*;
     #[cfg(target_arch = "x86")]
     use std::arch::x86::*;
 
-    const K_PREFETCH_AHEAD: usize = 16;
-    let prime_n = K_PREFETCH_AHEAD.min(n_cols);
-    for k in 0..prime_n {
-        prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, k);
+    let in_dim = n_cols * dim;
+    let total = n_tokens * n_cols;
+    let prime_n = K_PREFETCH_AHEAD.min(total);
+    for p in 0..prime_n {
+        let pt = p / n_cols;
+        let pc = p % n_cols;
+        let pid = *ids.add(pt * id_tok_stride + pc);
+        prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, pid);
     }
+    let mut pf_t = if K_PREFETCH_AHEAD < total {
+        K_PREFETCH_AHEAD / n_cols
+    } else {
+        n_tokens
+    };
+    let mut pf_col = if K_PREFETCH_AHEAD < total {
+        K_PREFETCH_AHEAD % n_cols
+    } else {
+        0
+    };
     let vzero = _mm256_setzero_si256();
-    for col in 0..n_cols {
-        if col + K_PREFETCH_AHEAD < n_cols {
-            prefetch_mxfp8_col(mw, ms, mrows, ids, dim, nsc, col + K_PREFETCH_AHEAD);
-        }
-        let w_dst = w_base.add(col * dim);
-        let s_dst = s_base.add(col * nsc);
-        let id = *ids.add(col);
-        if id < 0 || (id as u64) >= mrows {
+    for t in 0..n_tokens {
+        let tok_ids = ids.add(t * id_tok_stride);
+        let tok_w = out.add(t * out_tok_stride);
+        let tok_s = tok_w.add(in_dim);
+        for col in 0..n_cols {
+            if pf_t < n_tokens {
+                let pid = *ids.add(pf_t * id_tok_stride + pf_col);
+                prefetch_row::<PACKED>(mw, ms, mrows, row_stride, dim, nsc, pid);
+                pf_col += 1;
+                if pf_col == n_cols {
+                    pf_col = 0;
+                    pf_t += 1;
+                }
+            }
+            let w_dst = tok_w.add(col * dim);
+            let s_dst = tok_s.add(col * nsc);
+            let id = *tok_ids.add(col);
+            if id < 0 || (id as u64) >= mrows {
+                let mut off = 0usize;
+                while off + 32 <= dim {
+                    _mm256_storeu_si256(w_dst.add(off) as *mut __m256i, vzero);
+                    off += 32;
+                }
+                if off < dim {
+                    std::ptr::write_bytes(w_dst.add(off), 0x00, dim - off);
+                }
+                std::ptr::write_bytes(s_dst, 0xFF, nsc);
+                continue;
+            }
+            let (w_src, s_src) = src_ptrs::<PACKED>(mw, ms, row_stride, dim, nsc, id);
             let mut off = 0usize;
             while off + 32 <= dim {
-                _mm256_storeu_si256(w_dst.add(off) as *mut __m256i, vzero);
+                let v = _mm256_loadu_si256(w_src.add(off) as *const __m256i);
+                _mm256_storeu_si256(w_dst.add(off) as *mut __m256i, v);
                 off += 32;
             }
             if off < dim {
-                std::ptr::write_bytes(w_dst.add(off), 0x00, dim - off);
+                std::ptr::copy_nonoverlapping(w_src.add(off), w_dst.add(off), dim - off);
             }
-            std::ptr::write_bytes(s_dst, 0xFF, nsc);
-            continue;
-        }
-        let w_src = mw.add((id as usize) * dim);
-        let s_src = ms.add((id as usize) * nsc);
-        let mut off = 0usize;
-        while off + 32 <= dim {
-            let v = _mm256_loadu_si256(w_src.add(off) as *const __m256i);
-            _mm256_storeu_si256(w_dst.add(off) as *mut __m256i, v);
-            off += 32;
-        }
-        if off < dim {
-            std::ptr::copy_nonoverlapping(w_src.add(off), w_dst.add(off), dim - off);
-        }
-        if nsc == 8 {
-            let sv = std::ptr::read_unaligned(s_src as *const u64);
-            std::ptr::write_unaligned(s_dst as *mut u64, sv);
-        } else {
-            std::ptr::copy_nonoverlapping(s_src, s_dst, nsc);
+            if nsc == 8 {
+                let sv = std::ptr::read_unaligned(s_src as *const u64);
+                std::ptr::write_unaligned(s_dst as *mut u64, sv);
+            } else {
+                std::ptr::copy_nonoverlapping(s_src, s_dst, nsc);
+            }
         }
     }
 }
@@ -1888,6 +2869,181 @@ mod tests {
             let mut got_buf = vec![0u8; n_tokens * stride];
             tbl.gather_mxfp8_batch(0, &ids, n_tokens, &mut got_buf);
             assert_eq!(got_buf, ref_buf, "mismatch at ISA tier {tier}");
+        }
+        set_cpu_isa_override(-1);
+
+        drop(tbl);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn thp_pack_env_and_meminfo_parsing() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let prev = std::env::var_os("AFF_ENGRAM_THP_PACK");
+
+        std::env::remove_var("AFF_ENGRAM_THP_PACK");
+        assert!(engram_thp_pack_env_enabled());
+        std::env::set_var("AFF_ENGRAM_THP_PACK", "1");
+        assert!(engram_thp_pack_env_enabled());
+        std::env::set_var("AFF_ENGRAM_THP_PACK", "0");
+        assert!(!engram_thp_pack_env_enabled());
+        std::env::set_var("AFF_ENGRAM_THP_PACK", " 0 ");
+        assert!(!engram_thp_pack_env_enabled());
+
+        match prev {
+            Some(v) => std::env::set_var("AFF_ENGRAM_THP_PACK", v),
+            None => std::env::remove_var("AFF_ENGRAM_THP_PACK"),
+        }
+
+        let sample = "\
+Node 1 MemTotal:       394857012 kB\n\
+Node 1 MemFree:         10000000 kB\n\
+Node 1 Active(file):     5000000 kB\n\
+Node 1 Inactive(file):   2000000 kB\n\
+Node 1 FilePages:        7500000 kB\n";
+        assert_eq!(parse_node_avail_bytes(sample), Some(17_000_000 * 1024));
+
+        let fallback = "\
+Node 1 MemFree:         10000000 kB\n\
+Node 1 FilePages:        7500000 kB\n";
+        assert_eq!(parse_node_avail_bytes(fallback), Some(17_500_000 * 1024));
+    }
+
+    #[test]
+    fn packed_thp_and_strided_gather_bit_exact_parity() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("aff_engram_thp_strided_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 2 layers, head_dim = 256 (row_stride = 264) to exercise 264-byte PackedThp layout.
+        let mut c = make_test_consts(2, 4, 4, 256);
+        let shard_name = "shard_256.bin";
+        let shard_path = dir.join(shard_name);
+
+        let mut shard_bytes = vec![0x3Cu8; 97];
+        let mut tables = Vec::new();
+        for l in 0..c.n_layer as usize {
+            let w_off = shard_bytes.len() as u64;
+            let w_bytes = c.rows[l] * (c.head_dim as u64);
+            for i in 0..w_bytes as usize {
+                let b = ((i * 29 + l * 17 + 3) & 0xFF) as u8;
+                shard_bytes.push(if (b & 0x7F) == 0x7F { 0x38 } else { b });
+            }
+            let s_off = shard_bytes.len() as u64;
+            let s_bytes = c.rows[l] * ((c.head_dim / 32) as u64);
+            for i in 0..s_bytes as usize {
+                shard_bytes.push((121 + (i % 11)) as u8);
+            }
+            tables.push(EngramTable {
+                shard: shard_name.into(),
+                w_off,
+                s_off,
+                w_bytes,
+                s_bytes,
+            });
+        }
+        File::create(&shard_path)
+            .unwrap()
+            .write_all(&shard_bytes)
+            .unwrap();
+        c.tables = tables;
+
+        let c_arc = Arc::new(c);
+        let tbl = EngramTables::open(c_arc.clone(), &dir).unwrap();
+        let stride = tbl.raw_mxfp8_stride() as usize;
+        let n_tokens = 19usize;
+        let nl = c_arc.n_layer as usize;
+        let nc = c_arc.n_cols as usize;
+
+        // Build interleaved [n_tokens][nl][nc] ids and per-layer flat [n_tokens][nc] ids.
+        let mut interleaved_ids = vec![0i64; n_tokens * nl * nc];
+        let mut layer_ids = vec![vec![0i64; n_tokens * nc]; nl];
+        for t in 0..n_tokens {
+            for l in 0..nl {
+                for col in 0..nc {
+                    let raw = (t * 31 + l * 13 + col * 7) as i64;
+                    let id = if raw % 13 == 0 {
+                        -1
+                    } else if raw % 17 == 0 {
+                        999_999
+                    } else {
+                        raw % (c_arc.rows[l] as i64)
+                    };
+                    interleaved_ids[(t * nl + l) * nc + col] = id;
+                    layer_ids[l][t * nc + col] = id;
+                }
+            }
+        }
+
+        // Capture Mmap reference via gather_mxfp8_batch across both layers.
+        set_cpu_isa_override(0);
+        let mut mmap_batch_ref = vec![vec![0u8; n_tokens * stride]; nl];
+        let mut mmap_deq_ref = vec![vec![0.0f32; nc * c_arc.head_dim as usize]; nl];
+        for l in 0..nl {
+            tbl.gather_mxfp8_batch(l as u32, &layer_ids[l], n_tokens, &mut mmap_batch_ref[l]);
+            tbl.gather(l as u32, &layer_ids[l][..nc], &mut mmap_deq_ref[l]);
+
+            // Mmap gather_mxfp8_strided parity (both flat and interleaved stride).
+            for tier in [0, 1, 2, 3, 4] {
+                set_cpu_isa_override(tier);
+                let mut strided_flat = vec![0u8; n_tokens * stride];
+                tbl.gather_mxfp8_strided(&layer_ids[l], nc, l, n_tokens, &mut strided_flat);
+                assert_eq!(strided_flat, mmap_batch_ref[l], "mmap strided flat tier {tier}");
+
+                let mut strided_inter = vec![0u8; n_tokens * stride];
+                tbl.gather_mxfp8_strided(
+                    &interleaved_ids[l * nc..],
+                    nl * nc,
+                    l,
+                    n_tokens,
+                    &mut strided_inter,
+                );
+                assert_eq!(
+                    strided_inter, mmap_batch_ref[l],
+                    "mmap strided interleaved tier {tier}"
+                );
+            }
+        }
+
+        // Swap both layers in-place to PackedThp (row_stride = 264) and verify bit-exact parity.
+        for l in 0..nl {
+            tbl.pack_layer_thp_for_test(l).unwrap();
+            assert!(tbl.has_mxfp8(l as u32));
+        }
+
+        for l in 0..nl {
+            let mut thp_deq = vec![0.0f32; nc * c_arc.head_dim as usize];
+            tbl.gather(l as u32, &layer_ids[l][..nc], &mut thp_deq);
+            assert_eq!(thp_deq, mmap_deq_ref[l], "PackedThp dequantized mismatch layer {l}");
+
+            for tier in [0, 1, 2, 3, 4] {
+                set_cpu_isa_override(tier);
+                let mut thp_batch = vec![0u8; n_tokens * stride];
+                tbl.gather_mxfp8_batch(l as u32, &layer_ids[l], n_tokens, &mut thp_batch);
+                assert_eq!(thp_batch, mmap_batch_ref[l], "PackedThp batch tier {tier} layer {l}");
+
+                let mut thp_strided_flat = vec![0u8; n_tokens * stride];
+                tbl.gather_mxfp8_strided(&layer_ids[l], nc, l, n_tokens, &mut thp_strided_flat);
+                assert_eq!(
+                    thp_strided_flat, mmap_batch_ref[l],
+                    "PackedThp strided flat tier {tier} layer {l}"
+                );
+
+                let mut thp_strided_inter = vec![0u8; n_tokens * stride];
+                tbl.gather_mxfp8_strided(
+                    &interleaved_ids[l * nc..],
+                    nl * nc,
+                    l,
+                    n_tokens,
+                    &mut thp_strided_inter,
+                );
+                assert_eq!(
+                    thp_strided_inter, mmap_batch_ref[l],
+                    "PackedThp strided interleaved tier {tier} layer {l}"
+                );
+            }
         }
         set_cpu_isa_override(-1);
 

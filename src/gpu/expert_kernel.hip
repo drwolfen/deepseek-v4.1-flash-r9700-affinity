@@ -250,7 +250,7 @@ constexpr uint32_t kEPitch = kEK + 8u; // padded LDS stride avoids 32-bank confl
 #endif
 constexpr bool kSingleAWanted = AFF_ESINGLE_A != 0;
 #ifndef AFF_EXPERT_HALFTR_DEDUP
-#define AFF_EXPERT_HALFTR_DEDUP 1
+#define AFF_EXPERT_HALFTR_DEDUP 0
 #endif
 constexpr bool kHalfTrDedup = (AFF_EXPERT_HALFTR_DEDUP != 0) && ((kWave % 2u) == 0u);
 // LDS a WGP holds, so blocks a WGP = kWgpLds / bytes a block. 128 KiB is RDNA's, and this has to be
@@ -314,7 +314,8 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, const float* __restrict__ cb,
     float wscale, uint32_t rows, uint32_t cols, int y_bf16,
-    const ExpertTile* __restrict__ tiles2 = nullptr) {
+    const ExpertTile* __restrict__ tiles2 = nullptr,
+    uint32_t allow_cache_pooled = 0u) {
   constexpr uint32_t kEM = kEWaves * MT * 16;     // weight rows a block owns
   // Threads that cooperate on ONE row of the weight, and how many 16-column blocks each decodes.
   // At MT=2 the block owns 128 rows and there is one thread per row decoding all four; at MT=1 it
@@ -338,7 +339,11 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   const uint32_t* __restrict__ tok = tile.tok;
   void* __restrict__ y = tile.y;
   const uint32_t nt = tile.nt;
-  const uint32_t yld = tile.ld ? tile.ld : nt;   // one shared arena, or this tile's own block
+  const uint32_t raw_ld = tile.ld;
+  const bool cache_pooled =
+      (allow_cache_pooled != 0u) && ((raw_ld & 0x80000000u) != 0u);
+  const uint32_t clean_ld = raw_ld & 0x7fffffffu;
+  const uint32_t yld = clean_ld ? clean_ld : nt;   // one shared arena, or this tile's own block
   // 2048 packed pairs, 256 packed pairs, or FMT tables of 1024 packed quads. Declared as dwords
   // whichever it is, so one array serves all three; the pair paths read it through a uint16_t*.
   constexpr uint32_t kLutW =
@@ -451,6 +456,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   // Non-temporal on the CODE and FIELD planes only, and not on `x8`/`xs`/`cb`. Caching is not
   // arithmetic, so the output hash must not move across this change.
   auto ld_nt = [](const auto* p) { return __builtin_nontemporal_load(p); };
+  const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
   const aff::gfx12_rsrc_t rsrc_d = aff::make_gfx12_rsrc(data);
   const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
   // NAMED SCALARS, NOT AN ARRAY. `uint32_t cw[5]` indexed by an unrolled `bb` looks like it
@@ -462,7 +468,14 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   using u16_ua = uint16_t __attribute__((aligned(1)));
   struct PrefA { uint32_t w0, w1, w2, w3, w4, f01, f2; };
 
-  auto load_a_regs = [&](uint32_t c0) -> PrefA {
+  auto load_a_regs_mode = [&](uint32_t c0, auto cache_tag) -> PrefA {
+    constexpr bool kCachePooled = decltype(cache_tag)::value;
+    constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+    constexpr int kThFields = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNtHt;
+    auto ld_w = [&](const auto* p) {
+      if constexpr (kCachePooled) return *p;
+      else return __builtin_nontemporal_load(p);
+    };
     PrefA p{};
     const uint32_t row = m0 + sm;
     if (row < rows) {
@@ -490,19 +503,19 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
           }
         }
         if constexpr (BUF_V2) {
-          const aff::aff_u32x4 v4 = aff::buf_load_u32x4<aff::kGfx12ThNt>(rsrc_d, coff);
+          const aff::aff_u32x4 v4 = aff::buf_load_u32x4<kThData>(rsrc_d, coff);
           p.w0 = v4[0]; p.w1 = v4[1]; p.w2 = v4[2]; p.w3 = v4[3];
-          p.w4 = aff::buf_load_u32<aff::kGfx12ThNt>(rsrc_d, coff + 16u);
-          const uint32_t f0 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff);
-          const uint32_t f1 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 1u);
+          p.w4 = aff::buf_load_u32<kThData>(rsrc_d, coff + 16u);
+          const uint32_t f0 = aff::buf_load_u8<kThFields>(rsrc_f, foff);
+          const uint32_t f1 = aff::buf_load_u8<kThFields>(rsrc_f, foff + 1u);
           p.f01 = f0 | (f1 << 8);
-          p.f2  = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 2u);
+          p.f2  = aff::buf_load_u8<kThFields>(rsrc_f, foff + 2u);
         } else {
           const auto* cp32 = (const AFF_GLOBAL uint32_t*)cp0;
-          p.w0 = ld_nt(&cp32[0]); p.w1 = ld_nt(&cp32[1]); p.w2 = ld_nt(&cp32[2]);
-          p.w3 = ld_nt(&cp32[3]); p.w4 = ld_nt(&cp32[4]);
-          p.f01 = (uint32_t)ld_nt((const AFF_GLOBAL u16_ua*)fp0);
-          p.f2  = (uint32_t)ld_nt(&fp0[2]);
+          p.w0 = ld_w(&cp32[0]); p.w1 = ld_w(&cp32[1]); p.w2 = ld_w(&cp32[2]);
+          p.w3 = ld_w(&cp32[3]); p.w4 = ld_w(&cp32[4]);
+          p.f01 = (uint32_t)ld_w((const AFF_GLOBAL u16_ua*)fp0);
+          p.f2  = (uint32_t)ld_w(&fp0[2]);
         }
       } else if constexpr (kHalfTR) {
         const size_t g = (size_t)(c0 / kEK) * rows + row;
@@ -510,56 +523,60 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
           if (sblk == 0u) {
             if constexpr (BUF_V2) {
               const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u));
-              const uint3 w3 = aff::buf_load_u32x3<aff::kGfx12ThNt>(rsrc_d, goff);
+              const uint3 w3 = aff::buf_load_u32x3<kThData>(rsrc_d, goff);
               p.w0 = w3.x; p.w1 = w3.y; p.w2 = w3.z;
               const uint32_t foff = (uint32_t)(g * (kEK / 16u * 6u / 8u));
-              const uint32_t f0 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff);
-              const uint32_t f1 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 1u);
+              const uint32_t f0 = aff::buf_load_u8<kThFields>(rsrc_f, foff);
+              const uint32_t f1 = aff::buf_load_u8<kThFields>(rsrc_f, foff + 1u);
               p.f01 = f0 | (f1 << 8);
-              p.f2  = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 2u);
+              p.f2  = aff::buf_load_u8<kThFields>(rsrc_f, foff + 2u);
             } else {
               const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data + g * (kEK / 16 * 5));
-              p.w0 = ld_nt(&g32[0]); p.w1 = ld_nt(&g32[1]); p.w2 = ld_nt(&g32[2]);
+              p.w0 = ld_w(&g32[0]); p.w1 = ld_w(&g32[1]); p.w2 = ld_w(&g32[2]);
               const AFF_GLOBAL uint8_t* fp0 = as_global(fields + g * (kEK / 16 * 6 / 8));
-              p.f01 = (uint32_t)ld_nt((const AFF_GLOBAL u16_ua*)fp0);
-              p.f2  = (uint32_t)ld_nt(&fp0[2]);
+              p.f01 = (uint32_t)ld_w((const AFF_GLOBAL u16_ua*)fp0);
+              p.f2  = (uint32_t)ld_w(&fp0[2]);
             }
           } else {
             if constexpr (BUF_V2) {
               const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u) + 12u);
-              const uint2 w2 = aff::buf_load_u32x2<aff::kGfx12ThNt>(rsrc_d, goff);
+              const uint2 w2 = aff::buf_load_u32x2<kThData>(rsrc_d, goff);
               p.w1 = w2.x; p.w2 = w2.y;
             } else {
               const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data + g * (kEK / 16 * 5));
-              p.w1 = ld_nt(&g32[3]); p.w2 = ld_nt(&g32[4]);
+              p.w1 = ld_w(&g32[3]); p.w2 = ld_w(&g32[4]);
             }
           }
         } else {
           if constexpr (BUF_V2) {
             const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u) + (sblk ? 8u : 0u));
-            const uint3 w3 = aff::buf_load_u32x3<aff::kGfx12ThNt>(rsrc_d, goff);
+            const uint3 w3 = aff::buf_load_u32x3<kThData>(rsrc_d, goff);
             p.w0 = w3.x; p.w1 = w3.y; p.w2 = w3.z;
             if (sblk == 0u) {
               const uint32_t foff = (uint32_t)(g * (kEK / 16u * 6u / 8u));
-              const uint32_t f0 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff);
-              const uint32_t f1 = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 1u);
+              const uint32_t f0 = aff::buf_load_u8<kThFields>(rsrc_f, foff);
+              const uint32_t f1 = aff::buf_load_u8<kThFields>(rsrc_f, foff + 1u);
               p.f01 = f0 | (f1 << 8);
-              p.f2  = aff::buf_load_u8<aff::kGfx12ThNtHt>(rsrc_f, foff + 2u);
+              p.f2  = aff::buf_load_u8<kThFields>(rsrc_f, foff + 2u);
             }
           } else {
             const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data + g * (kEK / 16 * 5));
             const auto* gp = g32 + (sblk ? 2u : 0u);
-            p.w0 = ld_nt(&gp[0]); p.w1 = ld_nt(&gp[1]); p.w2 = ld_nt(&gp[2]);
+            p.w0 = ld_w(&gp[0]); p.w1 = ld_w(&gp[1]); p.w2 = ld_w(&gp[2]);
             if (sblk == 0u) {
               const AFF_GLOBAL uint8_t* fp0 = as_global(fields + g * (kEK / 16 * 6 / 8));
-              p.f01 = (uint32_t)ld_nt((const AFF_GLOBAL u16_ua*)fp0);
-              p.f2  = (uint32_t)ld_nt(&fp0[2]);
+              p.f01 = (uint32_t)ld_w((const AFF_GLOBAL u16_ua*)fp0);
+              p.f2  = (uint32_t)ld_w(&fp0[2]);
             }
           }
         }
       }
     }
     return p;
+  };
+  auto load_a_regs = [&](uint32_t c0) -> PrefA {
+    if (cp_u) return load_a_regs_mode(c0, std::true_type{});
+    return load_a_regs_mode(c0, std::false_type{});
   };
 
   auto decode_store_a = [&](uint32_t buf, uint32_t c0, const PrefA& p) {
@@ -3508,6 +3525,13 @@ inline bool expert_decode_v2_enabled() {
   }());
 }
 
+inline bool pooled_mall_multi_enabled() {
+  return AFF_CACHED_ENV_BOOL(pooled_mall_multi, [] {
+    const char* s = std::getenv("AFF_POOLED_MALL_MULTI");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
 void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
                           const uint8_t* x8, const float* xs, const float* cb, uint32_t rows,
                           uint32_t cols, float wscale, void* stream, bool y_bf16,
@@ -3529,6 +3553,7 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
   const bool tr = expert_planes_are_colgroup_major();
   const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
                       ((uint64_t)rows * cols <= 0xffffff00ull);
+  const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
   for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
     const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
     const ExpertTile* cur_tiles = tiles + t0;
@@ -3539,7 +3564,8 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
                      dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), chunk_tiles,     \
                           cur_tiles2 ? 2u : 1u),                                                   \
                      dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale, rows, \
-                     cols, y_bf16 ? 1 : 0, cur_tiles2); AFF_HIP_CHECK(hipGetLastError());          \
+                     cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled);                        \
+  AFF_HIP_CHECK(hipGetLastError());                                                                \
   } while (0)
 #define AFF_EW2(NTV, MTV, FV, TRV)                                                                \
   do {                                                                                             \

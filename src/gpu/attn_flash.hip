@@ -768,6 +768,13 @@ static inline bool flash_klate_enabled() {
   }());
 }
 
+static inline bool draft_attn_split_enabled() {
+  return AFF_CACHED_ENV_BOOL(flash_draft_attn_split, []() {
+    const char* s = std::getenv("AFF_DRAFT_ATTN_SPLIT");
+    return !(s && s[0] == '0' && s[1] == '\0');
+  }());
+}
+
 void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
                           const uint8_t* allowed, const uint32_t* n_comp_v, uint32_t n_comp1,
                           const float* sinks,
@@ -781,13 +788,18 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   hipStream_t st = (hipStream_t)stream;
   const uint8_t* r8 = (const uint8_t*)raw;
   const uint8_t* c8 = (const uint8_t*)comp;
-  uint32_t nt = flash_head_tiles();
+  const bool draft_split = (flat_win > 0u) && (n <= 8u) && draft_attn_split_enabled();
+  uint32_t nt = draft_split ? 1u : flash_head_tiles();
   while (nt > 1u && n_head % (nt * 16u) != 0u) nt >>= 1;
   const uint32_t ntiles = n_head / (nt * 16u);
   const uint32_t raw_avail0 = (pos0 >= raw_floor) ? (pos0 - raw_floor + 1u) : 0u;
   const uint32_t nraw0 = flat_win ? flat_win : ((raw_avail0 < sliding) ? raw_avail0 : sliding);
   const uint32_t nkeys = flat_win ? flat_win : (nraw0 + (n_comp_v ? n_comp_hint : n_comp1));
-  const uint32_t nsp = flat_win ? 1u : flash_split_slices(n, ntiles, nkeys, split);
+  const bool can_draft_split =
+      draft_split && flat_win >= 64u && split && split->o && split->ml && split->slots >= 2u &&
+      n <= split->tok_cap;
+  const uint32_t nsp =
+      flat_win ? (can_draft_split ? 2u : 1u) : flash_split_slices(n, ntiles, nkeys, split);
   float* po = nsp > 1u ? split->o : nullptr;
   float* pm = nsp > 1u ? split->ml : nullptr;
   const uint32_t ptok = nsp > 1u ? split->tok_cap : 0u;
@@ -797,7 +809,7 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   }());
   const bool exp2 = flash_exp2_enabled();
   const bool klate = flash_klate_enabled();
-  const bool nt_kv = (n == 1u) && flash_longctx_nt_enabled() &&
+  const bool nt_kv = (n <= 16u) && flash_longctx_nt_enabled() &&
                      ((uint64_t)nkeys * kRowB > (flash_nt_threshold_mib() << 20));
   const dim3 g(n, ntiles, nsp), b(kThreads);
 #define AFF_LAUNCH(T, S, M, R4, NK, E2, KL)                                                        \

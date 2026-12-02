@@ -13,6 +13,139 @@ use std::time::Instant;
 
 pub const K_MAX_Q: usize = (K_SPEC_TOK as usize) + 1;
 const K_MAX_MIN_MATCH: i32 = 32;
+const INIT_SURV: [f32; 8] = [1.0f32, 0.75, 0.60, 0.48, 0.38, 0.30, 0.24, 0.19];
+const INIT_COST: [f32; 8] = [0.0f32, 92.0, 104.0, 115.0, 126.0, 137.0, 148.0, 159.0];
+
+fn init_spec_ema_priors() -> ([f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q]) {
+    let mut surv_ema = [0.0f32; K_MAX_Q];
+    let mut conf_pred_ema = [0.75f32; K_MAX_Q];
+    let mut conf_act_ema = [0.75f32; K_MAX_Q];
+    let mut cost_ema = [0.0f32; K_MAX_Q];
+    for q in 0..8.min(K_MAX_Q) {
+        surv_ema[q] = INIT_SURV[q];
+        cost_ema[q] = INIT_COST[q];
+    }
+    conf_pred_ema[0] = 1.0;
+    conf_act_ema[0] = 1.0;
+    for q in 8..K_MAX_Q {
+        surv_ema[q] = if q == 8 { 0.15 } else { surv_ema[q - 1] * 0.8 };
+        conf_pred_ema[q] = 0.75;
+        conf_act_ema[q] = 0.75;
+        cost_ema[q] = cost_ema[7] + 11.0 * ((q - 7) as f32);
+    }
+    (surv_ema, conf_pred_ema, conf_act_ema, cost_ema)
+}
+
+#[inline]
+fn should_calibrate_cost(adaptive_width_on: bool, forcing: bool, close_cut: bool, used_suffix: bool, q_off: usize) -> bool {
+    adaptive_width_on && !forcing && !close_cut && !used_suffix && q_off < K_MAX_Q
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_cost_ema(
+    cost_ema: &mut [f32; K_MAX_Q],
+    cost_samples: &mut [u32; K_MAX_Q],
+    cost_last_step: &mut [u32; K_MAX_Q],
+    q_off: usize,
+    step_ms: f64,
+    my_blocks: u32,
+    adaptive_cost_rescale_on: bool,
+) {
+    if q_off >= K_MAX_Q {
+        return;
+    }
+    cost_samples[q_off] += 1;
+    if cost_samples[q_off] > 2 && step_ms > 1.0 {
+        let old_c = cost_ema[q_off];
+        let clamped_ms = if old_c > 0.0 {
+            (step_ms as f32).min(old_c * 1.25)
+        } else {
+            step_ms as f32
+        };
+        let new_c = if old_c > 0.0 {
+            0.85 * old_c + 0.15 * clamped_ms
+        } else {
+            clamped_ms
+        };
+        cost_ema[q_off] = new_c;
+        cost_last_step[q_off] = my_blocks;
+        if adaptive_cost_rescale_on && old_c > 1.0 && new_c > 1.0 {
+            let ratio = (new_c / old_c).clamp(0.85, 1.15);
+            let is_stale_q = |qi: usize, cs: &[u32; K_MAX_Q], cl: &[u32; K_MAX_Q]| {
+                cs[qi] <= 2 || my_blocks >= cl[qi] + 8
+            };
+            for qi in 1..K_MAX_Q {
+                if qi == q_off || cost_ema[qi] <= 0.0 {
+                    continue;
+                }
+                if cost_samples[qi] <= 2 {
+                    cost_ema[qi] *= ratio;
+                } else if my_blocks >= cost_last_step[qi] + 8 {
+                    cost_ema[qi] *= 1.0 + 0.5 * (ratio - 1.0);
+                }
+            }
+            let mut qi = q_off;
+            while qi > 1 {
+                qi -= 1;
+                if is_stale_q(qi, cost_samples, cost_last_step)
+                    && cost_ema[qi] > cost_ema[qi + 1] * 0.99
+                {
+                    cost_ema[qi] = cost_ema[qi + 1] * 0.99;
+                }
+            }
+            for qi in (q_off + 1)..K_MAX_Q {
+                if is_stale_q(qi, cost_samples, cost_last_step)
+                    && cost_ema[qi] < cost_ema[qi - 1] * 1.01
+                {
+                    cost_ema[qi] = cost_ema[qi - 1] * 1.01;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn should_use_cost_depth_stop(
+    adaptive_width_on: bool,
+    b_sz: u32,
+    my_blocks: u32,
+    cost_samples: &[u32; K_MAX_Q],
+    surv_ema: &[f32; K_MAX_Q],
+    cost_ema: &[f32; K_MAX_Q],
+) -> bool {
+    adaptive_width_on
+        && b_sz >= 2
+        && my_blocks >= 4
+        && cost_samples[1] >= 4
+        && cost_samples[2] >= 4
+        && surv_ema[1] < 0.25
+        && (1.0 + surv_ema[1]) / cost_ema[2].max(1.0) < 1.0 / cost_ema[1].max(1.0)
+}
+
+#[inline]
+fn seed_end_pos(pos0: u32, len: u32) -> Option<usize> {
+    if len == 0 {
+        None
+    } else {
+        Some((pos0 as usize).saturating_add(len as usize))
+    }
+}
+
+#[inline]
+fn should_seed_dspark(
+    draft_on: bool,
+    seed_n: u32,
+    seed_pos0: u32,
+    seeded_next_pos: Option<usize>,
+) -> bool {
+    if !draft_on {
+        return false;
+    }
+    let Some(end_pos) = seed_end_pos(seed_pos0, seed_n) else {
+        return false;
+    };
+    seeded_next_pos != Some(end_pos)
+}
 
 /// Standard 64-bit Mersenne Twister (`std::mt19937_64`).
 #[derive(Clone)]
@@ -321,24 +454,7 @@ where
     let mut suffix_buf = vec![0u32; K_SPEC_TOK as usize];
     let cactus_params = CactusParams::from_env();
 
-    let mut surv_ema = [0.0f32; K_MAX_Q];
-    let mut conf_pred_ema = [0.75f32; K_MAX_Q];
-    let mut conf_act_ema = [0.75f32; K_MAX_Q];
-    let mut cost_ema = [0.0f32; K_MAX_Q];
-    let init_surv = [1.0f32, 0.75, 0.60, 0.48, 0.38, 0.30, 0.24, 0.19];
-    let init_cost = [0.0f32, 48.0, 68.0, 82.0, 95.0, 108.0, 120.0, 132.0];
-    for q in 0..8.min(K_MAX_Q) {
-        surv_ema[q] = init_surv[q];
-        cost_ema[q] = init_cost[q];
-    }
-    conf_pred_ema[0] = 1.0;
-    conf_act_ema[0] = 1.0;
-    for q in 8..K_MAX_Q {
-        surv_ema[q] = if q == 8 { 0.15 } else { surv_ema[q - 1] * 0.8 };
-        conf_pred_ema[q] = 0.75;
-        conf_act_ema[q] = 0.75;
-        cost_ema[q] = cost_ema[7] + 12.0 * ((q - 7) as f32);
-    }
+    let (mut surv_ema, mut conf_pred_ema, mut conf_act_ema, mut cost_ema) = init_spec_ema_priors();
 
     let mut cost_samples = [0u32; K_MAX_Q];
     let mut cost_last_step = [0u32; K_MAX_Q];
@@ -376,6 +492,7 @@ where
     let mut depth_stop_skips = 0u32;
     let mut seed_n = seed_blk.tap_rows;
     let mut seed_pos0 = seed_blk.tap_pos0;
+    let mut seeded_next_pos: Option<usize> = None;
     let mut next = first;
     let mut generated = 0u32;
     let mut stop = false;
@@ -505,11 +622,14 @@ where
                 aff_ui::log::err(&format!("slot {slot}: draft kv intact\n"));
             }
         }
-        if draft_on && seed_n != 0 && !model.dspark_seed(seed_n, seed_pos0) {
-            aff_ui::log::fatal(&format!(
-                "fatal: dspark_seed refused {seed_n} positions at {seed_pos0}\n"
-            ));
-            std::process::abort();
+        if should_seed_dspark(draft_on, seed_n, seed_pos0, seeded_next_pos) {
+            if !model.dspark_seed(seed_n, seed_pos0) {
+                aff_ui::log::fatal(&format!(
+                    "fatal: dspark_seed refused {seed_n} positions at {seed_pos0}\n"
+                ));
+                std::process::abort();
+            }
+            seeded_next_pos = seed_end_pos(seed_pos0, seed_n);
         }
 
         let rem_out = max_new - generated;
@@ -598,14 +718,14 @@ where
                 sfx_gate.observe_dspark();
                 let mut depth_stop = false;
                 if draft_depth_stop_on && !probe_in_flight {
-                    if adaptive_width_on
-                        && b_sz >= 2
-                        && my_blocks >= 4
-                        && cost_samples[1] >= 4
-                        && cost_samples[2] >= 4
-                        && surv_ema[1] < 0.25
-                        && (1.0 + surv_ema[1]) / cost_ema[2].max(1.0) < 1.0 / cost_ema[1].max(1.0)
-                    {
+                    if should_use_cost_depth_stop(
+                        adaptive_width_on,
+                        b_sz,
+                        my_blocks,
+                        &cost_samples,
+                        &surv_ema,
+                        &cost_ema,
+                    ) {
                         if (depth_stop_skips & 7) != 7 {
                             depth_stop = true;
                             depth_stop_skips += 1;
@@ -902,69 +1022,49 @@ where
         }
 
         model.rollback(st, p_pos + k + 1);
+        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
+        seed_n = if vb.tap_rows != 0 {
+            vb.tap_rows.min(k + 1)
+        } else {
+            0
+        };
+        seed_pos0 = p_pos;
+        let will_hit_eos = !ignore_eos
+            && (0..=k).any(|i| {
+                let tok = if i < k { fed[(i + 1) as usize] } else { tail };
+                tok == k_eos_token
+            });
+        let will_continue = rem_out > k + 1
+            && !will_hit_eos
+            && (st.pos as u64) + (K_SPEC_TOK as u64) + 1 <= host.kv_backed_positions()
+            && !host.quit_requested();
+        if will_continue && should_seed_dspark(draft_on, seed_n, seed_pos0, seeded_next_pos) {
+            if !model.dspark_seed(seed_n, seed_pos0) {
+                aff_ui::log::fatal(&format!(
+                    "fatal: dspark_seed refused {seed_n} positions at {seed_pos0}\n"
+                ));
+                std::process::abort();
+            }
+            seeded_next_pos = seed_end_pos(seed_pos0, seed_n);
+        }
         if slot_dbg {
             tap_hash_prev = host.tap_hash_debug();
             kv_hash_prev = host.kv_hash_debug(dbg_layer);
         }
-        let step_ms = step_t0.elapsed().as_secs_f64() * 1000.0;
         drop(step_guard);
 
         if adaptive_width_on && !forcing && !close_cut {
             let q_off = ((nd + 1) as usize).min(K_MAX_Q - 1);
-            if sc.is_some_and(|s| s.temperature > 0.0)
-                && !used_suffix
-                && q_off < K_MAX_Q
-                && {
-                    cost_samples[q_off] += 1;
-                    cost_samples[q_off] > 2
-                }
-                && step_ms > 1.0
-            {
-                let old_c = cost_ema[q_off];
-                let clamped_ms = if old_c > 0.0 {
-                    (step_ms as f32).min(old_c * 1.25)
-                } else {
-                    step_ms as f32
-                };
-                let new_c = if old_c > 0.0 {
-                    0.85 * old_c + 0.15 * clamped_ms
-                } else {
-                    clamped_ms
-                };
-                cost_ema[q_off] = new_c;
-                cost_last_step[q_off] = my_blocks;
-                if adaptive_cost_rescale_on && old_c > 1.0 && new_c > 1.0 {
-                    let ratio = (new_c / old_c).clamp(0.85, 1.15);
-                    let is_stale_q = |qi: usize, cs: &[u32; K_MAX_Q], cl: &[u32; K_MAX_Q]| {
-                        cs[qi] <= 2 || my_blocks >= cl[qi] + 8
-                    };
-                    for qi in 1..K_MAX_Q {
-                        if qi == q_off || cost_ema[qi] <= 0.0 {
-                            continue;
-                        }
-                        if cost_samples[qi] <= 2 {
-                            cost_ema[qi] *= ratio;
-                        } else if my_blocks >= cost_last_step[qi] + 8 {
-                            cost_ema[qi] *= 1.0 + 0.5 * (ratio - 1.0);
-                        }
-                    }
-                    let mut qi = q_off;
-                    while qi > 1 {
-                        qi -= 1;
-                        if is_stale_q(qi, &cost_samples, &cost_last_step)
-                            && cost_ema[qi] > cost_ema[qi + 1] * 0.99
-                        {
-                            cost_ema[qi] = cost_ema[qi + 1] * 0.99;
-                        }
-                    }
-                    for qi in (q_off + 1)..K_MAX_Q {
-                        if is_stale_q(qi, &cost_samples, &cost_last_step)
-                            && cost_ema[qi] < cost_ema[qi - 1] * 1.01
-                        {
-                            cost_ema[qi] = cost_ema[qi - 1] * 1.01;
-                        }
-                    }
-                }
+            if should_calibrate_cost(adaptive_width_on, forcing, close_cut, used_suffix, q_off) {
+                update_cost_ema(
+                    &mut cost_ema,
+                    &mut cost_samples,
+                    &mut cost_last_step,
+                    q_off,
+                    step_ms,
+                    my_blocks,
+                    adaptive_cost_rescale_on,
+                );
             }
             if nd > 0 && !used_suffix {
                 last_clean_accept = k == nd;
@@ -1025,13 +1125,6 @@ where
             }
         }
 
-        seed_n = if vb.tap_rows != 0 {
-            vb.tap_rows.min(k + 1)
-        } else {
-            0
-        };
-        seed_pos0 = p_pos;
-
         // Teacher forcing at width 1 (`!draft_on`).
         if let Some(f_ids) = force {
             if !f_ids.is_empty() && !draft_on {
@@ -1069,6 +1162,7 @@ where
                         0
                     };
                     seed_pos0 = p_pos;
+                    seeded_next_pos = None;
                     tail = next;
                 }
                 if let Some(ref mut cb) = on_think_ckpt {
@@ -1165,5 +1259,109 @@ mod tests {
         let buckets = new_spec_ema_buckets();
         assert_eq!(buckets.len(), 3);
         assert!(!buckets[0].inner.lock().initialized);
+    }
+
+    #[test]
+    fn greedy_cost_ema_calibrates_and_activates_depth_stop() {
+        let (mut surv_ema, _, _, mut cost_ema) = init_spec_ema_priors();
+        assert_eq!(cost_ema[0], 0.0);
+        assert_eq!(cost_ema[1], 92.0);
+        assert_eq!(cost_ema[2], 104.0);
+        assert_eq!(cost_ema[7], 159.0);
+        if K_MAX_Q > 8 {
+            assert_eq!(cost_ema[8], 170.0);
+        }
+
+        // Greedy decode (`temperature == 0.0`) and `sc = None` must both allow cost calibration.
+        let greedy_sc = SamplerConfig {
+            temperature: 0.0,
+            ..SamplerConfig::default()
+        };
+        assert_eq!(greedy_sc.temperature, 0.0);
+        assert!(should_calibrate_cost(true, false, false, false, 1));
+        assert!(should_calibrate_cost(true, false, false, false, 2));
+
+        let mut cost_samples = [0u32; K_MAX_Q];
+        let mut cost_last_step = [0u32; K_MAX_Q];
+        surv_ema[1] = 0.10; // low survival -> (1 + 0.10) / cost_ema[2] < 1 / cost_ema[1] once calibrated
+
+        let init_c1 = cost_ema[1];
+        let init_c2 = cost_ema[2];
+        // Before 4 samples on both q=1 and q=2, depth-stop cost model stays inactive.
+        for blk in 1..=3 {
+            update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 1, 75.0, blk, true);
+            update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 2, 118.0, blk, true);
+        }
+        assert_eq!(cost_samples[1], 3);
+        assert_eq!(cost_samples[2], 3);
+        assert_ne!(cost_ema[1], init_c1);
+        assert_ne!(cost_ema[2], init_c2);
+        assert!(!should_use_cost_depth_stop(
+            true,
+            4,
+            4,
+            &cost_samples,
+            &surv_ema,
+            &cost_ema,
+        ));
+
+        // 4th sample advances `cost_samples[1] >= 4` and `cost_samples[2] >= 4` so depth-stop activates.
+        update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 1, 75.0, 4, true);
+        update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 2, 118.0, 4, true);
+        assert_eq!(cost_samples[1], 4);
+        assert_eq!(cost_samples[2], 4);
+        assert!(should_use_cost_depth_stop(
+            true,
+            4,
+            4,
+            &cost_samples,
+            &surv_ema,
+            &cost_ema,
+        ));
+    }
+
+    #[test]
+    fn seeded_next_pos_prevents_double_seeding_across_blocks() {
+        let mut seeded_next_pos: Option<usize> = None;
+        let mut seed_calls: Vec<(u32, u32)> = Vec::new();
+        let try_seed = |draft_on: bool,
+                        seed_n: u32,
+                        seed_pos0: u32,
+                        snp: &mut Option<usize>,
+                        calls: &mut Vec<(u32, u32)>| {
+            if should_seed_dspark(draft_on, seed_n, seed_pos0, *snp) {
+                calls.push((seed_n, seed_pos0));
+                *snp = seed_end_pos(seed_pos0, seed_n);
+            }
+        };
+
+        // Initial seed from prefill at pos0=0, len=16 -> seeded_next_pos = Some(16).
+        try_seed(true, 16, 0, &mut seeded_next_pos, &mut seed_calls);
+        assert_eq!(seeded_next_pos, Some(16));
+        assert_eq!(seed_calls, vec![(16, 0)]);
+
+        // Re-checking same (pos0=0, len=16) must not double-seed.
+        try_seed(true, 16, 0, &mut seeded_next_pos, &mut seed_calls);
+        assert_eq!(seed_calls.len(), 1);
+
+        // Block 0 finishes at p_pos=16, k=3 -> overlap dspark_seed(4, 16) right after rollback.
+        try_seed(true, 4, 16, &mut seeded_next_pos, &mut seed_calls);
+        assert_eq!(seeded_next_pos, Some(20));
+        assert_eq!(seed_calls, vec![(16, 0), (4, 16)]);
+
+        // Top of Block 1 checks the same (pos0=16, len=4) -> skipped via seeded_next_pos.
+        try_seed(true, 4, 16, &mut seeded_next_pos, &mut seed_calls);
+        assert_eq!(seed_calls.len(), 2);
+
+        // Mid-block think-close rollback invalidates seeded_next_pos -> re-seeds shortened span.
+        seeded_next_pos = None;
+        try_seed(true, 2, 16, &mut seeded_next_pos, &mut seed_calls);
+        assert_eq!(seeded_next_pos, Some(18));
+        assert_eq!(seed_calls, vec![(16, 0), (4, 16), (2, 16)]);
+
+        // Zero rows or draft disabled never seed.
+        try_seed(true, 0, 18, &mut seeded_next_pos, &mut seed_calls);
+        try_seed(false, 4, 18, &mut seeded_next_pos, &mut seed_calls);
+        assert_eq!(seed_calls.len(), 3);
     }
 }
