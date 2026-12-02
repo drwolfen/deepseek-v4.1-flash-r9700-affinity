@@ -394,22 +394,49 @@ impl HostExpertPool {
                 _ => false,
             };
             if mlock_on {
-                static MLOCK_WARNED: AtomicBool = AtomicBool::new(false);
-                const MLOCK_ONFAULT: libc::c_uint = 0x01;
-                let rc = unsafe {
-                    libc::syscall(
-                        libc::SYS_mlock2,
-                        self.base as *const c_void,
-                        self.alloc_bytes as usize,
-                        MLOCK_ONFAULT,
-                    )
-                };
-                if rc != 0 && !MLOCK_WARNED.swap(true, Ordering::Relaxed) {
-                    let err = std::io::Error::last_os_error();
+                const K_MIN_MLOCK_HEADROOM_BYTES: u64 = 64u64 << 30;
+                let mem_avail_ok = std::fs::read_to_string("/proc/meminfo")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines().find_map(|ln| {
+                            let rest = ln.strip_prefix("MemAvailable:")?;
+                            rest.split_whitespace()
+                                .next()
+                                .and_then(|k| k.parse::<u64>().ok())
+                                .map(|kb| kb.saturating_mul(1024))
+                        })
+                    })
+                    .is_some_and(|avail| {
+                        avail >= self.alloc_bytes.saturating_add(K_MIN_MLOCK_HEADROOM_BYTES)
+                    });
+                if !mem_avail_ok {
                     aff_ui::log::err(&format!(
-                        "host pool: mlock2(ONFAULT) failed for {:.1} GiB ({err}) — continuing unlocked\n",
+                        "host pool: skipping mlock2(ONFAULT) for {:.1} GiB (need >= 64 GiB MemAvailable headroom) — continuing unlocked\n",
                         (self.alloc_bytes as f64) / 1_073_741_824.0
                     ));
+                } else {
+                    static MLOCK_WARNED: AtomicBool = AtomicBool::new(false);
+                    const MLOCK_ONFAULT: libc::c_uint = 0x01;
+                    let rc = unsafe {
+                        libc::syscall(
+                            libc::SYS_mlock2,
+                            self.base as *const c_void,
+                            self.alloc_bytes as usize,
+                            MLOCK_ONFAULT,
+                        )
+                    };
+                    if rc == 0 {
+                        aff_ui::log::out(&format!(
+                            "host pool: mlock2(ONFAULT) locked {:.1} GiB\n",
+                            (self.alloc_bytes as f64) / 1_073_741_824.0
+                        ));
+                    } else if !MLOCK_WARNED.swap(true, Ordering::Relaxed) {
+                        let err = std::io::Error::last_os_error();
+                        aff_ui::log::err(&format!(
+                            "host pool: mlock2(ONFAULT) failed for {:.1} GiB ({err}) — continuing unlocked\n",
+                            (self.alloc_bytes as f64) / 1_073_741_824.0
+                        ));
+                    }
                 }
             }
         }

@@ -593,6 +593,66 @@ pub fn engram_thp_pack_env_enabled() -> bool {
     }
 }
 
+/// Returns `true` only when `AFF_ENGRAM_MLOCK` is set, non-empty after trimming, and not `"0"`.
+pub fn engram_mlock_env_enabled() -> bool {
+    match std::env::var("AFF_ENGRAM_MLOCK") {
+        Ok(v) => {
+            let t = v.trim();
+            !t.is_empty() && t != "0"
+        }
+        Err(_) => false,
+    }
+}
+
+fn proc_mem_available_bytes() -> Option<u64> {
+    let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+    s.lines().find_map(|ln| {
+        let rest = ln.strip_prefix("MemAvailable:")?;
+        rest.split_whitespace()
+            .next()
+            .and_then(|k| k.parse::<u64>().ok())
+            .map(|kb| kb.saturating_mul(1024))
+    })
+}
+
+fn mlock_engram_regions(regions: &[(usize, usize)], need_total_bytes: u64) {
+    if !engram_mlock_env_enabled() || regions.is_empty() {
+        return;
+    }
+    const K_MIN_MLOCK_HEADROOM_BYTES: u64 = 64u64 << 30;
+    let mem_avail_ok = proc_mem_available_bytes()
+        .is_some_and(|avail| avail >= need_total_bytes.saturating_add(K_MIN_MLOCK_HEADROOM_BYTES));
+    if !mem_avail_ok {
+        eprintln!(
+            "engram: skipping mlock2(ONFAULT) for {:.2} GiB (need >= 64 GiB MemAvailable headroom) — continuing unlocked",
+            (need_total_bytes as f64) / (1024.0 * 1024.0 * 1024.0)
+        );
+        return;
+    }
+    const MLOCK_ONFAULT: libc::c_uint = 0x01;
+    let mut locked_bytes = 0u64;
+    for &(addr, len) in regions {
+        if addr == 0 || len == 0 {
+            continue;
+        }
+        let rc = unsafe { libc::syscall(libc::SYS_mlock2, addr as *const libc::c_void, len, MLOCK_ONFAULT) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            eprintln!(
+                "engram: mlock2(ONFAULT) failed for {:.2} GiB region ({err}) — continuing unlocked",
+                (len as f64) / (1024.0 * 1024.0 * 1024.0)
+            );
+            return;
+        }
+        locked_bytes += len as u64;
+    }
+    eprintln!(
+        "engram: mlock2(ONFAULT) locked {:.2} GiB ({} region(s))",
+        (locked_bytes as f64) / (1024.0 * 1024.0 * 1024.0),
+        regions.len()
+    );
+}
+
 fn parse_node_avail_bytes(meminfo: &str) -> Option<u64> {
     let mut mem_free_kb: Option<u64> = None;
     let mut active_file_kb: Option<u64> = None;
@@ -1229,6 +1289,15 @@ impl EngramTables {
                         }
                     }
                     if all_packed {
+                        let mut thp_regions: Vec<(usize, usize)> = Vec::with_capacity(layers.len());
+                        for layer_lock in &layers {
+                            if let Ok(rg) = layer_lock.read() {
+                                if let EngramBacking::PackedThp(slab) = &*rg {
+                                    thp_regions.push((slab.ptr as usize, slab.len));
+                                }
+                            }
+                        }
+                        mlock_engram_regions(&thp_regions, total_bytes);
                         active.store(false, Ordering::Release);
                         eprintln!(
                             "engram: background NUMA-1 warm complete ({:.2} GiB packed 2MiB THP in {:.2}s, {} threads)",
@@ -1267,6 +1336,7 @@ impl EngramTables {
                         aff_core::mbind_preferred_node(addr as *mut libc::c_void, len, 1)
                     };
                 }
+                mlock_engram_regions(&regions, total_bytes);
                 const K_CHUNK: usize = 64 * 1024 * 1024;
                 let mut chunks: Vec<(usize, usize)> = Vec::new();
                 for &(addr, len) in &regions {

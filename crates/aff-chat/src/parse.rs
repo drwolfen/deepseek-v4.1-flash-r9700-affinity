@@ -63,20 +63,45 @@ pub fn repair_bare_dsml(s: &str, mode: ThinkingMode) -> Cow<'_, str> {
     let mut t: Cow<'_, str> = Cow::Borrowed(s);
 
     // Case 4: abandoned unclosed tool-call draft between two </think> markers.
+    // Ignore </think> quoted inside an open tool parameter block or not followed by a top-level
+    // `<｜DSML｜ calls` / `<｜DSML｜tool_calls` opener (lucebox #1020).
     if mode == ThinkingMode::Thinking {
         if let Some(te1) = find_sub(s, te_str, 0) {
             let mut best_te2: Option<usize> = None;
             let mut scan = te1 + te_str.len();
             let cl_v41 = format!("</{ds} calls>");
             let cl_v4 = format!("</{ds}tool_calls>");
-            let open_ds = format!("<{ds}");
+            let calls_v41 = format!("<{ds} calls");
+            let calls_v4 = format!("<{ds}tool_calls");
+            let mut q_p1 = QuotedCall::new(
+                s,
+                scan,
+                format!("<{ds} parameter"),
+                format!("</{ds} parameter>"),
+            );
+            let mut q_p2 = QuotedCall::new(
+                s,
+                scan,
+                format!("<{ds}parameter"),
+                format!("</{ds}parameter>"),
+            );
+            let mut q_p3 = QuotedCall::new(
+                s,
+                scan,
+                "<parameter".to_owned(),
+                "</parameter>".to_owned(),
+            );
             let c1 = find_sub(s, &cl_v41, te1);
             let c2 = find_sub(s, &cl_v4, te1);
             while let Some(te2) = find_sub(s, te_str, scan) {
                 let closed_before =
                     c1.is_some_and(|p| p < te2) || c2.is_some_and(|p| p < te2);
+                let in_param =
+                    q_p1.open_before(te2) || q_p2.open_before(te2) || q_p3.open_before(te2);
                 let after = skip_ws(s.as_bytes(), te2 + te_str.len());
-                if !closed_before && s[after..].starts_with(&open_ds) {
+                let starts_calls =
+                    s[after..].starts_with(&calls_v41) || s[after..].starts_with(&calls_v4);
+                if !closed_before && !in_param && starts_calls {
                     best_te2 = Some(te2);
                 }
                 scan = te2 + te_str.len();

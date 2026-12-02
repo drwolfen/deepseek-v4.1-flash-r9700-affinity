@@ -1050,4 +1050,74 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_numbers_cjk_presplit_and_live_tokenizer_parity() {
+        use crate::pretokenize::{pretokenize_spans, PretokenizeScratch};
+
+        let samples = [
+            "2026年12月03日 1234567中文测试890abc",
+            "12345",
+            "日本語1234漢字56789",
+            "价格￥1234.56元",
+            "v6.5.0: 20261203 tests 4096/8192/327680 日本語テスト 987654321",
+        ];
+
+        let mut scratch = PretokenizeScratch::default();
+        for s in &samples {
+            pretokenize_spans(s.as_bytes(), &mut scratch);
+            let joined: String = scratch
+                .spans
+                .iter()
+                .map(|sp| std::str::from_utf8(&s.as_bytes()[sp.off as usize..(sp.off + sp.len) as usize]).unwrap())
+                .collect();
+            assert_eq!(joined, *s, "span partition altered bytes for {s:?}");
+            for sp in &scratch.spans {
+                let piece = &s.as_bytes()[sp.off as usize..(sp.off + sp.len) as usize];
+                if piece.iter().all(|b| b.is_ascii_digit()) {
+                    assert!(piece.len() <= 3, "digit run >3 bytes in {s:?}: {:?}", std::str::from_utf8(piece));
+                }
+            }
+        }
+
+        // Exact <=3 digit grouping & CJK isolation check on 1234567中文测试890abc.
+        pretokenize_spans("1234567中文测试890abc".as_bytes(), &mut scratch);
+        let pieces: Vec<&str> = scratch
+            .spans
+            .iter()
+            .map(|sp| std::str::from_utf8(&"1234567中文测试890abc".as_bytes()[sp.off as usize..(sp.off + sp.len) as usize]).unwrap())
+            .collect();
+        assert_eq!(pieces, vec!["123", "456", "7", "中文测试", "890", "abc"]);
+
+        let j = build_test_tokenizer_json();
+        let tok = Tokenizer::load_str(&j).unwrap();
+        let live_path = std::path::Path::new(
+            "/mnt/fast-storage/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8/tokenizer.json",
+        );
+        let tok_real = if live_path.exists() {
+            Tokenizer::load(live_path).ok()
+        } else {
+            None
+        };
+        let active_tok = tok_real.as_ref().unwrap_or(&tok);
+
+        for s in &samples {
+            let par = active_tok.encode(s, false);
+            let mut seq = Vec::new();
+            active_tok.encode_plain_sequential(s.as_bytes(), true, &mut scratch, &mut seq);
+            assert_eq!(par, seq, "encode parity mismatch on {s:?}");
+            assert_eq!(active_tok.decode(&par), *s, "roundtrip mismatch on {s:?}");
+
+            // Repeat >=16 KiB to also exercise Rayon multi-chunk parallel encoding.
+            let big = s.repeat(400);
+            let big_par = active_tok.encode(&big, true);
+            let mut big_seq = vec![active_tok.bos() as u32];
+            active_tok.encode_plain_sequential(big.as_bytes(), true, &mut scratch, &mut big_seq);
+            assert_eq!(big_par, big_seq, "parallel chunk mismatch on repeated {s:?}");
+            assert_eq!(
+                active_tok.decode(&big_par),
+                format!("<｜begin▁of▁sentence｜>{big}")
+            );
+        }
+    }
 }

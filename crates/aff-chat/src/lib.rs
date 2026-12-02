@@ -137,4 +137,37 @@ mod tests {
         let big_keep = encode_messages(&msgs, &opts_keep);
         assert!(big_keep.contains("<｜Assistant｜><think>Thought 17</think>Answer 17"));
     }
+
+    #[test]
+    fn test_quoted_think_end_inside_tool_parameter_preserved() {
+        // Quoted </think> inside an active DSML parameter must not trigger Case 4 pruning, even if
+        // followed by a quoted <｜DSML｜ calls> string inside the parameter body (lucebox #1020).
+        let quoted_payload = "grep '</think>\n<｜DSML｜ calls>' src/main.rs";
+        let raw = format!(
+            "Reasoning carefully</think>\n\n<｜DSML｜ calls>\n\
+             <｜DSML｜ invoke name=\"bash\">\n\
+             <｜DSML｜ parameter name=\"command\" string=\"true\">{quoted_payload}</｜DSML｜ parameter>\n\
+             </｜DSML｜ invoke>\n\
+             </｜DSML｜ calls>"
+        );
+        let pm = parse_completion(&raw, ThinkingMode::Thinking);
+        assert!(pm.ok, "err: {}", pm.error);
+        assert_eq!(pm.reasoning_content, "Reasoning carefully");
+        assert_eq!(pm.tool_calls.len(), 1);
+        assert_eq!(pm.tool_calls[0].name, "bash");
+        let expected = format!(r#"{{"command": {}}}"#, crate::json::json_quote(quoted_payload));
+        assert_eq!(pm.tool_calls[0].arguments, expected);
+
+        // Abandoned unclosed draft followed by a real </think>\n\n<｜DSML｜ calls> still recovers.
+        let abandoned = "Draft reasoning</think>\n<｜DSML｜ calls>\n<｜DSML｜ invoke name=\"old\">\n\
+            <｜DSML｜ parameter name=\"x\" string=\"true\">partial</｜DSML｜ parameter>\n\
+            Actually wait</think>\n\n<｜DSML｜ calls>\n\
+            <｜DSML｜ invoke name=\"real\">\n\
+            <｜DSML｜ parameter name=\"x\" string=\"true\">final</｜DSML｜ parameter>\n\
+            </｜DSML｜ invoke>\n</｜DSML｜ calls>";
+        let pm_ab = parse_completion(abandoned, ThinkingMode::Thinking);
+        assert!(pm_ab.ok, "abandoned err: {}", pm_ab.error);
+        assert_eq!(pm_ab.tool_calls.len(), 1);
+        assert_eq!(pm_ab.tool_calls[0].name, "real");
+    }
 }
