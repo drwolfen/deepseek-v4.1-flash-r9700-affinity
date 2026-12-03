@@ -1735,6 +1735,9 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   I.bonus_owner.assign(devs_.size(), std::vector<std::vector<uint32_t>>(n_cls_));
   I.bonus_busy.assign(devs_.size(), std::vector<std::vector<uint8_t>>(n_cls_));
   I.free_bonus.assign(devs_.size(), std::vector<std::vector<uint64_t>>(n_cls_));
+  I.free_slab_cls.assign(n_cls_, {});
+  I.bonus_evict_heat.assign(devs_.size() * n_cls_, 0.0f);
+  I.bonus_evict_want.assign(devs_.size() * n_cls_, 0u);
   bonus_off_.assign(devs_.size() * order.size(), UINT64_MAX);
   I.d_cb.assign(devs_.size(), nullptr);
   slab_alloc_bytes_.clear();
@@ -6017,13 +6020,16 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
       uint64_t min_active_c = UINT64_MAX;
       for (size_t p = 0; p < R; ++p) min_active_c = std::min(min_active_c, cls_active_slots_[p][c]);
       if (min_active_c == UINT64_MAX) min_active_c = 0;
-      I.free_slab_cls[c].erase(
-          std::remove_if(I.free_slab_cls[c].begin(), I.free_slab_cls[c].end(),
-                         [&](uint64_t slot) { return slot >= min_active_c; }),
-          I.free_slab_cls[c].end());
+      if (c < I.free_slab_cls.size()) {
+        I.free_slab_cls[c].erase(
+            std::remove_if(I.free_slab_cls[c].begin(), I.free_slab_cls[c].end(),
+                           [&](uint64_t slot) { return slot >= min_active_c; }),
+            I.free_slab_cls[c].end());
+      }
 
       const uint64_t want_sh_c = std::min<uint64_t>(cls_shadow_[c], min_active_c);
-      if (engine_on_ && want_sh_c > 0 && I.free_slab_cls[c].size() < want_sh_c) {
+      if (engine_on_ && want_sh_c > 0 && c < I.free_slab_cls.size() &&
+          I.free_slab_cls[c].size() < want_sh_c) {
         struct ShCand { uint32_t idx; uint64_t slot; float h; bool massive; };
         std::vector<ShCand> cands;
         for (uint64_t s = 0; s < min_active_c; ++s) {
@@ -6286,12 +6292,15 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
         for (size_t p = 0; p < R; ++p) min_act_c = std::min(min_act_c, cls_active_slots_[p][c]);
         if (min_act_c == UINT64_MAX) min_act_c = 0;
         const size_t keep_shadow = engine_on_ ? std::min<size_t>(cls_shadow_[c], min_act_c) : 0u;
+        const bool have_fs = (c < I.free_slab_cls.size());
         std::vector<uint8_t> in_free(min_act_c, 0u);
-        for (uint64_t fs : I.free_slab_cls[c]) {
-          if (fs < min_act_c) in_free[fs] = 1u;
+        if (have_fs) {
+          for (uint64_t fs : I.free_slab_cls[c]) {
+            if (fs < min_act_c) in_free[fs] = 1u;
+          }
         }
         std::vector<uint64_t> refill_slots;
-        while (I.free_slab_cls[c].size() > keep_shadow) {
+        while (have_fs && I.free_slab_cls[c].size() > keep_shadow) {
           const uint64_t fs = I.free_slab_cls[c].back();
           I.free_slab_cls[c].pop_back();
           if (fs < min_act_c) { in_free[fs] = 0u; refill_slots.push_back(fs); }
@@ -6305,7 +6314,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             }
           }
           if (!free_all || in_free[s]) continue;
-          if (I.free_slab_cls[c].size() < keep_shadow) {
+          if (keep_shadow > 0u && have_fs && I.free_slab_cls[c].size() < keep_shadow) {
             I.free_slab_cls[c].push_back(s);
             in_free[s] = 1u;
           } else {
@@ -6315,12 +6324,12 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
         std::sort(refill_slots.begin(), refill_slots.end());
         for (uint64_t s : refill_slots) {
           if (!refill_ok) {
-            if (engine_on_ && I.free_slab_cls[c].size() < keep_shadow) I.free_slab_cls[c].push_back(s);
+            if (engine_on_ && have_fs && I.free_slab_cls[c].size() < keep_shadow) I.free_slab_cls[c].push_back(s);
             continue;
           }
           const uint32_t idx = pop_evicted_cls(c);
           if (idx == UINT32_MAX) {
-            if (engine_on_ && I.free_slab_cls[c].size() < keep_shadow) I.free_slab_cls[c].push_back(s);
+            if (engine_on_ && have_fs && I.free_slab_cls[c].size() < keep_shadow) I.free_slab_cls[c].push_back(s);
             continue;
           }
           const uint8_t* src = pool_resident(idx / n_expert_, idx % n_expert_);
@@ -6337,7 +6346,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             }
           }
           if (!slot_copy_ok) {
-            if (engine_on_ && I.free_slab_cls[c].size() < keep_shadow) I.free_slab_cls[c].push_back(s);
+            if (engine_on_ && have_fs && I.free_slab_cls[c].size() < keep_shadow) I.free_slab_cls[c].push_back(s);
             continue;
           }
           for (size_t p = 0; p < R; ++p) {
@@ -6360,9 +6369,10 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
           const uint64_t ssc = cls_stride_[c];
           const uint64_t act_pc = cls_active_slots_[p][c];
           const size_t card_shadow = (p == 0 && engine_on_) ? std::min<size_t>(cls_shadow_[c], act_pc) : 0u;
+          const bool have_fs = (c < I.free_slab_cls.size());
           std::vector<uint8_t> in_free(act_pc, 0u);
           std::vector<uint64_t> refill_slots;
-          if (p == 0) {
+          if (p == 0 && have_fs) {
             for (uint64_t fs : I.free_slab_cls[c]) {
               if (fs < act_pc) in_free[fs] = 1u;
             }
@@ -6375,7 +6385,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
           for (uint64_t s = 0; s < act_pc; ++s) {
             if (s >= cls_slot_owner_[p][c].size() || cls_slot_owner_[p][c][s] != UINT32_MAX || in_free[s])
               continue;
-            if (p == 0 && I.free_slab_cls[c].size() < card_shadow) {
+            if (p == 0 && card_shadow > 0u && have_fs && I.free_slab_cls[c].size() < card_shadow) {
               I.free_slab_cls[c].push_back(s);
               in_free[s] = 1u;
             } else {
@@ -6385,12 +6395,12 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
           std::sort(refill_slots.begin(), refill_slots.end());
           for (uint64_t s : refill_slots) {
             if (!refill_ok) {
-              if (engine_on_ && p == 0 && I.free_slab_cls[c].size() < card_shadow) I.free_slab_cls[c].push_back(s);
+              if (engine_on_ && p == 0 && have_fs && I.free_slab_cls[c].size() < card_shadow) I.free_slab_cls[c].push_back(s);
               continue;
             }
             const uint32_t idx = pop_evicted_cls(c);
             if (idx == UINT32_MAX) {
-              if (engine_on_ && p == 0 && I.free_slab_cls[c].size() < card_shadow) I.free_slab_cls[c].push_back(s);
+              if (engine_on_ && p == 0 && have_fs && I.free_slab_cls[c].size() < card_shadow) I.free_slab_cls[c].push_back(s);
               continue;
             }
             const uint8_t* src = pool_resident(idx / n_expert_, idx % n_expert_);
@@ -6398,7 +6408,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             if (hipSetDevice(devs_[p]) != hipSuccess ||
                 hip_memcpy_h2d_pinchunk_async(I.slab[p] + dst_off, src, ssc, I.mv[p]) != hipSuccess) {
               if (err && refill_ok) *err = "elastic grow H2D refill failed";
-              if (engine_on_ && p == 0 && I.free_slab_cls[c].size() < card_shadow) I.free_slab_cls[c].push_back(s);
+              if (engine_on_ && p == 0 && have_fs && I.free_slab_cls[c].size() < card_shadow) I.free_slab_cls[c].push_back(s);
               refill_ok = false;
               break;
             }
