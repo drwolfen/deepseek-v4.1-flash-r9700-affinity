@@ -238,6 +238,8 @@ pub fn make_host_pool_view(p: &mut HostExpertPool) -> AffHostPoolView {
         slots_ro: p.slots_ptr(),
         fetch: Some(pool_fetch_cb),
         bind: Some(pool_bind_cb),
+        layer_out_stride_ro: p.layer_out_strides_ptr(),
+        byte_off_ro: p.byte_off_ptr(),
     }
 }
 

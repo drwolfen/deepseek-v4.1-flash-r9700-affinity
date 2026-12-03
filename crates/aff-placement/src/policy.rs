@@ -8,7 +8,10 @@
 //! 4. Startup VRAM/slab budget calculator and `HostExpertPool` full-vs-partial budget decision.
 
 use crate::expert_heat::is_v41_massive_expert;
-use aff_core::{VramElasticDeviceStatus, VramElasticStatus};
+use aff_core::{
+    align_up, quant_data_bytes, quant_row_scale_bytes, quant_scale_bytes, AffLayerDesc, AffQuant,
+    VramElasticDeviceStatus, VramElasticStatus,
+};
 use std::fs;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -793,6 +796,492 @@ pub struct HostPoolBudgetDecision {
     pub n_stage_slots: u64,
 }
 
+/// Computes the byte stride of one TP shard for `layer` under a `parts`-way split,
+/// matching `expert_shard_layout` in `src/gpu/expert_kernel.hip` and `AFF_MXFP4` geometry.
+/// Returns `None` if `parts < 1`, dimensions do not divide, or a matrix quant is unknown.
+pub fn compute_layer_shard_stride(layer: &AffLayerDesc, parts: u32) -> Option<u64> {
+    if parts < 1 {
+        return None;
+    }
+    const K_EK: u64 = 64;
+    let p = parts as u64;
+    let ms = [&layer.gate, &layer.up, &layer.down];
+    let mut off = 0u64;
+    for (i, m) in ms.iter().enumerate() {
+        let rows = m.rows;
+        let cols = m.cols;
+        let (rs, cs) = if i == 2 {
+            if cols % (K_EK * p) != 0 {
+                return None;
+            }
+            let cs = cols / p;
+            if cs % K_EK != 0 {
+                return None;
+            }
+            (rows, cs)
+        } else {
+            if rows % p != 0 {
+                return None;
+            }
+            (rows / p, cols)
+        };
+        let q = AffQuant::from_u32(m.quant)?;
+        let n = rs.checked_mul(cs)?;
+        let data_bytes = quant_data_bytes(q, n);
+        let scale_bytes = quant_scale_bytes(q, n);
+        let rscale_bytes = quant_row_scale_bytes(q, rs);
+        off = align_up(off + data_bytes, 256);
+        off = align_up(off + scale_bytes, 256);
+        off = align_up(off + rscale_bytes, 256);
+    }
+    Some(off)
+}
+
+/// Computes per-layer host-pool RAM stride (`tp_parts * shard_stride` when all layers can be
+/// TP-sharded across `tp_parts > 1` devices, or `layer.stride` otherwise).
+pub fn compute_layer_out_strides(layers: &[AffLayerDesc], tp_parts: u32) -> Vec<u64> {
+    if tp_parts > 1 {
+        let mut sharded = Vec::with_capacity(layers.len());
+        let mut ok = true;
+        for l in layers {
+            if let Some(s) = compute_layer_shard_stride(l, tp_parts) {
+                sharded.push(s.saturating_mul(tp_parts as u64));
+            } else {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            return sharded;
+        }
+    }
+    layers.iter().map(|l| l.stride).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SlabClassSpec {
+    pub base_bytes: u64,
+    pub slot_stride: u64,
+    pub full_slots: u64,
+    pub active_slots: u64,
+    pub shadow_slots: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElasticClassShrinkDecision {
+    pub drop_bonus: bool,
+    pub target_bytes: u64,
+    pub freed_slab_bytes: u64,
+    pub keep_slots: Vec<u64>,
+    pub new_active_slots: Vec<u64>,
+    pub hit_floor: bool,
+    pub shrunk: bool,
+}
+
+/// Plans Pass-1 tail shrink across `K` contiguous size classes in a single `VirtualSpan`.
+/// When `classes.len() == 1`, matches `plan_elastic_shrink_device` identically.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_elastic_shrink_device_classes(
+    free_bytes: u64,
+    target_reserve: u64,
+    bonus_committed: u64,
+    slab_chunks: &[u64],
+    cur_slab_bytes: u64,
+    classes: &[SlabClassSpec],
+) -> ElasticClassShrinkDecision {
+    let keep_cur: Vec<u64> = classes.iter().map(|c| c.active_slots).collect();
+    if classes.is_empty() {
+        return ElasticClassShrinkDecision {
+            drop_bonus: false,
+            target_bytes: cur_slab_bytes,
+            freed_slab_bytes: 0,
+            keep_slots: Vec::new(),
+            new_active_slots: Vec::new(),
+            hit_floor: false,
+            shrunk: false,
+        };
+    }
+    if classes.len() == 1 {
+        let c = classes[0];
+        let d = plan_elastic_shrink_device(
+            free_bytes,
+            target_reserve,
+            bonus_committed,
+            slab_chunks,
+            cur_slab_bytes,
+            c.full_slots,
+            c.active_slots,
+            c.shadow_slots,
+            c.slot_stride,
+        );
+        return ElasticClassShrinkDecision {
+            drop_bonus: d.drop_bonus,
+            target_bytes: d.target_bytes,
+            freed_slab_bytes: d.freed_slab_bytes,
+            keep_slots: vec![d.keep_slots],
+            new_active_slots: vec![d.new_active_slots],
+            hit_floor: d.hit_floor,
+            shrunk: d.shrunk,
+        };
+    }
+
+    if free_bytes >= target_reserve || classes.iter().any(|c| c.slot_stride == 0) {
+        return ElasticClassShrinkDecision {
+            drop_bonus: false,
+            target_bytes: cur_slab_bytes,
+            freed_slab_bytes: 0,
+            keep_slots: keep_cur.clone(),
+            new_active_slots: keep_cur,
+            hit_floor: false,
+            shrunk: false,
+        };
+    }
+
+    let drop_bonus = bonus_committed > 0;
+    let free_after_bonus = free_bytes.saturating_add(bonus_committed);
+    if free_after_bonus >= target_reserve {
+        return ElasticClassShrinkDecision {
+            drop_bonus,
+            target_bytes: cur_slab_bytes,
+            freed_slab_bytes: 0,
+            keep_slots: keep_cur.clone(),
+            new_active_slots: keep_cur,
+            hit_floor: false,
+            shrunk: drop_bonus,
+        };
+    }
+
+    let rem_shortfall = target_reserve - free_after_bonus;
+    let c0 = classes[0];
+    let min_slots0 = c0.full_slots.min((c0.shadow_slots as u64) + 64);
+    let min_bytes = c0
+        .base_bytes
+        .saturating_add(min_slots0.saturating_mul(c0.slot_stride))
+        .saturating_add(4096)
+        .min(cur_slab_bytes);
+    let mut target_bytes = cur_slab_bytes;
+    let mut freed = 0u64;
+    for &chunk_sz in slab_chunks.iter().rev() {
+        if freed >= rem_shortfall || target_bytes < chunk_sz {
+            break;
+        }
+        let next_b = target_bytes - chunk_sz;
+        if next_b < min_bytes {
+            break;
+        }
+        target_bytes = next_b;
+        freed += chunk_sz;
+    }
+    let hit_floor = freed < rem_shortfall;
+    let usable_end = target_bytes.saturating_sub(4096);
+    let mut keep_slots = Vec::with_capacity(classes.len());
+    let mut new_active_slots = Vec::with_capacity(classes.len());
+    for (ci, c) in classes.iter().enumerate() {
+        let mut k = if usable_end <= c.base_bytes {
+            0
+        } else {
+            c.full_slots
+                .min((usable_end - c.base_bytes) / c.slot_stride)
+        };
+        if ci == 0 {
+            k = k.max(min_slots0.min(c.full_slots));
+        }
+        keep_slots.push(k);
+        new_active_slots.push(c.active_slots.min(k));
+    }
+    let shrunk = drop_bonus || target_bytes < cur_slab_bytes;
+
+    ElasticClassShrinkDecision {
+        drop_bonus,
+        target_bytes,
+        freed_slab_bytes: freed,
+        keep_slots,
+        new_active_slots,
+        hit_floor,
+        shrunk,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ElasticClassGrowDecision {
+    pub should_grow: bool,
+    pub cand_bytes: u64,
+    pub cand_slots: Vec<u64>,
+}
+
+/// Plans Pass-2 grow across `K` contiguous size classes in a single `VirtualSpan`.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_elastic_grow_device_classes(
+    shrunk_in_pass1: bool,
+    cur_slab_bytes: u64,
+    want_full_bytes: u64,
+    free_bytes: u64,
+    target_reserve: u64,
+    granularity: u64,
+    classes: &[SlabClassSpec],
+) -> ElasticClassGrowDecision {
+    let cur_slots: Vec<u64> = classes.iter().map(|c| c.active_slots).collect();
+    if shrunk_in_pass1
+        || cur_slab_bytes >= want_full_bytes
+        || free_bytes <= target_reserve
+        || classes.is_empty()
+        || classes.iter().any(|c| c.slot_stride == 0)
+    {
+        return ElasticClassGrowDecision {
+            should_grow: false,
+            cand_bytes: cur_slab_bytes,
+            cand_slots: cur_slots,
+        };
+    }
+    let avail = free_bytes - target_reserve;
+    let gran = granularity.max(1);
+    let add_gran = (avail / gran) * gran;
+    if add_gran == 0 {
+        return ElasticClassGrowDecision {
+            should_grow: false,
+            cand_bytes: cur_slab_bytes,
+            cand_slots: cur_slots,
+        };
+    }
+    let cand_bytes = want_full_bytes.min(cur_slab_bytes.saturating_add(add_gran));
+    let usable_end = cand_bytes.saturating_sub(4096);
+    let cand_slots: Vec<u64> = classes
+        .iter()
+        .map(|c| {
+            if usable_end <= c.base_bytes {
+                0
+            } else {
+                c.full_slots
+                    .min((usable_end - c.base_bytes) / c.slot_stride)
+            }
+        })
+        .collect();
+    let any_new = cand_slots
+        .iter()
+        .zip(cur_slots.iter())
+        .any(|(&n, &o)| n > o);
+    if !any_new && cand_bytes < want_full_bytes {
+        return ElasticClassGrowDecision {
+            should_grow: false,
+            cand_bytes: cur_slab_bytes,
+            cand_slots: cur_slots,
+        };
+    }
+    ElasticClassGrowDecision {
+        should_grow: true,
+        cand_bytes,
+        cand_slots,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StartupClassBudget {
+    pub cls_strides: Vec<u64>,
+    pub layer_cls: Vec<usize>,
+    pub cls_shadow_slots: Vec<u32>,
+    pub cls_resident_slots: Vec<u64>,
+    pub cls_base_bytes: Vec<u64>,
+    pub reserve_bytes: Vec<u64>,
+    pub total_resident_slots: u64,
+    pub total_slab_bytes: u64,
+    pub engine_after_bytes: u64,
+}
+
+/// Popularity-first greedy startup sizing across `K` size classes (`1 <= K`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_startup_slab_budget_classes(
+    devices: &[StartupDeviceVram],
+    layer_slot_strides: &[u64],
+    order: &[u32],
+    n_expert: u32,
+    budget_gib_per_gpu: f64,
+    headroom_mib: f64,
+    shadow_slots: u32,
+    prefill_stage_slots: u32,
+    codebook_bytes: u64,
+    tp_parts: u32,
+) -> StartupClassBudget {
+    let n_dev = devices.len();
+    let n_layer = layer_slot_strides.len();
+    if n_dev == 0 || n_layer == 0 || n_expert == 0 || layer_slot_strides.contains(&0) {
+        return StartupClassBudget {
+            cls_strides: Vec::new(),
+            layer_cls: Vec::new(),
+            cls_shadow_slots: Vec::new(),
+            cls_resident_slots: Vec::new(),
+            cls_base_bytes: Vec::new(),
+            reserve_bytes: vec![0; n_dev],
+            total_resident_slots: 0,
+            total_slab_bytes: 0,
+            engine_after_bytes: 0,
+        };
+    }
+
+    let mut cls_strides: Vec<u64> = Vec::new();
+    let mut layer_cls = vec![0usize; n_layer];
+    for (l, &s) in layer_slot_strides.iter().enumerate() {
+        if let Some(pos) = cls_strides.iter().position(|&x| x == s) {
+            layer_cls[l] = pos;
+        } else {
+            layer_cls[l] = cls_strides.len();
+            cls_strides.push(s);
+        }
+    }
+    let k_cls = cls_strides.len();
+    let max_slot_stride = cls_strides.iter().copied().max().unwrap_or(0);
+    let min_slot_stride = cls_strides.iter().copied().min().unwrap_or(0);
+    let cls_shadow_slots: Vec<u32> = if shadow_slots == 0 {
+        vec![0; k_cls]
+    } else if k_cls == 1 {
+        vec![shadow_slots]
+    } else {
+        let per = (shadow_slots / k_cls as u32).max(2).min(shadow_slots);
+        vec![per; k_cls]
+    };
+    let shadow_bytes: u64 = cls_shadow_slots
+        .iter()
+        .zip(cls_strides.iter())
+        .map(|(&sh, &st)| (sh as u64).saturating_mul(st))
+        .fold(0u64, u64::saturating_add);
+    let engine_after = shadow_bytes
+        .saturating_add((prefill_stage_slots as u64).saturating_mul(max_slot_stride))
+        .saturating_add(codebook_bytes)
+        .saturating_add(4096);
+
+    let want = (budget_gib_per_gpu.max(0.0) * 1_073_741_824.0) as u64;
+    let mut reserve_bytes = Vec::with_capacity(n_dev);
+    let mut card_avail = Vec::with_capacity(n_dev);
+    for d in devices {
+        let keep = if headroom_mib > 0.0 {
+            (headroom_mib * 1_048_576.0) as u64
+        } else {
+            ((d.total_bytes as f64) * K_DRIVER_HEADROOM_FRAC) as u64
+        };
+        reserve_bytes.push(keep);
+        let avail = d.free_bytes.saturating_sub(keep.saturating_add(engine_after));
+        card_avail.push(want.min(avail));
+    }
+
+    let mut cls_resident_slots = vec![0u64; k_cls];
+    let mut total_resident_slots = 0u64;
+    if tp_parts > 1 || n_dev == 1 {
+        let shared_budget = if tp_parts > 1 {
+            card_avail.iter().copied().min().unwrap_or(0)
+        } else {
+            card_avail[0]
+        };
+        let mut used = 0u64;
+        for &idx in order {
+            let l = (idx / n_expert) as usize;
+            if l >= n_layer {
+                continue;
+            }
+            let c = layer_cls[l];
+            let cost = cls_strides[c];
+            if used.saturating_add(cost) <= shared_budget {
+                used += cost;
+                cls_resident_slots[c] += 1;
+                total_resident_slots += 1;
+            } else if used.saturating_add(min_slot_stride) > shared_budget {
+                break;
+            }
+        }
+    } else {
+        let mut used = vec![0u64; n_dev];
+        let mut rr = 0usize;
+        for &idx in order {
+            let l = (idx / n_expert) as usize;
+            if l >= n_layer {
+                continue;
+            }
+            let c = layer_cls[l];
+            let cost = cls_strides[c];
+            let mut placed = false;
+            for _ in 0..n_dev {
+                if used[rr].saturating_add(cost) <= card_avail[rr] {
+                    used[rr] += cost;
+                    cls_resident_slots[c] += 1;
+                    total_resident_slots += 1;
+                    rr = (rr + 1) % n_dev;
+                    placed = true;
+                    break;
+                }
+                rr = (rr + 1) % n_dev;
+            }
+            if !placed
+                && used
+                    .iter()
+                    .zip(card_avail.iter())
+                    .all(|(&u, &a)| u.saturating_add(min_slot_stride) > a)
+            {
+                break;
+            }
+        }
+    }
+
+    let mut cls_base_bytes = Vec::with_capacity(k_cls);
+    let mut cur = 0u64;
+    for c in 0..k_cls {
+        cls_base_bytes.push(cur);
+        let slots = cls_resident_slots[c] + (cls_shadow_slots[c] as u64);
+        cur = cur.saturating_add(slots.saturating_mul(cls_strides[c]));
+    }
+    let total_slab_bytes = cur.saturating_add(4096);
+
+    StartupClassBudget {
+        cls_strides,
+        layer_cls,
+        cls_shadow_slots,
+        cls_resident_slots,
+        cls_base_bytes,
+        reserve_bytes,
+        total_resident_slots,
+        total_slab_bytes,
+        engine_after_bytes: engine_after,
+    }
+}
+
+/// Computes host pool byte budget and whether immutable full-pool mode (`AFF_POOL_FULL` /
+/// `--vram-elastic`) is satisfied for heterogeneous per-layer `layer_out_strides`.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_host_pool_budget_layered(
+    avail_bytes: u64,
+    reserve_bytes: u64,
+    explicit_mib: f64,
+    pool_full_env: bool,
+    vram_elastic: bool,
+    resident_experts: u64,
+    total_experts: u64,
+    n_expert: u32,
+    layer_out_strides: &[u64],
+) -> HostPoolBudgetDecision {
+    let ceiling = avail_bytes.saturating_sub(reserve_bytes);
+    let budget_bytes = if explicit_mib > 0.0 {
+        (explicit_mib * 1_048_576.0) as u64
+    } else {
+        ceiling
+    };
+    let effective_budget_bytes = if reserve_bytes > 0 && ceiling > 0 && budget_bytes > ceiling {
+        ceiling
+    } else {
+        budget_bytes
+    };
+    let full_need: u64 = layer_out_strides
+        .iter()
+        .map(|&s| (n_expert as u64).saturating_mul(s))
+        .fold(0u64, u64::saturating_add);
+    let want_full_pool = (pool_full_env || vram_elastic)
+        && (vram_elastic || resident_experts < total_experts)
+        && effective_budget_bytes >= full_need;
+    let n_stage_slots = if want_full_pool { 0 } else { n_expert as u64 };
+    HostPoolBudgetDecision {
+        budget_bytes,
+        effective_budget_bytes,
+        want_full_pool,
+        n_stage_slots,
+    }
+}
+
 /// Computes host pool byte budget and whether immutable full-pool mode (`AFF_POOL_FULL` /
 /// `--vram-elastic`) is satisfied, matching `tools/affinity.cpp`.
 #[allow(clippy::too_many_arguments)]
@@ -1134,5 +1623,132 @@ mod tests {
         assert_eq!(st.vram_free_mib, 1000);
         assert_eq!(st.vram_free_on_device_mib, 2100);
         assert_eq!(st.per_device.len(), 2);
+    }
+
+    #[test]
+    fn heterogeneous_classes_budget_and_elastic_shrink_grow() {
+        use aff_core::{compute_expert_layout, AffMatrixDesc, ExpertGeometry};
+        let mut g0 = AffMatrixDesc::default();
+        let mut u0 = AffMatrixDesc::default();
+        let mut d0 = AffMatrixDesc::default();
+        let s0 = compute_expert_layout(
+            &ExpertGeometry {
+                hidden: 2048,
+                intermediate: 1024,
+                gate_q: AffQuant::Q2P875Q4,
+                up_q: AffQuant::Q2P875Q4,
+                down_q: AffQuant::Q2P875Q4,
+            },
+            &mut g0,
+            &mut u0,
+            &mut d0,
+        );
+        let mut g1 = AffMatrixDesc::default();
+        let mut u1 = AffMatrixDesc::default();
+        let mut d1 = AffMatrixDesc::default();
+        let s1 = compute_expert_layout(
+            &ExpertGeometry {
+                hidden: 2048,
+                intermediate: 1024,
+                gate_q: AffQuant::MxFp4,
+                up_q: AffQuant::MxFp4,
+                down_q: AffQuant::MxFp4,
+            },
+            &mut g1,
+            &mut u1,
+            &mut d1,
+        );
+        let layers = [
+            AffLayerDesc { layer: 0, n_experts: 4, base_off: 0, stride: s0, gate: g0, up: u0, down: d0 },
+            AffLayerDesc { layer: 1, n_experts: 4, base_off: 0, stride: s1, gate: g1, up: u1, down: d1 },
+        ];
+        let out_strides = compute_layer_out_strides(&layers, 2);
+        assert_eq!(out_strides.len(), 2);
+        assert!(out_strides[1] > out_strides[0]);
+
+        let shard_strides: Vec<u64> = out_strides.iter().map(|&s| s / 2).collect();
+        let order: Vec<u32> = vec![4, 5, 0, 1, 6, 2, 7, 3];
+        let devs = [
+            StartupDeviceVram { free_bytes: 16 << 20, total_bytes: 1 << 30 },
+            StartupDeviceVram { free_bytes: 16 << 20, total_bytes: 1 << 30 },
+        ];
+        let sb = compute_startup_slab_budget_classes(
+            &devs,
+            &shard_strides,
+            &order,
+            4,
+            1.0,
+            1.0,
+            2,
+            0,
+            4096,
+            2,
+        );
+        assert_eq!(sb.cls_strides.len(), 2);
+        assert_eq!(sb.layer_cls, vec![0, 1]);
+        assert!(sb.total_resident_slots > 0);
+
+        // Elastic shrink across 2 classes from tail.
+        let classes = [
+            SlabClassSpec {
+                base_bytes: 0,
+                slot_stride: 4 << 20,
+                full_slots: 256,
+                active_slots: 256,
+                shadow_slots: 8,
+            },
+            SlabClassSpec {
+                base_bytes: 1024 << 20,
+                slot_stride: 8 << 20,
+                full_slots: 128,
+                active_slots: 128,
+                shadow_slots: 8,
+            },
+        ];
+        let chunks = vec![512 << 20; 4]; // 2048 MiB
+        let cur_bytes = 2048 << 20;
+        let dec = plan_elastic_shrink_device_classes(
+            200 << 20,
+            1000 << 20,
+            0,
+            &chunks,
+            cur_bytes,
+            &classes,
+        );
+        assert!(dec.shrunk);
+        assert_eq!(dec.target_bytes, 1024 << 20);
+        // Class 1 completely evicted (base == 1024 MiB, usable_end == 1024 MiB - 4096).
+        assert_eq!(dec.new_active_slots[1], 0);
+        assert_eq!(dec.new_active_slots[0], 255);
+
+        let shrunk_classes = [
+            SlabClassSpec { active_slots: dec.new_active_slots[0], ..classes[0] },
+            SlabClassSpec { active_slots: dec.new_active_slots[1], ..classes[1] },
+        ];
+        let grow = plan_elastic_grow_device_classes(
+            false,
+            dec.target_bytes,
+            cur_bytes,
+            1600 << 20,
+            1000 << 20,
+            2 << 20,
+            &shrunk_classes,
+        );
+        assert!(grow.should_grow);
+        assert!(grow.cand_slots[1] > 0);
+
+        let hpd = decide_host_pool_budget_layered(
+            64 << 20,
+            4 << 20,
+            0.0,
+            true,
+            false,
+            2,
+            8,
+            4,
+            &out_strides,
+        );
+        let exact_need: u64 = out_strides.iter().map(|&s| 4 * s).sum();
+        assert_eq!(hpd.want_full_pool, hpd.effective_budget_bytes >= exact_need);
     }
 }

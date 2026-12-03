@@ -18,6 +18,12 @@ aff-quantize --src <ckpt-dir> --out model.dspark.aff --dspark --codebook model.a
   --hadamard       apply block-32 randomized Walsh-Hadamard transform to expert weights
   --codebook FILE  read the expert codebook from this container rather than fitting
                    one. Required under --dspark
+  --mxfp4-layers SPEC
+                   comma/range layer list (e.g. 24-30,32) keeping gate/up/down in MXFP4
+  --mxfp4-down-layers SPEC
+                   comma/range layer list keeping down projection in MXFP4
+  --reuse-aff FILE incremental builder: copy dense tensors, codebook, profile, and
+                   unchanged experts from FILE; stream MXFP4 layers from --src
 
 Distributed (amdnas fork):
   --codebook-out FILE  fit the codebook, save it raw, and exit
@@ -50,6 +56,13 @@ fn main() -> ! {
                 "--cb-spread" => opts.cb_spread = true,
                 "--experts-dir" => opts.ex_dir = Some(PathBuf::from(cur.next_value())),
                 "--experts-from" => opts.ex_from = Some(PathBuf::from(cur.next_value())),
+                "--mxfp4-layers" => {
+                    opts.mxfp4_layers = Some(cur.next_value().to_owned());
+                }
+                "--mxfp4-down-layers" => {
+                    opts.mxfp4_down_layers = Some(cur.next_value().to_owned());
+                }
+                "--reuse-aff" => opts.reuse_aff = Some(PathBuf::from(cur.next_value())),
                 "--layer-range" => {
                     let r = cur.next_value();
                     let Some((a_s, b_s)) = r.split_once(':') else {

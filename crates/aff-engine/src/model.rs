@@ -1057,6 +1057,7 @@ impl Model {
             rows: d.rows,
             cols: d.cols,
             spec: expert_quant_spec(d.quant),
+            quant: AffQuant::from_u32(d.quant).expect("unsupported expert quant"),
         }
     }
 

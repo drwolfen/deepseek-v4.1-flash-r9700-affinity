@@ -186,19 +186,21 @@ typedef struct AffReaderView {
 } AffReaderView;
 
 typedef struct AffHostPoolView {
-  void*          ctx;
-  uint8_t*       base;
-  uint64_t       bytes;
-  uint64_t       stride;
-  uint64_t       out_stride;
-  uint64_t       slots;
-  uint64_t       stage0;
-  uint64_t       n_stage;
-  uint32_t       n_layer;
-  uint32_t       n_expert;
-  const int64_t* slots_ro;
+  void*           ctx;
+  uint8_t*        base;
+  uint64_t        bytes;
+  uint64_t        stride;
+  uint64_t        out_stride;
+  uint64_t        slots;
+  uint64_t        stage0;
+  uint64_t        n_stage;
+  uint32_t        n_layer;
+  uint32_t        n_expert;
+  const int64_t*  slots_ro;
   bool (*fetch)(const void* ctx, uint32_t layer, uint32_t expert, uint8_t* dst, size_t dst_cap);
   void (*bind)(void* ctx, uint32_t layer, uint32_t expert, int64_t slot);
+  const uint64_t* layer_out_stride_ro;
+  const uint64_t* byte_off_ro;
 } AffHostPoolView;
 
 // ---- DenseGpu C ABI ---------------------------------------------------------------------------
@@ -349,6 +351,7 @@ void aff_gpu_placement_preload_experts(AffPlacement* p, uint32_t layer, const ui
 void aff_gpu_placement_pool_tf(void* placement_ctx, uint32_t layer,
                                const uint8_t* src, uint8_t* dst);
 uint64_t aff_gpu_placement_pool_out_stride(const AffPlacement* p);
+uint64_t aff_gpu_placement_pool_out_stride_layer(const AffPlacement* p, uint32_t layer);
 void aff_gpu_placement_reclaim_vram_loan(AffPlacement* p);
 void aff_gpu_placement_reclaim_vram_loan_used(AffPlacement* p, size_t n_ranks,
                                               const AffVramLoanRange* const* used_per_rank,

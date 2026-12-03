@@ -981,6 +981,331 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
     }
 }
 
+__device__ __forceinline__ float e8m0_to_f32(uint32_t e) {
+  return __uint_as_float(e == 0u ? 0x00400000u : (e << 23));
+}
+
+__device__ __forceinline__ void mxfp4_unpack_8(uint32_t w, uint32_t& q0, uint32_t& q1) {
+#ifdef __HIP_DEVICE_COMPILE__
+  const uint32_t sel_even = w & 0x07070707u;
+  const uint32_t sgn_even = (w & 0x08080808u) << 4;
+  const uint32_t out_even = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, sel_even) | sgn_even;
+  const uint32_t sel_odd  = (w >> 4) & 0x07070707u;
+  const uint32_t sgn_odd  = w & 0x80808080u;
+  const uint32_t out_odd  = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, sel_odd) | sgn_odd;
+  q0 = __builtin_amdgcn_perm(out_odd, out_even, 0x05010400u);
+  q1 = __builtin_amdgcn_perm(out_odd, out_even, 0x07030602u);
+#else
+  static constexpr uint8_t kFp4ToE4M3[16] = {
+    0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C,
+    0x80, 0xB0, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC
+  };
+  q0 = (uint32_t)kFp4ToE4M3[w & 0xFu] |
+       ((uint32_t)kFp4ToE4M3[(w >> 4) & 0xFu] << 8) |
+       ((uint32_t)kFp4ToE4M3[(w >> 8) & 0xFu] << 16) |
+       ((uint32_t)kFp4ToE4M3[(w >> 12) & 0xFu] << 24);
+  q1 = (uint32_t)kFp4ToE4M3[(w >> 16) & 0xFu] |
+       ((uint32_t)kFp4ToE4M3[(w >> 20) & 0xFu] << 8) |
+       ((uint32_t)kFp4ToE4M3[(w >> 24) & 0xFu] << 16) |
+       ((uint32_t)kFp4ToE4M3[(w >> 28) & 0xFu] << 24);
+#endif
+}
+
+template <uint32_t NT, uint32_t MT, bool TR = true, bool BUF_V2 = false>
+__global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u) {
+  constexpr uint32_t kEM = kEWaves * MT * 16;
+  constexpr uint32_t kETPR = kEThreads / kEM;
+  static_assert(kEThreads % kEM == 0 && (kEK / 16) % kETPR == 0 && (kETPR == 1u || kETPR == 2u),
+                "MXFP4 A staging requires kETPR 1 or 2");
+  const ExpertTile tile = (tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y];
+  if (!tile.nt) return;
+  const uint8_t* __restrict__ data = tile.data;
+  const uint8_t* __restrict__ fields = tile.fields;
+  const uint32_t* __restrict__ tok = tile.tok;
+  void* __restrict__ y = tile.y;
+  const uint32_t nt = tile.nt;
+  const uint32_t raw_ld = tile.ld;
+  const bool cache_pooled =
+      (allow_cache_pooled != 0u) && ((raw_ld & 0x80000000u) != 0u);
+  const uint32_t clean_ld = raw_ld & 0x7fffffffu;
+  const uint32_t yld = clean_ld ? clean_ld : nt;
+
+  constexpr uint32_t kASz = kEM * kEPitch, kBSz = NT * 16 * kEPitch;
+  constexpr uint32_t kLdsRest = 2u * kBSz + NT * 16u * 4u;
+  constexpr bool kSingleA = kSingleAWanted &&
+      kWgpLds / (kLdsRest + kASz + kEM * 2u) > kWgpLds / (kLdsRest + 2u * (kASz + kEM * 2u));
+  alignas(16) __shared__ uint8_t s_a_all[(kSingleA ? 1 : 2) * kASz];
+  alignas(16) __shared__ uint8_t s_b_all[2 * kBSz];
+  __shared__ uint16_t s_sc_all[(kSingleA ? 1 : 2) * kEM];
+  __shared__ uint32_t s_tok[NT * 16];
+
+  const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+  const uint32_t m0 = blockIdx.x * kEM;
+  const uint32_t ng = cols / kEK;
+  const uint32_t sc_cols = (cols + 127u) >> 7;
+
+  for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
+    s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+  }
+
+  wmma::f8v out[MT][NT];
+#pragma unroll
+  for (uint32_t i = 0; i < MT; ++i)
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) out[i][j] = wmma::acc_zero();
+
+  const uint32_t sm = tid / kETPR;
+  const uint32_t half_idx = (kETPR == 1u) ? 0u : (tid & 1u);
+  const uint32_t tok0 = wmma::frag_c(lane);
+
+  const AFF_GLOBAL float* xrow[NT];
+#pragma unroll
+  for (uint32_t j = 0; j < NT; ++j) {
+    const uint32_t t = tok0 + j * 16;
+    xrow[j] = as_global(xs) +
+              (t < nt ? (size_t)(tok ? as_global(tok)[t] : t) * sc_cols : (size_t)0);
+  }
+
+  const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
+  const aff::gfx12_rsrc_t rsrc_d = aff::make_gfx12_rsrc(data);
+  const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
+  constexpr bool kWide = (kETPR == 1u);
+  constexpr bool kPrefA = kSingleA;
+  struct PrefMxfp4A {
+    uint32_t w0, w1, w2, w3, w4, w5, w6, w7, sc16;
+  };
+
+  auto load_a_regs_mode = [&](uint32_t c0, auto cache_tag) -> PrefMxfp4A {
+    constexpr bool kCachePooled = decltype(cache_tag)::value;
+    constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+    constexpr int kThFields = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNtHt;
+    auto ld_w = [&](const auto* p) {
+      if constexpr (kCachePooled) return *p;
+      else return __builtin_nontemporal_load(p);
+    };
+    PrefMxfp4A p{};
+    const uint32_t row = m0 + sm;
+    if (row < rows) {
+      const size_t g = TR ? ((size_t)(c0 / kEK) * rows + row) : ((size_t)row * ng + (c0 / kEK));
+      if constexpr (kWide) {
+        if constexpr (BUF_V2) {
+          const uint32_t doff = (uint32_t)(g * 32u);
+          const aff::aff_u32x4 v0 = aff::buf_load_u32x4<kThData>(rsrc_d, doff);
+          const aff::aff_u32x4 v1 = aff::buf_load_u32x4<kThData>(rsrc_d, doff + 16u);
+          p.w0 = v0[0]; p.w1 = v0[1]; p.w2 = v0[2]; p.w3 = v0[3];
+          p.w4 = v1[0]; p.w5 = v1[1]; p.w6 = v1[2]; p.w7 = v1[3];
+          p.sc16 = (uint32_t)aff::buf_load_u16<kThFields>(rsrc_f, (uint32_t)(g * 2u));
+        } else {
+          const auto* dp4 = (const AFF_GLOBAL aff::aff_u32x4*)as_global(data + g * 32u);
+          const aff::aff_u32x4 v0 = ld_w(&dp4[0]);
+          const aff::aff_u32x4 v1 = ld_w(&dp4[1]);
+          p.w0 = v0[0]; p.w1 = v0[1]; p.w2 = v0[2]; p.w3 = v0[3];
+          p.w4 = v1[0]; p.w5 = v1[1]; p.w6 = v1[2]; p.w7 = v1[3];
+          p.sc16 = (uint32_t)ld_w((const AFF_GLOBAL uint16_t*)as_global(fields + g * 2u));
+        }
+      } else {
+        if constexpr (BUF_V2) {
+          const uint32_t doff = (uint32_t)(g * 32u + half_idx * 16u);
+          const aff::aff_u32x4 v0 = aff::buf_load_u32x4<kThData>(rsrc_d, doff);
+          p.w0 = v0[0]; p.w1 = v0[1]; p.w2 = v0[2]; p.w3 = v0[3];
+          if (half_idx == 0u) {
+            p.sc16 = (uint32_t)aff::buf_load_u16<kThFields>(rsrc_f, (uint32_t)(g * 2u));
+          }
+        } else {
+          const auto* dp4 =
+              (const AFF_GLOBAL aff::aff_u32x4*)as_global(data + g * 32u + half_idx * 16u);
+          const aff::aff_u32x4 v0 = ld_w(&dp4[0]);
+          p.w0 = v0[0]; p.w1 = v0[1]; p.w2 = v0[2]; p.w3 = v0[3];
+          if (half_idx == 0u) {
+            p.sc16 = (uint32_t)ld_w((const AFF_GLOBAL uint16_t*)as_global(fields + g * 2u));
+          }
+        }
+      }
+    }
+    return p;
+  };
+  auto load_a_regs = [&](uint32_t c0) -> PrefMxfp4A {
+    if (cp_u) return load_a_regs_mode(c0, std::true_type{});
+    return load_a_regs_mode(c0, std::false_type{});
+  };
+
+  auto decode_store_a = [&](uint32_t buf, const PrefMxfp4A& p) {
+    uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
+    uint16_t* const s_sc = s_sc_all + (size_t)(kSingleA ? 0u : buf) * kEM;
+    const uint32_t row = m0 + sm;
+    const uint32_t kbase = half_idx * 32u;
+    if (row < rows) {
+      uint32_t q0, q1;
+      mxfp4_unpack_8(p.w0, q0, q1);
+      *(uint2*)(s_a + sm * kEPitch + kbase + 0u) = make_uint2(q0, q1);
+      mxfp4_unpack_8(p.w1, q0, q1);
+      *(uint2*)(s_a + sm * kEPitch + kbase + 8u) = make_uint2(q0, q1);
+      mxfp4_unpack_8(p.w2, q0, q1);
+      *(uint2*)(s_a + sm * kEPitch + kbase + 16u) = make_uint2(q0, q1);
+      mxfp4_unpack_8(p.w3, q0, q1);
+      *(uint2*)(s_a + sm * kEPitch + kbase + 24u) = make_uint2(q0, q1);
+      if constexpr (kWide) {
+        mxfp4_unpack_8(p.w4, q0, q1);
+        *(uint2*)(s_a + sm * kEPitch + 32u) = make_uint2(q0, q1);
+        mxfp4_unpack_8(p.w5, q0, q1);
+        *(uint2*)(s_a + sm * kEPitch + 40u) = make_uint2(q0, q1);
+        mxfp4_unpack_8(p.w6, q0, q1);
+        *(uint2*)(s_a + sm * kEPitch + 48u) = make_uint2(q0, q1);
+        mxfp4_unpack_8(p.w7, q0, q1);
+        *(uint2*)(s_a + sm * kEPitch + 56u) = make_uint2(q0, q1);
+      }
+      if (half_idx == 0u) s_sc[sm] = (uint16_t)p.sc16;
+    } else {
+      const uint2 z2 = make_uint2(0u, 0u);
+#pragma unroll
+      for (uint32_t g = 0; g < 4u; ++g)
+        *(uint2*)(s_a + sm * kEPitch + kbase + g * 8u) = z2;
+      if constexpr (kWide) {
+#pragma unroll
+        for (uint32_t g = 0; g < 4u; ++g)
+          *(uint2*)(s_a + sm * kEPitch + 32u + g * 8u) = z2;
+      }
+      if (half_idx == 0u) s_sc[sm] = 0u;
+    }
+  };
+
+  auto stage_a = [&](uint32_t buf, uint32_t c0) {
+    decode_store_a(buf, load_a_regs(c0));
+  };
+
+  auto stage_b = [&](uint32_t buf, uint32_t c0) {
+    uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    for (uint32_t idx = tid; idx < NT * 16 * 2; idx += kEThreads) {
+      const uint32_t sn = idx >> 1, sk = (idx & 1u) * 32;
+      const bool live = sn < nt && c0 + sk + 32 <= cols;
+      uint4 v = make_uint4(0, 0, 0, 0), w = make_uint4(0, 0, 0, 0);
+      if (live) {
+        const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c0 + sk);
+        v = *(const AFF_GLOBAL uint4*)p;
+        w = *(const AFF_GLOBAL uint4*)(p + 16);
+      }
+      const uint2 gr[4] = {make_uint2(v.x, v.y), make_uint2(v.z, v.w), make_uint2(w.x, w.y),
+                           make_uint2(w.z, w.w)};
+#pragma unroll
+      for (uint32_t g = 0; g < 4; ++g) {
+        const uint32_t k = sk + g * 8;
+        *(uint2*)(s_b + sn * kEPitch + k) = gr[g];
+      }
+    }
+  };
+
+  aff::lds_barrier();
+  stage_a(0, 0);
+  stage_b(0, 0);
+
+  const wmma::f8v zero8 = wmma::acc_zero();
+  constexpr uint32_t kJG = (NT == 2u || NT == 8u) ? 2u : 1u;
+  auto mma_half = [&](uint32_t buf, const float (&xs_cur)[NT]) {
+    const uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
+    const uint16_t* const s_sc = s_sc_all + (size_t)(kSingleA ? 0u : buf) * kEM;
+    const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+#pragma unroll
+    for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
+#pragma unroll
+      for (uint32_t h32 = 0; h32 < 2u; ++h32) {
+        wmma::f8v acc[MT][kJG];
+#pragma unroll
+        for (uint32_t kk = 0; kk < 2u; ++kk) {
+          const uint32_t ks = h32 * 32u + kk * 16u;
+          wmma::i2v af[MT];
+#pragma unroll
+          for (uint32_t i = 0; i < MT; ++i)
+            af[i] = load_efrag(s_a, (wave * MT + i) * 16u, ks, lane);
+#pragma unroll
+          for (uint32_t jj = 0; jj < kJG; ++jj) {
+            const wmma::i2v bf = load_efrag(s_b, (j0 + jj) * 16u, ks, lane);
+#pragma unroll
+            for (uint32_t i = 0; i < MT; ++i)
+              acc[i][jj] = wmma::mma_fp8(af[i], bf, kk == 0u ? zero8 : acc[i][jj]);
+          }
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < MT; ++i) {
+          const uint32_t sc_base = (wave * MT + i) * 16u + (lane >> 4) * 8u;
+#pragma unroll
+          for (uint32_t q = 0; q < 8u; ++q) {
+            const uint32_t sc16 = s_sc[sc_base + q];
+            const uint32_t e = h32 == 0u ? (sc16 & 0xFFu) : (sc16 >> 8);
+            const float w_sc = e8m0_to_f32(e);
+#pragma unroll
+            for (uint32_t jj = 0; jj < kJG; ++jj) {
+              const float s = w_sc * xs_cur[j0 + jj];
+              out[i][j0 + jj][q] = __builtin_fmaf(acc[i][jj][q], s, out[i][j0 + jj][q]);
+            }
+          }
+        }
+      }
+    }
+  };
+
+  for (uint32_t c0 = 0; c0 < cols; c0 += 128) {
+    if constexpr (TR) {
+      if (c0 + 128 < cols) {
+        const uint32_t w_row = m0 + wave_uniform(wave) * (kEM / 4u);
+        if (w_row < rows) {
+          const size_t gn = (size_t)((c0 + 128u) / kEK) * rows + w_row;
+          constexpr uint32_t kWavePrefBytes = (kEM / 4u) * 32u;
+          constexpr int cl = (int)((kWavePrefBytes + 63u) >> 6);
+          s_prefetch_data_u(data + gn * 32u, cl > 31 ? 31 : (cl > 0 ? cl : 1));
+        }
+      }
+    }
+    aff::lds_barrier();
+    const uint32_t kb = c0 >> 7;
+    float xs_cur[NT];
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = xrow[j][kb];
+    PrefMxfp4A p1{};
+    if (c0 + kEK < cols) {
+      if constexpr (kPrefA) p1 = load_a_regs(c0 + kEK);
+      else if constexpr (!kSingleA) stage_a(1, c0 + kEK);
+      stage_b(1, c0 + kEK);
+    }
+    mma_half(0, xs_cur);
+    if (c0 + kEK < cols) {
+      if constexpr (kPrefA) decode_store_a(1, p1);
+      else if constexpr (kSingleA) stage_a(1, c0 + kEK);
+      aff::lds_barrier();
+      PrefMxfp4A p0{};
+      if (c0 + 128 < cols) {
+        if constexpr (kPrefA) p0 = load_a_regs(c0 + 128);
+        else if constexpr (!kSingleA) stage_a(0, c0 + 128);
+        stage_b(0, c0 + 128);
+      }
+      mma_half(1, xs_cur);
+      if constexpr (kPrefA) {
+        if (c0 + 128 < cols) decode_store_a(0, p0);
+      } else if constexpr (kSingleA) {
+        if (c0 + 128 < cols) stage_a(0, c0 + 128);
+      }
+    }
+  }
+
+#pragma unroll
+  for (uint32_t i = 0; i < MT; ++i)
+#pragma unroll
+    for (uint32_t q = 0; q < 8; ++q) {
+      const uint32_t row = m0 + (wave * MT + i) * 16 + wmma::acc_row(lane, q);
+      if (row >= rows) continue;
+#pragma unroll
+      for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t t = tok0 + j * 16;
+        if (t >= nt) continue;
+        const float v = out[i][j][q] * wscale;
+        if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
+        else        ((AFF_GLOBAL float*)y)[(size_t)row * yld + t] = v;
+      }
+    }
+}
+
 // SwiGLU and the requantise in one pass, so the f32 intermediate never reaches memory. This is
 // `batch_quant_fp8_kernel` with its load replaced by the SwiGLU of two arenas and the router weight;
 // keeping them separate would write [inter][total] f32 and read it straight back for a value used
@@ -3353,7 +3678,9 @@ uint32_t expert_wire_format_for_quant(uint32_t q) {
   // This must track whatever the writer emits for the quant id. Pointing it at the wrong variant
   // count does not fault: the variant comes out of the wrong field bits, the LUT copy runs past its
   // buffer, and the output is merely uncorrelated. `aff-gpucheck --dq` is what catches it.
-  return q == (uint32_t)AFF_Q2P875_Q4 ? (uint32_t)kFmtQuad2S : (uint32_t)kFmtPair16;
+  if (q == (uint32_t)AFF_Q2P875_Q4) return (uint32_t)kFmtQuad2S;
+  if (q == (uint32_t)AFF_MXFP4) return (uint32_t)AFF_MXFP4;
+  return (uint32_t)kFmtPair16;
 }
 
 void expert_set_wire_format(uint32_t fmt) { g_wire_format = (int)fmt; }
@@ -3370,32 +3697,60 @@ static inline void aff_tr_guard(const char* who) {
   std::abort();
 }
 
+namespace {
+struct ExpertPlaneGeom {
+  uint32_t cg;               // data bytes per colgroup (kEK columns)
+  uint32_t fg;               // scale/field bytes per colgroup
+  uint32_t cbr;              // row-major data bytes per row
+  uint32_t fbr;              // row-major scale/field bytes per row
+  uint32_t rscale_row_bytes; // per-row scale bytes (0 for MXFP4, 2 for Q2)
+};
+
+inline ExpertPlaneGeom expert_plane_geom(uint64_t cols, uint32_t quant) {
+  if (quant == (uint32_t)AFF_MXFP4) {
+    return {
+        kEK / 2u,
+        kEK / 32u,
+        (uint32_t)(cols / 2u),
+        (uint32_t)(cols / 32u),
+        0u,
+    };
+  }
+  return {
+      kEK / 16u * 5u,
+      kEK / 16u * 6u / 8u,
+      (uint32_t)(cols / 2u * 5u / 8u),
+      (uint32_t)(cols / 16u * 6u / 8u),
+      2u,
+  };
+}
+
+// Plane byte counts. Layout-independent — the colgroup permutation moves bytes, never counts.
+inline size_t plane_codes(uint64_t rows, uint64_t cols, uint32_t quant) {
+  return (size_t)rows * expert_plane_geom(cols, quant).cbr;
+}
+inline size_t plane_fields(uint64_t rows, uint64_t cols, uint32_t quant) {
+  return (size_t)rows * expert_plane_geom(cols, quant).fbr;
+}
+inline uint32_t align256(size_t v) { return (uint32_t)((v + 255) & ~(size_t)255); }
+} // namespace
+
 void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fields,
                                  uint8_t* dst_codes, uint8_t* dst_fields,
-                                 uint32_t rows, uint32_t cols) {
-  // A column group is kEK=64 columns = 4 blocks = exactly 20 code bytes and exactly 3 field bytes,
-  // both whole. That is what makes this a pure permutation of spans with no bit surgery.
-  constexpr uint32_t kCG = kEK / 16 * 5, kFG = kEK / 16 * 6 / 8;   // 20 and 3
+                                 uint32_t rows, uint32_t cols, uint32_t quant) {
+  // A column group is kEK=64 columns: 20 code + 3 field bytes for Q2, 32 data + 2 scale bytes for MXFP4.
+  const ExpertPlaneGeom pg = expert_plane_geom(cols, quant);
   const uint32_t ng = cols / kEK;
-  const uint32_t cbr = cols / 2 * 5 / 8;                 // code bytes a row
-  const uint32_t fbr = cols / 16 * 6 / 8;                // field bytes a row
   // Both planes in one pass over the groups, so their strided reads stay hot together rather than
   // sweeping the same rows twice.
   for (uint32_t g = 0; g < ng; ++g)
     for (uint32_t r = 0; r < rows; ++r) {
-      std::memcpy(dst_codes + ((size_t)g * rows + r) * kCG,
-                  src_codes + (size_t)r * cbr + (size_t)g * kCG, kCG);
-      std::memcpy(dst_fields + ((size_t)g * rows + r) * kFG,
-                  src_fields + (size_t)r * fbr + (size_t)g * kFG, kFG);
+      std::memcpy(dst_codes + ((size_t)g * rows + r) * pg.cg,
+                  src_codes + (size_t)r * pg.cbr + (size_t)g * pg.cg, pg.cg);
+      std::memcpy(dst_fields + ((size_t)g * rows + r) * pg.fg,
+                  src_fields + (size_t)r * pg.fbr + (size_t)g * pg.fg, pg.fg);
     }
 }
-
-namespace {
-// Plane byte counts. Layout-independent — the colgroup permutation moves bytes, never counts.
-inline size_t plane_codes(uint64_t rows, uint64_t cols)  { return (size_t)rows * (cols / 2 * 5 / 8); }
-inline size_t plane_fields(uint64_t rows, uint64_t cols) { return (size_t)rows * (cols / 16 * 6 / 8); }
-inline uint32_t align256(size_t v) { return (uint32_t)((v + 255) & ~(size_t)255); }
-} // namespace
 
 bool expert_shard_layout(const AffLayerDesc& L, uint32_t parts, ExpertShardLayout* out) {
   if (!out || parts < 1) return false;
@@ -3404,6 +3759,7 @@ bool expert_shard_layout(const AffLayerDesc& L, uint32_t parts, ExpertShardLayou
   uint32_t off = 0;
   for (int i = 0; i < 3; ++i) {
     const uint64_t rows = ms[i]->rows, cols = ms[i]->cols;
+    const uint32_t q = ms[i]->quant;
     // gate and up shard by rows; down (i == 2) shards by columns.
     const uint64_t rs = (i == 2) ? rows : rows / parts;
     const uint64_t cs = (i == 2) ? cols / parts : cols;
@@ -3419,12 +3775,20 @@ bool expert_shard_layout(const AffLayerDesc& L, uint32_t parts, ExpertShardLayou
       if (cs % kEK) return false;
     } else {
       if (rows % parts) return false;
+      if (cols % kEK) return false;
     }
+    const ExpertPlaneGeom pg = expert_plane_geom(cs, q);
     S.rows[i] = (uint32_t)rs;
     S.cols[i] = (uint32_t)cs;
-    S.data_off[i] = off;   off = align256(off + plane_codes(rs, cs));
-    S.scale_off[i] = off;  off = align256(off + plane_fields(rs, cs));
-    S.rscale_off[i] = off; off = align256(off + (size_t)rs * 2);
+    S.quant[i] = q;
+    S.data_off[i] = off;   off = align256(off + plane_codes(rs, cs, q));
+    S.scale_off[i] = off;  off = align256(off + plane_fields(rs, cs, q));
+    if (pg.rscale_row_bytes) {
+      S.rscale_off[i] = off;
+      off = align256(off + (size_t)rs * pg.rscale_row_bytes);
+    } else {
+      S.rscale_off[i] = 0u;
+    }
   }
   S.stride = off;
   *out = S;
@@ -3433,10 +3797,10 @@ bool expert_shard_layout(const AffLayerDesc& L, uint32_t parts, ExpertShardLayou
 
 void expert_shard_host(const uint8_t* whole, const AffLayerDesc& L, const ExpertShardLayout& S,
                        uint32_t parts, uint32_t part, uint8_t* dst) {
-  constexpr uint32_t kCG = kEK / 16 * 5, kFG = kEK / 16 * 6 / 8;   // 20 and 3
   const AffMatrixDesc* ms[3] = {&L.gate, &L.up, &L.down};
   for (int i = 0; i < 3; ++i) {
     const uint32_t rows = (uint32_t)ms[i]->rows, cols = (uint32_t)ms[i]->cols;
+    const ExpertPlaneGeom pg = expert_plane_geom(cols, ms[i]->quant);
     const uint32_t ng = cols / kEK;
     const uint32_t rs = S.rows[i];
     const uint8_t* src_c = whole + ms[i]->data_off;
@@ -3445,19 +3809,24 @@ void expert_shard_host(const uint8_t* whole, const AffLayerDesc& L, const Expert
     if (i == 2) {
       // Column shard: a contiguous run of groups in BOTH planes, and every row scale.
       const uint32_t gs = ng / parts, g0 = part * gs;
-      std::memcpy(dst + S.data_off[i], src_c + (size_t)g0 * rows * kCG, (size_t)gs * rows * kCG);
-      std::memcpy(dst + S.scale_off[i], src_f + (size_t)g0 * rows * kFG, (size_t)gs * rows * kFG);
-      std::memcpy(dst + S.rscale_off[i], src_r, (size_t)rows * 2);
+      std::memcpy(dst + S.data_off[i], src_c + (size_t)g0 * rows * pg.cg, (size_t)gs * rows * pg.cg);
+      std::memcpy(dst + S.scale_off[i], src_f + (size_t)g0 * rows * pg.fg, (size_t)gs * rows * pg.fg);
+      if (pg.rscale_row_bytes) {
+        std::memcpy(dst + S.rscale_off[i], src_r, (size_t)rows * pg.rscale_row_bytes);
+      }
     } else {
       // Row shard: one span per group, since rows are the INNER index of a colgroup plane.
       const uint32_t r0 = part * rs;
       for (uint32_t g = 0; g < ng; ++g) {
-        std::memcpy(dst + S.data_off[i] + (size_t)g * rs * kCG,
-                    src_c + ((size_t)g * rows + r0) * kCG, (size_t)rs * kCG);
-        std::memcpy(dst + S.scale_off[i] + (size_t)g * rs * kFG,
-                    src_f + ((size_t)g * rows + r0) * kFG, (size_t)rs * kFG);
+        std::memcpy(dst + S.data_off[i] + (size_t)g * rs * pg.cg,
+                    src_c + ((size_t)g * rows + r0) * pg.cg, (size_t)rs * pg.cg);
+        std::memcpy(dst + S.scale_off[i] + (size_t)g * rs * pg.fg,
+                    src_f + ((size_t)g * rows + r0) * pg.fg, (size_t)rs * pg.fg);
       }
-      std::memcpy(dst + S.rscale_off[i], src_r + (size_t)r0 * 2, (size_t)rs * 2);
+      if (pg.rscale_row_bytes) {
+        std::memcpy(dst + S.rscale_off[i], src_r + (size_t)r0 * pg.rscale_row_bytes,
+                    (size_t)rs * pg.rscale_row_bytes);
+      }
     }
   }
 }
@@ -3465,27 +3834,27 @@ void expert_shard_host(const uint8_t* whole, const AffLayerDesc& L, const Expert
 size_t expert_shard_check_host(const uint8_t* raw, const AffLayerDesc& L,
                                const ExpertShardLayout& S, uint32_t parts, uint32_t part,
                                const uint8_t* shard) {
-  constexpr uint32_t kCG = kEK / 16 * 5, kFG = kEK / 16 * 6 / 8;
   const AffMatrixDesc* ms[3] = {&L.gate, &L.up, &L.down};
   size_t bad = 0;
   for (int i = 0; i < 3; ++i) {
     const uint32_t cols = (uint32_t)ms[i]->cols;
-    const uint32_t cbr = cols / 2 * 5 / 8, fbr = cols / 16 * 6 / 8;   // row-major bytes a row
+    const ExpertPlaneGeom pg = expert_plane_geom(cols, ms[i]->quant);
     const uint32_t rs = S.rows[i], ngs = S.cols[i] / kEK;
     // Where this shard's (group, row) sits in the ORIGINAL logical matrix.
     const uint32_t row0 = (i == 2) ? 0 : part * rs;
     const uint32_t grp0 = (i == 2) ? part * ngs : 0;
     for (uint32_t g = 0; g < ngs; ++g)
       for (uint32_t r = 0; r < rs; ++r) {
-        const uint8_t* ec = raw + ms[i]->data_off + (size_t)(row0 + r) * cbr + (size_t)(grp0 + g) * kCG;
-        const uint8_t* ef = raw + ms[i]->scale_off + (size_t)(row0 + r) * fbr + (size_t)(grp0 + g) * kFG;
-        const uint8_t* ac = shard + S.data_off[i] + ((size_t)g * rs + r) * kCG;
-        const uint8_t* af = shard + S.scale_off[i] + ((size_t)g * rs + r) * kFG;
-        if (std::memcmp(ec, ac, kCG)) ++bad;
-        if (std::memcmp(ef, af, kFG)) ++bad;
+        const uint8_t* ec = raw + ms[i]->data_off + (size_t)(row0 + r) * pg.cbr + (size_t)(grp0 + g) * pg.cg;
+        const uint8_t* ef = raw + ms[i]->scale_off + (size_t)(row0 + r) * pg.fbr + (size_t)(grp0 + g) * pg.fg;
+        const uint8_t* ac = shard + S.data_off[i] + ((size_t)g * rs + r) * pg.cg;
+        const uint8_t* af = shard + S.scale_off[i] + ((size_t)g * rs + r) * pg.fg;
+        if (std::memcmp(ec, ac, pg.cg)) ++bad;
+        if (std::memcmp(ef, af, pg.fg)) ++bad;
       }
-    if (std::memcmp(raw + ms[i]->rscale_off + (size_t)row0 * 2, shard + S.rscale_off[i],
-                    (size_t)rs * 2))
+    if (pg.rscale_row_bytes &&
+        std::memcmp(raw + ms[i]->rscale_off + (size_t)row0 * pg.rscale_row_bytes,
+                    shard + S.rscale_off[i], (size_t)rs * pg.rscale_row_bytes))
       ++bad;
   }
   return bad;
@@ -3496,11 +3865,11 @@ void expert_transpose_planes_host(uint8_t* buf, const AffLayerDesc& L,
   const AffMatrixDesc* ms[3] = {&L.gate, &L.up, &L.down};
   for (const AffMatrixDesc* d : ms) {
     const uint32_t rows = (uint32_t)d->rows, cols = (uint32_t)d->cols;
-    const size_t cbytes = (size_t)rows * (cols / 2 * 5 / 8);
-    const size_t fbytes = (size_t)rows * (cols / 16 * 6 / 8);
+    const size_t cbytes = plane_codes(rows, cols, d->quant);
+    const size_t fbytes = plane_fields(rows, cols, d->quant);
     scratch.resize(cbytes + fbytes);
     expert_transpose_plane_host(buf + d->data_off, buf + d->scale_off, scratch.data(),
-                                scratch.data() + cbytes, rows, cols);
+                                scratch.data() + cbytes, rows, cols, d->quant);
     std::memcpy(buf + d->data_off, scratch.data(), cbytes);
     std::memcpy(buf + d->scale_off, scratch.data() + cbytes, fbytes);
   }
@@ -3532,11 +3901,64 @@ inline bool pooled_mall_multi_enabled() {
   }());
 }
 
+static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
+                                       const uint8_t* x8, const float* xs, uint32_t rows,
+                                       uint32_t cols, float wscale, void* stream, bool y_bf16,
+                                       bool allow_recon, const ExpertTile* tiles2) {
+  const uint32_t ntiles = (max_nt + 15) / 16;
+  const bool recon_devplan = AFF_CACHED_ENV_BOOL(moe_recon_devplan, [] {
+    const char* s = std::getenv("AFF_MOE_RECON_DEVPLAN");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+  const uint32_t rcap = (allow_recon || recon_devplan) ? expert_recon_tiles() : 0u;
+  const uint32_t step = (ntiles > 1u && rcap > 0u && rcap < n_tiles) ? rcap : n_tiles;
+  const bool tr = expert_planes_are_colgroup_major();
+  const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
+                      ((uint64_t)rows * cols <= 0xffffff00ull);
+  const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
+  for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
+    const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
+    const ExpertTile* cur_tiles = tiles + t0;
+    const ExpertTile* cur_tiles2 = tiles2 ? (tiles2 + t0) : nullptr;
+#define AFF_MX1(NTV, MTV, TRV, V2V)                                                               \
+  do {                                                                                             \
+    hipLaunchKernelGGL((expert_gemm_mxfp4_wmma_kernel<NTV, MTV, TRV, V2V>),                        \
+                       dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), chunk_tiles,   \
+                            cur_tiles2 ? 2u : 1u),                                                 \
+                       dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale, rows,   \
+                       cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled);                      \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_MX2(NTV, MTV, TRV)                                                                    \
+  do {                                                                                             \
+    if (buf_v2 && ((MTV) == 2 || (TRV))) AFF_MX1(NTV, MTV, TRV, true);                             \
+    else                                 AFF_MX1(NTV, MTV, TRV, false);                            \
+  } while (0)
+#define AFF_MX(NTV, MTV)                                                                          \
+  do {                                                                                             \
+    if (tr) AFF_MX2(NTV, MTV, true); else AFF_MX2(NTV, MTV, false);                                \
+  } while (0)
+    if (ntiles <= 1) AFF_MX(1, 1);
+    else if (ntiles <= 2) AFF_MX(2, 2);
+    else if (ntiles <= 4) AFF_MX(4, 2);
+    else AFF_MX(8, 1);
+#undef AFF_MX
+#undef AFF_MX2
+#undef AFF_MX1
+  }
+}
+
 void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
                           const uint8_t* x8, const float* xs, const float* cb, uint32_t rows,
                           uint32_t cols, float wscale, void* stream, bool y_bf16,
-                          bool allow_recon, const ExpertTile* tiles2) {
+                          bool allow_recon, const ExpertTile* tiles2, uint32_t quant) {
   if (!n_tiles) return;
+  const uint32_t eff_q = quant ? quant : expert_wire_format();
+  if (eff_q == (uint32_t)AFF_MXFP4) {
+    expert_gemm_mxfp4_wmma_hip(tiles, n_tiles, max_nt, x8, xs, rows, cols, wscale, stream,
+                               y_bf16, allow_recon, tiles2);
+    return;
+  }
   const uint32_t ntiles = (max_nt + 15) / 16;
   const bool recon_devplan = AFF_CACHED_ENV_BOOL(moe_recon_devplan, [] {
     const char* s = std::getenv("AFF_MOE_RECON_DEVPLAN");
@@ -3549,7 +3971,9 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
   const uint32_t step = (ntiles > 1u && rcap > 0u && rcap < n_tiles) ? rcap : n_tiles;
   // The wire format follows the CONTAINER, not taste: each one needs its own codebook tensor. See
   // expert_wire_format_for_quant.
-  const uint32_t fmt = expert_wire_format();
+  const uint32_t fmt = (eff_q == (uint32_t)AFF_Q2P875 || eff_q == (uint32_t)AFF_Q2P875_Q4)
+                           ? expert_wire_format_for_quant(eff_q)
+                           : eff_q;
   const bool tr = expert_planes_are_colgroup_major();
   const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
                       ((uint64_t)rows * cols <= 0xffffff00ull);

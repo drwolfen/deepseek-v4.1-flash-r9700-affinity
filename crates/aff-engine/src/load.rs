@@ -7,6 +7,7 @@ use aff_engram::{EngramConsts, EngramTables};
 use aff_format::AffReader;
 use aff_quant::{
     bf16_dequant, bf16_to_float, expert_quant_spec, float_to_bf16, unpack_codebook_e4m3_quads,
+    Codebook,
 };
 use rayon::prelude::*;
 use std::ffi::CString;
@@ -225,18 +226,19 @@ impl Model {
         let meta = aff.meta().map_err(|e| e.to_string())?;
         let mut cfg = ModelConfig::from_json(meta).map_err(|e| e.to_string())?;
 
-        // Load __codebook tensor.
-        {
+        // Load __codebook tensor if any layer uses Q2P875 / Q2P875Q4.
+        let q2_quant = (0..aff.layer_count() as usize).find_map(|l| {
+            let d = aff.layer(l);
+            [d.gate.quant, d.up.quant, d.down.quant]
+                .into_iter()
+                .find(|&q| q == AffQuant::Q2P875 as u32 || q == AffQuant::Q2P875Q4 as u32)
+        });
+        if let Some(q) = q2_quant {
             let e = aff
                 .find_tensor("__codebook")
                 .ok_or_else(|| "container has no __codebook tensor".to_string())?;
             let raw = aff.tensor_data(e);
             let n = e.desc.rows * e.desc.cols;
-            let q = if aff.layer_count() > 0 {
-                aff.layer(0).gate.quant
-            } else {
-                0
-            };
             let spec = expert_quant_spec(q);
             if spec.pair == 4 {
                 let want = (spec.variants() as u64) * (spec.lut_size() as u64);
@@ -256,6 +258,13 @@ impl Model {
                 self.cb.pair = 2;
                 self.cb.v = floats.to_vec();
             }
+        } else {
+            self.cb = Codebook {
+                variants: 2,
+                k: 1024,
+                pair: 4,
+                v: Vec::new(),
+            };
         }
 
         let dops = self.dops;
@@ -766,5 +775,204 @@ impl Model {
         self.dspark_aff = Some(dspark_aff);
         self.dspark = d;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aff_core::format::{compute_expert_layout, AffMatrixDesc, ExpertGeometry};
+    use aff_format::{AffWriter, ExpertData, LayerDecl, MatrixData, TensorDecl};
+    use aff_quant::pack_codebook_e4m3_quads;
+
+    fn write_minimal_v41_container(
+        path: &Path,
+        geoms: &[ExpertGeometry],
+        include_codebook: bool,
+    ) {
+        let meta = format!(
+            r#"{{
+              "model_type": "deepseek_v41",
+              "text_config": {{
+                "num_hidden_layers": {},
+                "hidden_size": 128,
+                "num_attention_heads": 4,
+                "head_dim": 128,
+                "qk_rope_head_dim": 32,
+                "n_routed_experts": 1,
+                "num_experts_per_tok": 1,
+                "n_shared_experts": 1,
+                "moe_intermediate_size": 128,
+                "vocab_size": 16,
+                "q_lora_rank": 128,
+                "o_lora_rank": 128,
+                "o_groups": 1,
+                "hc_mult": 2,
+                "index_head_dim": 128,
+                "index_n_heads": 2,
+                "index_topk": 16,
+                "compress_ratios": [0, 1],
+                "kv_source_layer_ids": [1],
+                "index_source_layer_ids": [1],
+                "candidate_source_layer_id": 1,
+                "engram_layer_ids": []
+              }}
+            }}"#,
+            geoms.len()
+        );
+        let layers: Vec<LayerDecl> = geoms
+            .iter()
+            .map(|&geom| LayerDecl { n_experts: 1, geom })
+            .collect();
+
+        let mut td = vec![
+            TensorDecl { name: "token_embd".into(), rows: 16, cols: 128, quant: AffQuant::Bf16 },
+            TensorDecl { name: "output".into(), rows: 16, cols: 128, quant: AffQuant::Bf16 },
+            TensorDecl { name: "output_norm".into(), rows: 1, cols: 128, quant: AffQuant::F32 },
+        ];
+        if include_codebook {
+            td.push(TensorDecl { name: "__codebook".into(), rows: 1, cols: 2048, quant: AffQuant::F32 });
+        }
+        for l in 0..geoms.len() {
+            let p = format!("blk.{l}.");
+            td.extend([
+                TensorDecl { name: format!("{p}attn_norm"), rows: 1, cols: 128, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}ffn_norm"), rows: 1, cols: 128, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}attn_sinks"), rows: 1, cols: 4, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}attn_q_a"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}attn_q_b"), rows: 512, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}attn_kv"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}attn_out_a"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}attn_out_b"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}attn_q_norm"), rows: 1, cols: 128, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}attn_kv_norm"), rows: 1, cols: 128, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}ffn_gate_inp"), rows: 1, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}ffn_gate_bias"), rows: 1, cols: 1, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}ffn_gate_bias_vl"), rows: 1, cols: 1, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}shexp_gate"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}shexp_up"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}shexp_down"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}hc_attn_fn"), rows: 8, cols: 256, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}hc_attn_base"), rows: 1, cols: 8, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}hc_attn_scale"), rows: 1, cols: 3, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}hc_ffn_fn"), rows: 8, cols: 256, quant: AffQuant::Bf16 },
+                TensorDecl { name: format!("{p}hc_ffn_base"), rows: 1, cols: 8, quant: AffQuant::F32 },
+                TensorDecl { name: format!("{p}hc_ffn_scale"), rows: 1, cols: 3, quant: AffQuant::F32 },
+            ]);
+            if l == 1 {
+                td.extend([
+                    TensorDecl { name: format!("{p}comp_wkv"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                    TensorDecl { name: format!("{p}comp_norm"), rows: 1, cols: 128, quant: AffQuant::F32 },
+                    TensorDecl { name: format!("{p}idx_wk"), rows: 128, cols: 128, quant: AffQuant::Bf16 },
+                    TensorDecl { name: format!("{p}idx_k_norm"), rows: 1, cols: 128, quant: AffQuant::F32 },
+                    TensorDecl { name: format!("{p}idx_wq_b"), rows: 256, cols: 128, quant: AffQuant::Bf16 },
+                    TensorDecl { name: format!("{p}idx_proj"), rows: 2, cols: 128, quant: AffQuant::Bf16 },
+                ]);
+            }
+        }
+
+        let mut writer = AffWriter::begin(path, &meta, &layers, &td).unwrap();
+        for t in &td {
+            if t.name == "__codebook" {
+                let cb = Codebook {
+                    variants: 2,
+                    k: 1024,
+                    pair: 4,
+                    v: vec![0.125f32; 2 * 1024 * 4],
+                };
+                let packed = pack_codebook_e4m3_quads(&cb);
+                let mut bytes = Vec::with_capacity(packed.len() * 4);
+                for w in packed {
+                    bytes.extend_from_slice(&w.to_le_bytes());
+                }
+                writer
+                    .write_tensor(&t.name, &MatrixData { data: &bytes, scales: &[], rscales: &[] })
+                    .unwrap();
+            } else {
+                let bpe = if t.quant == AffQuant::F32 { 4 } else { 2 };
+                let zeros = vec![0u8; (t.rows * t.cols) as usize * bpe];
+                writer
+                    .write_tensor(&t.name, &MatrixData { data: &zeros, scales: &[], rscales: &[] })
+                    .unwrap();
+            }
+        }
+        for (l, geom) in geoms.iter().enumerate() {
+            let mut gd = AffMatrixDesc::default();
+            let mut ud = AffMatrixDesc::default();
+            let mut dd = AffMatrixDesc::default();
+            compute_expert_layout(geom, &mut gd, &mut ud, &mut dd);
+            let gz = vec![0u8; gd.data_size as usize];
+            let gs = vec![0u8; gd.scale_size as usize];
+            let gr = vec![0u8; gd.rscale_size as usize];
+            let uz = vec![0u8; ud.data_size as usize];
+            let us = vec![0u8; ud.scale_size as usize];
+            let ur = vec![0u8; ud.rscale_size as usize];
+            let dz = vec![0u8; dd.data_size as usize];
+            let ds = vec![0u8; dd.scale_size as usize];
+            let dr = vec![0u8; dd.rscale_size as usize];
+            writer
+                .write_expert(
+                    l as u32,
+                    0,
+                    &ExpertData {
+                        gate: MatrixData { data: &gz, scales: &gs, rscales: &gr },
+                        up: MatrixData { data: &uz, scales: &us, rscales: &ur },
+                        down: MatrixData { data: &dz, scales: &ds, rscales: &dr },
+                    },
+                )
+                .unwrap();
+        }
+        writer.finalize().unwrap();
+    }
+
+    #[test]
+    fn load_handles_all_mxfp4_and_heterogeneous_q2_layers() {
+        let dir = std::env::temp_dir().join(format!("aff_engine_load_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mxfp4_geom = ExpertGeometry {
+            hidden: 128,
+            intermediate: 128,
+            gate_q: AffQuant::MxFp4,
+            up_q: AffQuant::MxFp4,
+            down_q: AffQuant::MxFp4,
+        };
+        let mixed_geom = ExpertGeometry {
+            hidden: 128,
+            intermediate: 128,
+            gate_q: AffQuant::MxFp4,
+            up_q: AffQuant::MxFp4,
+            down_q: AffQuant::Q2P875Q4,
+        };
+
+        // 1. All-MXFP4 without __codebook.
+        let p1 = dir.join("all_mxfp4_nocb.aff");
+        write_minimal_v41_container(&p1, &[mxfp4_geom, mxfp4_geom], false);
+        let mut m1 = Model::new();
+        m1.load(&p1).unwrap();
+        assert!(m1.cb.v.is_empty());
+        assert_eq!(m1.cb.variants, 2);
+        assert_eq!(m1.cb.k, 1024);
+        assert_eq!(m1.cb.pair, 4);
+        assert_eq!(m1.expert_view(0, 0, 0).quant, AffQuant::MxFp4);
+
+        // 2. All-MXFP4 with __codebook still present.
+        let p2 = dir.join("all_mxfp4_cb.aff");
+        write_minimal_v41_container(&p2, &[mxfp4_geom, mxfp4_geom], true);
+        let mut m2 = Model::new();
+        m2.load(&p2).unwrap();
+        assert!(m2.cb.v.is_empty());
+
+        // 3. Layer 0 all-MXFP4, layer 1 down=Q2P875Q4 -> scans all layers & matrices, unpacks __codebook.
+        let p3 = dir.join("heterogeneous.aff");
+        write_minimal_v41_container(&p3, &[mxfp4_geom, mixed_geom], true);
+        let mut m3 = Model::new();
+        m3.load(&p3).unwrap();
+        assert_eq!(m3.cb.v.len(), 2 * 1024 * 4);
+        assert_eq!(m3.expert_view(0, 0, 0).quant, AffQuant::MxFp4);
+        assert_eq!(m3.expert_view(1, 0, 0).quant, AffQuant::MxFp4);
+        assert_eq!(m3.expert_view(1, 0, 2).quant, AffQuant::Q2P875Q4);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

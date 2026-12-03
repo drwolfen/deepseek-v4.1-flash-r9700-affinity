@@ -586,3 +586,169 @@ fn engram_hash_decode_and_resume_parity() {
     h_noseed.push(&ids[k_at..], k_at as u64, &mut out_noseed[k_at * cols..], None);
     assert_ne!(out_batch, out_noseed);
 }
+
+#[test]
+fn mxfp4_layers_reuse_aff_and_experts_from_roundtrip() {
+    use aff_safetensors::SafeTensorsFile;
+
+    let tmp = TempDir::new("mxfp4_reuse");
+    let ckpt_dir = tmp.0.join("ckpt");
+    fs::create_dir_all(&ckpt_dir).unwrap();
+    let imat_path = build_synthetic_v41_checkpoint(&ckpt_dir);
+
+    // 1. Base Q2P875Q4 container.
+    let base_aff = tmp.0.join("base.aff");
+    run_quantize(&QuantizeOptions {
+        src: ckpt_dir.clone(),
+        out: base_aff.clone(),
+        imat_path: Some(imat_path.clone()),
+        nthread: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let base_reader = AffReader::open(&base_aff).unwrap();
+
+    // 2. Direct mixed quantize: layer 0 has down=MxFp4 (via --mxfp4-down-layers 0),
+    //    layer 1 has gate/up/down=MxFp4 (via --mxfp4-layers 1).
+    let mixed_aff = tmp.0.join("mixed.aff");
+    run_quantize(&QuantizeOptions {
+        src: ckpt_dir.clone(),
+        out: mixed_aff.clone(),
+        imat_path: Some(imat_path.clone()),
+        nthread: 2,
+        mxfp4_layers: Some("1".into()),
+        mxfp4_down_layers: Some("0-1".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let mixed_reader = AffReader::open(&mixed_aff).unwrap();
+    assert_eq!(mixed_reader.layer(0).gate.quant, AffQuant::Q2P875Q4 as u32);
+    assert_eq!(mixed_reader.layer(0).up.quant, AffQuant::Q2P875Q4 as u32);
+    assert_eq!(mixed_reader.layer(0).down.quant, AffQuant::MxFp4 as u32);
+    assert_eq!(mixed_reader.layer(1).gate.quant, AffQuant::MxFp4 as u32);
+    assert_eq!(mixed_reader.layer(1).up.quant, AffQuant::MxFp4 as u32);
+    assert_eq!(mixed_reader.layer(1).down.quant, AffQuant::MxFp4 as u32);
+    assert!(mixed_reader.find_tensor("__codebook").is_some());
+
+    // Heterogeneous aff-info --experts lists distinct per-layer layouts.
+    let mixed_info = format_aff_info(&mixed_reader, "mixed.aff", true);
+    assert!(mixed_info.contains("expert 0 layout (layer 0)"));
+    assert!(mixed_info.contains("expert 0 layout (layer 1)"));
+    assert!(mixed_info.contains("q2p875q4"));
+    assert!(mixed_info.contains("mxfp4"));
+
+    // 3. --reuse-aff from base.aff -> reuse_mixed.aff with same layer overrides + --hadamard.
+    //    Hadamard must NOT touch MxFp4 matrices; Q2 matrices, dense tensors, __codebook, profile are copied verbatim.
+    let reuse_mixed_aff = tmp.0.join("reuse_mixed.aff");
+    run_quantize(&QuantizeOptions {
+        src: ckpt_dir.clone(),
+        out: reuse_mixed_aff.clone(),
+        nthread: 2,
+        use_hadamard: true,
+        mxfp4_layers: Some("1".into()),
+        mxfp4_down_layers: Some("0-1".into()),
+        reuse_aff: Some(base_aff.clone()),
+        ..Default::default()
+    })
+    .unwrap();
+    let reuse_reader = AffReader::open(&reuse_mixed_aff).unwrap();
+    assert_eq!(reuse_reader.profile().unwrap(), base_reader.profile().unwrap());
+    assert_eq!(
+        reuse_reader.tensor_data(reuse_reader.find_tensor("__codebook").unwrap()),
+        base_reader.tensor_data(base_reader.find_tensor("__codebook").unwrap())
+    );
+    for t in base_reader.tensors() {
+        let name = aff_tools::tensor_entry_name(t);
+        let rt = reuse_reader.find_tensor(name).unwrap();
+        assert_eq!(reuse_reader.tensor_data(rt), base_reader.tensor_data(t));
+        assert_eq!(reuse_reader.tensor_scales(rt), base_reader.tensor_scales(t));
+    }
+
+    // Verify layer 0 gate/up match base.aff verbatim, while MxFp4 matrices match safetensors raw bytes.
+    let shard1 = SafeTensorsFile::open(ckpt_dir.join("model-00002-of-00002.safetensors")).unwrap();
+    for e in 0..2u32 {
+        let base_ev = base_reader.expert(0, e);
+        let reuse_ev = reuse_reader.expert(0, e);
+        assert_eq!(reuse_ev.gate.data, base_ev.gate.data);
+        assert_eq!(reuse_ev.gate.scales, base_ev.gate.scales);
+        assert_eq!(reuse_ev.gate.rscales, base_ev.gate.rscales);
+        assert_eq!(reuse_ev.up.data, base_ev.up.data);
+        assert_eq!(reuse_ev.up.scales, base_ev.up.scales);
+        assert_eq!(reuse_ev.up.rscales, base_ev.up.rscales);
+
+        let w2_w = shard1.find(&format!("layers.0.ffn.experts.{e}.w2.weight")).unwrap();
+        let w2_s = shard1.find(&format!("layers.0.ffn.experts.{e}.w2.scale")).unwrap();
+        assert_eq!(reuse_ev.down.data, shard1.tensor_bytes(w2_w));
+        assert_eq!(reuse_ev.down.scales.unwrap(), shard1.tensor_bytes(w2_s));
+        assert!(reuse_ev.down.rscales.is_none());
+
+        let l1_reuse = reuse_reader.expert(1, e);
+        let l1_direct = mixed_reader.expert(1, e);
+        assert_eq!(l1_reuse.gate.data, l1_direct.gate.data);
+        assert_eq!(l1_reuse.gate.scales, l1_direct.gate.scales);
+        assert_eq!(l1_reuse.up.data, l1_direct.up.data);
+        assert_eq!(l1_reuse.down.data, l1_direct.down.data);
+    }
+
+    // 4. All-MXFP4 direct quantize (skips codebook fit & omits __codebook) + --experts-from with sz == 0 rscales.
+    let all_mxfp4_aff = tmp.0.join("all_mxfp4.aff");
+    run_quantize(&QuantizeOptions {
+        src: ckpt_dir.clone(),
+        out: all_mxfp4_aff.clone(),
+        imat_path: Some(imat_path.clone()),
+        nthread: 2,
+        mxfp4_layers: Some("0-1".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let all_reader = AffReader::open(&all_mxfp4_aff).unwrap();
+    assert!(all_reader.find_tensor("__codebook").is_none());
+    assert_eq!(all_reader.layer(0).gate.quant, AffQuant::MxFp4 as u32);
+    assert_eq!(all_reader.layer(1).down.quant, AffQuant::MxFp4 as u32);
+
+    let ex_dir = tmp.0.join("mxfp4_ex");
+    run_quantize(&QuantizeOptions {
+        src: ckpt_dir.clone(),
+        ex_dir: Some(ex_dir.clone()),
+        mxfp4_layers: Some("0-1".into()),
+        nthread: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let all_from_ex = tmp.0.join("all_mxfp4_exfrom.aff");
+    run_quantize(&QuantizeOptions {
+        src: ckpt_dir.clone(),
+        out: all_from_ex.clone(),
+        ex_from: Some(ex_dir),
+        mxfp4_layers: Some("0-1".into()),
+        nthread: 2,
+        ..Default::default()
+    })
+    .unwrap();
+    let ex_reader = AffReader::open(&all_from_ex).unwrap();
+    assert_eq!(
+        compute_exphash(&all_reader, None),
+        compute_exphash(&ex_reader, None)
+    );
+
+    // 5. Error reporting: non-deepseek_v41 checkpoint rejected by --reuse-aff.
+    let bad_ckpt = tmp.0.join("bad_ckpt");
+    fs::create_dir_all(&bad_ckpt).unwrap();
+    fs::write(
+        bad_ckpt.join("config.json"),
+        r#"{"model_type":"deepseek_v4","num_hidden_layers":2,"hidden_size":128,"moe_intermediate_size":128,"n_routed_experts":2}"#,
+    )
+    .unwrap();
+    let err = run_quantize(&QuantizeOptions {
+        src: bad_ckpt,
+        out: tmp.0.join("bad_out.aff"),
+        reuse_aff: Some(base_aff),
+        mxfp4_layers: Some("0".into()),
+        ..Default::default()
+    })
+    .unwrap_err();
+    match err {
+        aff_tools::ToolFailure::Fatal(msg) => assert!(msg.contains("deepseek_v41"), "msg={msg}"),
+        other => panic!("expected Fatal, got {other:?}"),
+    }
+}

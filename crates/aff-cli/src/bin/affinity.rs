@@ -260,13 +260,17 @@ fn main() -> ExitCode {
             .next()
             .unwrap_or(&args.model_path);
         let qname = if let Some(r) = model.reader() {
-            if r.layer_count() > 0 {
-                quant_info_u32(r.layer(0).gate.quant)
-                    .map_or("unknown", |qi| qi.name)
-                    .to_string()
-            } else {
-                String::new()
+            let mut names: Vec<&'static str> = Vec::new();
+            for l in 0..r.layer_count() as usize {
+                let ld = r.layer(l);
+                for q in [ld.gate.quant, ld.up.quant, ld.down.quant] {
+                    let qn = quant_info_u32(q).map_or("unknown", |qi| qi.name);
+                    if !names.contains(&qn) {
+                        names.push(qn);
+                    }
+                }
             }
+            names.join("+")
         } else {
             String::new()
         };
@@ -747,7 +751,10 @@ fn main() -> ExitCode {
         } else {
             c.n_expert_used
         };
-        let d_stride = d_reader.layer(0).stride;
+        let d_stride = (0..d_reader.layer_count() as usize)
+            .map(|l| d_reader.layer(l).stride)
+            .max()
+            .unwrap_or(0);
         let shard_gib = (d_stride as f64) / (ranks.max(1) as f64) / 1_073_741_824.0;
         let need = shard_gib * (d_n_expert as f64) * (n_stage as f64) * 1.005 + 0.01;
         const K_MIN_DRAFT_SLOTS: u32 = 8;
@@ -1040,10 +1047,13 @@ fn main() -> ExitCode {
                 let missing = dps.total_experts.saturating_sub(dps.resident_experts);
                 let ring = (c.dspark_block as u64) * (d_n_used as u64);
                 let stride = dp.pool_out_stride();
+                let d_tp = dp.devices().len() as u32;
+                let dr_layers: Vec<_> = (0..dr.layer_count() as usize).map(|l| *dr.layer(l)).collect();
+                let d_layer_strides = aff_placement::policy::compute_layer_out_strides(&dr_layers, d_tp);
                 let mut dpool = Box::new(HostExpertPool::new());
                 let dp_tf_addr = dp.as_mut_ptr() as usize;
                 let dp_ro_addr = dp.as_ptr() as usize;
-                let init_res = dpool.init(
+                let init_res = dpool.init_with_layer_strides(
                     dr,
                     (missing + ring) * stride,
                     |l, e| !unsafe { (&*(dp_ro_addr as *const PlacementHandle)).resident(l, e) },
@@ -1059,6 +1069,7 @@ fn main() -> ExitCode {
                             );
                         }
                     }),
+                    Some(&d_layer_strides),
                     stride,
                     ring,
                     (args.host_pool_reserve_mib * 1_048_576.0) as u64,
@@ -1116,7 +1127,14 @@ fn main() -> ExitCode {
                 ceiling
             };
             let pool_full_env = env_bool_default_on("AFF_POOL_FULL");
-            let full_need = (c.n_layer as u64) * (c.n_expert as u64) * placement.pool_out_stride();
+            let tp_devs = placement.devices().len() as u32;
+            let layer_descs: Vec<_> = (0..c.n_layer as usize).map(|l| *reader.layer(l)).collect();
+            let layer_out_strides =
+                aff_placement::policy::compute_layer_out_strides(&layer_descs, tp_devs);
+            let full_need: u64 = layer_out_strides
+                .iter()
+                .map(|&s| (c.n_expert as u64).saturating_mul(s))
+                .sum();
             let eff_budget = if reserve != 0 && ceiling != 0 && budget > ceiling {
                 ceiling
             } else {
@@ -1147,7 +1165,7 @@ fn main() -> ExitCode {
             let stride = placement.pool_out_stride();
             let plc_tf_addr = placement.as_mut_ptr() as usize;
             let plc_ro_addr = placement.as_ptr() as usize;
-            let hp_res = hp.init(
+            let hp_res = hp.init_with_layer_strides(
                 reader,
                 budget,
                 |l, e| {
@@ -1166,6 +1184,7 @@ fn main() -> ExitCode {
                         );
                     }
                 }),
+                Some(&layer_out_strides),
                 stride,
                 n_stage_pool,
                 reserve,

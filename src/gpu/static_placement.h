@@ -74,6 +74,8 @@ struct HostPoolView {
   bool (*fetch)(const void* ctx, uint32_t layer, uint32_t expert, uint8_t* dst,
                 size_t dst_cap) = nullptr;
   void (*bind)(void* ctx, uint32_t layer, uint32_t expert, int64_t slot) = nullptr;
+  const uint64_t* layer_out_stride_ro = nullptr;
+  const uint64_t* byte_off_ro         = nullptr;
 };
 
 // ---- the placement engine's configuration ------------------------------------------------------
@@ -263,6 +265,7 @@ public:
   // HostExpertPool::init. Call them after init() and before the pool is built.
   static void pool_tf(void* ctx, uint32_t layer, const uint8_t* src, uint8_t* dst);
   uint64_t pool_out_stride() const;
+  uint64_t pool_out_stride(uint32_t layer) const;
 
   // Card `dv`'s shard of a NON-resident expert as a DEVICE-VISIBLE address, which is the pointer a
   // zero-copy tile carries. Null when the expert is not pooled (the SSD tier) or the pool was never
@@ -565,13 +568,22 @@ private:
   uint32_t tp_parts_ = 1;
 
   ExpertShardLayout shard_{};
+  std::vector<ExpertShardLayout> layer_shards_;
+  std::vector<uint32_t> layer_cls_;
+  uint32_t n_cls_ = 0;
+  std::vector<uint64_t> cls_stride_;
+  std::vector<uint32_t> cls_shadow_;
+  uint64_t max_slot_stride_ = 0;
+  uint64_t max_disk_stride_ = 0;
   // The intermediate width one card sees. Every caller passes the model's `moe_inter`; the split
   // is StaticPlacement's own business and stops here rather than being threaded through the engine.
   uint32_t shard_inter(uint32_t inter) const { return inter / tp_parts_; }
-  // Bytes one slab slot spans: a shard with the TP split on, a whole expert without it. ONE
-  // definition, because the mover's copy size, the offset it reads the pool at and the
-  // `offset_of_` it publishes must agree, and they are written in three different functions.
+  // Bytes one slab slot spans: max across classes, or per-layer via slot_stride(layer).
   uint64_t slot_stride() const;
+  uint64_t slot_stride(uint32_t layer) const;
+  uint32_t layer_class(uint32_t layer) const noexcept {
+    return layer < layer_cls_.size() ? layer_cls_[layer] : 0u;
+  }
   std::vector<int> devs_;
   HostPoolView pool_view_;
   // The pool's base as the CARDS see it. On ROCm this is the host address itself, but going through
@@ -594,6 +606,11 @@ private:
   inline uint64_t pool_bytes() const noexcept { return pool_view_.bytes; }
   inline uint64_t pool_stride() const noexcept { return pool_view_.stride; }
   inline uint64_t pool_out_stride_val() const noexcept { return pool_view_.out_stride; }
+  inline uint64_t pool_out_stride_for(uint32_t layer) const noexcept {
+    if (pool_view_.layer_out_stride_ro && layer < pool_view_.n_layer)
+      return pool_view_.layer_out_stride_ro[layer];
+    return pool_view_.out_stride;
+  }
   inline uint64_t pool_stage_slots() const noexcept { return pool_view_.n_stage; }
   inline int64_t pool_slot_of(uint32_t layer, uint32_t expert) const noexcept {
     if (!pool_view_.base || !pool_view_.slots_ro ||
@@ -606,6 +623,12 @@ private:
     return pool_view_.base + (uint64_t)slot * pool_view_.out_stride;
   }
   inline const uint8_t* pool_resident(uint32_t layer, uint32_t expert) const noexcept {
+    if (!pool_view_.base || layer >= pool_view_.n_layer || expert >= pool_view_.n_expert)
+      return nullptr;
+    if (pool_view_.byte_off_ro) {
+      const uint64_t off = pool_view_.byte_off_ro[(size_t)layer * pool_view_.n_expert + expert];
+      return off == UINT64_MAX ? nullptr : pool_view_.base + off;
+    }
     const int64_t s = pool_slot_of(layer, expert);
     return s < 0 ? nullptr : pool_view_.base + (uint64_t)s * pool_view_.out_stride;
   }
@@ -641,6 +664,10 @@ private:
                    bool from_ring);
   void engine_retire(void* const* streams);
   bool engine_issue(uint32_t idx, bool promote, void* const* streams);
+  bool pick_same_class(uint32_t* promote, uint32_t* demote) const;
+  bool pick_demand_same_class(uint32_t* promote, uint32_t* demote);
+  bool pick_hint_same_class(uint32_t idx, uint32_t* demote, const uint32_t* protect_list,
+                            uint32_t n_protect) const;
 
   // Lazily allocated per card, for run_batch_device: one layer's worth of token ids and router
   // weights uploaded in a single copy.
@@ -684,8 +711,13 @@ private:
   std::vector<uint64_t> bonus_full_bytes_;
   std::vector<uint64_t> full_bytes_;
   std::vector<uint64_t> startup_reserve_bytes_;
-  std::vector<uint32_t> elastic_evicted_;
-  std::vector<std::vector<uint32_t>> card_slot_owner_;
+  std::vector<std::vector<uint64_t>> cls_base_;
+  std::vector<std::vector<uint64_t>> cls_full_slots_;
+  std::vector<std::vector<uint64_t>> cls_active_slots_;
+  std::vector<std::vector<std::vector<uint32_t>>> cls_slot_owner_;
+  std::vector<std::vector<uint64_t>> bonus_cls_base_;
+  std::vector<std::vector<uint64_t>> bonus_cls_full_slots_;
+  std::vector<std::vector<uint32_t>> elastic_evicted_cls_;
   std::vector<uint8_t> elastic_split_protected_;
   int64_t last_reserve_mib_ = 0;
   mutable std::mutex elastic_mu_;

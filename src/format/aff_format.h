@@ -80,6 +80,9 @@ enum AffQuant : uint32_t {
   // placement, streaming, the reader and every size calculation are untouched; only the decode
   // differs.
   AFF_Q2P875_Q4 = 33,
+  // Lossless OCP MXFP4 as shipped in DeepSeek checkpoints: 32-element block, 16 bytes packed
+  // E2M1 nibbles (LowFirst) + 1 byte UE8M0 scale, no per-row scale (4.25 bpw).
+  AFF_MXFP4     = 34,
 };
 
 // The IQ_K family uses a 256-weight SUPER-BLOCK with sub-block scales every 32 weights, plus a
@@ -119,6 +122,7 @@ inline constexpr AffQuantInfo kQuantTable[] = {
   // Identical geometry on purpose — see the enum. 64 codes of 10 bits is the same 80 bytes that 128
   // codes of 5 bits are, so every offset, stride and slab size in the engine is unchanged.
   { AFF_Q2P875_Q4,"q2p875q4", 256,  80, 12, 2 },  // (80+12)*8/256 = 2.875 bpw, + row bf16
+  { AFF_MXFP4,    "mxfp4",     32,  16,  1, 0 },  // (16+1)*8/32   = 4.25 bpw, no row scale
 };
 
 const AffQuantInfo* quant_info(AffQuant q) noexcept;

@@ -100,21 +100,33 @@ public:
   bool init(const AffReader* aff, uint64_t budget_bytes, Wanted wanted, void* wanted_ctx,
             uint32_t n_layer, uint32_t n_expert, std::string* err,
             Transform tf = nullptr, void* tf_ctx = nullptr, uint64_t out_stride = 0,
-            uint64_t n_stage = 0, uint64_t reserve_bytes = 0);
+            uint64_t n_stage = 0, uint64_t reserve_bytes = 0,
+            const uint64_t* layer_out_strides = nullptr);
 
   bool enabled() const { return base_ != nullptr; }
-  // The CONTAINER's expert stride — what `fetch` writes and what the transform reads.
+  // The CONTAINER's expert stride — max across layers, or per-layer via layer_stride(layer).
   uint64_t stride() const { return stride_; }
-  // The POOL's slot stride, which is the transform's output size and differs from the above
-  // whenever the pool holds shards. `resident()` is spaced by this.
+  uint64_t layer_stride(uint32_t layer) const noexcept {
+    return layer < layer_stride_.size() ? layer_stride_[layer] : stride_;
+  }
+  // The POOL's slot stride — max across layers, or per-layer via layer_out_stride(layer).
   uint64_t out_stride() const { return out_stride_; }
+  uint64_t layer_out_stride(uint32_t layer) const noexcept {
+    return layer < layer_out_stride_.size() ? layer_out_stride_[layer] : out_stride_;
+  }
+  bool tight_packed() const noexcept { return tight_packed_; }
   // The expert's bytes in RAM, or null when it is not pooled. Whatever `tf` produced — which under
   // the shipped placement is a VRAM slab's layout, not the container's, so the container's own
   // descriptors do NOT address it. Same contract as the slab, deliberately, because that is what
   // makes a pooled expert dispatchable without a copy.
   const uint8_t* resident(uint32_t layer, uint32_t expert) const noexcept {
-    if (!base_) return nullptr;
-    const int64_t s = slot_[(size_t)layer * n_expert_ + expert];
+    if (!base_ || layer >= n_layer_ || expert >= n_expert_) return nullptr;
+    const size_t idx = (size_t)layer * n_expert_ + expert;
+    if (!byte_off_.empty()) {
+      const uint64_t off = byte_off_[idx];
+      return off == UINT64_MAX ? nullptr : base_ + off;
+    }
+    const int64_t s = slot_[idx];
     return s < 0 ? nullptr : base_ + (uint64_t)s * out_stride_;
   }
 
@@ -135,15 +147,23 @@ public:
   // Writable, because a demotion DMAs into it. Null for an out-of-range slot rather than an address
   // just past the pool, which is the shape of bug that reads as a corrupted expert three layers on.
   uint8_t* slot_base(int64_t slot) const noexcept {
-    if (!base_ || slot < 0 || (uint64_t)slot >= slots()) return nullptr;
+    if (!base_ || tight_packed_ || slot < 0 || (uint64_t)slot >= slots()) return nullptr;
     return base_ + (uint64_t)slot * out_stride_;
   }
-  uint64_t slots() const noexcept { return out_stride_ ? alloc_bytes_ / out_stride_ : 0; }
+  uint64_t slots() const noexcept {
+    if (tight_packed_) return stage0_;
+    return out_stride_ ? alloc_bytes_ / out_stride_ : 0;
+  }
   // `slot < 0` clears. The caller owns the invariant that a slot holds at most one expert; this
   // does not check, because the engine's free list is what enforces it and a second opinion here
   // would only be a second thing to keep in sync.
   void bind(uint32_t layer, uint32_t expert, int64_t slot) noexcept {
-    if (base_) slot_[(size_t)layer * n_expert_ + expert] = slot;
+    if (!base_ || layer >= n_layer_ || expert >= n_expert_) return;
+    const size_t idx = (size_t)layer * n_expert_ + expert;
+    slot_[idx] = slot;
+    if (!tight_packed_ && !byte_off_.empty()) {
+      byte_off_[idx] = slot < 0 ? UINT64_MAX : (uint64_t)slot * out_stride_;
+    }
   }
 
   // The SSD tier: read one expert into `dst`, which must hold stride() bytes. Explicit, counted,
@@ -176,6 +196,12 @@ public:
   uint32_t n_expert() const noexcept { return n_expert_; }
   uint64_t stage0() const noexcept { return stage0_; }
   const int64_t* slots_data() const noexcept { return slot_.empty() ? nullptr : slot_.data(); }
+  const uint64_t* layer_out_strides_data() const noexcept {
+    return layer_out_stride_.empty() ? nullptr : layer_out_stride_.data();
+  }
+  const uint64_t* byte_off_data() const noexcept {
+    return byte_off_.empty() ? nullptr : byte_off_.data();
+  }
 
   const HostPoolStats& stats() const {
     st_.ssd_reads = ssd_reads_.load(std::memory_order_relaxed);
@@ -188,7 +214,11 @@ private:
   uint64_t alloc_bytes_ = 0, stride_ = 0, out_stride_ = 0;
   uint32_t n_layer_ = 0, n_expert_ = 0;
   uint64_t n_stage_ = 0, stage0_ = 0;         // staging slots, and the slot index they start at
+  bool tight_packed_ = false;
+  std::vector<uint64_t> layer_stride_;
+  std::vector<uint64_t> layer_out_stride_;
   std::vector<int64_t> slot_;                 // (layer*n_expert + e) -> pool slot, or -1
+  std::vector<uint64_t> byte_off_;            // (layer*n_expert + e) -> byte offset, or UINT64_MAX
   mutable std::atomic<uint64_t> ssd_reads_{0};
   mutable HostPoolStats st_;
 };
