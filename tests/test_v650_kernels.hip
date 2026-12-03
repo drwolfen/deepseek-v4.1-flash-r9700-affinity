@@ -773,8 +773,14 @@ int child_run_head_sample_fp8(const char* out_path) {
   const uint32_t n = 5u;
 
   std::vector<uint16_t> w_out((size_t)vocab * n_embd);
-  for (size_t i = 0; i < w_out.size(); ++i) {
-    w_out[i] = f32_to_bf16_cpu(0.05f * std::sin((float)((i % 389u) + 1u) * 0.11f));
+  for (uint32_t r = 0; r < vocab; ++r) {
+    // Distinct per-row signal across both GPU0 [0..1024) and GPU1 [1024..2048) bands so top-k order
+    // does not sit on exact periodic ties while still heavily exercising BF16 P2P band [1024..2048).
+    const float band_boost = (r >= vocab / 2u) ? (0.35f + 0.008f * (float)(r % 97u)) : 0.0f;
+    for (uint32_t c = 0; c < n_embd; ++c) {
+      const float base = 0.04f * std::sin((float)(((size_t)r * 17u + c * 31u) % 389u + 1u) * 0.11f);
+      w_out[(size_t)r * n_embd + c] = f32_to_bf16_cpu((c < 16u) ? (base + band_boost) : base);
+    }
   }
 
   aff::DenseGpu dg;
@@ -790,15 +796,20 @@ int child_run_head_sample_fp8(const char* out_path) {
   assert(h_out >= 0);
 
   std::vector<float> emb((size_t)n * n_embd);
-  for (size_t i = 0; i < emb.size(); ++i) {
-    emb[i] = 0.3f * std::cos((float)((i % 271u) + 1u) * 0.09f);
+  for (uint32_t t = 0; t < n; ++t) {
+    for (uint32_t c = 0; c < n_embd; ++c) {
+      const float v = (c < 16u) ? (0.45f + 0.03f * (float)t)
+                                : 0.2f * std::cos((float)(((size_t)t * 43u + c * 13u) % 271u + 1u) * 0.09f);
+      emb[(size_t)t * n_embd + c] = v;
+    }
   }
   assert(bops.begin(bops.ctx, n, 0u, emb.data(), n_embd, n_hc));
 
   std::vector<uint32_t> query(n);
   std::vector<float> u(2u * n);
   for (uint32_t i = 0; i < n; ++i) {
-    query[i] = (i * 317u + 19u) % vocab;
+    // Include queries inside GPU1's BF16 P2P band [1024..2048).
+    query[i] = (vocab / 2u) + ((i * 97u + 12u) % (vocab / 2u));
     u[2u * i] = 0.17f + 0.13f * (float)i;
     u[2u * i + 1u] = 0.23f + 0.11f * (float)i;
   }
