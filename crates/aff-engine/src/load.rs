@@ -633,8 +633,11 @@ impl Model {
             .ok_or_else(|| "model must be loaded before load_dspark".to_string())?;
         let dspark_aff = AffReader::open(path).map_err(|e| e.to_string())?;
 
-        // Verify identical __codebook bytes when main container has one; otherwise load DSpark's own Q2 codebook.
-        if let Some(a) = main_aff.find_tensor("__codebook") {
+        // Verify identical __codebook bytes when main container uses Q2; otherwise load DSpark's own Q2 codebook.
+        if !self.cb.v.is_empty() {
+            let a = main_aff
+                .find_tensor("__codebook")
+                .ok_or_else(|| "one of the containers has no __codebook".to_string())?;
             let c = dspark_aff
                 .find_tensor("__codebook")
                 .ok_or_else(|| "one of the containers has no __codebook".to_string())?;
