@@ -277,24 +277,33 @@ int child_run_moe_batch(const char* out_path, bool also_verify_fp4_gemm) {
       }
     }
 
-    std::vector<float*> d_x(R, nullptr), d_block(R, nullptr);
+    std::vector<float*> d_x(R, nullptr), d_block(R, nullptr), d_wt(R, nullptr);
+    std::vector<uint32_t*> d_sel(R, nullptr);
     std::vector<const float*> dx_ro(R, nullptr);
+    std::vector<aff::StaticPlacement::RouteDev> routes(R);
     for (size_t d = 0; d < R; ++d) {
       assert(hipSetDevice(dev_ids[d]) == hipSuccess);
       assert(hipMalloc(&d_x[d], h_x.size() * sizeof(float)) == hipSuccess);
       assert(hipMalloc(&d_block[d], h_x.size() * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_sel[d], h_sel.size() * sizeof(uint32_t)) == hipSuccess);
+      assert(hipMalloc(&d_wt[d], h_wt.size() * sizeof(float)) == hipSuccess);
       assert(hipMemcpy(d_x[d], h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice) ==
              hipSuccess);
       assert(hipMemset(d_block[d], 0, h_x.size() * sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_sel[d], h_sel.data(), h_sel.size() * sizeof(uint32_t),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_wt[d], h_wt.data(), h_wt.size() * sizeof(float),
+                       hipMemcpyHostToDevice) == hipSuccess);
       dx_ro[d] = d_x[d];
+      routes[d] = aff::StaticPlacement::RouteDev{d_sel[d], d_wt[d], nullptr};
     }
 
     std::vector<uint8_t> handled((size_t)nb * k, 0u);
     const uint32_t taken =
         sp.run_batch_device(0u, h_sel.data(), h_wt.data(), nb, k, dx_ro.data(), d_block.data(), nb,
                             (uint32_t)hidden, (uint32_t)inter, 7.0f, cst_ptrs.data(),
-                            handled.data());
-    assert(taken == nb * k);
+                            handled.data(), routes.data());
+    assert(taken == (uint32_t)(R * nb * k));
     for (uint8_t h : handled) assert(h == 1u);
 
     for (size_t d = 0; d < R; ++d) {
@@ -314,6 +323,8 @@ int child_run_moe_batch(const char* out_path, bool also_verify_fp4_gemm) {
       assert(hipSetDevice(dev_ids[d]) == hipSuccess);
       (void)hipFree(d_x[d]);
       (void)hipFree(d_block[d]);
+      (void)hipFree(d_sel[d]);
+      (void)hipFree(d_wt[d]);
     }
   }
 
