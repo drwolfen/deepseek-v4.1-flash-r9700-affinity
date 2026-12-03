@@ -1062,6 +1062,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
   const uint32_t tok0 = wmma::frag_c(lane);
 
   constexpr bool kCacheXRow = (NT <= 4u);
+  constexpr bool kCompactLoop = (NT >= 8u && !TR);
   uint32_t xrow_off[kCacheXRow ? NT : 1u];
   if constexpr (kCacheXRow) {
 #pragma unroll
@@ -1182,7 +1183,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
 
   auto stage_b = [&](uint32_t buf, uint32_t c0) {
     uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
-    for (uint32_t idx = tid; idx < NT * 16 * 2; idx += kEThreads) {
+    auto copy_half = [&](uint32_t idx) {
       const uint32_t sn = idx >> 1, sk = (idx & 1u) * 32;
       const bool live = sn < nt && c0 + sk + 32 <= cols;
       uint4 v = make_uint4(0, 0, 0, 0), w = make_uint4(0, 0, 0, 0);
@@ -1198,6 +1199,12 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
         const uint32_t k = sk + g * 8;
         *(uint2*)(s_b + sn * kEPitch + k) = gr[g];
       }
+    };
+    if constexpr (kCompactLoop) {
+#pragma unroll 1
+      for (uint32_t idx = tid; idx < NT * 16 * 2; idx += kEThreads) copy_half(idx);
+    } else {
+      for (uint32_t idx = tid; idx < NT * 16 * 2; idx += kEThreads) copy_half(idx);
     }
   };
 
@@ -1211,9 +1218,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     const uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
     const uint16_t* const s_sc = s_sc_all + (size_t)(kSingleA ? 0u : buf) * kEM;
     const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
-#pragma unroll
-    for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
-      float xs_loc[kJG];
+    auto load_xs = [&](uint32_t j0, float (&xs_loc)[kJG]) {
       if constexpr (!kCacheXRow) {
 #pragma unroll
         for (uint32_t jj = 0; jj < kJG; ++jj) {
@@ -1221,40 +1226,58 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
           xs_loc[jj] = (t < nt) ? as_global(xs)[(size_t)s_tok[t] * sc_cols + kb] : 0.0f;
         }
       }
+    };
+    auto mma_slice = [&](uint32_t j0, uint32_t h32, const float (&xs_loc)[kJG]) {
+      wmma::f8v acc[MT][kJG];
 #pragma unroll
-      for (uint32_t h32 = 0; h32 < 2u; ++h32) {
-        wmma::f8v acc[MT][kJG];
+      for (uint32_t kk = 0; kk < 2u; ++kk) {
+        const uint32_t ks = h32 * 32u + kk * 16u;
+        wmma::i2v af[MT];
 #pragma unroll
-        for (uint32_t kk = 0; kk < 2u; ++kk) {
-          const uint32_t ks = h32 * 32u + kk * 16u;
-          wmma::i2v af[MT];
+        for (uint32_t i = 0; i < MT; ++i)
+          af[i] = load_efrag(s_a, (wave * MT + i) * 16u, ks, lane);
+#pragma unroll
+        for (uint32_t jj = 0; jj < kJG; ++jj) {
+          const wmma::i2v bf = load_efrag(s_b, (j0 + jj) * 16u, ks, lane);
 #pragma unroll
           for (uint32_t i = 0; i < MT; ++i)
-            af[i] = load_efrag(s_a, (wave * MT + i) * 16u, ks, lane);
+            acc[i][jj] = wmma::mma_fp8(af[i], bf, kk == 0u ? zero8 : acc[i][jj]);
+        }
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < MT; ++i) {
+        const uint32_t sc_base = (wave * MT + i) * 16u + (lane >> 4) * 8u;
+#pragma unroll
+        for (uint32_t q = 0; q < 8u; ++q) {
+          const uint32_t sc16 = s_sc[sc_base + q];
+          const uint32_t e = h32 == 0u ? (sc16 & 0xFFu) : (sc16 >> 8);
+          const float w_sc = e8m0_to_f32(e);
 #pragma unroll
           for (uint32_t jj = 0; jj < kJG; ++jj) {
-            const wmma::i2v bf = load_efrag(s_b, (j0 + jj) * 16u, ks, lane);
-#pragma unroll
-            for (uint32_t i = 0; i < MT; ++i)
-              acc[i][jj] = wmma::mma_fp8(af[i], bf, kk == 0u ? zero8 : acc[i][jj]);
+            const float xsv = kCacheXRow ? xs_cur[j0 + jj] : xs_loc[jj];
+            const float s = w_sc * xsv;
+            out[i][j0 + jj][q] = __builtin_fmaf(acc[i][jj][q], s, out[i][j0 + jj][q]);
           }
         }
+      }
+    };
+    if constexpr (kCompactLoop) {
+#pragma unroll 1
+      for (uint32_t h32 = 0; h32 < 2u; ++h32) {
 #pragma unroll
-        for (uint32_t i = 0; i < MT; ++i) {
-          const uint32_t sc_base = (wave * MT + i) * 16u + (lane >> 4) * 8u;
-#pragma unroll
-          for (uint32_t q = 0; q < 8u; ++q) {
-            const uint32_t sc16 = s_sc[sc_base + q];
-            const uint32_t e = h32 == 0u ? (sc16 & 0xFFu) : (sc16 >> 8);
-            const float w_sc = e8m0_to_f32(e);
-#pragma unroll
-            for (uint32_t jj = 0; jj < kJG; ++jj) {
-              const float xsv = kCacheXRow ? xs_cur[j0 + jj] : xs_loc[jj];
-              const float s = w_sc * xsv;
-              out[i][j0 + jj][q] = __builtin_fmaf(acc[i][jj][q], s, out[i][j0 + jj][q]);
-            }
-          }
+        for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
+          float xs_loc[kJG];
+          load_xs(j0, xs_loc);
+          mma_slice(j0, h32, xs_loc);
         }
+      }
+    } else {
+#pragma unroll
+      for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
+        float xs_loc[kJG];
+        load_xs(j0, xs_loc);
+#pragma unroll
+        for (uint32_t h32 = 0; h32 < 2u; ++h32) mma_slice(j0, h32, xs_loc);
       }
     }
   };
@@ -1284,6 +1307,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
       else if constexpr (!kSingleA) stage_a(1, c0 + kEK);
       stage_b(1, c0 + kEK);
     }
+    if constexpr (kCompactLoop) asm volatile("" ::: "memory");
     mma_half(0, kb, xs_cur);
     if (c0 + kEK < cols) {
       if constexpr (kPrefA) decode_store_a(1, p1);
@@ -1295,6 +1319,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
         else if constexpr (!kSingleA) stage_a(0, c0 + 128);
         stage_b(0, c0 + 128);
       }
+      if constexpr (kCompactLoop) asm volatile("" ::: "memory");
       mma_half(1, kb, xs_cur);
       if constexpr (kPrefA) {
         if (c0 + 128 < cols) decode_store_a(0, p0);
@@ -3946,8 +3971,12 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
   } while (0)
 #define AFF_MX2(NTV, MTV, TRV)                                                                    \
   do {                                                                                             \
-    if (buf_v2 && ((MTV) == 2 || (TRV))) AFF_MX1(NTV, MTV, TRV, true);                             \
-    else                                 AFF_MX1(NTV, MTV, TRV, false);                            \
+    if constexpr ((MTV) == 2 || (TRV)) {                                                           \
+      if (buf_v2) AFF_MX1(NTV, MTV, TRV, true);                                                    \
+      else        AFF_MX1(NTV, MTV, TRV, false);                                                   \
+    } else {                                                                                       \
+      AFF_MX1(NTV, MTV, TRV, false);                                                               \
+    }                                                                                              \
   } while (0)
 #define AFF_MX(NTV, MTV)                                                                          \
   do {                                                                                             \
