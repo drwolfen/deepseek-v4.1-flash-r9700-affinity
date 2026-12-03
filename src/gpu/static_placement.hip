@@ -3915,11 +3915,30 @@ void StaticPlacement::engine_tick(uint32_t layer, const uint32_t* sel, size_t to
     if (!got) { ++estats_.refused; break; }
     const uint32_t uc = layer_class(up / n_expert_);
     bool moved = false;
-    if (uc < I.free_slab_cls.size() && !I.free_slab_cls[uc].empty())
-      moved |= engine_issue(up, /*promote=*/true, streams);
-    else ++estats_.starved_slab;
-    if (pool_full_ || !I.free_pool.empty()) moved |= engine_issue(down, /*promote=*/false, streams);
-    else ++estats_.starved_pool;
+    if (pool_full_) {
+      if (uc >= I.free_slab_cls.size() || I.free_slab_cls[uc].empty()) {
+        ++estats_.starved_slab;
+        break;
+      }
+      uint32_t free_mv = 0;
+      for (const Impl::Move& M : I.moves) {
+        if (M.state == Impl::Move::State::Free && ++free_mv >= 2u) break;
+      }
+      if (free_mv < 2u) {
+        ++estats_.no_slot;
+        break;
+      }
+      if (engine_issue(up, /*promote=*/true, streams)) {
+        moved = true;
+        (void)engine_issue(down, /*promote=*/false, streams);
+      }
+    } else {
+      if (uc < I.free_slab_cls.size() && !I.free_slab_cls[uc].empty())
+        moved |= engine_issue(up, /*promote=*/true, streams);
+      else ++estats_.starved_slab;
+      if (!I.free_pool.empty()) moved |= engine_issue(down, /*promote=*/false, streams);
+      else ++estats_.starved_pool;
+    }
     if (!moved) break;
   }
 }
@@ -6370,6 +6389,53 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             refill_slots.push_back(s);
           }
         }
+        if (engine_on_ && have_fs && keep_shadow > 0u && I.free_slab_cls[c].size() < keep_shadow) {
+          struct ShCand { uint32_t idx; uint64_t slot; float h; bool massive; };
+          std::vector<ShCand> cands;
+          for (uint64_t s = 0; s < min_act_c; ++s) {
+            if (in_free[s]) continue;
+            const uint32_t idx = (0 < cls_slot_owner_.size() && c < cls_slot_owner_[0].size() &&
+                                  s < cls_slot_owner_[0][c].size())
+                                     ? cls_slot_owner_[0][c][s]
+                                     : UINT32_MAX;
+            if (idx == UINT32_MAX) continue;
+            bool all_own = true;
+            for (size_t p = 0; p < R; ++p) {
+              if (s >= cls_slot_owner_[p][c].size() || cls_slot_owner_[p][c][s] != idx) {
+                all_own = false;
+                break;
+              }
+            }
+            if (!all_own) continue;
+            if (idx < elastic_split_protected_.size() && elastic_split_protected_[idx]) continue;
+            cands.push_back({idx, s, heat_.ready() ? heat_.heat(idx) : 0.0f,
+                             is_v41_massive_expert(n_layer_, n_expert_, idx)});
+          }
+          std::sort(cands.begin(), cands.end(), [](const ShCand& a, const ShCand& b) {
+            if (a.massive != b.massive) return a.massive < b.massive;
+            if (a.h != b.h) return a.h < b.h;
+            return a.slot > b.slot;
+          });
+          const size_t need_sh = keep_shadow - I.free_slab_cls[c].size();
+          std::vector<std::pair<uint32_t, uint64_t>> sh_evicted;
+          for (size_t ci = 0; ci < cands.size() && ci < need_sh; ++ci) {
+            const uint32_t idx = cands[ci].idx;
+            const uint64_t s = cands[ci].slot;
+            for (size_t p = 0; p < R; ++p) {
+              if (s < cls_slot_owner_[p][c].size()) cls_slot_owner_[p][c][s] = UINT32_MAX;
+              plc_edits.emplace_back(p, idx);
+            }
+            device_of_[idx] = -1;
+            offset_of_[idx] = 0;
+            heat_.set_tier_no_cooldown(idx, ExpertTier::Pool);
+            heat_.set_protected(idx, is_v41_massive_expert(n_layer_, n_expert_, idx));
+            if (resident_now_ > 0) --resident_now_;
+            sh_evicted.emplace_back(idx, s);
+            I.free_slab_cls[c].push_back(s);
+            in_free[s] = 1u;
+          }
+          push_evicted_sorted_cls(c, sh_evicted);
+        }
         std::sort(refill_slots.begin(), refill_slots.end());
         for (uint64_t s : refill_slots) {
           if (!refill_ok) {
@@ -6559,10 +6625,11 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
   const std::string note = hit_floor ? "clamped at minimum resident floor" : "";
   const VramElasticStatus st = build_vram_elastic_status_locked(last_reserve_mib_, device, note);
   if (out) *out = st;
-  aff::ui::err("vram-elastic: reserve=%lld MiB dev=%d -> slots=%llu/%llu cache=%llu/%llu MiB free=%llu MiB\n",
+  aff::ui::err("vram-elastic: reserve=%lld MiB dev=%d -> slots=%llu/%llu cache=%llu/%llu MiB free=%llu MiB res=%llu bonus=%llu\n",
                (long long)st.reserve_mib, device, (unsigned long long)st.expert_slots,
                (unsigned long long)st.expert_slots_full, (unsigned long long)st.expert_cache_mib,
-               (unsigned long long)st.expert_cache_full_mib, (unsigned long long)st.vram_free_mib);
+               (unsigned long long)st.expert_cache_full_mib, (unsigned long long)st.vram_free_mib,
+               (unsigned long long)stats_.resident_experts, (unsigned long long)bonus_shards_);
   return true;
 }
 

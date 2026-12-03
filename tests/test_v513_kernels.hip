@@ -736,6 +736,7 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
   dispatch_one(1u, hot_c1);
   dispatch_one(1u, hot_c1);
   assert(sp.engine_stats().promotions >= 1u);
+  assert(sp.engine_stats().promotions == sp.engine_stats().demotions);
   assert(sp.resident(1u, hot_c1));
   assert(sp.stats().resident_experts == res_init);
 
