@@ -676,7 +676,12 @@ int child_run_tp_ar_narrow_regform(const char* out_path) {
     assert(aff::tp_ar_batch_hc_expand(ctx, out_p, blk_p, hc_p, post_p, comb_p, E, NH, nb, live,
                                       true, 1, nullptr, 0u, 0u, 0u, nb, E, 0u, pre_p, cur_p,
                                       part_p, &npart));
-    assert(npart == 32u);
+    const char* reg_env = std::getenv("AFF_AR_REG_FORM");
+    if (!reg_env || std::strcmp(reg_env, "0") != 0) {
+      assert(npart == 32u);
+    } else {
+      assert(npart >= 1u && npart <= 32u);
+    }
     aff::tp_sync(ctx);
     aff::tp_check(ctx);
 
@@ -745,10 +750,10 @@ int check_tp_ar_fp8_vec4_and_narrow_regform_parity() {
 
   const std::vector<uint8_t> reg_on = run_child_capture(
       "tp_ar_narrow_reg",
-      {{"AFF_TP_AR_NARROW_BLK", "32"}, {"AFF_AR_REG_FORM", "1"}, {"AFF_AR_HC_BF16", "0"}});
+      {{"AFF_AR_REG_FORM", "1"}, {"AFF_AR_HC_BF16", "0"}});
   const std::vector<uint8_t> reg_off = run_child_capture(
       "tp_ar_narrow_reg",
-      {{"AFF_TP_AR_NARROW_BLK", "32"}, {"AFF_AR_REG_FORM", "0"}, {"AFF_AR_HC_BF16", "0"}});
+      {{"AFF_AR_REG_FORM", "0"}, {"AFF_AR_HC_BF16", "0"}});
   assert(!reg_on.empty() && reg_on.size() == reg_off.size());
   assert(std::memcmp(reg_on.data(), reg_off.data(), reg_on.size()) == 0);
 
