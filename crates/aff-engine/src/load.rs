@@ -221,51 +221,56 @@ impl Model {
         Ok(())
     }
 
-    pub fn load<P: AsRef<Path>>(&mut self, aff_path: P) -> Result<(), String> {
-        let aff = AffReader::open(aff_path).map_err(|e| e.to_string())?;
-        let meta = aff.meta().map_err(|e| e.to_string())?;
-        let mut cfg = ModelConfig::from_json(meta).map_err(|e| e.to_string())?;
-
-        // Load __codebook tensor if any layer uses Q2P875 / Q2P875Q4.
+    fn read_q2_codebook(aff: &AffReader) -> Result<Option<Codebook>, String> {
         let q2_quant = (0..aff.layer_count() as usize).find_map(|l| {
             let d = aff.layer(l);
             [d.gate.quant, d.up.quant, d.down.quant]
                 .into_iter()
                 .find(|&q| q == AffQuant::Q2P875 as u32 || q == AffQuant::Q2P875Q4 as u32)
         });
-        if let Some(q) = q2_quant {
-            let e = aff
-                .find_tensor("__codebook")
-                .ok_or_else(|| "container has no __codebook tensor".to_string())?;
-            let raw = aff.tensor_data(e);
-            let n = e.desc.rows * e.desc.cols;
-            let spec = expert_quant_spec(q);
-            if spec.pair == 4 {
-                let want = (spec.variants() as u64) * (spec.lut_size() as u64);
-                if n != want {
-                    return Err(format!(
-                        "__codebook is {n} dwords, expected {want} for a 4-wide codebook"
-                    ));
-                }
-                let packed =
-                    unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u32, n as usize) };
-                self.cb = unpack_codebook_e4m3_quads(packed, spec.variants(), spec.lut_size());
-            } else {
-                let floats =
-                    unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, n as usize) };
-                self.cb.variants = 4;
-                self.cb.k = 32;
-                self.cb.pair = 2;
-                self.cb.v = floats.to_vec();
+        let Some(q) = q2_quant else {
+            return Ok(None);
+        };
+        let e = aff
+            .find_tensor("__codebook")
+            .ok_or_else(|| "container has no __codebook tensor".to_string())?;
+        let raw = aff.tensor_data(e);
+        let n = e.desc.rows * e.desc.cols;
+        let spec = expert_quant_spec(q);
+        if spec.pair == 4 {
+            let want = (spec.variants() as u64) * (spec.lut_size() as u64);
+            if n != want {
+                return Err(format!(
+                    "__codebook is {n} dwords, expected {want} for a 4-wide codebook"
+                ));
             }
+            let packed =
+                unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const u32, n as usize) };
+            Ok(Some(unpack_codebook_e4m3_quads(
+                packed,
+                spec.variants(),
+                spec.lut_size(),
+            )))
         } else {
-            self.cb = Codebook {
-                variants: 2,
-                k: 1024,
-                pair: 4,
-                v: Vec::new(),
-            };
+            let floats =
+                unsafe { std::slice::from_raw_parts(raw.as_ptr() as *const f32, n as usize) };
+            Ok(Some(Codebook {
+                variants: 4,
+                k: 32,
+                pair: 2,
+                v: floats.to_vec(),
+            }))
         }
+    }
+
+    pub fn load<P: AsRef<Path>>(&mut self, aff_path: P) -> Result<(), String> {
+        let aff = AffReader::open(aff_path).map_err(|e| e.to_string())?;
+        let meta = aff.meta().map_err(|e| e.to_string())?;
+        let mut cfg = ModelConfig::from_json(meta).map_err(|e| e.to_string())?;
+
+        // Load __codebook tensor if any layer uses Q2P875 / Q2P875Q4.
+        self.cb = Self::read_q2_codebook(&aff)?.unwrap_or_default();
+        self.dspark_cb = None;
 
         let dops = self.dops;
         let b = Binder { r: &aff, dops: &dops };
@@ -628,11 +633,8 @@ impl Model {
             .ok_or_else(|| "model must be loaded before load_dspark".to_string())?;
         let dspark_aff = AffReader::open(path).map_err(|e| e.to_string())?;
 
-        // Verify identical __codebook bytes.
-        {
-            let a = main_aff
-                .find_tensor("__codebook")
-                .ok_or_else(|| "one of the containers has no __codebook".to_string())?;
+        // Verify identical __codebook bytes when main container has one; otherwise load DSpark's own Q2 codebook.
+        if let Some(a) = main_aff.find_tensor("__codebook") {
             let c = dspark_aff
                 .find_tensor("__codebook")
                 .ok_or_else(|| "one of the containers has no __codebook".to_string())?;
@@ -650,6 +652,9 @@ impl Model {
                         .into(),
                 );
             }
+            self.dspark_cb = None;
+        } else {
+            self.dspark_cb = Self::read_q2_codebook(&dspark_aff)?;
         }
 
         let n_stage = dspark_aff.layer_count() as u32;
@@ -951,9 +956,9 @@ mod tests {
         let mut m1 = Model::new();
         m1.load(&p1).unwrap();
         assert!(m1.cb.v.is_empty());
-        assert_eq!(m1.cb.variants, 2);
-        assert_eq!(m1.cb.k, 1024);
-        assert_eq!(m1.cb.pair, 4);
+        assert_eq!(m1.cb.variants, 0);
+        assert_eq!(m1.cb.k, 0);
+        assert_eq!(m1.cb.pair, 0);
         assert_eq!(m1.expert_view(0, 0, 0).quant, AffQuant::MxFp4);
 
         // 2. All-MXFP4 with __codebook still present.

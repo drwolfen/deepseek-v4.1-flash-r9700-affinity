@@ -780,7 +780,7 @@ fn main() -> ExitCode {
         dp.set_rank_plan(&rank_plan);
         dp.set_route_trace_tag(b'S');
         let d_view = make_reader_view(d_reader);
-        let cb = model.codebook();
+        let cb = model.dspark_codebook();
         if let Err(e) = unsafe {
             dp.init_with_views(
                 &d_view,

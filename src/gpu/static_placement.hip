@@ -1554,14 +1554,16 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   const uint32_t wire = has_q2
       ? aff::expert_wire_format_for_quant(q2_wire_quant)
       : aff::expert_wire_format_for_quant(has_mxfp4 ? (uint32_t)AFF_MXFP4 : (uint32_t)layers_[0].gate.quant);
-  aff::expert_set_wire_format(wire);
+  if (has_q2 || aff::expert_wire_format() == 0u) {
+    aff::expert_set_wire_format(wire);
+  }
   if (!has_q2 && has_mxfp4) {
     if (const char* hr = std::getenv("AFF_HADAMARD_ROT"); hr && *hr && std::strcmp(hr, "0") != 0) {
       unsetenv("AFF_HADAMARD_ROT");
     }
   }
   std::vector<uint32_t> cb_packed;
-  if (cb_.pair == 4) cb_packed = pack_codebook_e4m3_quads(cb_);
+  if (cb_.pair == 4 && !cb_.v.empty()) cb_packed = pack_codebook_e4m3_quads(cb_);
   const void* cb_src = cb_.pair == 4 ? (const void*)cb_packed.data() : (const void*)cb_.v.data();
   const size_t cb_bytes = cb_.pair == 4 ? cb_packed.size() * 4 : cb_.v.size() * 4;
   if (has_q2 && !cb_bytes) {
