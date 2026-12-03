@@ -1061,19 +1061,20 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
   const uint32_t half_idx = (kETPR == 1u) ? 0u : (tid & 1u);
   const uint32_t tok0 = wmma::frag_c(lane);
 
-  const AFF_GLOBAL float* xrow[NT];
+  uint32_t xrow_off[NT];
 #pragma unroll
   for (uint32_t j = 0; j < NT; ++j) {
     const uint32_t t = tok0 + j * 16;
-    xrow[j] = as_global(xs) +
-              (t < nt ? (size_t)(tok ? as_global(tok)[t] : t) * sc_cols : (size_t)0);
+    xrow_off[j] = (t < nt) ? (tok ? as_global(tok)[t] : t) * sc_cols : 0u;
   }
 
   const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
   const aff::gfx12_rsrc_t rsrc_d = aff::make_gfx12_rsrc(data);
   const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
   constexpr bool kWide = (kETPR == 1u);
-  constexpr bool kPrefA = kSingleA;
+  // Only keep A prefetch registers live across WMMA for narrow NT<=2 tiles; wider NT>=4 tiles
+  // already saturate out[][] VGPRs and spill if 9 PrefMxfp4A registers stay live across mma_half.
+  constexpr bool kPrefA = kSingleA && (NT <= 2u);
   struct PrefMxfp4A {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7, sc16;
   };
@@ -1202,7 +1203,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
   stage_b(0, 0);
 
   const wmma::f8v zero8 = wmma::acc_zero();
-  constexpr uint32_t kJG = (NT == 2u || NT == 8u) ? 2u : 1u;
+  constexpr uint32_t kJG = (NT == 2u) ? 2u : 1u;
   auto mma_half = [&](uint32_t buf, const float (&xs_cur)[NT]) {
     const uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
     const uint16_t* const s_sc = s_sc_all + (size_t)(kSingleA ? 0u : buf) * kEM;
@@ -1262,7 +1263,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     const uint32_t kb = c0 >> 7;
     float xs_cur[NT];
 #pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = xrow[j][kb];
+    for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
     PrefMxfp4A p1{};
     if (c0 + kEK < cols) {
       if constexpr (kPrefA) p1 = load_a_regs(c0 + kEK);
