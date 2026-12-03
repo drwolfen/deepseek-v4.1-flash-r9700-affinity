@@ -30,6 +30,42 @@ Selective native `AFF_MXFP4` (`4.25 bpw`, lossless checkpoint E2M1 + UE8M0) rele
 - **Tests & Audits:** Cargo workspace offline release tests 100% PASS, `6/6` offline CPU CTests PASS, **`19/19` GPU+CPU container CTests PASS** (`test_mxfp4_kernels` + `check_heterogeneous_mxfp4_demand_and_elastic`), `audit_elf.py` (`0` new spills/`0` flash2 violations), `audit_cpu_isa.py --mode avx` (`0` violations across `12` targets), `mxfp4mix` & `mxfp4all` elastic shrink/regrow (`3,325 == 3,325` and `2,534 == 2,534`), `30/30` BOS (`bos_hits=0`), `DRY 3/3`, `func_verify 3/3`, `probe_bug567` (`all_pass: true`), `0` `hipError`.
 - Report: [v6.6.0 Selective MXFP4 Architecture & 3-Arm Benchmark](docs/v6.6.0-mxfp4-selective-benchmark.md).
 
+#### `v6.5.0` (`q2p875q4`) vs `v6.6.0` (`mxfp4mix` Selective)
+
+| Metric | `v6.5.0` (`q2p875q4`) | `v6.6.0` (`mxfp4mix`) | Delta (`mxfp4mix` vs `v6.5.0`) |
+|---|---|---|---|
+| **Routed Expert Quant** | Uniform `2.875 bpw` Q2 (`L0–39`) | `L24–30,32` full `AFF_MXFP4` (`4.25 bpw`) + `L15,20,23,31,33,37,39` `down` MXFP4 + rest Q2 | `3` heterogeneous size classes (`+12.3%` avg shard) |
+| **Container / Host Pool** | `190.4 GiB` / `182.4 GiB` (`--host-pool-mib 200000`) | `213.72 GiB` / `204.7 GiB` (`--host-pool-mib 240000`) | `+23.32 GiB` disk / `+22.3 GiB` RAM |
+| **NUMA Residency (Pool / Engram)** | `100.0%` N0 / `100.0%` N1 | `100.0%` N0 / `100.0%` N1 | Same (`0` spill) |
+| **VRAM Resident Experts** | `3,711` base + `48` bonus (`3,759`) | `3,279` base + `46` bonus (`3,325`) | `-432` base (`-11.6%`) |
+| **Decode `vram_loan` Slots** | `436` | `294` | `-142` (`-32.6%`) |
+| **Startup / KFD Teardown** | `89.1–91.0 s` / `4.63–4.65 s` | `95.5 s` / `4.82 s` | `+4.5–6.4 s` / `+0.17 s` |
+| **Perplexity (`--kl-eval`, 8,183 pos)** | `1.972171` (`q2p875q4` arm) | **`1.969608`** (best of 3 arms) | **`-0.002563`** (better) |
+| **`p95_top64_kl` vs `mxfp4all`** | `0.060257` | **`0.048980`** | **`-18.7%`** tail divergence |
+| **`mean_top64_kl` / `top1_agree`** | `0.029908` / `87.13%` | **`0.028533`** / **`88.50%`** | **`-4.60%`** KL / **`+1.37 pp`** top-1 |
+| **`p4k` Cold `pp1 / pp2` (tok/s)** | `925.8 / 1,071.2` | `844.4 / 954.9` | `-8.8% / -10.9%` |
+| **`p4k` Cold `tg1 / tg2` (tok/s)** | `14.38 / 19.13` | `13.06 / 19.78` | `-9.2%` / **`+3.4%`** |
+| **`l4k` Cold `pp1 / pp2` (tok/s)** | `1,084.8 / 1,295.4` | `987.8 / 1,159.1` | `-8.9% / -10.5%` |
+| **`l4k` Cold `tg1 / tg2` (tok/s)** | `29.57 / 53.32` | `26.08 / 44.91` | `-11.8% / -15.8%` |
+| **`l16k` Cold `pp1 / pp2` (tok/s)** | `2,279.3 / 2,364.6` | `2,136.3 / 2,193.2` | `-6.3% / -7.2%` |
+| **`l16k` Cold `tg1 / tg2` (tok/s)** | `46.02 / 54.18` | `34.80 / 39.05` | `-24.4% / -27.9%` |
+| **`l64k` Cold `pp1 / pp2` (tok/s)** | `2,452.1 / 5,100.7` | `2,302.1 / 4,812.6` | `-6.1% / -5.6%` |
+| **`l64k` Cold `tg1 / tg2` (tok/s)** | `49.25 / 54.89` | `40.94 / 44.98` | `-16.9% / -18.1%` |
+| **`code_edit` Cold `pp1 / pp2`** | `1,457.5 / 1,569.3` | `1,331.2 / 1,433.3` | `-8.7% / -8.7%` |
+| **`code_edit` Cold `tg1 / tg2`** | `31.31 / 45.59` | `22.64 / 38.65` | `-27.7% / -15.2%` |
+| **`step_c` / `suite_c` DSpark** | `41.18 s` (`128.69 ms/blk`) | `48.81 s` (`155.94 ms/blk`, `69.77%` acc vs `68.33%` `v6.6.0 q2`) | `+18.5%` wall / `+21.2%` `ms/blk` |
+
+- **Pros (`mxfp4mix`):**
+  - Measurable quality improvement: best perplexity (`1.9696`), `-18.7%` tail KL (`p95`), `+1.37 pp` top-1 agreement against `mxfp4all`, and higher DSpark acceptance than `q2p875q4` on `v6.6.0` (`69.77%` vs `68.33%`).
+  - Fits dual-R9700 NUMA physics: stays `100.0%` on NUMA Node 0 (`204.7 GiB` pool), avoiding `mxfp4all`'s Node 1 spill (`95.42%`) and `1.6x–1.8x` slowdown.
+  - Zero-spill native `gfx1201` WMMA kernel (`0` VGPR spills, `19/19` CTests pass, exact elastic shrink/regrow recovery `3,325 == 3,325`).
+  - Full backwards compatibility: `v6.6.0` still runs `model-moonmath-1017.aff` (`q2p875q4`) at full `v6.5.0` speed (`56.18` `l4k tg2`, `125.24 ms/blk` `suite_c`) for instant rollback.
+- **Cons (`mxfp4mix`):**
+  - Decode speed cost: warm `tg2` drops `15%–28%` (`l4k` `53.3 -> 44.9`, `l16k` `54.2 -> 39.1`, `l64k` `54.9 -> 45.0`, `code_edit` `45.6 -> 38.7` tok/s) because `+12.3%` larger shards reduce VRAM slots (`-432` base, `-142` loan) and increase PCIe miss bytes.
+  - Prefill and DSpark latency cost: cold `pp` drops `6%–11%`; `suite_c` wall increases `+18.5%` (`41.18 s -> 48.81 s`).
+  - Higher host footprint: requires `+22.3 GiB` Node 0 RAM (`204.7 GiB` pool, `--host-pool-mib 240000`) and `+23.3 GiB` disk (`213.72 GiB`).
+- **Conclusion:** Use `v6.6.0` with `mxfp4mix` as the default quality-first deployment (sharpest tail accuracy while remaining `100%` NUMA-0 resident and interactive at `39–45 tok/s` warm decode and `~4.8k tok/s` `l64k` prefill); use `q2p875q4` (`model-moonmath-1017.aff`) on `v6.6.0` when raw decode speed (`52–56 tok/s`) takes priority over tail accuracy.
+
 ## [6.5.0] — 2026-12-03 — "Dual-`gfx1201` Architectural Fixes, NUMA-1 2 MiB THP Engram & DSpark/Prefill Recovery (`5,100.7` Cold `l64k pp2`, `588.5k` Warm-Ckpt, `62.40` No-Elastic `l4k tg2`, `128.69 ms/blk` DSpark)"
 
 Architectural and dataflow release (`c855bc5..d6dacc8`, `rc4` verified) that resolves the two remaining dual-`gfx1201` design errors (Ghost Dual-Stream MoE Split and Compute-Queue Prefetch Flood + Uncached `ld_nt` Pooled Reads), recovers both `v6.4.0` cold `pp` and `step_c` DSpark regressions, replaces file-backed `mmap` Engram (`model-00047/00048`) with `100.0%` NUMA-1 `MPOL_BIND` `2 MiB` THP `PackedThp` (`188.83 GiB`, `0` legacy file mmap, `-53%` KFD teardown), and integrates `Luce-Org/lucebox` hardening (`#1068`, `DS41.md` `mlock2` 64 GiB headroom guard, `#1020`, `#1082`).
