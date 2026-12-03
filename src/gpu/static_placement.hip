@@ -3666,87 +3666,116 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
 }
 
 bool StaticPlacement::pick_same_class(uint32_t* promote, uint32_t* demote) const {
-  if (!impl_ || !heat_.ready() || !heat_.warm() || !n_cls_) return false;
+  if (!impl_ || !heat_.ready() || !heat_.warm() || !n_cls_ || !promote || !demote) return false;
   const Impl& I = *impl_;
-  const uint32_t n_total = n_layer_ * n_expert_;
   const uint64_t cur_ticks = heat_.ticks();
   static thread_local std::vector<uint32_t> res_cnt;
   heat_.resident_per_layer(&res_cnt);
 
-  bool found = false;
-  float best_up_h = -1.0f;
-  uint32_t best_up = 0, best_down = 0;
-  for (uint32_t c = 0; c < n_cls_; ++c) {
-    uint32_t up = UINT32_MAX, down = UINT32_MAX;
-    float up_h = -1.0f, down_h = 0.0f;
-    uint32_t down_res = 0;
-    for (uint32_t i = 0; i < n_total; ++i) {
-      if (layer_class(i / n_expert_) != c) continue;
+  static thread_local std::vector<uint32_t> best_up, best_dn, dn_res;
+  static thread_local std::vector<float> up_h, dn_h;
+  best_up.assign(n_cls_, UINT32_MAX);
+  best_dn.assign(n_cls_, UINT32_MAX);
+  up_h.assign(n_cls_, -1.0f);
+  dn_h.assign(n_cls_, 0.0f);
+  dn_res.assign(n_cls_, 0u);
+
+  for (uint32_t l = 0; l < n_layer_; ++l) {
+    const uint32_t c = layer_class(l);
+    if (c >= n_cls_) continue;
+    const uint32_t lr = (l < res_cnt.size()) ? res_cnt[l] : 0u;
+    const size_t base = (size_t)l * n_expert_;
+    for (uint32_t e = 0; e < n_expert_; ++e) {
+      const uint32_t i = (uint32_t)(base + e);
       if (i < I.mv_busy.size() && I.mv_busy[i]) continue;
       if (i < I.mv_cooldown_until.size() && cur_ticks < I.mv_cooldown_until[i]) continue;
       const ExpertTier t = heat_.tier(i);
       const float h = heat_.heat(i);
       if (t == ExpertTier::Pool) {
-        if (up == UINT32_MAX || h > up_h) { up = i; up_h = h; }
+        if (best_up[c] == UINT32_MAX || h > up_h[c]) { best_up[c] = i; up_h[c] = h; }
       } else if (t == ExpertTier::Vram && !heat_.is_protected(i)) {
-        const uint32_t lr = (i / n_expert_ < res_cnt.size()) ? res_cnt[i / n_expert_] : 0u;
-        if (down == UINT32_MAX || h < down_h || (h == down_h && lr > down_res)) {
-          down = i; down_h = h; down_res = lr;
+        if (best_dn[c] == UINT32_MAX || h < dn_h[c] || (h == dn_h[c] && lr > dn_res[c])) {
+          best_dn[c] = i; dn_h[c] = h; dn_res[c] = lr;
         }
       }
     }
-    if (up != UINT32_MAX && down != UINT32_MAX &&
-        up_h >= down_h * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
-      if (!found || up_h > best_up_h) {
+  }
+
+  bool found = false;
+  float best_gain_h = -1.0f;
+  uint32_t win_up = 0, win_dn = 0;
+  for (uint32_t c = 0; c < n_cls_; ++c) {
+    if (best_up[c] != UINT32_MAX && best_dn[c] != UINT32_MAX &&
+        up_h[c] >= dn_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
+      if (!found || up_h[c] > best_gain_h) {
         found = true;
-        best_up_h = up_h;
-        best_up = up;
-        best_down = down;
+        best_gain_h = up_h[c];
+        win_up = best_up[c];
+        win_dn = best_dn[c];
       }
     }
   }
   if (!found) return false;
-  *promote = best_up;
-  *demote = best_down;
+  *promote = win_up;
+  *demote = win_dn;
   return true;
 }
 
 bool StaticPlacement::pick_demand_same_class(uint32_t* promote, uint32_t* demote) {
-  if (!impl_ || !heat_.ready() || !heat_.warm() || !n_cls_) return false;
+  if (!impl_ || !heat_.ready() || !heat_.warm() || !n_cls_ || !promote || !demote) return false;
   Impl& I = *impl_;
+  if (I.mv_demand.empty()) return false;
   const uint32_t n_total = n_layer_ * n_expert_;
   const uint64_t cur_ticks = heat_.ticks();
   static thread_local std::vector<uint32_t> res_cnt;
-  bool res_computed = false;
-  while (!I.mv_demand.empty()) {
-    const uint32_t up = I.mv_demand.front();
-    I.mv_demand.erase(I.mv_demand.begin());
-    if (up >= n_total || heat_.tier(up) != ExpertTier::Pool) continue;
-    if (up < I.mv_busy.size() && I.mv_busy[up]) continue;
-    if (up < I.mv_cooldown_until.size() && cur_ticks < I.mv_cooldown_until[up]) continue;
-    if (!res_computed) { heat_.resident_per_layer(&res_cnt); res_computed = true; }
-    const uint32_t c = layer_class(up / n_expert_);
-    uint32_t down = UINT32_MAX;
-    float down_h = 0.0f;
-    uint32_t down_res = 0;
-    for (uint32_t j = 0; j < n_total; ++j) {
-      if (layer_class(j / n_expert_) != c) continue;
+  heat_.resident_per_layer(&res_cnt);
+
+  static thread_local std::vector<uint32_t> cold, cold_res;
+  static thread_local std::vector<float> cold_h;
+  cold.assign(n_cls_, UINT32_MAX);
+  cold_h.assign(n_cls_, 0.0f);
+  cold_res.assign(n_cls_, 0u);
+
+  for (uint32_t l = 0; l < n_layer_; ++l) {
+    const uint32_t c = layer_class(l);
+    if (c >= n_cls_) continue;
+    const uint32_t lr = (l < res_cnt.size()) ? res_cnt[l] : 0u;
+    const size_t base = (size_t)l * n_expert_;
+    for (uint32_t e = 0; e < n_expert_; ++e) {
+      const uint32_t j = (uint32_t)(base + e);
       if (heat_.tier(j) != ExpertTier::Vram || heat_.is_protected(j)) continue;
       if (j < I.mv_busy.size() && I.mv_busy[j]) continue;
       if (j < I.mv_cooldown_until.size() && cur_ticks < I.mv_cooldown_until[j]) continue;
       const float h = heat_.heat(j);
-      const uint32_t lr = (j / n_expert_ < res_cnt.size()) ? res_cnt[j / n_expert_] : 0u;
-      if (down == UINT32_MAX || h < down_h || (h == down_h && lr > down_res)) {
-        down = j; down_h = h; down_res = lr;
+      if (cold[c] == UINT32_MAX || h < cold_h[c] || (h == cold_h[c] && lr > cold_res[c])) {
+        cold[c] = j;
+        cold_h[c] = h;
+        cold_res[c] = lr;
       }
     }
-    if (down != UINT32_MAX) {
-      *promote = up;
-      *demote = down;
-      return true;
-    }
   }
-  return false;
+
+  size_t consumed = 0;
+  bool found = false;
+  while (consumed < I.mv_demand.size()) {
+    const uint32_t up = I.mv_demand[consumed++];
+    if (up < I.mv_demand_seen.size()) I.mv_demand_seen[up] = 0u;
+    if (up >= n_total || heat_.tier(up) != ExpertTier::Pool) continue;
+    if (up < I.mv_busy.size() && I.mv_busy[up]) continue;
+    if (up < I.mv_cooldown_until.size() && cur_ticks < I.mv_cooldown_until[up]) continue;
+    const uint32_t c = layer_class(up / n_expert_);
+    if (c >= n_cls_ || cold[c] == UINT32_MAX) continue;
+    // Match ExpertHeat::pick_demand(): unguarded 1-hit admission thrashes PCIe and starves loans.
+    if (heat_.heat(up) < cold_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) continue;
+    *promote = up;
+    *demote = cold[c];
+    found = true;
+    break;
+  }
+  if (consumed > 0) {
+    I.mv_demand.erase(I.mv_demand.begin(), I.mv_demand.begin() + (std::ptrdiff_t)consumed);
+  }
+  return found;
 }
 
 bool StaticPlacement::pick_hint_same_class(uint32_t idx, uint32_t* demote,
@@ -5852,12 +5881,21 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
   };
 
   auto reconcile_resident = [&]() {
-    resident_target_ = resident_now_;
-    stats_.resident_experts = resident_now_;
+    uint64_t actual_res = 0;
     uint64_t used_b = 0;
     for (size_t idx = 0; idx < device_of_.size(); ++idx) {
-      if (device_of_[idx] >= 0) used_b += layers_[idx / n_expert_].stride;
+      if (device_of_[idx] >= 0) {
+        ++actual_res;
+        used_b += layers_[idx / n_expert_].stride;
+      }
     }
+    if (actual_res != resident_now_) {
+      aff::ui::err("vram-elastic: reconciled resident count %llu -> %llu\n",
+                   (unsigned long long)resident_now_, (unsigned long long)actual_res);
+      resident_now_ = actual_res;
+    }
+    resident_target_ = resident_now_;
+    stats_.resident_experts = resident_now_;
     stats_.vram_used_gib = (double)used_b / 1073741824.0;
   };
 
@@ -6295,27 +6333,36 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
         if (min_act_c == UINT64_MAX) min_act_c = 0;
         const size_t keep_shadow = engine_on_ ? std::min<size_t>(cls_shadow_[c], min_act_c) : 0u;
         const bool have_fs = (c < I.free_slab_cls.size());
+        auto slot_free_all = [&](uint64_t s) -> bool {
+          if (s >= min_act_c) return false;
+          for (size_t p = 0; p < R; ++p) {
+            if (s >= cls_slot_owner_[p][c].size() || cls_slot_owner_[p][c][s] != UINT32_MAX) {
+              return false;
+            }
+          }
+          return true;
+        };
         std::vector<uint8_t> in_free(min_act_c, 0u);
         if (have_fs) {
+          std::vector<uint64_t> clean_fs;
+          clean_fs.reserve(I.free_slab_cls[c].size());
           for (uint64_t fs : I.free_slab_cls[c]) {
-            if (fs < min_act_c) in_free[fs] = 1u;
+            if (slot_free_all(fs) && !in_free[fs]) {
+              in_free[fs] = 1u;
+              clean_fs.push_back(fs);
+            }
           }
+          I.free_slab_cls[c].swap(clean_fs);
         }
         std::vector<uint64_t> refill_slots;
         while (have_fs && I.free_slab_cls[c].size() > keep_shadow) {
           const uint64_t fs = I.free_slab_cls[c].back();
           I.free_slab_cls[c].pop_back();
-          if (fs < min_act_c) { in_free[fs] = 0u; refill_slots.push_back(fs); }
+          in_free[fs] = 0u;
+          refill_slots.push_back(fs);
         }
         for (uint64_t s = 0; s < min_act_c; ++s) {
-          bool free_all = true;
-          for (size_t p = 0; p < R; ++p) {
-            if (s >= cls_slot_owner_[p][c].size() || cls_slot_owner_[p][c][s] != UINT32_MAX) {
-              free_all = false;
-              break;
-            }
-          }
-          if (!free_all || in_free[s]) continue;
+          if (!slot_free_all(s) || in_free[s]) continue;
           if (keep_shadow > 0u && have_fs && I.free_slab_cls[c].size() < keep_shadow) {
             I.free_slab_cls[c].push_back(s);
             in_free[s] = 1u;
