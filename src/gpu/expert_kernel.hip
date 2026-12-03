@@ -1061,11 +1061,14 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
   const uint32_t half_idx = (kETPR == 1u) ? 0u : (tid & 1u);
   const uint32_t tok0 = wmma::frag_c(lane);
 
-  uint32_t xrow_off[NT];
+  constexpr bool kCacheXRow = (NT <= 4u);
+  uint32_t xrow_off[kCacheXRow ? NT : 1u];
+  if constexpr (kCacheXRow) {
 #pragma unroll
-  for (uint32_t j = 0; j < NT; ++j) {
-    const uint32_t t = tok0 + j * 16;
-    xrow_off[j] = (t < nt) ? (tok ? as_global(tok)[t] : t) * sc_cols : 0u;
+    for (uint32_t j = 0; j < NT; ++j) {
+      const uint32_t t = tok0 + j * 16;
+      xrow_off[j] = (t < nt) ? (tok ? as_global(tok)[t] : t) * sc_cols : 0u;
+    }
   }
 
   const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
@@ -1204,12 +1207,20 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
 
   const wmma::f8v zero8 = wmma::acc_zero();
   constexpr uint32_t kJG = (NT == 2u) ? 2u : 1u;
-  auto mma_half = [&](uint32_t buf, const float (&xs_cur)[NT]) {
+  auto mma_half = [&](uint32_t buf, uint32_t kb, const float (&xs_cur)[kCacheXRow ? NT : 1u]) {
     const uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
     const uint16_t* const s_sc = s_sc_all + (size_t)(kSingleA ? 0u : buf) * kEM;
     const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
 #pragma unroll
     for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
+      float xs_loc[kJG];
+      if constexpr (!kCacheXRow) {
+#pragma unroll
+        for (uint32_t jj = 0; jj < kJG; ++jj) {
+          const uint32_t t = tok0 + (j0 + jj) * 16u;
+          xs_loc[jj] = (t < nt) ? as_global(xs)[(size_t)s_tok[t] * sc_cols + kb] : 0.0f;
+        }
+      }
 #pragma unroll
       for (uint32_t h32 = 0; h32 < 2u; ++h32) {
         wmma::f8v acc[MT][kJG];
@@ -1238,7 +1249,8 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
             const float w_sc = e8m0_to_f32(e);
 #pragma unroll
             for (uint32_t jj = 0; jj < kJG; ++jj) {
-              const float s = w_sc * xs_cur[j0 + jj];
+              const float xsv = kCacheXRow ? xs_cur[j0 + jj] : xs_loc[jj];
+              const float s = w_sc * xsv;
               out[i][j0 + jj][q] = __builtin_fmaf(acc[i][jj][q], s, out[i][j0 + jj][q]);
             }
           }
@@ -1261,16 +1273,18 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     }
     aff::lds_barrier();
     const uint32_t kb = c0 >> 7;
-    float xs_cur[NT];
+    float xs_cur[kCacheXRow ? NT : 1u];
+    if constexpr (kCacheXRow) {
 #pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+      for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+    }
     PrefMxfp4A p1{};
     if (c0 + kEK < cols) {
       if constexpr (kPrefA) p1 = load_a_regs(c0 + kEK);
       else if constexpr (!kSingleA) stage_a(1, c0 + kEK);
       stage_b(1, c0 + kEK);
     }
-    mma_half(0, xs_cur);
+    mma_half(0, kb, xs_cur);
     if (c0 + kEK < cols) {
       if constexpr (kPrefA) decode_store_a(1, p1);
       else if constexpr (kSingleA) stage_a(1, c0 + kEK);
@@ -1281,7 +1295,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
         else if constexpr (!kSingleA) stage_a(0, c0 + 128);
         stage_b(0, c0 + 128);
       }
-      mma_half(1, xs_cur);
+      mma_half(1, kb, xs_cur);
       if constexpr (kPrefA) {
         if (c0 + 128 < cols) decode_store_a(0, p0);
       } else if constexpr (kSingleA) {
