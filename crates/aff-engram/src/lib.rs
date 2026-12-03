@@ -689,7 +689,7 @@ fn parse_node_avail_bytes(meminfo: &str) -> Option<u64> {
 }
 
 fn node1_has_thp_pack_headroom(total_bytes: u64) -> bool {
-    const K_HEADROOM: u64 = 32 * 1024 * 1024 * 1024;
+    const K_HEADROOM: u64 = 48 * 1024 * 1024 * 1024;
     let Ok(text) = std::fs::read_to_string("/sys/devices/system/node/node1/meminfo") else {
         return false;
     };
@@ -734,7 +734,11 @@ fn alloc_packed_thp_slab(rows: usize, row_stride: usize, numa_node: Option<i32>)
         }
     };
     if let Some(node) = numa_node {
-        let _ = unsafe { aff_core::mbind_preferred_node(ptr as *mut libc::c_void, alloc_len, node) };
+        unsafe {
+            if aff_core::mbind_bind_node(ptr as *mut libc::c_void, alloc_len, node).is_err() {
+                let _ = aff_core::mbind_preferred_node(ptr as *mut libc::c_void, alloc_len, node);
+            }
+        }
     }
     unsafe {
         libc::madvise(ptr as *mut libc::c_void, alloc_len, libc::MADV_HUGEPAGE);
@@ -745,6 +749,58 @@ fn alloc_packed_thp_slab(rows: usize, row_stride: usize, numa_node: Option<i32>)
         rows,
         row_stride,
     })
+}
+
+fn pretouch_packed_thp_slab(slab: &PackedThpSlab, numa_node: Option<i32>, stop: Option<&AtomicBool>) {
+    const K_TOUCH_CHUNK: usize = 64 * 1024 * 1024;
+    const K_HUGE_2M: usize = 2 * 1024 * 1024;
+    const MADV_POPULATE_WRITE: libc::c_int = 23;
+    let n_chunks = slab.len.div_ceil(K_TOUCH_CHUNK);
+    if n_chunks == 0 {
+        return;
+    }
+    let n_workers = 8usize.min(n_chunks).max(1);
+    let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+    let base_addr = slab.ptr as usize;
+    let total_len = slab.len;
+
+    std::thread::scope(|scope| {
+        for _ in 0..n_workers {
+            let next_ref = &next_chunk;
+            let _ = std::thread::Builder::new()
+                .name("aff-engram-thp-touch".into())
+                .spawn_scoped(scope, move || {
+                    if numa_node == Some(1) {
+                        let _ = aff_core::pin_thread_numa1();
+                        let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
+                    }
+                    loop {
+                        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                            break;
+                        }
+                        let cidx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if cidx >= n_chunks {
+                            break;
+                        }
+                        let off = cidx * K_TOUCH_CHUNK;
+                        let chunk_len = (total_len - off).min(K_TOUCH_CHUNK);
+                        let ptr = (base_addr + off) as *mut u8;
+                        let rc = unsafe {
+                            libc::madvise(ptr as *mut libc::c_void, chunk_len, MADV_POPULATE_WRITE)
+                        };
+                        if rc != 0 {
+                            let mut pos = 0usize;
+                            while pos < chunk_len {
+                                unsafe {
+                                    std::ptr::write_volatile(ptr.add(pos), 0u8);
+                                }
+                                pos += K_HUGE_2M;
+                            }
+                        }
+                    }
+                });
+        }
+    });
 }
 
 fn pack_layer_thp(
@@ -772,6 +828,10 @@ fn pack_layer_thp(
     }
 
     let slab = alloc_packed_thp_slab(rows, row_stride, numa_node).ok_or(())?;
+    pretouch_packed_thp_slab(&slab, numa_node, stop);
+    if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
+        return Err(());
+    }
     let c_path = CString::new(src.shard_path.as_os_str().as_bytes()).map_err(|_| ())?;
     let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY) };
     if fd < 0 {
@@ -902,7 +962,13 @@ fn pack_layer_thp(
     let Ok(mut wg) = layer_lock.write() else {
         return Err(());
     };
+    // Dropping the write guard releases the old EngramBacking::Mmap mapping so DONTNEED below
+    // actually evicts clean file page cache pages from the shard.
     *wg = EngramBacking::PackedThp(slab);
+    drop(wg);
+    unsafe {
+        let _ = libc::posix_fadvise(fd, 0, 0, libc::POSIX_FADV_DONTNEED);
+    }
     Ok((packed_bytes, n_workers))
 }
 

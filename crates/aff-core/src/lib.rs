@@ -23,8 +23,8 @@ pub use instrument::{
     drain_max_ns, drain_ns, drain_ns_now, drain_slow, BlockSite, BlockStat,
 };
 pub use numa::{
-    detect_gpu_numa_node, init_process_cpuset, mbind_preferred_node, numa1_cpu_count,
-    pin_thread_numa0, pin_thread_numa1,
+    detect_gpu_numa_node, init_process_cpuset, mbind_bind_node, mbind_preferred_node,
+    numa1_cpu_count, pin_thread_numa0, pin_thread_numa1,
 };
 pub use ops::{
     rope_derive, yarn_corr_dim, yarn_ramp, AttnConfig, RopeDerived, RopeParams, SamplerConfig,

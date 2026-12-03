@@ -283,6 +283,28 @@ pub fn set_thread_mempolicy_preferred(node: i32) -> Result<(), i32> {
     }
 }
 
+#[cfg(target_os = "linux")]
+unsafe fn mbind_node_mode(ptr: *mut c_void, len: usize, node: i32, mode: libc::c_int) -> Result<(), i32> {
+    if !(0..63).contains(&node) {
+        return Err(libc::EINVAL);
+    }
+    let nodemask: libc::c_ulong = 1u64 << (node as u32);
+    let rc = libc::syscall(
+        libc::SYS_mbind,
+        ptr,
+        len,
+        mode,
+        &nodemask as *const libc::c_ulong,
+        64usize,
+        0u32,
+    );
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(*libc::__errno_location())
+    }
+}
+
 /// Applies `SYS_mbind(..., MPOL_PREFERRED, ...)` on `[ptr, ptr + len)` targeting `node`.
 ///
 /// # Safety
@@ -290,25 +312,25 @@ pub fn set_thread_mempolicy_preferred(node: i32) -> Result<(), i32> {
 pub unsafe fn mbind_preferred_node(ptr: *mut c_void, len: usize, node: i32) -> Result<(), i32> {
     #[cfg(target_os = "linux")]
     {
-        if node < 0 || node >= 63 {
-            return Err(libc::EINVAL);
-        }
         const MPOL_PREFERRED: libc::c_int = 1;
-        let nodemask: libc::c_ulong = 1u64 << (node as u32);
-        let rc = libc::syscall(
-            libc::SYS_mbind,
-            ptr,
-            len,
-            MPOL_PREFERRED,
-            &nodemask as *const libc::c_ulong,
-            64usize,
-            0u32,
-        );
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(*libc::__errno_location())
-        }
+        mbind_node_mode(ptr, len, node, MPOL_PREFERRED)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (ptr, len, node);
+        Err(libc::ENOSYS)
+    }
+}
+
+/// Applies `SYS_mbind(..., MPOL_BIND, ...)` on `[ptr, ptr + len)` binding allocations strictly to `node`.
+///
+/// # Safety
+/// `ptr` must point to a valid memory mapping covering at least `len` bytes.
+pub unsafe fn mbind_bind_node(ptr: *mut c_void, len: usize, node: i32) -> Result<(), i32> {
+    #[cfg(target_os = "linux")]
+    {
+        const MPOL_BIND: libc::c_int = 2;
+        mbind_node_mode(ptr, len, node, MPOL_BIND)
     }
     #[cfg(not(target_os = "linux"))]
     {
