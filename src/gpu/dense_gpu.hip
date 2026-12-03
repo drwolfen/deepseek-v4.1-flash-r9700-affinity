@@ -10546,7 +10546,6 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
                                  ? std::min(D0.b_q_floats, D0.b_q_loan_lo / sizeof(float))
                                  : D0.b_q_floats;
   bool pack_tm = (R > 1u) && (n < b_nb_) && D0.b_q && (d0_bq_avail >= (size_t)vocab * n);
-  const bool hs_bf16 = pack_tm && head_sample_bf16_enabled();
   uint64_t r0_band[kMaxRanks] = {};
   uint64_t nr_band[kMaxRanks] = {};
   float* peer_src[kMaxRanks] = {};
@@ -10563,6 +10562,7 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
       else pack_tm = false;
     }
   }
+  const bool hs_bf16 = pack_tm && head_sample_bf16_enabled();
   bool r0_tm_direct = false;
   bool r_tm_direct[kMaxRanks] = {};
   bool r_tm_bf16[kMaxRanks] = {};

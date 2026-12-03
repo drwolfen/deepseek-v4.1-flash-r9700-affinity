@@ -773,13 +773,25 @@ int child_run_head_sample_fp8(const char* out_path) {
   const uint32_t n = 5u;
 
   std::vector<uint16_t> w_out((size_t)vocab * n_embd);
+  // Give each token t in [0..n) an unambiguous top-1 row inside GPU1's BF16 P2P band [1024..2048)
+  // and a clearly separated top-2 row (alternating GPU1 and GPU0 across t) via orthogonal 16-dim
+  // feature blocks in [0..160), so top-1 (p > 0.85) and top-2 (p_excl > 0.70) never flip on BF16
+  // ULP rounding while still exercising peer_direct_bf16, head_unpack_tm_bf16_kernel, GPU1
+  // query[i], tok, tok_excl, and p_query.
   for (uint32_t r = 0; r < vocab; ++r) {
-    // Distinct per-row signal across both GPU0 [0..1024) and GPU1 [1024..2048) bands so top-k order
-    // does not sit on exact periodic ties while still heavily exercising BF16 P2P band [1024..2048).
-    const float band_boost = (r >= vocab / 2u) ? (0.35f + 0.008f * (float)(r % 97u)) : 0.0f;
     for (uint32_t c = 0; c < n_embd; ++c) {
-      const float base = 0.04f * std::sin((float)(((size_t)r * 17u + c * 31u) % 389u + 1u) * 0.11f);
-      w_out[(size_t)r * n_embd + c] = f32_to_bf16_cpu((c < 16u) ? (base + band_boost) : base);
+      w_out[(size_t)r * n_embd + c] =
+          f32_to_bf16_cpu(0.02f * std::sin((float)(((size_t)r * 17u + c * 31u) % 389u + 1u) * 0.11f));
+    }
+  }
+  for (uint32_t t = 0; t < n; ++t) {
+    const uint32_t r_peak = (vocab / 2u) + 37u + 111u * t;
+    const uint32_t r_sec = (t % 2u == 0u) ? ((vocab / 2u) + 601u + 73u * t) : (53u + 89u * t);
+    const uint32_t col_peak = t * 16u;
+    const uint32_t col_sec = (n + t) * 16u;
+    for (uint32_t c = 0; c < 16u; ++c) {
+      w_out[(size_t)r_peak * n_embd + col_peak + c] = f32_to_bf16_cpu(0.85f);
+      w_out[(size_t)r_sec * n_embd + col_sec + c] = f32_to_bf16_cpu(0.55f);
     }
   }
 
@@ -797,9 +809,12 @@ int child_run_head_sample_fp8(const char* out_path) {
 
   std::vector<float> emb((size_t)n * n_embd);
   for (uint32_t t = 0; t < n; ++t) {
+    const uint32_t col_peak = t * 16u;
+    const uint32_t col_sec = (n + t) * 16u;
     for (uint32_t c = 0; c < n_embd; ++c) {
-      const float v = (c < 16u) ? (0.45f + 0.03f * (float)t)
-                                : 0.2f * std::cos((float)(((size_t)t * 43u + c * 13u) % 271u + 1u) * 0.09f);
+      float v = 0.05f * std::cos((float)(((size_t)t * 43u + c * 13u) % 271u + 1u) * 0.09f);
+      if (c >= col_peak && c < col_peak + 16u) v = 1.0f;
+      else if (c >= col_sec && c < col_sec + 16u) v = 1.0f;
       emb[(size_t)t * n_embd + c] = v;
     }
   }
@@ -810,8 +825,8 @@ int child_run_head_sample_fp8(const char* out_path) {
   for (uint32_t i = 0; i < n; ++i) {
     // Include queries inside GPU1's BF16 P2P band [1024..2048).
     query[i] = (vocab / 2u) + ((i * 97u + 12u) % (vocab / 2u));
-    u[2u * i] = 0.17f + 0.13f * (float)i;
-    u[2u * i + 1u] = 0.23f + 0.11f * (float)i;
+    u[2u * i] = 0.41f + 0.03f * (float)i;
+    u[2u * i + 1u] = 0.47f + 0.03f * (float)i;
   }
 
   std::vector<aff::Model::PosDraw> draws(n);
@@ -841,6 +856,13 @@ int check_head_sample_fp8_peer_bf16_parity() {
   const auto* a = reinterpret_cast<const aff::Model::PosDraw*>(bf16_on.data());
   const auto* b = reinterpret_cast<const aff::Model::PosDraw*>(bf16_off.data());
   for (size_t i = 0; i < n; ++i) {
+    if (a[i].tok != b[i].tok || a[i].tok_excl != b[i].tok_excl ||
+        std::fabs(a[i].p_query - b[i].p_query) > 1e-2f) {
+      std::fprintf(stderr,
+                   "head_sample_fp8 mismatch i=%zu: a=(%u, %u, %.6f) b=(%u, %u, %.6f)\n",
+                   i, a[i].tok, a[i].tok_excl, a[i].p_query,
+                   b[i].tok, b[i].tok_excl, b[i].p_query);
+    }
     assert(a[i].tok == b[i].tok);
     assert(a[i].tok_excl == b[i].tok_excl);
     assert(std::fabs(a[i].p_query - b[i].p_query) <= 1e-2f);
