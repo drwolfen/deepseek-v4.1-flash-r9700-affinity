@@ -6,6 +6,10 @@ use aff_core::instrument::{
 };
 use aff_core::route_trace::RouteTrace;
 use aff_gpu::{keepalive_notify_active, GpuKeepalive, KeepalivePingFn};
+use aff_placement::policy::{
+    decide_host_pool_budget_layered, plan_elastic_grow_device_classes,
+    plan_elastic_shrink_device_classes, SlabClassSpec,
+};
 use aff_placement::{
     compute_startup_slab_budget, is_v41_massive_expert, meminfo_bytes, partition_loan_slots,
     plan_elastic_grow_device, plan_elastic_shrink_device, pretouch_thread_count, ExpertHeat,
@@ -499,6 +503,167 @@ pub unsafe extern "C" fn aff_rust_loan_partition_slots(
         std::ptr::copy_nonoverlapping(slots.as_ptr(), out_addrs, take);
     }
     slots.len()
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AffRustSlabClassSpec {
+    pub base_bytes: u64,
+    pub slot_stride: u64,
+    pub full_slots: u64,
+    pub active_slots: u64,
+    pub shadow_slots: u32,
+    pub _pad: u32,
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aff_rust_elastic_shrink_plan_classes(
+    free_bytes: u64,
+    target_reserve: u64,
+    bonus_committed: u64,
+    slab_chunks: *const u64,
+    n_chunks: usize,
+    cur_slab_bytes: u64,
+    classes: *const AffRustSlabClassSpec,
+    n_classes: usize,
+    keep_slots_out: *mut u64,
+    new_active_slots_out: *mut u64,
+    out: *mut AffRustElasticShrinkOut,
+) -> bool {
+    if out.is_null() || classes.is_null() || n_classes == 0 {
+        return false;
+    }
+    let chunks = if slab_chunks.is_null() || n_chunks == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(slab_chunks, n_chunks)
+    };
+    let raw_cls = slice::from_raw_parts(classes, n_classes);
+    let specs: Vec<SlabClassSpec> = raw_cls
+        .iter()
+        .map(|c| SlabClassSpec {
+            base_bytes: c.base_bytes,
+            slot_stride: c.slot_stride,
+            full_slots: c.full_slots,
+            active_slots: c.active_slots,
+            shadow_slots: c.shadow_slots,
+        })
+        .collect();
+    let dec = plan_elastic_shrink_device_classes(
+        free_bytes,
+        target_reserve,
+        bonus_committed,
+        chunks,
+        cur_slab_bytes,
+        &specs,
+    );
+    if !keep_slots_out.is_null() {
+        std::ptr::copy_nonoverlapping(dec.keep_slots.as_ptr(), keep_slots_out, n_classes);
+    }
+    if !new_active_slots_out.is_null() {
+        std::ptr::copy_nonoverlapping(
+            dec.new_active_slots.as_ptr(),
+            new_active_slots_out,
+            n_classes,
+        );
+    }
+    *out = AffRustElasticShrinkOut {
+        drop_bonus: dec.drop_bonus,
+        hit_floor: dec.hit_floor,
+        shrunk: dec.shrunk,
+        target_bytes: dec.target_bytes,
+        freed_slab_bytes: dec.freed_slab_bytes,
+        keep_slots: dec.keep_slots.iter().sum(),
+        new_active_slots: dec.new_active_slots.iter().sum(),
+    };
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aff_rust_elastic_grow_plan_classes(
+    shrunk_in_pass1: bool,
+    cur_slab_bytes: u64,
+    want_full_bytes: u64,
+    free_bytes: u64,
+    target_reserve: u64,
+    granularity: u64,
+    classes: *const AffRustSlabClassSpec,
+    n_classes: usize,
+    cand_slots_out: *mut u64,
+    out: *mut AffRustElasticGrowOut,
+) -> bool {
+    if out.is_null() || classes.is_null() || n_classes == 0 {
+        return false;
+    }
+    let raw_cls = slice::from_raw_parts(classes, n_classes);
+    let specs: Vec<SlabClassSpec> = raw_cls
+        .iter()
+        .map(|c| SlabClassSpec {
+            base_bytes: c.base_bytes,
+            slot_stride: c.slot_stride,
+            full_slots: c.full_slots,
+            active_slots: c.active_slots,
+            shadow_slots: c.shadow_slots,
+        })
+        .collect();
+    let dec = plan_elastic_grow_device_classes(
+        shrunk_in_pass1,
+        cur_slab_bytes,
+        want_full_bytes,
+        free_bytes,
+        target_reserve,
+        granularity,
+        &specs,
+    );
+    if !cand_slots_out.is_null() {
+        std::ptr::copy_nonoverlapping(dec.cand_slots.as_ptr(), cand_slots_out, n_classes);
+    }
+    *out = AffRustElasticGrowOut {
+        should_grow: dec.should_grow,
+        cand_bytes: dec.cand_bytes,
+        cand_slots: dec.cand_slots.iter().sum(),
+    };
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn aff_rust_decide_host_pool_budget_layered(
+    avail_bytes: u64,
+    reserve_bytes: u64,
+    explicit_mib: f64,
+    pool_full_env: bool,
+    vram_elastic: bool,
+    resident_experts: u64,
+    total_experts: u64,
+    n_expert: u32,
+    layer_out_strides: *const u64,
+    n_layer: usize,
+    want_full_pool_out: *mut bool,
+    n_stage_slots_out: *mut u64,
+) -> u64 {
+    let strides = if layer_out_strides.is_null() || n_layer == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(layer_out_strides, n_layer)
+    };
+    let d = decide_host_pool_budget_layered(
+        avail_bytes,
+        reserve_bytes,
+        explicit_mib,
+        pool_full_env,
+        vram_elastic,
+        resident_experts,
+        total_experts,
+        n_expert,
+        strides,
+    );
+    if !want_full_pool_out.is_null() {
+        *want_full_pool_out = d.want_full_pool;
+    }
+    if !n_stage_slots_out.is_null() {
+        *n_stage_slots_out = d.n_stage_slots;
+    }
+    d.effective_budget_bytes
 }
 
 // ================================================================================================

@@ -73,28 +73,38 @@ struct TempFileGuard {
   }
 };
 
-void write_elastic_test_aff(const std::string& path, uint32_t n_layer, uint32_t n_expert,
-                            uint64_t hidden, uint64_t inter, std::vector<float>* prof_out) {
+void write_elastic_test_aff_geoms(const std::string& path,
+                                  const std::vector<aff::ExpertGeometry>& geoms,
+                                  uint32_t n_expert, std::vector<float>* prof_out,
+                                  bool interleave_profile = false) {
+  const uint32_t n_layer = (uint32_t)geoms.size();
   const uint64_t n_total = (uint64_t)n_layer * n_expert;
-  const aff::ExpertGeometry geom{hidden, inter, aff::AFF_Q2P875, aff::AFF_Q2P875, aff::AFF_Q2P875};
-  aff::AffMatrixDesc mg{}, mu{}, md{};
-  const uint64_t raw_stride = aff::compute_expert_layout(geom, mg, mu, md);
-  assert(raw_stride > 0u);
-
-  std::vector<uint8_t> g_data(mg.data_size), g_sc(mg.scale_size), g_rs(mg.rscale_size);
-  std::vector<uint8_t> u_data(mu.data_size), u_sc(mu.scale_size), u_rs(mu.rscale_size);
-  std::vector<uint8_t> d_data(md.data_size), d_sc(md.scale_size), d_rs(md.rscale_size);
-  auto fill_pat = [](std::vector<uint8_t>& v, uint8_t tag) {
-    for (size_t i = 0; i < v.size(); ++i) v[i] = (uint8_t)((i * 37u + tag) & 0xffu);
-  };
   prof_out->resize(n_total);
-  for (uint64_t i = 0; i < n_total; ++i) (*prof_out)[i] = (float)(n_total - i);
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      const uint64_t i = (uint64_t)l * n_expert + e;
+      (*prof_out)[i] = interleave_profile ? (float)(n_expert - e) : (float)(n_total - i);
+    }
+  }
 
   aff::AffWriter wr;
   std::string werr;
-  std::vector<aff::LayerDecl> ldecls(n_layer, aff::LayerDecl{n_expert, geom});
+  std::vector<aff::LayerDecl> ldecls;
+  ldecls.reserve(n_layer);
+  for (uint32_t l = 0; l < n_layer; ++l) ldecls.push_back(aff::LayerDecl{n_expert, geoms[l]});
   assert(wr.begin(path, R"({"test":"v513_elastic"})", ldecls, {}, &werr));
+
+  auto fill_pat = [](std::vector<uint8_t>& v, uint8_t tag) {
+    for (size_t i = 0; i < v.size(); ++i) v[i] = (uint8_t)((i * 37u + tag) & 0xffu);
+  };
+  std::vector<uint8_t> g_data, g_sc, g_rs, u_data, u_sc, u_rs, d_data, d_sc, d_rs;
   for (uint32_t l = 0; l < n_layer; ++l) {
+    aff::AffMatrixDesc mg{}, mu{}, md{};
+    const uint64_t raw_stride = aff::compute_expert_layout(geoms[l], mg, mu, md);
+    assert(raw_stride > 0u);
+    g_data.resize(mg.data_size); g_sc.resize(mg.scale_size); g_rs.resize(mg.rscale_size);
+    u_data.resize(mu.data_size); u_sc.resize(mu.scale_size); u_rs.resize(mu.rscale_size);
+    d_data.resize(md.data_size); d_sc.resize(md.scale_size); d_rs.resize(md.rscale_size);
     for (uint32_t e = 0; e < n_expert; ++e) {
       const uint8_t tag = (uint8_t)(l * 131u + e + 1u);
       fill_pat(g_data, tag);
@@ -116,6 +126,13 @@ void write_elastic_test_aff(const std::string& path, uint32_t n_layer, uint32_t 
   }
   assert(wr.write_profile(prof_out->data(), n_total, &werr));
   assert(wr.finalize(&werr));
+}
+
+void write_elastic_test_aff(const std::string& path, uint32_t n_layer, uint32_t n_expert,
+                            uint64_t hidden, uint64_t inter, std::vector<float>* prof_out) {
+  std::vector<aff::ExpertGeometry> geoms(
+      n_layer, aff::ExpertGeometry{hidden, inter, aff::AFF_Q2P875, aff::AFF_Q2P875, aff::AFF_Q2P875});
+  write_elastic_test_aff_geoms(path, geoms, n_expert, prof_out);
 }
 
 void assert_unique_resident_slots(const aff::StaticPlacement& sp, size_t dv, uint32_t n_layer,
@@ -599,6 +616,156 @@ int check_vram_elastic_with_mover() {
   rd.close();
   std::printf("PASS: check_vram_elastic_with_mover (1-GPU + %zu-GPU engine_on shrink/grow + preload)\n",
               devs.size());
+  return 0;
+}
+
+int check_heterogeneous_mxfp4_demand_and_elastic() {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+
+  TempFileGuard tmp;
+  tmp.path = "/tmp/aff_v513_hetero_mxfp4_" + std::to_string((long)::getpid()) + ".aff";
+
+  const uint32_t n_layer = 3u, n_expert = 192u, k = 1u;
+  const uint64_t hidden = 2048u, inter = 1024u;
+  const std::vector<aff::ExpertGeometry> geoms = {
+      {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+      {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_MXFP4},
+      {hidden, inter, aff::AFF_MXFP4, aff::AFF_MXFP4, aff::AFF_MXFP4},
+  };
+  std::vector<float> prof;
+  write_elastic_test_aff_geoms(tmp.path, geoms, n_expert, &prof, /*interleave_profile=*/true);
+
+  aff::AffReader rd;
+  std::string rderr;
+  assert(rd.open(tmp.path, &rderr));
+
+  aff::Codebook cb;
+  cb.pair = 4u;
+  cb.variants = 2u;
+  cb.k = 1024u;
+  cb.v.assign((size_t)cb.variants * cb.k * cb.pair, 0.5f);
+
+  aff::StaticPlacement sp;
+  sp.set_rank_plan(devs.data(), devs.size());
+  sp.set_vram_elastic(true, 64u);
+  sp.reserve_shadow_slots(18u);
+  sp.set_driver_headroom_mib(64.0);
+  std::string err;
+  // Budget picks a balanced mix across all 3 size classes while leaving pooled experts in each,
+  // and ensures class 0 exceeds the shrink floor so classes 1 and 2 collapse to 0 slots on shrink.
+  if (!sp.init(&rd, cb, /*budget_gib=*/0.45, n_layer, n_expert, /*batch_tok=*/2, k, &err)) {
+    std::fprintf(stderr, "check_heterogeneous_mxfp4 sp.init failed: %s\n", err.c_str());
+    return 1;
+  }
+
+  const size_t R = devs.size();
+  std::vector<hipStream_t> comp_st(R, nullptr);
+  std::vector<void*> comp_ptrs(R, nullptr);
+  std::vector<float*> d_x(R, nullptr), d_block(R, nullptr);
+  std::vector<const float*> dx_ro(R, nullptr);
+  for (size_t d = 0; d < R; ++d) {
+    assert(hipSetDevice(devs[d]) == hipSuccess);
+    assert(hipStreamCreateWithFlags(&comp_st[d], hipStreamNonBlocking) == hipSuccess);
+    comp_ptrs[d] = (void*)comp_st[d];
+    assert(hipMalloc(&d_x[d], hidden * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_block[d], hidden * sizeof(float)) == hipSuccess);
+    assert(hipMemset(d_x[d], 0, hidden * sizeof(float)) == hipSuccess);
+    dx_ro[d] = d_x[d];
+  }
+  sp.set_compute_streams(comp_ptrs.data(), R);
+
+  std::vector<uint64_t> lstrides(n_layer, 0ull);
+  for (uint32_t l = 0; l < n_layer; ++l) lstrides[l] = sp.pool_out_stride(l);
+  aff::HostExpertPool pool;
+  assert(pool.init(&rd, /*budget_bytes=*/(2560ull << 20),
+                   [](void*, uint32_t, uint32_t) { return true; }, nullptr, n_layer, n_expert,
+                   &err, &aff::StaticPlacement::pool_tf, &sp, sp.pool_out_stride(), 0u, 0u,
+                   lstrides.data()));
+  assert(sp.set_host_pool(&pool));
+  assert(sp.vram_elastic_ready());
+
+  aff::PlacementEngineConfig ecfg;
+  ecfg.strategy = aff::PlacementEngineConfig::Strategy::Demand;
+  ecfg.heat.hysteresis = 1.6f;
+  ecfg.heat.min_gain = 3.0f;
+  ecfg.moves_per_tick = 4u;
+  assert(sp.placement_engine_init(&pool, ecfg, &err));
+
+  // Seed uniform low baseline heat (1.0f) so a 1-hit cold miss must be refused by hysteresis guard.
+  const uint32_t n_total = n_layer * n_expert;
+  std::vector<float> seed(n_total, 1.0f);
+  sp.seed_heat(seed.data(), n_total);
+
+  uint32_t cold_c1 = UINT32_MAX, hot_c1 = UINT32_MAX, res_c0 = UINT32_MAX;
+  for (uint32_t e = 0; e < n_expert; ++e) {
+    if (res_c0 == UINT32_MAX && sp.resident(0u, e)) res_c0 = e;
+    if (!sp.resident(1u, e)) {
+      if (cold_c1 == UINT32_MAX) cold_c1 = e;
+      else if (hot_c1 == UINT32_MAX) hot_c1 = e;
+    }
+  }
+  assert(res_c0 != UINT32_MAX && cold_c1 != UINT32_MAX && hot_c1 != UINT32_MAX);
+
+  auto dispatch_one = [&](uint32_t layer, uint32_t e) {
+    const float w = 1.0f;
+    uint8_t handled = 0u;
+    const uint32_t taken = sp.run_batch_device(layer, &e, &w, 1u, 1u, dx_ro.data(), d_block.data(),
+                                               1u, (uint32_t)hidden, (uint32_t)inter, 7.0f,
+                                               comp_ptrs.data(), &handled, nullptr);
+    assert(taken == (uint32_t)R && handled == 1u);
+    for (size_t d = 0; d < R; ++d) {
+      assert(hipSetDevice(devs[d]) == hipSuccess);
+      assert(hipDeviceSynchronize() == hipSuccess);
+    }
+  };
+
+  // Warm heat and verify cold 1-hit miss on class 1 is refused by Demand hysteresis guard.
+  dispatch_one(0u, res_c0);
+  dispatch_one(1u, cold_c1);
+  assert(sp.engine_stats().promotions == 0u);
+  assert(sp.engine_stats().refused > 0u);
+  assert(!sp.resident(1u, cold_c1));
+
+  // Verify hot class-1 miss promotes within class 1 and keeps resident count invariant.
+  const uint64_t res_init = sp.stats().resident_experts;
+  const uint64_t bonus_init = sp.bonus_shards();
+  seed[(size_t)1u * n_expert + hot_c1] = 20.0f;
+  sp.seed_heat(seed.data(), n_total);
+  dispatch_one(1u, hot_c1);
+  dispatch_one(1u, hot_c1);
+  dispatch_one(1u, hot_c1);
+  assert(sp.engine_stats().promotions >= 1u);
+  assert(sp.engine_stats().promotions == sp.engine_stats().demotions);
+  assert(sp.resident(1u, hot_c1));
+  assert(sp.stats().resident_experts == res_init);
+
+  // Shrink hard so classes 1 and 2 collapse while class 0 stays partial, then grow back and verify exact count.
+  const aff::VramElasticStatus st_full = sp.vram_elastic_status();
+  uint64_t max_free_mib = 0;
+  for (int dev : devs) max_free_mib = std::max(max_free_mib, wait_sys_vram_settled(dev) >> 20);
+  aff::VramElasticStatus st_shrunk{};
+  assert(sp.vram_elastic_resize(
+      (int64_t)max_free_mib + (int64_t)((st_full.expert_cache_full_mib / R) * 2u / 3u) + 16ll,
+      -1, &st_shrunk, &err));
+  assert(st_shrunk.expert_slots < st_full.expert_slots);
+  dispatch_one(0u, res_c0);
+  aff::VramElasticStatus st_regrown{};
+  assert(sp.vram_elastic_resize(-1, -1, &st_regrown, &err));
+  assert(st_regrown.expert_slots == st_full.expert_slots);
+  assert(sp.stats().resident_experts == res_init);
+  assert(sp.bonus_shards() == bonus_init);
+  for (size_t d = 0; d < R; ++d) assert_unique_resident_slots(sp, d, n_layer, n_expert);
+
+  for (size_t d = 0; d < R; ++d) {
+    (void)hipSetDevice(devs[d]);
+    if (comp_st[d]) (void)hipStreamDestroy(comp_st[d]);
+    (void)hipFree(d_x[d]);
+    (void)hipFree(d_block[d]);
+  }
+  rd.close();
+  std::printf("PASS: check_heterogeneous_mxfp4_demand_and_elastic (R=%zu n_cls=3 Demand guard + elastic)\n",
+              R);
   return 0;
 }
 
@@ -2087,6 +2254,7 @@ int main() {
   }
   if (check_vram_elastic_shrink_grow() != 0) return 1;
   if (check_vram_elastic_with_mover() != 0) return 1;
+  if (check_heterogeneous_mxfp4_demand_and_elastic() != 0) return 1;
   if (check_static_placement_no_host_pool() != 0) return 1;
   if (check_vram_loan_expanded_isolation() != 0) return 1;
   if (check_router_topk_v2_prefill_parity() != 0) return 1;

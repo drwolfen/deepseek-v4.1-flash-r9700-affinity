@@ -3,8 +3,32 @@
 All notable changes to this fork. Format follows [Keep a Changelog](https://keepachangelog.com/),
 versions follow [Semantic Versioning](https://semver.org/).
 
-The engine serves DeepSeek-V4.1-Flash-1017 (`.aff`, 2.875 bpw FP4 experts, DSpark draft, Engram)
+The engine serves DeepSeek-V4.1-Flash-1017 (`.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
+
+## [v6.6.0] - 2026-12-03 — "Native Selective `AFF_MXFP4` (`1.9696` PPL, `-18.7%` Tail KL, `69.77%` DSpark Acc, `19/19` CTests)"
+
+Selective native `AFF_MXFP4` (`4.25 bpw`, lossless checkpoint E2M1 + UE8M0) release (`e228081..a33f301`) adding per-layer and per-matrix (`gate`/`up`/`down`) MXFP4 routed-expert support across container format, Rust/C++ loaders, CPU AVX/scalar dispatch, zero-spill RDNA 4 `gfx1201` WMMA kernels (`expert_gemm_mxfp4_wmma_kernel`), TP=2 sharding, heterogeneous 3-size-class `StaticPlacement`, variable-stride `HostExpertPool`, and quantization/inspection tools.
+
+### Added & Changed
+- **Native Selective `AFF_MXFP4` Stack (`src/format/aff_format.h`, `crates/aff-core/src/format.rs`, `crates/aff-engine/src/{load,model}.rs`, `crates/aff-cpu-ops/src/expert_kernel.rs`, `crates/aff-placement/src/{host_pool,policy}.rs`, `crates/aff-ffi/src/gpu_placement.rs`, `crates/aff-tools/`):**
+  - Added `AFF_MXFP4 = 34` (`4.25 bpw`, `32`-element block with `16B` E2M1 + `1B` UE8M0 scale, `0B` row scale) with per-layer / per-matrix (`gate`/`up`/`down`) selection in `aff-quantize` and inspection/verification across `aff-info`, `aff-fp8check`, `aff-exphash`, and `tools/v41/kld_compare.py`.
+  - Extended Rust and C++ `HostExpertPool` (`init_with_layer_strides`) for variable per-layer expert strides, added AVX/scalar `AFF_MXFP4` CPU GEMV dispatch, and generalized `StaticPlacement` (`src/gpu/static_placement.{h,hip}`) to `3` heterogeneous size classes (`12,738,560` / `14,757,888` / `18,800,640` B).
+  - Implemented `expert_gemm_mxfp4_wmma_kernel` (`src/gpu/expert_kernel.hip`) with TP=2 sharding and a compacted `NT=8, TR=false` WMMA loop keeping `0` VGPR spills (`new_spills_or_scratch=0`, `2946220`, `7ae4b7e`, `6e50c0a`).
+- **Reliability & Correctness Fixes (`11756a1`, `2bac2a9`, `465610f`, `cb24937`, `a33f301`):**
+  - Added `ecfg_.heat.hysteresis` + `ecfg_.heat.min_gain` guard and single-pass cold scan in `StaticPlacement::pick_demand_same_class()`, initialized `I.free_slab_cls` in `init_view`, enforced strict paired `promote`/`demote` under `pool_full_`, and enforced elastic grow shadow-slot replenishment (`vram-elastic` shrink/regrow preserves exact initial resident count).
+  - Added `dspark_cb` in `crates/aff-engine/src/{model,load}.rs` to load Q2 DSpark `__codebook` cleanly when the main target model is pure MXFP4.
+
+### Benchmarks & Verification (`v6.6.0` 3-Arm Comparison on Dual R9700, `c8192`)
+- **Container & NUMA Residency:**
+  - `q2p875q4` (`model-moonmath-1017.aff`, speed-first): `190.4 GiB` file / `182.4 GiB` host pool, `3,700/15,360 (24.1%)` + `52` bonus (`3,752`) + `436` loan, startup `87.90 s`, `N0=100.0%`, `AnonHugePages=371.19 GiB`, `KFD=4.439 s`.
+  - `mxfp4mix` (`model-moonmath-1017-mxfp4mix.aff`, **`L24-30,32` full + `L15,20,23,31,33,37,39` down MXFP4**, quality-first MXFP4): `213.72 GiB` file / `204.7 GiB` host pool (`+12.3%` avg shard), `3,279/15,360 (21.3%)` + `46` bonus (`3,325`) + `294` loan, startup `95.50 s`, **`N0=100.0%`**, `AnonHugePages=393.53 GiB`, `KFD=4.815 s`.
+  - `mxfp4all` (`model-moonmath-1017-mxfp4all.aff`, `L0-39` full MXFP4): `278.0 GiB` file / `268.9 GiB` host pool (`+47.6%` avg shard), `2,498/15,360 (16.3%)` + `36` bonus (`2,534`), startup `138.13 s`, `N0=95.42%` (`5.48–12.3 GiB` spilled to Node 1), `AnonHugePages=457.78 GiB`, `KFD=5.778 s`.
+- **Phase 3B Quality (`--kl-eval`, `8,183` positions, `--dspark off`):** `mxfp4mix` achieves best perplexity **`1.9696`** (vs `1.9722` `q2p875q4` and `1.9893` `mxfp4all`), cuts `p95_top64_kl` vs `mxfp4all` to `0.048980` (**`-18.7%`** vs `q2p875q4`'s `0.060257`), and improves `mean_top64_kl` (`0.028533` vs `0.029908`) and `top1_agree` (`88.50%` vs `87.13%`); `mxfp4mix` vs `q2p875q4` records `91.54%` top-1 agreement (`mean_top64_kl=0.003046`).
+- **Phase 3C Cold Sweep (`AFF_PCACHE_PREFILL_CKPT=0`, `c8192`):** `q2p875q4` (`l4k` `1,079.6/1,298.7 pp`, `28.02/56.18 tg`; `l16k` `2,282.3/2,363.3 pp`, `53.41/52.29 tg`; `l64k` `2,442.2/5,096.0 pp`, `53.56/48.64 tg`; `code_edit` `1,479.4/1,578.2 pp`, `30.46/46.67 tg`; `p4k` `937.2/1,070.1 pp`, `14.97/17.90 tg`), `mxfp4mix` (`l4k` `987.8/1,159.1 pp`, `26.08/44.91 tg`; `l16k` `2,136.3/2,193.2 pp`, `34.80/39.05 tg`; `l64k` `2,302.1/4,812.6 pp`, `40.94/44.98 tg`; `code_edit` `1,331.2/1,433.3 pp`, `22.64/38.65 tg`; `p4k` `844.4/954.9 pp`, `13.06/19.78 tg`), `mxfp4all` (`l4k` `699.4/793.4 pp`, `16.97/25.39 tg`; `l16k` `1,526.5/1,546.3 pp`, `21.92/23.76 tg`; `l64k` `1,671.8/3,406.7 pp`, `26.16/25.01 tg`; `code_edit` `940.6/1,013.8 pp`, `14.42/24.07 tg`; `p4k` `622.7/667.0 pp`, `9.46/14.68 tg`).
+- **Suite C (`step_c`, 4 prompts):** `q2p875q4` (`42.33 s`, `68.33%` acc, `125.24 ms/blk`), `mxfp4mix` (`48.81 s`, **`69.77%` acc**, `155.94 ms/blk`), `mxfp4all` (`75.74 s`, `66.73%` acc, `254.16 ms/blk`).
+- **Tests & Audits:** Cargo workspace offline release tests 100% PASS, `6/6` offline CPU CTests PASS, **`19/19` GPU+CPU container CTests PASS** (`test_mxfp4_kernels` + `check_heterogeneous_mxfp4_demand_and_elastic`), `audit_elf.py` (`0` new spills/`0` flash2 violations), `audit_cpu_isa.py --mode avx` (`0` violations across `12` targets), `mxfp4mix` & `mxfp4all` elastic shrink/regrow (`3,325 == 3,325` and `2,534 == 2,534`), `30/30` BOS (`bos_hits=0`), `DRY 3/3`, `func_verify 3/3`, `probe_bug567` (`all_pass: true`), `0` `hipError`.
+- Report: [v6.6.0 Selective MXFP4 Architecture & 3-Arm Benchmark](docs/v6.6.0-mxfp4-selective-benchmark.md).
 
 ## [6.5.0] — 2026-12-03 — "Dual-`gfx1201` Architectural Fixes, NUMA-1 2 MiB THP Engram & DSpark/Prefill Recovery (`5,100.7` Cold `l64k pp2`, `588.5k` Warm-Ckpt, `62.40` No-Elastic `l4k tg2`, `128.69 ms/blk` DSpark)"
 

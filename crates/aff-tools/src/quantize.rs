@@ -2,12 +2,13 @@
 
 use crate::{
     configure_rayon_threads, find_fp8_scale_in_map, fnv64_with_seed, fp8_passthrough_ok,
-    fp8_reblock_32_to_128, fp8_scale_grid, load_tensor_as_f32, ShardCache, ToolFailure,
-    FNV64_OFFSET_BASIS,
+    fp8_reblock_32_to_128, fp8_scale_grid, load_tensor_as_f32, tensor_entry_name, ShardCache,
+    ToolFailure, FNV64_OFFSET_BASIS,
 };
 use aff_core::format::{
     quant_data_bytes, quant_scale_bytes, AffQuant, ExpertGeometry,
 };
+use aff_core::ModelConfig;
 use aff_format::{AffReader, AffWriter, ExpertData, LayerDecl, MatrixData, TensorDecl};
 use aff_quant::{
     build_codebook_search, collect_normalized_samples, expert_quant_spec, fit_codebook,
@@ -19,7 +20,7 @@ use aff_quant::{
 use aff_safetensors::{load_safetensors_index, SafeTensorsFile, StTensor};
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -64,6 +65,9 @@ pub struct QuantizeOptions {
     pub ex_from: Option<PathBuf>,
     pub lr_begin: i32,
     pub lr_end: i32,
+    pub mxfp4_layers: Option<String>,
+    pub mxfp4_down_layers: Option<String>,
+    pub reuse_aff: Option<PathBuf>,
 }
 
 impl Default for QuantizeOptions {
@@ -87,8 +91,59 @@ impl Default for QuantizeOptions {
             ex_from: None,
             lr_begin: 0,
             lr_end: -1,
+            mxfp4_layers: None,
+            mxfp4_down_layers: None,
+            reuse_aff: None,
         }
     }
+}
+
+/// Parses a comma/range layer specification such as `"24-30,32"` or `"0-39"`.
+pub fn parse_layer_spec(spec: &str) -> Result<BTreeSet<usize>, ToolFailure> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err(ToolFailure::Usage(
+            "error: layer spec cannot be empty".into(),
+        ));
+    }
+    let mut out = BTreeSet::new();
+    for part in trimmed.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() {
+            return Err(ToolFailure::Usage(format!(
+                "error: invalid layer spec '{spec}'"
+            )));
+        }
+        if let Some((a_s, b_s)) = tok.split_once('-') {
+            let a = a_s.trim().parse::<usize>().map_err(|_| {
+                ToolFailure::Usage(format!("error: invalid layer spec '{spec}'"))
+            })?;
+            let b = b_s.trim().parse::<usize>().map_err(|_| {
+                ToolFailure::Usage(format!("error: invalid layer spec '{spec}'"))
+            })?;
+            if a > b {
+                return Err(ToolFailure::Usage(format!(
+                    "error: inverted layer range '{tok}' in '{spec}'"
+                )));
+            }
+            for l in a..=b {
+                out.insert(l);
+            }
+        } else {
+            let l = tok.parse::<usize>().map_err(|_| {
+                ToolFailure::Usage(format!("error: invalid layer spec '{spec}'"))
+            })?;
+            out.insert(l);
+        }
+    }
+    Ok(out)
+}
+
+fn extract_model_type(v: &Value) -> Option<&str> {
+    v.get("text_config")
+        .and_then(|tc| tc.get("model_type"))
+        .and_then(|m| m.as_str())
+        .or_else(|| v.get("model_type").and_then(|m| m.as_str()))
 }
 
 fn cfg_val<'a>(root: &'a Value, key: &str) -> Option<&'a Value> {
@@ -273,12 +328,52 @@ impl Drop for OutputLock {
     }
 }
 
+fn read_raw_mxfp4_slices<'a>(
+    wfile: &'a SafeTensorsFile,
+    sfile: &'a SafeTensorsFile,
+    wname: &str,
+    sname: &str,
+    expected_rows: u64,
+    expected_cols: u64,
+) -> Result<(&'a [u8], &'a [u8]), String> {
+    let wt = wfile.find(wname).ok_or_else(|| format!("missing {wname}"))?;
+    let sc = sfile.find(sname).ok_or_else(|| format!("missing {sname}"))?;
+    if wt.shape.len() != 2 || sc.shape.len() != 2 {
+        return Err(format!("{wname}/{sname} must be 2D"));
+    }
+    let rows = wt.shape[0] as u64;
+    let cols = (wt.shape[1] as u64) * 2;
+    if rows != expected_rows || cols != expected_cols || cols % 32 != 0 {
+        return Err(format!(
+            "{wname}: shape [{rows}, {cols}] != expected [{expected_rows}, {expected_cols}]"
+        ));
+    }
+    if sc.shape[0] as u64 != rows || (sc.shape[1] as u64) * 32 != cols {
+        return Err(format!(
+            "{sname}: scale shape {:?} incompatible with [{rows}, {cols}]",
+            sc.shape
+        ));
+    }
+    let data = wfile.tensor_bytes(wt);
+    let scales = sfile.tensor_bytes(sc);
+    let want_data = quant_data_bytes(AffQuant::MxFp4, rows * cols);
+    let want_scales = quant_scale_bytes(AffQuant::MxFp4, rows * cols);
+    if data.len() as u64 != want_data || scales.len() as u64 != want_scales {
+        return Err(format!(
+            "{wname}: byte size ({}, {}) != expected ({want_data}, {want_scales})",
+            data.len(),
+            scales.len()
+        ));
+    }
+    Ok((data, scales))
+}
+
 fn encode_one_expert(
     st: &SafeTensorsFile,
     sp: &str,
     l: usize,
     e: usize,
-    spec: &QuantSpec,
+    geom: &ExpertGeometry,
     gcb: &Codebook,
     gsearch: Option<&CodebookSearch>,
     imat: Option<&ImatrixFile>,
@@ -287,6 +382,12 @@ fn encode_one_expert(
 ) -> Result<[QuantizedMatrix; 3], String> {
     let base = format!("{sp}{l}.ffn.experts.{e}.");
     let which = ["w1", "w3", "w2"];
+    let quants = [geom.gate_q, geom.up_q, geom.down_q];
+    let dims = [
+        (geom.intermediate, geom.hidden),
+        (geom.intermediate, geom.hidden),
+        (geom.hidden, geom.intermediate),
+    ];
     let mut out = [
         QuantizedMatrix::default(),
         QuantizedMatrix::default(),
@@ -295,6 +396,20 @@ fn encode_one_expert(
     for m in 0..3 {
         let wname = format!("{base}{}.weight", which[m]);
         let sname = format!("{base}{}.scale", which[m]);
+        let (exp_rows, exp_cols) = dims[m];
+        if quants[m] == AffQuant::MxFp4 {
+            let (data, scales) = read_raw_mxfp4_slices(st, st, &wname, &sname, exp_rows, exp_cols)?;
+            out[m] = QuantizedMatrix {
+                data: data.to_vec(),
+                scales: scales.to_vec(),
+                rscales: Vec::new(),
+                rows: exp_rows,
+                cols: exp_cols,
+                spec: QuantSpec::default(),
+                variant_split: 0.0,
+            };
+            continue;
+        }
         let wt = st
             .find(&wname)
             .ok_or_else(|| format!("missing {wname}"))?;
@@ -325,9 +440,356 @@ fn encode_one_expert(
             let v = im.importance(&gg, e as u64)?;
             (v.len() == cols as usize).then_some(v)
         });
-        out[m] = quantize_matrix(deq, rows, cols, spec, gcb, imp.as_deref(), gsearch)?;
+        let mspec = expert_quant_spec(quants[m] as u32);
+        out[m] = quantize_matrix(deq, rows, cols, &mspec, gcb, imp.as_deref(), gsearch)?;
     }
     Ok(out)
+}
+
+fn run_reuse_aff(
+    opts: &QuantizeOptions,
+    reuse_path: &Path,
+    mxfp4_set: &BTreeSet<usize>,
+    mxfp4_down_set: &BTreeSet<usize>,
+) -> Result<(), ToolFailure> {
+    if opts.ex_dir.is_some()
+        || opts.ex_from.is_some()
+        || opts.cb_out.is_some()
+        || opts.cb_from.is_some()
+        || opts.cb_raw.is_some()
+    {
+        return Err(ToolFailure::Usage(
+            "error: --reuse-aff cannot be combined with --experts-dir, --experts-from, or --codebook*".into(),
+        ));
+    }
+    let same_path = match (fs::canonicalize(reuse_path), fs::canonicalize(&opts.out)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => reuse_path == opts.out,
+    };
+    if same_path {
+        return Err(ToolFailure::Fatal(
+            "error: --out must differ from --reuse-aff".into(),
+        ));
+    }
+
+    let cfg_path = opts.src.join("config.json");
+    let cfg_json = fs::read_to_string(&cfg_path)
+        .map_err(|_| ToolFailure::Fatal(format!("error: no config.json in {}", opts.src.display())))?;
+    let cfg_val: Value = serde_json::from_str(&cfg_json)
+        .map_err(|e| ToolFailure::Fatal(format!("error: invalid config.json: {e}")))?;
+    let src_cfg = ModelConfig::from_json(&cfg_json)
+        .map_err(|e| ToolFailure::Fatal(format!("error: invalid checkpoint config.json: {e}")))?;
+
+    let existing = AffReader::open(reuse_path)
+        .map_err(|e| ToolFailure::Fatal(format!("error: open {}: {e}", reuse_path.display())))?;
+    let existing_meta = existing
+        .meta()
+        .map_err(|e| ToolFailure::Fatal(format!("error: {} meta: {e}", reuse_path.display())))?;
+    let existing_val: Value = serde_json::from_str(existing_meta)
+        .map_err(|e| ToolFailure::Fatal(format!("error: {} invalid meta JSON: {e}", reuse_path.display())))?;
+    let existing_cfg = ModelConfig::from_json(existing_meta)
+        .map_err(|e| ToolFailure::Fatal(format!("error: {} invalid ModelConfig: {e}", reuse_path.display())))?;
+
+    let src_mt = extract_model_type(&cfg_val);
+    let ex_mt = extract_model_type(&existing_val);
+    if !src_cfg.v41 || !existing_cfg.v41 || src_mt != ex_mt {
+        return Err(ToolFailure::Fatal(format!(
+            "error: --reuse-aff requires compatible deepseek_v41 model_type (src={}, existing={})",
+            src_mt.unwrap_or("unknown"),
+            ex_mt.unwrap_or("unknown"),
+        )));
+    }
+
+    let n_expert = if opts.dspark {
+        cfg_int(&cfg_val, "dspark_n_routed_experts", 128)
+    } else {
+        cfg_int(&cfg_val, "n_routed_experts", 256)
+    } as usize;
+    let hidden = cfg_int(&cfg_val, "hidden_size", 4096) as u64;
+    let inter = cfg_int(&cfg_val, "moe_intermediate_size", 2048) as u64;
+
+    let ex_layers = existing.layer_count() as usize;
+    if ex_layers == 0 {
+        return Err(ToolFailure::Fatal(format!(
+            "error: {} has 0 layers",
+            reuse_path.display()
+        )));
+    }
+    let n_layer = if opts.want_layers > 0 {
+        let wl = opts.want_layers as usize;
+        if wl > ex_layers {
+            return Err(ToolFailure::Fatal(format!(
+                "error: --layers {wl} exceeds existing container layer count {ex_layers}"
+            )));
+        }
+        wl
+    } else {
+        ex_layers
+    };
+
+    let mut ld: Vec<LayerDecl> = Vec::with_capacity(n_layer);
+    let mut layer_existing_q: Vec<[AffQuant; 3]> = Vec::with_capacity(n_layer);
+    for l in 0..n_layer {
+        let ex_l = existing.layer(l);
+        if ex_l.n_experts as usize != n_expert
+            || ex_l.gate.rows != inter
+            || ex_l.gate.cols != hidden
+            || ex_l.up.rows != inter
+            || ex_l.up.cols != hidden
+            || ex_l.down.rows != hidden
+            || ex_l.down.cols != inter
+        {
+            return Err(ToolFailure::Fatal(format!(
+                "error: layer {l} geometry mismatch between {} and {}",
+                reuse_path.display(),
+                opts.src.display()
+            )));
+        }
+        let ex_gq = AffQuant::from_u32(ex_l.gate.quant).ok_or_else(|| {
+            ToolFailure::Fatal(format!("error: layer {l} unknown gate quant {}", ex_l.gate.quant))
+        })?;
+        let ex_uq = AffQuant::from_u32(ex_l.up.quant).ok_or_else(|| {
+            ToolFailure::Fatal(format!("error: layer {l} unknown up quant {}", ex_l.up.quant))
+        })?;
+        let ex_dq = AffQuant::from_u32(ex_l.down.quant).ok_or_else(|| {
+            ToolFailure::Fatal(format!("error: layer {l} unknown down quant {}", ex_l.down.quant))
+        })?;
+        layer_existing_q.push([ex_gq, ex_uq, ex_dq]);
+
+        let (gate_q, up_q, down_q) = if mxfp4_set.contains(&l) {
+            (AffQuant::MxFp4, AffQuant::MxFp4, AffQuant::MxFp4)
+        } else if mxfp4_down_set.contains(&l) {
+            (ex_gq, ex_uq, AffQuant::MxFp4)
+        } else {
+            (ex_gq, ex_uq, ex_dq)
+        };
+        ld.push(LayerDecl {
+            n_experts: n_expert as u32,
+            geom: ExpertGeometry {
+                hidden,
+                intermediate: inter,
+                gate_q,
+                up_q,
+                down_q,
+            },
+        });
+    }
+
+    let need_q2 = ld.iter().any(|d| {
+        d.geom.gate_q != AffQuant::MxFp4
+            || d.geom.up_q != AffQuant::MxFp4
+            || d.geom.down_q != AffQuant::MxFp4
+    });
+    if need_q2 && existing.find_tensor("__codebook").is_none() {
+        return Err(ToolFailure::Fatal(format!(
+            "error: Q2 layers remain, but {} has no __codebook tensor",
+            reuse_path.display()
+        )));
+    }
+
+    let mut td: Vec<TensorDecl> = Vec::with_capacity(existing.tensors().len());
+    for t in existing.tensors() {
+        let name = tensor_entry_name(t).to_owned();
+        let quant = AffQuant::from_u32(t.desc.quant).ok_or_else(|| {
+            ToolFailure::Fatal(format!("error: tensor {name} has unknown quant {}", t.desc.quant))
+        })?;
+        td.push(TensorDecl {
+            name,
+            rows: t.desc.rows,
+            cols: t.desc.cols,
+            quant,
+        });
+    }
+
+    println!(
+        "reuse-aff: {} -> {} ({n_layer} layers, {n_expert} experts, {} tensors)",
+        reuse_path.display(),
+        opts.out.display(),
+        td.len()
+    );
+
+    let lock = OutputLock::acquire(&opts.out).map_err(ToolFailure::Fatal)?;
+    let mut writer = AffWriter::begin(&opts.out, existing_meta, &ld, &td)
+        .map_err(|e| ToolFailure::Fatal(format!("begin: {e}")))?;
+
+    // Copy __codebook and all dense tensors verbatim.
+    (0..td.len())
+        .into_par_iter()
+        .try_for_each(|i| -> Result<(), String> {
+            let e = existing.tensor_at(i);
+            let md = MatrixData {
+                data: existing.tensor_data(e),
+                scales: existing.tensor_scales(e).unwrap_or(&[]),
+                rscales: existing.tensor_rscales(e).unwrap_or(&[]),
+            };
+            writer
+                .write_tensor(&td[i].name, &md)
+                .map_err(|err| format!("tensor {}: {err}", td[i].name))
+        })
+        .map_err(ToolFailure::Fatal)?;
+
+    let need_src_any = (0..n_layer).any(|l| {
+        let g = &ld[l].geom;
+        let eq = &layer_existing_q[l];
+        [g.gate_q, g.up_q, g.down_q]
+            .into_iter()
+            .enumerate()
+            .any(|(m, tq)| tq == AffQuant::MxFp4 && (eq[m] != AffQuant::MxFp4 || mxfp4_set.contains(&l) || (m == 2 && mxfp4_down_set.contains(&l))))
+    });
+
+    let wmap = if need_src_any {
+        load_safetensors_index(opts.src.join("model.safetensors.index.json"))
+            .map_err(|e| ToolFailure::Fatal(format!("index: {e}")))?
+    } else {
+        HashMap::new()
+    };
+
+    let sp = if opts.dspark { "mtp." } else { "layers." };
+    let which = ["w1", "w3", "w2"];
+    let mut shard_cache = ShardCache::new(&opts.src);
+    let t0 = Instant::now();
+    let done = AtomicU64::new(0);
+    let total = (n_layer * n_expert) as u64;
+
+    for l in 0..n_layer {
+        let g = &ld[l].geom;
+        let eq = &layer_existing_q[l];
+        let target_qs = [g.gate_q, g.up_q, g.down_q];
+        let dims = [
+            (g.intermediate, g.hidden),
+            (g.intermediate, g.hidden),
+            (g.hidden, g.intermediate),
+        ];
+        let from_src = [
+            target_qs[0] == AffQuant::MxFp4 && (eq[0] != AffQuant::MxFp4 || mxfp4_set.contains(&l)),
+            target_qs[1] == AffQuant::MxFp4 && (eq[1] != AffQuant::MxFp4 || mxfp4_set.contains(&l)),
+            target_qs[2] == AffQuant::MxFp4
+                && (eq[2] != AffQuant::MxFp4
+                    || mxfp4_set.contains(&l)
+                    || mxfp4_down_set.contains(&l)),
+        ];
+
+        for m in 0..3 {
+            if !from_src[m] && target_qs[m] != eq[m] {
+                return Err(ToolFailure::Fatal(format!(
+                    "error: layer {l} matrix {m} cannot convert {:?} -> {:?} via --reuse-aff",
+                    eq[m], target_qs[m]
+                )));
+            }
+        }
+
+        let mut layer_shards: HashMap<String, Arc<SafeTensorsFile>> = HashMap::new();
+        if from_src.iter().any(|&b| b) {
+            let mut needed: BTreeSet<&str> = BTreeSet::new();
+            for e in 0..n_expert {
+                for (m, &use_src) in from_src.iter().enumerate() {
+                    if !use_src {
+                        continue;
+                    }
+                    let base = format!("{sp}{l}.ffn.experts.{e}.{}.", which[m]);
+                    for suf in ["weight", "scale"] {
+                        let k = format!("{base}{suf}");
+                        let sh = wmap.get(&k).ok_or_else(|| {
+                            ToolFailure::Fatal(format!("error: missing {k} in safetensors index"))
+                        })?;
+                        needed.insert(sh.as_str());
+                    }
+                }
+            }
+            shard_cache
+                .preload_parallel(needed.iter().copied())
+                .map_err(|e| ToolFailure::Fatal(format!("shard preload: {e}")))?;
+            for sh in needed {
+                let f = shard_cache
+                    .get_or_open(sh)
+                    .map_err(|e| ToolFailure::Fatal(format!("open shard {sh}: {e}")))?;
+                layer_shards.insert(sh.to_owned(), f);
+            }
+        }
+
+        (0..n_expert)
+            .into_par_iter()
+            .try_for_each(|e| -> Result<(), String> {
+                let ev = existing.expert(l as u32, e as u32);
+                let ex_mats = [ev.gate, ev.up, ev.down];
+                let mut mats = [MatrixData::default(); 3];
+                for m in 0..3 {
+                    if from_src[m] {
+                        let base = format!("{sp}{l}.ffn.experts.{e}.{}.", which[m]);
+                        let wname = format!("{base}weight");
+                        let sname = format!("{base}scale");
+                        let wsh = wmap
+                            .get(&wname)
+                            .ok_or_else(|| format!("missing {wname} in index"))?;
+                        let ssh = wmap
+                            .get(&sname)
+                            .ok_or_else(|| format!("missing {sname} in index"))?;
+                        let wf = layer_shards
+                            .get(wsh.as_str())
+                            .ok_or_else(|| format!("shard {wsh} not loaded"))?;
+                        let sf = layer_shards
+                            .get(ssh.as_str())
+                            .ok_or_else(|| format!("shard {ssh} not loaded"))?;
+                        let (data, scales) =
+                            read_raw_mxfp4_slices(wf, sf, &wname, &sname, dims[m].0, dims[m].1)?;
+                        mats[m] = MatrixData {
+                            data,
+                            scales,
+                            rscales: &[],
+                        };
+                    } else {
+                        mats[m] = MatrixData {
+                            data: ex_mats[m].data,
+                            scales: ex_mats[m].scales.unwrap_or(&[]),
+                            rscales: ex_mats[m].rscales.unwrap_or(&[]),
+                        };
+                    }
+                }
+                let ed = ExpertData {
+                    gate: mats[0],
+                    up: mats[1],
+                    down: mats[2],
+                };
+                writer
+                    .write_expert(l as u32, e as u32, &ed)
+                    .map_err(|err| format!("write L{l} E{e}: {err}"))?;
+                done.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            })
+            .map_err(ToolFailure::Fatal)?;
+    }
+
+    if let Some(prof) = existing.profile() {
+        let want = n_layer * n_expert;
+        if prof.len() < want {
+            return Err(ToolFailure::Fatal(format!(
+                "error: existing profile has {} entries, need {want}",
+                prof.len()
+            )));
+        }
+        writer
+            .write_profile(&prof[..want])
+            .map_err(|e| ToolFailure::Fatal(format!("profile: {e}")))?;
+    }
+
+    lock.release();
+
+    let missing_exps = writer.missing_experts();
+    if missing_exps > 0 {
+        return Err(ToolFailure::Fatal(format!(
+            "error: {missing_exps} experts unwritten — container is unusable"
+        )));
+    }
+    writer
+        .finalize()
+        .map_err(|e| ToolFailure::Fatal(format!("finalize: {e}")))?;
+    println!(
+        "done     : {}/{total} experts, {:.1} GiB in {:.1} s",
+        done.load(Ordering::Relaxed),
+        (writer.file_size() as f64) / 1_073_741_824.0,
+        t0.elapsed().as_secs_f64()
+    );
+    Ok(())
 }
 
 pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
@@ -337,14 +799,26 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
     let nthread = opts.nthread.max(1);
     configure_rayon_threads(nthread);
 
+    let mxfp4_set = opts
+        .mxfp4_layers
+        .as_deref()
+        .map(parse_layer_spec)
+        .transpose()?
+        .unwrap_or_default();
+    let mxfp4_down_set = opts
+        .mxfp4_down_layers
+        .as_deref()
+        .map(parse_layer_spec)
+        .transpose()?
+        .unwrap_or_default();
+
+    if let Some(reuse_path) = opts.reuse_aff.as_deref() {
+        return run_reuse_aff(opts, reuse_path, &mxfp4_set, &mxfp4_down_set);
+    }
+
     if opts.ex_dir.is_some() && opts.ex_from.is_some() {
         return Err(ToolFailure::Usage(
             "error: --experts-dir and --experts-from are exclusive".into(),
-        ));
-    }
-    if (opts.ex_dir.is_some() || opts.ex_from.is_some()) && opts.cb_raw.is_none() {
-        return Err(ToolFailure::Usage(
-            "error: --experts-dir / --experts-from need --codebook-raw".into(),
         ));
     }
     if opts.dspark && opts.cb_from.is_none() && opts.cb_raw.is_none() {
@@ -422,31 +896,61 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
     };
     let have_imat = imat.is_some();
 
+    let ld: Vec<LayerDecl> = (0..n_layer)
+        .map(|l| {
+            let (gate_q, up_q, down_q) = if mxfp4_set.contains(&l) {
+                (AffQuant::MxFp4, AffQuant::MxFp4, AffQuant::MxFp4)
+            } else if mxfp4_down_set.contains(&l) {
+                (K_EXPERT_QUANT, K_EXPERT_QUANT, AffQuant::MxFp4)
+            } else {
+                (K_EXPERT_QUANT, K_EXPERT_QUANT, K_EXPERT_QUANT)
+            };
+            LayerDecl {
+                n_experts: n_expert as u32,
+                geom: ExpertGeometry {
+                    hidden,
+                    intermediate: inter,
+                    gate_q,
+                    up_q,
+                    down_q,
+                },
+            }
+        })
+        .collect();
+    let need_q2 = ld.iter().any(|d| {
+        d.geom.gate_q != AffQuant::MxFp4
+            || d.geom.up_q != AffQuant::MxFp4
+            || d.geom.down_q != AffQuant::MxFp4
+    });
+
+    if (opts.ex_dir.is_some() || opts.ex_from.is_some()) && need_q2 && opts.cb_raw.is_none() {
+        return Err(ToolFailure::Usage(
+            "error: --experts-dir / --experts-from need --codebook-raw".into(),
+        ));
+    }
+    if !need_q2 && opts.cb_out.is_some() {
+        return Err(ToolFailure::Usage(
+            "error: --codebook-out cannot be used when all layers are mxfp4".into(),
+        ));
+    }
+
     let spec = expert_quant_spec(K_EXPERT_QUANT as u32);
     println!(
         "source   : {} ({n_layer_total} layers, {n_expert} experts, hidden {hidden}, inter {inter})",
         opts.src.display()
     );
+    let q_summary = if !need_q2 {
+        "4.2500 bpw (mxfp4)".to_string()
+    } else if mxfp4_set.is_empty() && mxfp4_down_set.is_empty() {
+        format!("{:.4} bpw", spec.bpw())
+    } else {
+        format!("{:.4} bpw + mxfp4", spec.bpw())
+    };
     println!(
-        "quantise : {n_layer} layers -> {} at {:.4} bpw{}",
+        "quantise : {n_layer} layers -> {} at {q_summary}{}",
         opts.out.display(),
-        spec.bpw(),
         if have_imat { " (imatrix-weighted)" } else { "" }
     );
-
-    let ld = vec![
-        LayerDecl {
-            n_experts: n_expert as u32,
-            geom: ExpertGeometry {
-                hidden,
-                intermediate: inter,
-                gate_q: K_EXPERT_QUANT,
-                up_q: K_EXPERT_QUANT,
-                down_q: K_EXPERT_QUANT,
-            },
-        };
-        n_layer
-    ];
 
     let mut td: Vec<TensorDecl> = Vec::new();
     let mut srcs: Vec<String> = Vec::new();
@@ -473,10 +977,12 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
     let n_hash = cfg_int(&cfg_val, "num_hash_layers", 3) as usize;
     let ratios = cfg_int_array(&cfg_val, "compress_ratios");
 
-    let cb_cols = (spec.variants() as u64)
-        * (spec.lut_size() as u64)
-        * if spec.pair == 4 { 1 } else { spec.pair as u64 };
-    add("__codebook".into(), String::new(), 1, cb_cols, AffQuant::F32);
+    if need_q2 {
+        let cb_cols = (spec.variants() as u64)
+            * (spec.lut_size() as u64)
+            * if spec.pair == 4 { 1 } else { spec.pair as u64 };
+        add("__codebook".into(), String::new(), 1, cb_cols, AffQuant::F32);
+    }
 
     let mrank = cfg_int(&cfg_val, "dspark_markov_rank", 256) as u64;
     let taps = cfg_int_array(&cfg_val, "dspark_target_layer_ids");
@@ -975,7 +1481,15 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
     }
 
     // ---- Fit or load global codebook ----
-    let gcb: Codebook = if let Some(cb_raw_path) = opts.cb_raw.as_deref() {
+    let gcb: Codebook = if !need_q2 {
+        println!("codebook : skipped (all layers are mxfp4)");
+        Codebook {
+            v: Vec::new(),
+            pair: 4,
+            variants: 2,
+            k: 1024,
+        }
+    } else if let Some(cb_raw_path) = opts.cb_raw.as_deref() {
         let cb = load_codebook_raw(cb_raw_path).map_err(|_| {
             ToolFailure::Fatal(format!(
                 "error: {} is not a raw codebook for this build",
@@ -1142,7 +1656,7 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
         cb
     };
 
-    let gsearch: Option<CodebookSearch> = if spec.pair >= 4 {
+    let gsearch: Option<CodebookSearch> = if need_q2 && spec.pair >= 4 {
         let t_ix = Instant::now();
         let s = build_codebook_search(&gcb);
         println!(
@@ -1261,7 +1775,7 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
                             sp,
                             l,
                             e,
-                            &spec,
+                            &ld[l].geom,
                             &gcb,
                             gsearch.as_ref(),
                             imat.as_ref(),
@@ -1596,10 +2110,14 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
                     for k in 0..9 {
                         let off = ix[e * 18 + k * 2] as usize;
                         let sz = ix[e * 18 + k * 2 + 1] as usize;
-                        if off == 0 || off.checked_add(sz).is_none_or(|end| end > blob.len()) {
-                            return Err(format!("error: {} E{e} out of range", fin.display()));
+                        if sz == 0 {
+                            slices[k] = &[];
+                        } else {
+                            if off == 0 || off.checked_add(sz).is_none_or(|end| end > blob.len()) {
+                                return Err(format!("error: {} E{e} out of range", fin.display()));
+                            }
+                            slices[k] = &blob[off..off + sz];
                         }
-                        slices[k] = &blob[off..off + sz];
                     }
                     let ed = ExpertData {
                         gate: MatrixData {
@@ -1648,7 +2166,7 @@ pub fn run_quantize(opts: &QuantizeOptions) -> Result<(), ToolFailure> {
                     sp,
                     l,
                     e,
-                    &spec,
+                    &ld[l].geom,
                     &gcb,
                     gsearch.as_ref(),
                     imat.as_ref(),

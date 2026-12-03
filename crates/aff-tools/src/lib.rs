@@ -592,12 +592,21 @@ pub fn format_aff_info(r: &AffReader, path_label: &str, show_experts: bool) -> S
     let mut total_experts = 0u64;
     for (i, l) in r.layers().iter().enumerate() {
         total_experts += l.n_experts as u64;
+        let gu = if l.gate.quant == l.up.quant {
+            quant_name_u32(l.gate.quant).to_string()
+        } else {
+            format!(
+                "{}/{}",
+                quant_name_u32(l.gate.quant),
+                quant_name_u32(l.up.quant)
+            )
+        };
         let _ = writeln!(
             out,
             "  {:<6} {:>8} {:<10} {:<10} {:>14} {:>14}",
             i,
             l.n_experts,
-            quant_name_u32(l.gate.quant),
+            gu,
             quant_name_u32(l.down.quant),
             human_bytes(l.stride),
             human_bytes(l.stride * (l.n_experts as u64))
@@ -638,25 +647,57 @@ pub fn format_aff_info(r: &AffReader, path_label: &str, show_experts: bool) -> S
     }
 
     if show_experts && h.layer_count > 0 {
-        let l0 = r.layer(0);
-        let _ = writeln!(out, "\nexpert 0 layout (layer 0)");
-        for (label, m) in [("gate", &l0.gate), ("up", &l0.up), ("down", &l0.down)] {
-            let _ = writeln!(
-                out,
-                "  {:<6} [{:>5} x {:>5}] {:<8}  data@{:<9}{:>9}B  scale@{:<9}{:>7}B  rscale@{:<9}{:>6}B",
-                label,
-                m.rows,
-                m.cols,
-                quant_name_u32(m.quant),
-                m.data_off,
-                m.data_size,
-                m.scale_off,
-                m.scale_size,
-                m.rscale_off,
-                m.rscale_size
-            );
+        let layers = r.layers();
+        let layout_key = |l: &aff_core::format::AffLayerDesc| {
+            (
+                l.gate.quant,
+                l.up.quant,
+                l.down.quant,
+                l.stride,
+                l.gate.rows,
+                l.gate.cols,
+                l.down.rows,
+                l.down.cols,
+            )
+        };
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        for i in 1..layers.len() {
+            if layout_key(&layers[i]) != layout_key(&layers[start]) {
+                ranges.push((start, i - 1));
+                start = i;
+            }
         }
-        let _ = writeln!(out, "  stride {} B", l0.stride);
+        ranges.push((start, layers.len() - 1));
+
+        let homogeneous = ranges.len() == 1;
+        for (lo, hi) in ranges {
+            let l = &layers[lo];
+            if homogeneous {
+                let _ = writeln!(out, "\nexpert 0 layout (layer 0)");
+            } else if lo == hi {
+                let _ = writeln!(out, "\nexpert 0 layout (layer {lo})");
+            } else {
+                let _ = writeln!(out, "\nexpert 0 layout (layers {lo}-{hi})");
+            }
+            for (label, m) in [("gate", &l.gate), ("up", &l.up), ("down", &l.down)] {
+                let _ = writeln!(
+                    out,
+                    "  {:<6} [{:>5} x {:>5}] {:<8}  data@{:<9}{:>9}B  scale@{:<9}{:>7}B  rscale@{:<9}{:>6}B",
+                    label,
+                    m.rows,
+                    m.cols,
+                    quant_name_u32(m.quant),
+                    m.data_off,
+                    m.data_size,
+                    m.scale_off,
+                    m.scale_size,
+                    m.rscale_off,
+                    m.rscale_size
+                );
+            }
+            let _ = writeln!(out, "  stride {} B", l.stride);
+        }
     }
 
     out

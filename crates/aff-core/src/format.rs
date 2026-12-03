@@ -30,6 +30,7 @@ pub enum AffQuant {
     Iq5Ks = 19,
     Q2P875 = 32,
     Q2P875Q4 = 33,
+    MxFp4 = 34,
 }
 
 impl AffQuant {
@@ -47,6 +48,7 @@ impl AffQuant {
             19 => Some(Self::Iq5Ks),
             32 => Some(Self::Q2P875),
             33 => Some(Self::Q2P875Q4),
+            34 => Some(Self::MxFp4),
             _ => None,
         }
     }
@@ -74,6 +76,7 @@ pub const K_QUANT_TABLE: &[AffQuantInfo] = &[
     AffQuantInfo { id: AffQuant::Iq5Ks,    name: "iq5_ks",   block: 256,   data_bytes: 160,   scale_bytes: 8,  row_scale_bytes: 4 },
     AffQuantInfo { id: AffQuant::Q2P875,   name: "q2p875",   block: 256,   data_bytes: 80,    scale_bytes: 12, row_scale_bytes: 2 },
     AffQuantInfo { id: AffQuant::Q2P875Q4, name: "q2p875q4", block: 256,   data_bytes: 80,    scale_bytes: 12, row_scale_bytes: 2 },
+    AffQuantInfo { id: AffQuant::MxFp4,    name: "mxfp4",    block: 32,    data_bytes: 16,    scale_bytes: 1,  row_scale_bytes: 0 },
 ];
 
 #[allow(non_upper_case_globals)]
@@ -346,5 +349,57 @@ mod tests {
         assert_eq!(gate.scale_off % K_BLOCK_ALIGN, 0);
         assert_eq!(down.rscale_off % K_BLOCK_ALIGN, 0);
         assert!(down.rscale_off + down.rscale_size <= stride);
+    }
+
+    #[test]
+    fn mxfp4_quant_table_and_bpw() {
+        assert_eq!(AffQuant::from_u32(34), Some(AffQuant::MxFp4));
+        assert_eq!(quant_name(AffQuant::MxFp4), "mxfp4");
+        assert_eq!(quant_data_bytes(AffQuant::MxFp4, 32), 16);
+        assert_eq!(quant_scale_bytes(AffQuant::MxFp4, 32), 1);
+        assert_eq!(quant_row_scale_bytes(AffQuant::MxFp4, 16), 0);
+
+        // (16 + 1) * 8 / 32 = 4.25 bpw exactly, zero row scales.
+        let bpw = quant_bpw(AffQuant::MxFp4, 64, 2048);
+        assert!((bpw - 4.25).abs() < 1e-12);
+    }
+
+    #[test]
+    fn mxfp4_and_mixed_expert_layout() {
+        let mxfp4 = ExpertGeometry {
+            hidden: 4096,
+            intermediate: 2048,
+            gate_q: AffQuant::MxFp4,
+            up_q: AffQuant::MxFp4,
+            down_q: AffQuant::MxFp4,
+        };
+        let mut gate = AffMatrixDesc::default();
+        let mut up = AffMatrixDesc::default();
+        let mut down = AffMatrixDesc::default();
+        let stride = compute_expert_layout(&mxfp4, &mut gate, &mut up, &mut down);
+        assert_eq!(stride % K_EXPERT_ALIGN, 0);
+        assert_eq!(gate.data_size, 2048 * 4096 / 2);
+        assert_eq!(gate.scale_size, 2048 * 4096 / 32);
+        assert_eq!(gate.rscale_size, 0);
+        assert_eq!(up.rscale_size, 0);
+        assert_eq!(down.data_size, 4096 * 2048 / 2);
+        assert_eq!(down.scale_size, 4096 * 2048 / 32);
+        assert_eq!(down.rscale_size, 0);
+        assert!(down.scale_off + down.scale_size <= stride);
+
+        let mixed = ExpertGeometry {
+            hidden: 4096,
+            intermediate: 2048,
+            gate_q: AffQuant::Q2P875Q4,
+            up_q: AffQuant::Q2P875Q4,
+            down_q: AffQuant::MxFp4,
+        };
+        let mixed_stride = compute_expert_layout(&mixed, &mut gate, &mut up, &mut down);
+        assert_eq!(mixed_stride % K_EXPERT_ALIGN, 0);
+        assert_eq!(gate.quant, AffQuant::Q2P875Q4 as u32);
+        assert!(gate.rscale_size > 0);
+        assert_eq!(down.quant, AffQuant::MxFp4 as u32);
+        assert_eq!(down.rscale_size, 0);
+        assert!(up.rscale_off + up.rscale_size <= mixed_stride);
     }
 }

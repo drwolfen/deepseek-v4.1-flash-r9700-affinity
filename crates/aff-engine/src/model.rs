@@ -675,6 +675,7 @@ pub struct Model {
     pub(crate) hc_head_base_gpu: i32,
     pub(crate) hc_head_scale_gpu: i32,
     pub(crate) cb: Codebook,
+    pub(crate) dspark_cb: Option<Codebook>,
     pub(crate) router_bf16: Vec<Vec<u16>>,
 
     pub(crate) ffnb: Option<ExpertFfnBatchFn>,
@@ -739,6 +740,7 @@ impl Model {
             hc_head_base_gpu: -1,
             hc_head_scale_gpu: -1,
             cb: Codebook::default(),
+            dspark_cb: None,
             router_bf16: Vec::new(),
             ffnb: None,
             ffnb_ctx: ptr::null_mut(),
@@ -801,6 +803,10 @@ impl Model {
 
     pub fn codebook(&self) -> &Codebook {
         &self.cb
+    }
+
+    pub fn dspark_codebook(&self) -> &Codebook {
+        self.dspark_cb.as_ref().unwrap_or(&self.cb)
     }
 
     pub fn set_index_topk(&mut self, k: u32) {
@@ -1057,6 +1063,7 @@ impl Model {
             rows: d.rows,
             cols: d.cols,
             spec: expert_quant_spec(d.quant),
+            quant: AffQuant::from_u32(d.quant).expect("unsupported expert quant"),
         }
     }
 

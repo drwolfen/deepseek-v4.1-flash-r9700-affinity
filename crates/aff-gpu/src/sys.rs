@@ -421,6 +421,8 @@ pub struct AffHostPoolView {
     pub slots_ro: *const i64,
     pub fetch: Option<unsafe extern "C" fn(*const c_void, u32, u32, *mut u8, usize) -> bool>,
     pub bind: Option<unsafe extern "C" fn(*mut c_void, u32, u32, i64)>,
+    pub layer_out_stride_ro: *const u64,
+    pub byte_off_ro: *const u64,
 }
 
 impl Default for AffHostPoolView {
@@ -439,6 +441,8 @@ impl Default for AffHostPoolView {
             slots_ro: std::ptr::null(),
             fetch: None,
             bind: None,
+            layer_out_stride_ro: std::ptr::null(),
+            byte_off_ro: std::ptr::null(),
         }
     }
 }

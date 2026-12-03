@@ -584,7 +584,7 @@ void project_codebook_e4m3(Codebook* cb, bool pow2_scale) {
 
 std::vector<uint32_t> pack_codebook_e4m3_quads(const Codebook& cb) {
   std::vector<uint32_t> out;
-  if (cb.pair != 4) return out;
+  if (cb.pair != 4 || cb.v.size() < (size_t)cb.variants * cb.k * 4u) return out;
   out.assign((size_t)cb.variants * cb.k, 0u);
   for (uint32_t v = 0; v < cb.variants; ++v)
     for (uint32_t c = 0; c < cb.k; ++c) {

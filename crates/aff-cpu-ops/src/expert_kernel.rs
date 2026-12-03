@@ -1,6 +1,6 @@
 //! Runtime-dispatched AFF_Q2P875 / AFF_Q2P875Q4 CPU expert GEMV kernels.
 
-use aff_core::{active_cpu_isa, CpuIsa};
+use aff_core::{active_cpu_isa, AffQuant, CpuIsa};
 use aff_quant::{
     bf16_to_float, block_scale_from_code, Codebook, QuantSpec, QuantizedMatrix,
 };
@@ -32,10 +32,16 @@ pub struct ExpertMatrixView<'a> {
     pub rows: u64,
     pub cols: u64,
     pub spec: QuantSpec,
+    pub quant: AffQuant,
 }
 
 #[inline]
 pub fn view_of(q: &QuantizedMatrix) -> ExpertMatrixView<'_> {
+    let quant = if q.spec.pair == 4 {
+        AffQuant::Q2P875Q4
+    } else {
+        AffQuant::Q2P875
+    };
     ExpertMatrixView {
         data: &q.data,
         scales: &q.scales,
@@ -43,11 +49,15 @@ pub fn view_of(q: &QuantizedMatrix) -> ExpertMatrixView<'_> {
         rows: q.rows,
         cols: q.cols,
         spec: q.spec,
+        quant,
     }
 }
 
 #[inline]
 pub fn expert_stream_bytes(m: &ExpertMatrixView<'_>) -> u64 {
+    if m.quant == AffQuant::MxFp4 {
+        return m.rows * (m.cols / 2) + m.rows * (m.cols / 32);
+    }
     let s = &m.spec;
     let codes = m.rows * (m.cols / (s.pair as u64)) * (s.code_bits as u64);
     let blocks = m.rows * (m.cols / (s.block as u64)) * (s.block_field_bits() as u64);
@@ -56,6 +66,19 @@ pub fn expert_stream_bytes(m: &ExpertMatrixView<'_>) -> u64 {
 
 #[inline]
 pub fn expert_row_slice<'a>(m: &ExpertMatrixView<'a>, lo: u64, hi: u64) -> ExpertMatrixView<'a> {
+    if m.quant == AffQuant::MxFp4 {
+        let data_off = (lo * (m.cols / 2)) as usize;
+        let scale_off = (lo * (m.cols / 32)) as usize;
+        return ExpertMatrixView {
+            data: &m.data[data_off..],
+            scales: &m.scales[scale_off..],
+            rscales: &[],
+            rows: hi - lo,
+            cols: m.cols,
+            spec: m.spec,
+            quant: m.quant,
+        };
+    }
     let rs_stride = if m.spec.row_scale_f32 { 4usize } else { 2usize };
     let codes_row_bits = (m.cols / (m.spec.pair as u64)) * (m.spec.code_bits as u64);
     let field_row_bits = (m.cols / (m.spec.block as u64)) * (m.spec.block_field_bits() as u64);
@@ -68,6 +91,7 @@ pub fn expert_row_slice<'a>(m: &ExpertMatrixView<'a>, lo: u64, hi: u64) -> Exper
         rows: hi - lo,
         cols: m.cols,
         spec: m.spec,
+        quant: m.quant,
     }
 }
 
@@ -820,6 +844,55 @@ unsafe fn expert_gemv_run_avx512vbmi(
     }
 }
 
+/// Row-major MXFP4 (E2M1 LowFirst nibbles + E8M0 block-32 scales, no rscales) CPU GEMV.
+pub fn expert_gemv_mxfp4_scaled(
+    m: &ExpertMatrixView<'_>,
+    x: &[f32],
+    weight_scale: f32,
+    y: &mut [f32],
+) {
+    assert_eq!(m.cols % 32, 0, "MXFP4 cols must be a multiple of 32");
+    const K_E2M1_MAG: [f32; 8] = [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0];
+    #[inline(always)]
+    fn e2m1(nib: u8) -> f32 {
+        let mag = K_E2M1_MAG[(nib & 7) as usize];
+        if (nib & 8) != 0 {
+            -mag
+        } else {
+            mag
+        }
+    }
+    #[inline(always)]
+    fn e8m0(e: u8) -> f32 {
+        if e == 0 {
+            f32::from_bits(0x0040_0000)
+        } else {
+            f32::from_bits((e as u32) << 23)
+        }
+    }
+
+    let nblk = (m.cols / 32) as usize;
+    let packed_row = (m.cols / 2) as usize;
+    for r in 0..m.rows as usize {
+        let drow = &m.data[r * packed_row..(r + 1) * packed_row];
+        let srow = &m.scales[r * nblk..(r + 1) * nblk];
+        let mut acc = 0.0f32;
+        for b in 0..nblk {
+            let scale = e8m0(srow[b]);
+            let pb = &drow[b * 16..(b + 1) * 16];
+            let xb = &x[b * 32..(b + 1) * 32];
+            let mut blk_acc = 0.0f32;
+            for i in 0..16 {
+                let byte = pb[i];
+                blk_acc +=
+                    e2m1(byte & 0x0F) * xb[2 * i] + e2m1((byte >> 4) & 0x0F) * xb[2 * i + 1];
+            }
+            acc += scale * blk_acc;
+        }
+        y[r] += weight_scale * acc;
+    }
+}
+
 pub fn expert_gemv_scaled(
     m: &ExpertMatrixView<'_>,
     cb: &Codebook,
@@ -827,6 +900,10 @@ pub fn expert_gemv_scaled(
     w: f32,
     y: &mut [f32],
 ) {
+    if m.quant == AffQuant::MxFp4 {
+        expert_gemv_mxfp4_scaled(m, x, w, y);
+        return;
+    }
     let s = &m.spec;
     let fast = s.block == 16
         && s.pair == 2
@@ -1088,5 +1165,98 @@ mod tests {
         }
         G_CPU_VARIANT.store(saved_kv, Ordering::Relaxed);
         set_cpu_isa_override(-1);
+    }
+
+    #[test]
+    fn expert_gemv_mxfp4_matches_dequant_dot() {
+        use aff_quant::{mxfp4_dequant, NibbleOrder};
+
+        let rows = 300u64;
+        let cols = 128u64;
+        let packed_row = (cols / 2) as usize;
+        let nblk = (cols / 32) as usize;
+
+        let mut data = vec![0u8; (rows as usize) * packed_row];
+        let mut scales = vec![0u8; (rows as usize) * nblk];
+        for (i, b) in data.iter_mut().enumerate() {
+            let lo = ((i * 5 + 3) % 16) as u8;
+            let hi = ((i * 11 + 7) % 16) as u8;
+            *b = lo | (hi << 4);
+        }
+        for (i, s) in scales.iter_mut().enumerate() {
+            *s = if i % 17 == 0 {
+                0
+            } else {
+                122u8 + (i % 10) as u8
+            };
+        }
+
+        let x: Vec<f32> = (0..cols)
+            .map(|c| ((c as f32) * 0.23 - 0.5).sin() * 1.3)
+            .collect();
+        let weight_scale = 0.625f32;
+
+        let mut deq = vec![0.0f32; (rows * cols) as usize];
+        assert!(mxfp4_dequant(
+            &data,
+            &scales,
+            rows,
+            cols,
+            &mut deq,
+            NibbleOrder::LowFirst,
+        ));
+
+        let init_y = 0.375f32;
+        let mut y_ref = vec![init_y; rows as usize];
+        for r in 0..rows as usize {
+            let mut dot = 0.0f32;
+            let wrow = &deq[r * (cols as usize)..(r + 1) * (cols as usize)];
+            for c in 0..cols as usize {
+                dot += wrow[c] * x[c];
+            }
+            y_ref[r] += weight_scale * dot;
+        }
+
+        let view = ExpertMatrixView {
+            data: &data,
+            scales: &scales,
+            rscales: &[],
+            rows,
+            cols,
+            spec: expert_quant_spec(AffQuant::Q2P875Q4 as u32),
+            quant: AffQuant::MxFp4,
+        };
+        let dummy_cb = Codebook {
+            variants: 2,
+            k: 1024,
+            pair: 4,
+            v: Vec::new(),
+        };
+
+        assert_eq!(
+            expert_stream_bytes(&view),
+            rows * (cols / 2) + rows * (cols / 32)
+        );
+
+        let mut y_single = vec![init_y; rows as usize];
+        expert_gemv_scaled(&view, &dummy_cb, &x, weight_scale, &mut y_single);
+
+        let mut y_mt = vec![init_y; rows as usize];
+        expert_gemv_scaled_mt(&view, &dummy_cb, &x, weight_scale, &mut y_mt);
+
+        for r in 0..rows as usize {
+            assert!(
+                (y_single[r] - y_ref[r]).abs() < 1e-4,
+                "single row={r}: got={} ref={}",
+                y_single[r],
+                y_ref[r]
+            );
+            assert!(
+                (y_mt[r] - y_ref[r]).abs() < 1e-4,
+                "mt row={r}: got={} ref={}",
+                y_mt[r],
+                y_ref[r]
+            );
+        }
     }
 }

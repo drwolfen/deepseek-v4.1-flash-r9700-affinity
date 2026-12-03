@@ -514,7 +514,7 @@ bool aff_gpu_placement_init_with_views(
     uint32_t cb_pair, const float* cb_values, size_t cb_values_len, double vram_budget_gib_per_gpu,
     uint32_t n_layer, uint32_t n_expert, uint32_t batch_tok, uint32_t k, char* err,
     size_t err_cap) {
-  if (!p || !aff_view || !cb_values || cb_values_len == 0u) {
+  if (!p || !aff_view || (!cb_values && cb_values_len > 0u)) {
     copy_cstr("null argument to aff_gpu_placement_init_with_views", err, err_cap);
     return false;
   }
@@ -531,7 +531,7 @@ bool aff_gpu_placement_init_with_views(
   cb.variants = cb_variants;
   cb.k = cb_k;
   cb.pair = cb_pair;
-  cb.v.assign(cb_values, cb_values + cb_values_len);
+  if (cb_values && cb_values_len > 0u) cb.v.assign(cb_values, cb_values + cb_values_len);
 
   std::string e;
   const bool ok =
@@ -588,6 +588,8 @@ aff::HostPoolView decode_pool_view(const AffHostPoolView* pv) {
   v.slots_ro = pv->slots_ro;
   v.fetch = pv->fetch;
   v.bind = pv->bind;
+  v.layer_out_stride_ro = pv->layer_out_stride_ro;
+  v.byte_off_ro = pv->byte_off_ro;
   return v;
 }
 
@@ -758,6 +760,10 @@ void aff_gpu_placement_pool_tf(void* placement_ctx, uint32_t layer,
 
 uint64_t aff_gpu_placement_pool_out_stride(const AffPlacement* p) {
   return p ? p->inner.pool_out_stride() : 0ull;
+}
+
+uint64_t aff_gpu_placement_pool_out_stride_layer(const AffPlacement* p, uint32_t layer) {
+  return p ? p->inner.pool_out_stride(layer) : 0ull;
 }
 
 void aff_gpu_placement_reclaim_vram_loan(AffPlacement* p) {

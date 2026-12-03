@@ -77,7 +77,7 @@ uint32_t expert_wire_format_for_quant(uint32_t aff_quant);
 // through it, so the loader and the checkers cannot drift apart.
 void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fields,
                                  uint8_t* dst_codes, uint8_t* dst_fields,
-                                 uint32_t rows, uint32_t cols);
+                                 uint32_t rows, uint32_t cols, uint32_t quant = 0);
 
 // Permute one expert's three matrices in place. `buf` is the expert's `stride` bytes as they came
 // off disk; `scratch` is reused across calls.
@@ -105,6 +105,7 @@ void expert_transpose_planes_host(uint8_t* buf, const AffLayerDesc& L, std::vect
 struct ExpertShardLayout {
   uint32_t data_off[3] = {}, scale_off[3] = {}, rscale_off[3] = {};   // gate, up, down
   uint32_t rows[3] = {}, cols[3] = {};
+  uint32_t quant[3] = {};                     // AffQuant per matrix (0 -> legacy Q2)
   uint32_t stride = 0;                        // bytes of one shard, 256-aligned per plane
 };
 
@@ -207,7 +208,7 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
                           const uint8_t* x8, const float* xs, const float* cb, uint32_t rows,
                           uint32_t cols, float wscale, void* stream = nullptr,
                           bool y_bf16 = false, bool allow_recon = true,
-                          const ExpertTile* tiles2 = nullptr);
+                          const ExpertTile* tiles2 = nullptr, uint32_t quant = 0);
 
 void expert_set_recon_tiles(uint32_t max_tiles);
 uint32_t expert_recon_tiles();

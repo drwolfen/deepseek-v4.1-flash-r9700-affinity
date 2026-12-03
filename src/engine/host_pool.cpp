@@ -208,16 +208,51 @@ HostExpertPool::~HostExpertPool() {
 bool HostExpertPool::init(const AffReader* aff, uint64_t budget_bytes, Wanted wanted,
                           void* wanted_ctx, uint32_t n_layer, uint32_t n_expert,
                           std::string* err, Transform tf, void* tf_ctx, uint64_t out_stride,
-                          uint64_t n_stage, uint64_t reserve_bytes) {
+                          uint64_t n_stage, uint64_t reserve_bytes,
+                          const uint64_t* layer_out_strides) {
+  if (base_) {
+    ::munmap(base_, alloc_bytes_);
+    base_ = nullptr;
+    alloc_bytes_ = 0;
+  }
+  if (!aff || !n_layer || !n_expert || n_layer > aff->layer_count()) {
+    if (err) *err = "invalid layer/expert dimensions for host pool";
+    return false;
+  }
   aff_ = aff;
   n_layer_ = n_layer;
   n_expert_ = n_expert;
-  slot_.assign((size_t)n_layer * n_expert, -1);
-  stride_ = aff->layer(0).stride;
-  out_stride_ = tf ? (out_stride ? out_stride : stride_) : stride_;
+  const size_t total = (size_t)n_layer * n_expert;
+  slot_.assign(total, -1);
+  byte_off_.assign(total, UINT64_MAX);
+  tight_packed_ = false;
+  layer_stride_.resize(n_layer);
+  stride_ = 0;
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    layer_stride_[l] = aff->layer(l).stride;
+    stride_ = std::max(stride_, layer_stride_[l]);
+    if (!layer_stride_[l]) {
+      if (err) *err = "container reports a zero expert stride";
+      return false;
+    }
+  }
+  layer_out_stride_.resize(n_layer);
+  out_stride_ = 0;
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    uint64_t los = layer_stride_[l];
+    if (tf) {
+      if (layer_out_strides && layer_out_strides[l]) los = layer_out_strides[l];
+      else if (out_stride) los = out_stride;
+    }
+    layer_out_stride_[l] = los;
+    out_stride_ = std::max(out_stride_, los);
+    if (!los) {
+      if (err) *err = "transform declares a zero output stride";
+      return false;
+    }
+  }
   st_ = {};
-  if (!stride_) { if (err) *err = "container reports a zero expert stride"; return false; }
-  if (out_stride_ < 1) { if (err) *err = "transform declares a zero output stride"; return false; }
+  ssd_reads_.store(0, std::memory_order_relaxed);
 
   // Which experts want a home here, hottest first. Ranking matters even though the pool normally
   // holds all of them: when it does not, the ones that spill to disk should be the ones a token is
@@ -276,64 +311,69 @@ bool HostExpertPool::init(const AffReader* aff, uint64_t budget_bytes, Wanted wa
   // Iterating "cover the whole spill" does not converge to anything useful either: each reserved
   // slot displaces a pooled expert and so creates spill, and the fixed point is always the ceiling.
   // Two passes over the per-layer histogram is what actually answers it.
-  const uint64_t fit = budget_bytes / out_stride_;
-  n_stage_ = 0;
-  for (int pass = 0; pass < 2 && n_stage; ++pass) {
-    const uint64_t pooled = std::min<uint64_t>(fit - n_stage_, want.size());
-    std::vector<uint32_t> per_layer(n_layer, 0u);
-    for (size_t i = pooled; i < want.size(); ++i) ++per_layer[want[i] / n_expert];
-    uint32_t worst = 0;
-    for (uint32_t v : per_layer) worst = std::max(worst, v);
-    // A little headroom: the spill set shifts as the ring takes slots, and a layer that needs one
-    // more than the ring holds declines the dispatch rather than running slowly.
-    const uint64_t need = std::min<uint64_t>(n_stage, (uint64_t)worst + worst / 4 + 4);
-    if (need <= n_stage_) break;
-    n_stage_ = need;
-  }
-  if (n_stage_ > fit) n_stage_ = 0;
-  const uint64_t n_pool = std::min<uint64_t>(fit - n_stage_, want.size());
-  if (n_pool == 0) {
-    if (err) *err = "budget holds no experts (" + std::to_string(budget_bytes >> 20) + " MiB, " +
-                    std::to_string(out_stride_ >> 20) + " MiB each)";
-    return false;
-  }
-  st_.ssd = want.size() - n_pool;
-  // ---- SAY HOW MUCH SHORT, because "some experts are on disk" and "247 MiB would fix it" are the
-  // difference between a warning and an action -----------------------------------------------------
-  //
-  // An addressless expert forces its whole LAYER back onto the host build, because no kernel can
-  // read an expert off disk — and that build keeps a drain that pins the host back to the card. So
-  // the tier's cost is not proportional to its size but to how many DISTINCT LAYERS it touches, and
-  // a small spill spread thin is the worst shape it has. Hence the shortfall in bytes rather than
-  // the expert count.
-  //
-  // `--host-pool-reserve-mib` and not `--host-pool-mib`, because the auto-sized case is the one that
-  // lands here — a caller who named an explicit budget already knows what they asked for.
-  if (st_.ssd) {
-    const double short_mib = (double)(st_.ssd * out_stride_) / 1048576.0;
-    // The suggestion only makes sense when the budget WAS auto-sized; an explicit --host-pool-mib
-    // means the caller already named the number and the reserve is not in play.
-    if (reserve_bytes)
-      aff::ui::err("host pool: %llu of %zu experts did not fit and fall to the SSD tier — the pool "
-                   "is %.0f MiB short. Auto-sized, so `--host-pool-reserve-mib %.0f` or lower would "
-                   "hold them. Every layer holding one keeps the HOST dispatch and its drain, so "
-                   "this costs lookahead as well as preads.\n",
-                   (unsigned long long)st_.ssd, want.size(), short_mib,
-                   std::max(0.0, (double)reserve_bytes / 1048576.0 - short_mib));
-    else
-      aff::ui::err("host pool: %llu of %zu experts did not fit and fall to the SSD tier — the pool "
-                   "is %.0f MiB short of holding them. Every layer holding one keeps the HOST "
-                   "dispatch and its drain, so this costs lookahead as well as preads.\n",
-                   (unsigned long long)st_.ssd, want.size(), short_mib);
-  }
+  uint64_t total_want_bytes = 0;
+  for (uint32_t idx : want) total_want_bytes += layer_out_stride_[idx / n_expert];
+  const bool tight_full =
+      (n_stage == 0u) && (want.size() == total) && (budget_bytes >= total_want_bytes);
 
-  // Anonymous, private, and populated up front. MAP_POPULATE is what makes the load cost visible
-  // here rather than as a fault storm on the first token; without it the first pass over the pool
-  // pays the same per-page cost this class exists to remove.
-  //
-  // THE PAGE SIZE OF THIS POOL DOES NOT MATTER — see `thp_bytes` and the note on the madvise below.
-  alloc_bytes_ = (n_pool + n_stage_) * out_stride_;
-  stage0_ = n_pool;
+  uint64_t n_pool = 0;
+  std::vector<uint64_t> plan_offsets;
+  if (tight_full) {
+    tight_packed_ = true;
+    n_stage_ = 0;
+    n_pool = want.size();
+    stage0_ = n_pool;
+    st_.ssd = 0;
+    plan_offsets.reserve(want.size());
+    uint64_t cur = 0;
+    for (uint32_t idx : want) {
+      plan_offsets.push_back(cur);
+      cur += layer_out_stride_[idx / n_expert];
+    }
+    alloc_bytes_ = cur;
+  } else {
+    const uint64_t fit = budget_bytes / out_stride_;
+    n_stage_ = 0;
+    for (int pass = 0; pass < 2 && n_stage; ++pass) {
+      const uint64_t pooled = std::min<uint64_t>(fit - n_stage_, want.size());
+      std::vector<uint32_t> per_layer(n_layer, 0u);
+      for (size_t i = pooled; i < want.size(); ++i) ++per_layer[want[i] / n_expert];
+      uint32_t worst = 0;
+      for (uint32_t v : per_layer) worst = std::max(worst, v);
+      // A little headroom: the spill set shifts as the ring takes slots, and a layer that needs one
+      // more than the ring holds declines the dispatch rather than running slowly.
+      const uint64_t need = std::min<uint64_t>(n_stage, (uint64_t)worst + worst / 4 + 4);
+      if (need <= n_stage_) break;
+      n_stage_ = need;
+    }
+    if (n_stage_ > fit) n_stage_ = 0;
+    n_pool = std::min<uint64_t>(fit - n_stage_, want.size());
+    if (n_pool == 0) {
+      if (err) *err = "budget holds no experts (" + std::to_string(budget_bytes >> 20) + " MiB, " +
+                      std::to_string(out_stride_ >> 20) + " MiB each)";
+      return false;
+    }
+    st_.ssd = want.size() - n_pool;
+    if (st_.ssd) {
+      const double short_mib = (double)(st_.ssd * out_stride_) / 1048576.0;
+      if (reserve_bytes)
+        aff::ui::err("host pool: %llu of %zu experts did not fit and fall to the SSD tier — the pool "
+                     "is %.0f MiB short. Auto-sized, so `--host-pool-reserve-mib %.0f` or lower would "
+                     "hold them. Every layer holding one keeps the HOST dispatch and its drain, so "
+                     "this costs lookahead as well as preads.\n",
+                     (unsigned long long)st_.ssd, want.size(), short_mib,
+                     std::max(0.0, (double)reserve_bytes / 1048576.0 - short_mib));
+      else
+        aff::ui::err("host pool: %llu of %zu experts did not fit and fall to the SSD tier — the pool "
+                     "is %.0f MiB short of holding them. Every layer holding one keeps the HOST "
+                     "dispatch and its drain, so this costs lookahead as well as preads.\n",
+                     (unsigned long long)st_.ssd, want.size(), short_mib);
+    }
+    alloc_bytes_ = (n_pool + n_stage_) * out_stride_;
+    stage0_ = n_pool;
+    plan_offsets.resize((size_t)n_pool);
+    for (uint64_t k = 0; k < n_pool; ++k) plan_offsets[(size_t)k] = k * out_stride_;
+  }
   // amdnas-fixes thp-first: populate AFTER the hugepage hint so the pool is registered with the GPU on 2 MiB pages.
   // A 4 KiB-page mapping of tens of GiB costs the card ~8 B/page of VRAM page tables (taken after the slab was sized) and
   // khugepaged then collapses the pages under a live GPU mapping; both ended in stale/invalid GPU PTEs = garbage or a
@@ -478,18 +518,21 @@ bool HostExpertPool::init(const AffReader* aff, uint64_t budget_bytes, Wanted wa
           const uint64_t k = cursor.fetch_add(1);
           if (k >= n_pool) break;
           const uint32_t idx = want[k];
-          const uint64_t off = aff_->expert_file_offset(idx / n_expert_, idx % n_expert_);
-          uint8_t* dst = base_ + k * out_stride_;
+          const uint32_t l = idx / n_expert_;
+          const uint64_t lstride = layer_stride_[l];
+          const uint64_t off = aff_->expert_file_offset(l, idx % n_expert_);
+          uint8_t* dst = base_ + plan_offsets[(size_t)k];
           uint8_t* land = tf ? stage.data() : dst;
           uint64_t got = 0;
-          while (got < stride_) {
-            const ssize_t r = ::pread(aff_->fd(), land + got, stride_ - got, (off_t)(off + got));
+          while (got < lstride) {
+            const ssize_t r = ::pread(aff_->fd(), land + got, lstride - got, (off_t)(off + got));
             if (r <= 0) break;
             got += (uint64_t)r;
           }
-          if (got != stride_) continue;
-          if (tf) tf(tf_ctx, idx / n_expert_, land, dst);
+          if (got != lstride) continue;
+          if (tf) tf(tf_ctx, l, land, dst);
           slot_[idx] = (int64_t)k;
+          byte_off_[idx] = plan_offsets[(size_t)k];
         }
       });
     }
@@ -514,11 +557,13 @@ bool HostExpertPool::init(const AffReader* aff, uint64_t budget_bytes, Wanted wa
 }
 
 bool HostExpertPool::fetch(uint32_t layer, uint32_t expert, uint8_t* dst) const {
-  if (!aff_ || !dst || !stride_) return false;
+  if (!aff_ || !dst || layer >= layer_stride_.size() || expert >= n_expert_) return false;
+  const uint64_t lstride = layer_stride_[layer];
+  if (!lstride) return false;
   const uint64_t off = aff_->expert_file_offset(layer, expert);
   uint64_t got = 0;
-  while (got < stride_) {
-    const ssize_t r = ::pread(aff_->fd(), dst + got, stride_ - got, (off_t)(off + got));
+  while (got < lstride) {
+    const ssize_t r = ::pread(aff_->fd(), dst + got, lstride - got, (off_t)(off + got));
     if (r <= 0) return false;
     got += (uint64_t)r;
   }
