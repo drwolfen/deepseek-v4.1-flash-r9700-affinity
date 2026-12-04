@@ -8,6 +8,9 @@ on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless s
 
 ## [v6.6.0] - 2026-12-03 — "Native Selective `AFF_MXFP4` (`1.9696` PPL, `-18.7%` Tail KL, `69.77%` DSpark Acc, `19/19` CTests)"
 
+> [!IMPORTANT]
+> **Intelligence Upgrade — Model Weights Must Be Re-Downloaded (`mxfp4mix`):** `v6.6.0` introduces an intelligence upgrade via selective native `AFF_MXFP4` (`1.9696` PPL, `-18.7%` `p95` tail KL, `69.77%` DSpark acceptance). To use it, you **must download the new `mxfp4mix` model weights** (`mxfp4mix/model-moonmath-1017-mxfp4mix.aff.part-00..05`, `213.72 GiB`) from [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff), raise `--host-pool-mib` to `240000`, and use a fresh `--prefix-cache-dir` / `--placement-save`. Previous `2.875-bpw` `model-moonmath-1017.aff` weights remain supported for speed-first mode.
+
 Selective native `AFF_MXFP4` (`4.25 bpw`, lossless checkpoint E2M1 + UE8M0) release (`e228081..a33f301`) adding per-layer and per-matrix (`gate`/`up`/`down`) MXFP4 routed-expert support across container format, Rust/C++ loaders, CPU AVX/scalar dispatch, zero-spill RDNA 4 `gfx1201` WMMA kernels (`expert_gemm_mxfp4_wmma_kernel`), TP=2 sharding, heterogeneous 3-size-class `StaticPlacement`, variable-stride `HostExpertPool`, and quantization/inspection tools.
 
 ### Added & Changed
