@@ -755,6 +755,11 @@ static uint32_t flash_split_slices(uint32_t n_tok, uint32_t head_tiles, uint32_t
     const char* v = std::getenv("AFF_FLASH_SPLIT_V2");
     return v && *v && std::strcmp(v, "0") != 0;
   }());
+  const bool tok_cap16 = AFF_CACHED_ENV_BOOL(flash_tok_cap16, []() {
+    const char* v = std::getenv("AFF_FLASH_TOK_CAP16");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }());
+  if (!tok_cap16 && !split_v2 && n_tok > 8u) return 1u;
   const uint32_t min_tiles =
       env_min_tiles ? env_min_tiles : (n_tok <= 16u ? (split_v2 ? 2u : 1u) : 4u);
   const uint32_t nat = n_tok * head_tiles;

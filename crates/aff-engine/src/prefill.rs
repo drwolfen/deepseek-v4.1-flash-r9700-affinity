@@ -2,8 +2,9 @@
 
 use crate::model::{
     begin_bf16_enabled, engram_async_dec_enabled, engram_raw_h2d_enabled, ensure_vec_len,
-    env_bool_default_on, is_v41_protected_expert, profiling, sigmoid_f32, sparse_indexer_enabled,
-    BlockOut, LayerState, Model, PhaseTimer, PrefillVision, SeqState, K_COMPRESSOR_ROT,
+    env_bool_default_off, env_bool_default_on, is_v41_protected_expert, profiling, sigmoid_f32,
+    sparse_indexer_enabled, BlockOut, LayerState, Model, PhaseTimer, PrefillVision, SeqState,
+    K_COMPRESSOR_ROT,
 };
 use crate::ops_abi::{CompressArgs, IndexArgs, PosDraw};
 use aff_core::{numa1_cpu_count, pin_thread_numa1, rope_derive, AffQuant, K_ATTN_BATCH, K_SPEC_TOK};
@@ -32,6 +33,37 @@ fn begin_ids_uva_enabled() -> bool {
 fn engram_dec_mt_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_bool_default_on("AFF_ENGRAM_DEC_MT"))
+}
+
+fn prefill_unsliced_flash_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_off("AFF_PREFILL_UNSLICED_FLASH"))
+}
+
+/// Returns `true` when un-slicing `attend(0, live)` across `sub_starts` cannot overwrite unread
+/// slots in the per-layer raw KV sliding ring (`a_ring = sliding + K_ATTN_BATCH - 1`).
+#[inline]
+fn can_unsliced_prefill_attend(
+    sub_count: usize,
+    has_kv_commit: bool,
+    live: u32,
+    pos0: u32,
+    raw_floor: u32,
+    sliding: u32,
+) -> bool {
+    if sub_count <= 1 || live == 0 {
+        return false;
+    }
+    if !has_kv_commit || sliding == 0 {
+        return true;
+    }
+    let nraw0 = if pos0 >= raw_floor {
+        (pos0 - raw_floor + 1).min(sliding)
+    } else {
+        0
+    };
+    let span = live.saturating_sub(1).saturating_add(nraw0);
+    span <= sliding + K_ATTN_BATCH - 1
 }
 
 struct EngramBgState {
@@ -1753,40 +1785,93 @@ impl Model {
                 } else {
                     0
                 };
-                for sub_idx in 0..chunk_meta.sub_starts.len() {
-                    let sub = slice_indexer_subchunk(&chunk_meta, sub_idx as u32);
-                    let g0 = sub.token_start;
-                    let gn = sub.token_len;
-                    if !sliced_here
-                        && !unsafe {
-                            self.bops.kv_commit.unwrap()(
-                                self.bops.ctx,
-                                l,
-                                g0,
-                                gn,
-                                pos0 + g0,
-                                w_qk,
-                                rot,
-                            )
+                // Every layer (including shares_kv consumers where w.kv_owner != l) owns a raw KV
+                // ring of size sliding + K_ATTN_BATCH - 1, so only un-slice attend() when either
+                // kv_commit already ran before slice_tail (!has_kv_commit) or the committed span
+                // cannot lap unread raw sliding-window slots.
+                let has_kv_commit = !sliced_here;
+                let unsliced_attend = prefill_unsliced_flash_enabled()
+                    && can_unsliced_prefill_attend(
+                        chunk_meta.sub_starts.len(),
+                        has_kv_commit,
+                        live,
+                        pos0,
+                        raw_floor,
+                        self.cfg.sliding,
+                    );
+                if unsliced_attend {
+                    if has_kv_commit {
+                        for sub_idx in 0..chunk_meta.sub_starts.len() {
+                            let sub = slice_indexer_subchunk(&chunk_meta, sub_idx as u32);
+                            let g0 = sub.token_start;
+                            let gn = sub.token_len;
+                            if !unsafe {
+                                self.bops.kv_commit.unwrap()(
+                                    self.bops.ctx,
+                                    l,
+                                    g0,
+                                    gn,
+                                    pos0 + g0,
+                                    w_qk,
+                                    rot,
+                                )
+                            } {
+                                return false;
+                            }
                         }
-                    {
-                        return false;
                     }
                     if !unsafe {
                         self.bops.attend.unwrap()(
                             self.bops.ctx,
                             l,
-                            g0,
-                            gn,
-                            pos0 + g0,
+                            0,
+                            live,
+                            pos0,
                             ptr::null(),
                             mstride,
-                            sc.ncompb.as_ptr().add(g0 as usize),
+                            sc.ncompb.as_ptr(),
                             kq,
                             raw_floor,
                         )
                     } {
                         return false;
+                    }
+                } else {
+                    for sub_idx in 0..chunk_meta.sub_starts.len() {
+                        let sub = slice_indexer_subchunk(&chunk_meta, sub_idx as u32);
+                        let g0 = sub.token_start;
+                        let gn = sub.token_len;
+                        if has_kv_commit
+                            && !unsafe {
+                                self.bops.kv_commit.unwrap()(
+                                    self.bops.ctx,
+                                    l,
+                                    g0,
+                                    gn,
+                                    pos0 + g0,
+                                    w_qk,
+                                    rot,
+                                )
+                            }
+                        {
+                            return false;
+                        }
+                        if !unsafe {
+                            self.bops.attend.unwrap()(
+                                self.bops.ctx,
+                                l,
+                                g0,
+                                gn,
+                                pos0 + g0,
+                                ptr::null(),
+                                mstride,
+                                sc.ncompb.as_ptr().add(g0 as usize),
+                                kq,
+                                raw_floor,
+                            )
+                        } {
+                            return false;
+                        }
                     }
                 }
                 if prof_on {
@@ -2788,5 +2873,20 @@ mod tests {
         bg.launch(|_| {});
         bg.wait_tile0();
         bg.wait();
+    }
+
+    #[test]
+    fn unsliced_prefill_attend_respects_raw_ring_capacity() {
+        let sliding = 2048u32;
+        // !has_kv_commit (sliced_here on folded tail): always safe to un-slice.
+        assert!(can_unsliced_prefill_attend(8, false, 2048, 2048, 0, sliding));
+        // Chunk 0 (pos0=0, live=1536): nraw0=1, span=1536 <= 2303 -> safe for all layers.
+        assert!(can_unsliced_prefill_attend(6, true, 1536, 0, 0, sliding));
+        // Tail replay layers (l > replay_cut, raw_floor == pos0): nraw0=1, span=2048 <= 2303 -> safe.
+        assert!(can_unsliced_prefill_attend(8, true, 2048, 4096, 4096, sliding));
+        // Mid-prompt chunk (pos0=2048, live=1536, raw_floor=0): nraw0=2048, span=3583 > 2303 -> must keep slices.
+        assert!(!can_unsliced_prefill_attend(6, true, 1536, 2048, 0, sliding));
+        // Single subchunk (live <= K_ATTN_BATCH): already unsliced.
+        assert!(!can_unsliced_prefill_attend(1, true, 256, 2048, 0, sliding));
     }
 }

@@ -50,6 +50,7 @@ fn update_cost_ema(
     step_ms: f64,
     my_blocks: u32,
     adaptive_cost_rescale_on: bool,
+    cost_recovery_v2: bool,
 ) {
     if q_off >= K_MAX_Q {
         return;
@@ -57,13 +58,22 @@ fn update_cost_ema(
     cost_samples[q_off] += 1;
     if cost_samples[q_off] > 2 && step_ms > 1.0 {
         let old_c = cost_ema[q_off];
-        let clamped_ms = if old_c > 0.0 {
-            (step_ms as f32).min(old_c * 1.25)
+        let step_f = step_ms as f32;
+        let (clamped_ms, alpha) = if old_c > 0.0 {
+            if cost_recovery_v2 && step_f < old_c * 0.90 {
+                // Fast downward recovery once warm blocks speed up after early cold misses.
+                (step_f, 0.30f32)
+            } else if cost_recovery_v2 && my_blocks <= 4 && step_f > old_c {
+                // Clamp early cold-loan-refill spikes tighter during blocks 1..4.
+                (step_f.min(old_c * 1.15), 0.10f32)
+            } else {
+                (step_f.min(old_c * 1.25), 0.15f32)
+            }
         } else {
-            step_ms as f32
+            (step_f, 1.0f32)
         };
         let new_c = if old_c > 0.0 {
-            0.85 * old_c + 0.15 * clamped_ms
+            (1.0 - alpha) * old_c + alpha * clamped_ms
         } else {
             clamped_ms
         };
@@ -86,7 +96,12 @@ fn update_cost_ema(
                         cost_ema[qi] *= ratio;
                     }
                 } else if my_blocks >= cost_last_step[qi] + 8 {
-                    if (ratio < 1.0 && qi < q_off) || (ratio > 1.0 && qi > q_off) {
+                    let should_rescale = if cost_recovery_v2 {
+                        ratio < 1.0 || qi > q_off
+                    } else {
+                        (ratio < 1.0 && qi < q_off) || (ratio > 1.0 && qi > q_off)
+                    };
+                    if should_rescale {
                         cost_ema[qi] *= 1.0 + 0.5 * (ratio - 1.0);
                     }
                 }
@@ -101,10 +116,12 @@ fn update_cost_ema(
                 }
             }
             for qi in (q_off + 1)..K_MAX_Q {
-                if is_stale_q(qi, cost_samples, cost_last_step)
-                    && cost_ema[qi] < cost_ema[qi - 1] * 1.01
-                {
-                    cost_ema[qi] = cost_ema[qi - 1] * 1.01;
+                if is_stale_q(qi, cost_samples, cost_last_step) {
+                    if cost_ema[qi] < cost_ema[qi - 1] * 1.01 {
+                        cost_ema[qi] = cost_ema[qi - 1] * 1.01;
+                    } else if cost_recovery_v2 && cost_ema[qi] > cost_ema[qi - 1] + 35.0 {
+                        cost_ema[qi] = cost_ema[qi - 1] + 35.0;
+                    }
                 }
             }
         }
@@ -372,6 +389,10 @@ fn probe_neighbor_enabled() -> bool {
     env_bool_default_off("AFF_SPEC_PROBE_NEIGHBOR")
 }
 
+fn spec_cost_recovery_v2_enabled() -> bool {
+    env_bool_default_on("AFF_SPEC_COST_RECOVERY_V2")
+}
+
 /// Launches async acquisition of a `SuffixLease` if suffix drafting or DRY is needed.
 pub fn launch_suffix_acquire(
     pool: &Arc<SuffixSessionPool>,
@@ -572,6 +593,7 @@ where
     let mut cost_samples = [0u32; K_MAX_Q];
     let mut cost_last_step = [0u32; K_MAX_Q];
     let adaptive_cost_rescale_on = env_bool_default_on("AFF_ADAPTIVE_COST_RESCALE");
+    let cost_recovery_v2_on = spec_cost_recovery_v2_enabled();
     let ema_bucket_idx = if st.pos < 32768 {
         0
     } else if st.pos < 131072 {
@@ -710,7 +732,7 @@ where
 
         // Acquire engine step lock for one speculative block.
         let step_guard = host.engine_mutex().lock();
-        let step_t0 = Instant::now();
+        let mut step_t0 = Instant::now();
         if !host.activate_slot(slot) {
             aff_ui::log::fatal(&format!("fatal: slot {slot} out of range\n"));
             std::process::abort();
@@ -743,6 +765,10 @@ where
                 std::process::abort();
             }
             seeded_next_pos = seed_end_pos(seed_pos0, seed_n);
+            if cost_recovery_v2_on {
+                // Exclude Block 0's 128-token dspark_seed latency from step_ms / cost_ema.
+                step_t0 = Instant::now();
+            }
         }
 
         let rem_out = max_new - generated;
@@ -1197,6 +1223,7 @@ where
                     step_ms,
                     my_blocks,
                     adaptive_cost_rescale_on,
+                    cost_recovery_v2_on,
                 );
             }
             if probe_neighbor_on && probe_in_flight && !used_suffix && step_ms > 1.0 {
@@ -1424,8 +1451,26 @@ mod tests {
         let init_c2 = cost_ema[2];
         // Before 4 samples on both q=1 and q=2, depth-stop cost model stays inactive.
         for blk in 1..=3 {
-            update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 1, 75.0, blk, true);
-            update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 2, 118.0, blk, true);
+            update_cost_ema(
+                &mut cost_ema,
+                &mut cost_samples,
+                &mut cost_last_step,
+                1,
+                75.0,
+                blk,
+                true,
+                true,
+            );
+            update_cost_ema(
+                &mut cost_ema,
+                &mut cost_samples,
+                &mut cost_last_step,
+                2,
+                118.0,
+                blk,
+                true,
+                true,
+            );
         }
         assert_eq!(cost_samples[1], 3);
         assert_eq!(cost_samples[2], 3);
@@ -1441,8 +1486,26 @@ mod tests {
         ));
 
         // 4th sample advances `cost_samples[1] >= 4` and `cost_samples[2] >= 4` so depth-stop activates.
-        update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 1, 75.0, 4, true);
-        update_cost_ema(&mut cost_ema, &mut cost_samples, &mut cost_last_step, 2, 118.0, 4, true);
+        update_cost_ema(
+            &mut cost_ema,
+            &mut cost_samples,
+            &mut cost_last_step,
+            1,
+            75.0,
+            4,
+            true,
+            true,
+        );
+        update_cost_ema(
+            &mut cost_ema,
+            &mut cost_samples,
+            &mut cost_last_step,
+            2,
+            118.0,
+            4,
+            true,
+            true,
+        );
         assert_eq!(cost_samples[1], 4);
         assert_eq!(cost_samples[2], 4);
         assert!(should_use_cost_depth_stop(
@@ -1518,6 +1581,7 @@ mod tests {
                 172.0,
                 blk,
                 true,
+                true,
             );
         }
         assert!(cost_ema[6] > 160.0);
@@ -1549,6 +1613,102 @@ mod tests {
         assert!(cost_ema[6] - cost_ema[5] > 18.0);
         assert!(cost_ema[4] < 126.0);
         assert!(cost_samples[5] >= 4);
+    }
+
+    #[test]
+    fn cost_recovery_v2_unlocks_visited_wide_q_downward_and_damps_early_spikes() {
+        // Verify early cold spike damping (my_blocks <= 4) vs fast downward recovery (< 0.90 * old_c).
+        let (_, _, _, mut ema_spike) = init_spec_ema_priors();
+        let mut samp_spike = [0u32; K_MAX_Q];
+        let mut last_spike = [0u32; K_MAX_Q];
+        samp_spike[4] = 2;
+        // Cold spike on block 3: step_ms=300 > old_c=126 -> clamped at 1.15*old_c with alpha=0.10.
+        update_cost_ema(
+            &mut ema_spike,
+            &mut samp_spike,
+            &mut last_spike,
+            4,
+            300.0,
+            3,
+            false,
+            true,
+        );
+        let expected_early = 0.90 * 126.0 + 0.10 * (126.0 * 1.15);
+        assert!(
+            (ema_spike[4] - expected_early).abs() < 1e-3,
+            "expected {expected_early}, got {}",
+            ema_spike[4]
+        );
+
+        // Warm downward step (< 0.90 * old_c): alpha=0.30 downward recovery.
+        let old_warm = ema_spike[4];
+        update_cost_ema(
+            &mut ema_spike,
+            &mut samp_spike,
+            &mut last_spike,
+            4,
+            100.0,
+            10,
+            false,
+            true,
+        );
+        let expected_fast = 0.70 * old_warm + 0.30 * 100.0;
+        assert!(
+            (ema_spike[4] - expected_fast).abs() < 1e-3,
+            "expected {expected_fast}, got {}",
+            ema_spike[4]
+        );
+
+        // Verify downward rescaling of stale VISITED wider bucket (q=6 > q_off=4) when ratio < 1.0,
+        // and stale +35.0 upper slope cap vs old v1 lockout.
+        let setup_poisoned = || {
+            let (_, _, _, mut c) = init_spec_ema_priors();
+            let mut s = [0u32; K_MAX_Q];
+            let mut l = [0u32; K_MAX_Q];
+            s[6] = 3;
+            l[6] = 2;
+            c[6] = 260.0; // Poisoned cold wide bucket
+            s[7] = 1;
+            c[7] = 310.0;
+            s[4] = 5;
+            l[4] = 11;
+            c[4] = 126.0;
+            (c, s, l)
+        };
+
+        let (mut c_v1, mut s_v1, mut l_v1) = setup_poisoned();
+        update_cost_ema(&mut c_v1, &mut s_v1, &mut l_v1, 4, 90.0, 12, true, false);
+        assert!(
+            (c_v1[6] - 260.0).abs() < 1e-4,
+            "legacy v1 locked out visited q=6 > q_off=4 on ratio < 1.0"
+        );
+
+        let (mut c_v2, mut s_v2, mut l_v2) = setup_poisoned();
+        update_cost_ema(&mut c_v2, &mut s_v2, &mut l_v2, 4, 90.0, 12, true, true);
+        assert!(
+            c_v2[6] < 260.0 - 10.0,
+            "v2 must rescale stale visited q=6 downward when warm q=4 speeds up: {}",
+            c_v2[6]
+        );
+        assert!(
+            c_v2[6] <= c_v2[5] + 35.0 + 1e-4,
+            "stale upper slope cap must bound c_v2[6] ({}) <= c_v2[5] ({}) + 35",
+            c_v2[6],
+            c_v2[5]
+        );
+        assert!(
+            c_v2[7] <= c_v2[6] + 35.0 + 1e-4,
+            "stale upper slope cap must bound c_v2[7] ({}) <= c_v2[6] ({}) + 35",
+            c_v2[7],
+            c_v2[6]
+        );
+    }
+
+    #[test]
+    fn spec_cost_recovery_v2_defaults_on_when_unset() {
+        if std::env::var_os("AFF_SPEC_COST_RECOVERY_V2").is_none() {
+            assert!(spec_cost_recovery_v2_enabled());
+        }
     }
 
     #[test]

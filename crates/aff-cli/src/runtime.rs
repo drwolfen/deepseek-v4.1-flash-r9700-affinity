@@ -525,6 +525,17 @@ impl EngineRuntime {
             h2d_gib * per1k,
             d2h_gib
         ));
+        if es.loan_promotes != 0
+            || es.loan_evicts != 0
+            || es.loan_reclaims != 0
+            || es.loan_bytes != 0
+        {
+            let loan_gib = (es.loan_bytes as f64) / 1_073_741_824.0;
+            aff_ui::log::err(&format!(
+                "  vram loan: {} promotes, {} evicts, {} reclaims ({:.2} GiB H2D)\n",
+                es.loan_promotes, es.loan_evicts, es.loan_reclaims, loan_gib
+            ));
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

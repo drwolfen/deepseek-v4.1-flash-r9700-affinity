@@ -703,6 +703,7 @@ struct DenseGpu::Impl {
     // rewritten by hc_pre every layer and keeps its address. quant_act() is called where the
     // activation is ready and every GEMM reading it is issued before the next quant_act().
     uint8_t* q8 = nullptr;  float* qs = nullptr;
+    size_t q8_bytes = 0;                                  // byte capacity of q8
     uint32_t q_cap = 0;                                   // dim this slot was sized for
     uint32_t q_dim = 0;                                   // dim currently in it: the X row stride
     const float* q8_src = nullptr;                        // which plane the slot holds, or null
@@ -777,6 +778,9 @@ struct DenseGpu::Impl {
     uint32_t* b_adm = nullptr;   uint32_t* b_admn = nullptr;    // prefill: the chunk
     uint32_t* i_nc = nullptr;                               // per-token key counts
     uint32_t i_cap_tok = 0, i_cap_key = 0;
+    uint32_t i_head_cap = 0, i_dim_cap = 0;
+    mutable uint32_t i_tok_view = 0;
+    mutable bool i_dec_mode = false;
     uint32_t i_q_row_elems = 0;
     size_t i_q8_bytes = 0;
     size_t i_sc_bytes = 0;
@@ -813,9 +817,14 @@ struct DenseGpu::Impl {
     // 64 slots: more than the 43 layers of a block, so it cannot wrap inside one, and the block
     // boundary still has waits of its own. `route_wait` guards the wrap anyway — a host that IS 128
     // layers ahead is not the bottleneck, so blocking it there costs nothing.
-    static constexpr uint32_t kRouteSlots = 256;
+    static constexpr uint32_t kRouteSlots = 64;
+    static constexpr size_t kRouteDecSlotStride = 2048u;
     uint32_t* b_rsel_m = nullptr;  float* b_rwt_m = nullptr;   // owner: its own block, unringed
     void* m_ring = nullptr;                      // peer: kRouteSlots blocks
+    void* m_ring_dec = nullptr;                  // tiny decode peer ring (<= kNarrowTok)
+    size_t m_ring_bytes = 0;                     // byte capacity of m_ring
+    size_t b_adm_bytes = 0;                      // byte capacity of b_adm
+    size_t b_cand_ids_bytes = 0;                 // byte capacity of b_cand_ids
     void* ev_route[kRouteSlots] = {};            // owner: one per slot
     mutable void* ev_route_cons[kRouteSlots] = {}; // consumer: recorded on consumer's stream
     mutable bool route_cons_recorded[kRouteSlots] = {};
@@ -831,9 +840,21 @@ struct DenseGpu::Impl {
     mutable size_t b_qtm_loan_hi = 0;
     mutable size_t b_y_loan_lo = 0;              // loaned slice [lo, hi) byte bounds inside b_y
     mutable size_t b_y_loan_hi = 0;
+    mutable size_t q8_loan_lo = 0;               // loaned slice [lo, hi) byte bounds inside q8
+    mutable size_t q8_loan_hi = 0;
+    mutable size_t m_ring_loan_lo = 0;           // loaned slice [lo, hi) byte bounds inside m_ring
+    mutable size_t m_ring_loan_hi = 0;
+    mutable size_t b_adm_loan_lo = 0;            // loaned slice [lo, hi) byte bounds inside b_adm
+    mutable size_t b_adm_loan_hi = 0;
+    mutable size_t b_cand_ids_loan_lo = 0;       // loaned slice [lo, hi) byte bounds inside b_cand_ids
+    mutable size_t b_cand_ids_loan_hi = 0;
     mutable size_t b_q_reclaimed_hi = 0;         // prefill reclaimed high-water offset inside b_q
     mutable size_t b_qtm_reclaimed_hi = 0;       // prefill reclaimed high-water offset inside b_qtm
     mutable size_t b_y_reclaimed_hi = 0;         // prefill reclaimed high-water offset inside b_y
+    mutable size_t q8_reclaimed_hi = 0;
+    mutable size_t m_ring_reclaimed_hi = 0;
+    mutable size_t b_adm_reclaimed_hi = 0;
+    mutable size_t b_cand_ids_reclaimed_hi = 0;
     void*  b_hc_alloc = nullptr;                 // original b_hc allocation (for loan ranges/parity)
     void*  b_hc_next_alloc = nullptr;            // original b_hc_next allocation
     float* b_pre_base = nullptr;                 // original b_pre allocation (for parity)
@@ -872,11 +893,27 @@ struct DenseGpu::Impl {
     bool overlaps_bq_loan(const void* p, size_t bytes) const {
       return overlaps_loan_band(b_q, b_q_loan_lo, b_q_loan_hi, p, bytes);
     }
+    void check_bq_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
+      abort_if_loan_overlap(op, "b_q", dev_idx, b_q, b_q_loan_lo, b_q_loan_hi, p, bytes);
+    }
     void check_qtm_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
       abort_if_loan_overlap(op, "b_qtm", dev_idx, b_qtm, b_qtm_loan_lo, b_qtm_loan_hi, p, bytes);
     }
     void check_by_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
       abort_if_loan_overlap(op, "b_y", dev_idx, b_y, b_y_loan_lo, b_y_loan_hi, p, bytes);
+    }
+    void check_q8_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
+      abort_if_loan_overlap(op, "q8", dev_idx, q8, q8_loan_lo, q8_loan_hi, p, bytes);
+    }
+    void check_mring_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
+      abort_if_loan_overlap(op, "m_ring", dev_idx, m_ring, m_ring_loan_lo, m_ring_loan_hi, p, bytes);
+    }
+    void check_badm_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
+      abort_if_loan_overlap(op, "b_adm", dev_idx, b_adm, b_adm_loan_lo, b_adm_loan_hi, p, bytes);
+    }
+    void check_bcand_loan_write(const char* op, size_t dev_idx, const void* p, size_t bytes) const {
+      abort_if_loan_overlap(op, "b_cand_ids", dev_idx, b_cand_ids, b_cand_ids_loan_lo,
+                            b_cand_ids_loan_hi, p, bytes);
     }
     bool ensure_tap_slot(uint32_t slot, uint32_t n_slots, size_t want) {
       const size_t need = std::max<size_t>(n_slots, (size_t)slot + 1u);
@@ -981,6 +1018,7 @@ struct DenseGpu::Impl {
   size_t last_route_owner = 0;
   size_t route_owner_slot[Dev::kRouteSlots] = {};
   size_t route_woff_slot[Dev::kRouteSlots] = {};
+  bool route_dec_slot[Dev::kRouteSlots] = {};
   uint8_t route_ready_owner[kMaxRanks] = {};
   size_t router_owner_for(int32_t h) const {
     const size_t R = dev.size();
@@ -1234,6 +1272,27 @@ inline bool flash_split_v2_enabled() {
   return on;
 }
 
+inline bool flash_tok_cap16_enabled() {
+  return AFF_CACHED_ENV_BOOL(dg_flash_tok_cap16, []() {
+    const char* v = std::getenv("AFF_FLASH_TOK_CAP16");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }());
+}
+
+inline bool idx_dec_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(dg_idx_dec_v2, []() {
+    const char* v = std::getenv("AFF_IDX_DEC_V2");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }());
+}
+
+inline bool loan_extra_ranges_enabled() {
+  return AFF_CACHED_ENV_BOOL(dg_loan_extra_ranges, []() {
+    const char* v = std::getenv("AFF_LOAN_EXTRA_RANGES");
+    return v && *v && std::strcmp(v, "0") != 0;
+  }());
+}
+
 inline bool comp_idx_w8a8_enabled() {
   static const bool on = [] {
     const char* v = std::getenv("AFF_COMP_IDX_W8A8");
@@ -1388,6 +1447,23 @@ inline bool dg_tp_ar_parity_enabled() {
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
 
+inline size_t router_back_bytes(uint32_t tok_cap, uint32_t k) {
+  const size_t nk = (size_t)tok_cap * k;
+  return nk * sizeof(uint32_t) + nk * sizeof(float) + (size_t)tok_cap * sizeof(uint32_t);
+}
+
+inline size_t idx_tail_layout_bytes(uint32_t tok, uint32_t n_head, uint32_t dim,
+                                    size_t* q8_out = nullptr, size_t* qs_out = nullptr,
+                                    size_t* w_out = nullptr) {
+  const size_t q8_b = align256((size_t)tok * n_head * dim);
+  const size_t qs_b = align256((size_t)tok * sizeof(float));
+  const size_t w_b = align256((size_t)tok * n_head * sizeof(float));
+  if (q8_out) *q8_out = q8_b;
+  if (qs_out) *qs_out = qs_b;
+  if (w_out) *w_out = w_b;
+  return q8_b + qs_b + w_b;
+}
+
 template <typename DevT>
 static bool ensure_comp_scratch(DevT& D, uint32_t tok, uint32_t width,
                                 uint32_t idx_dim, bool need_csc, bool need_idx, uint32_t py_need,
@@ -1400,6 +1476,11 @@ static bool ensure_comp_scratch(DevT& D, uint32_t tok, uint32_t width,
   const size_t usable_bq =
       (D.b_q && D.b_q_floats) ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u)) : 0u;
   size_t c_limit = (D.b_q_i_tail_off > 0u) ? D.b_q_i_tail_off : usable_bq;
+  if (D.is_bq_alias(D.i_q8)) {
+    const size_t iq_off = (size_t)(reinterpret_cast<const uint8_t*>(D.i_q8) -
+                                   reinterpret_cast<const uint8_t*>(D.b_q));
+    c_limit = std::min(c_limit, iq_off);
+  }
   if (D.b_q_loan_hi > D.b_q_loan_lo && D.b_q_reclaimed_hi < D.b_q_loan_hi) {
     c_limit = std::min(c_limit, std::max(D.b_q_loan_lo, D.b_q_reclaimed_hi));
   }
@@ -1990,6 +2071,7 @@ DenseGpu::~DenseGpu() {
     free_rt(D.b_rbias);
     free_rt(D.b_rres);
     free_rt(D.m_ring);
+    free_rt(D.m_ring_dec);
     for (auto& sl : D.runtime_slabs) if (sl.base) { (void)hipFree(sl.base); sl.base = nullptr; }
     D.runtime_slabs.clear();
     for (void*& ev : D.ev_route) if (ev) { (void)hipEventDestroy((hipEvent_t)ev); ev = nullptr; }
@@ -4472,6 +4554,7 @@ void DenseGpu::hc_seed(const float* embed, uint32_t n_embd, uint32_t n_hc) {
   a_idx_layer_[slot_] = -1;
   // ...and the same for the candidate blocks, which are per token for exactly the same reason.
   a_cand_src_[slot_] = -1;
+  a_cand_bypassed_[slot_] = false;
   if (!hc_ok_) return;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
@@ -5882,9 +5965,21 @@ bool DenseGpu::batch_init(uint32_t max_tokens, uint32_t n_embd, uint32_t n_hc, u
     D.b_qtm_loan_hi = 0u;
     D.b_y_loan_lo = 0u;
     D.b_y_loan_hi = 0u;
+    D.q8_loan_lo = 0u;
+    D.q8_loan_hi = 0u;
+    D.m_ring_loan_lo = 0u;
+    D.m_ring_loan_hi = 0u;
+    D.b_adm_loan_lo = 0u;
+    D.b_adm_loan_hi = 0u;
+    D.b_cand_ids_loan_lo = 0u;
+    D.b_cand_ids_loan_hi = 0u;
     D.b_q_reclaimed_hi = 0u;
     D.b_qtm_reclaimed_hi = 0u;
     D.b_y_reclaimed_hi = 0u;
+    D.q8_reclaimed_hi = 0u;
+    D.m_ring_reclaimed_hi = 0u;
+    D.b_adm_reclaimed_hi = 0u;
+    D.b_cand_ids_reclaimed_hi = 0u;
     // The hyper-connection lanes, in bf16 and therefore not in the f32 list above. Two of them,
     // hcd = n_embd * n_hc rows each (1 in-place under AFF_HC_INPLACE).
     struct BAlloc { uint16_t** p; uint64_t rows; };
@@ -6359,8 +6454,9 @@ bool DenseGpu::reserve_runtime(uint32_t n_layer, const uint32_t* ratios, uint32_
                             (size_t)cand_topk_cap_ * sizeof(uint16_t), false});
         rt_items.push_back({reinterpret_cast<void**>(&D.a_cand_n), sizeof(uint32_t), false});
         if (b_cap_) {
-          rt_items.push_back({reinterpret_cast<void**>(&D.b_cand_ids),
-                              (size_t)b_cap_ * cand_topk_cap_ * sizeof(uint16_t), false});
+          const size_t cand_ids_b = (size_t)b_cap_ * cand_topk_cap_ * sizeof(uint16_t);
+          rt_items.push_back({reinterpret_cast<void**>(&D.b_cand_ids), cand_ids_b, false});
+          D.b_cand_ids_bytes = cand_ids_b;
           rt_items.push_back({reinterpret_cast<void**>(&D.b_cand_n),
                               (size_t)b_cap_ * sizeof(uint32_t), false});
         }
@@ -6373,7 +6469,7 @@ bool DenseGpu::reserve_runtime(uint32_t n_layer, const uint32_t* ratios, uint32_
     // The flash key split. kSplitTok is the launch size above which the natural grid already fills
     // the device, so the arena never has to hold a prefill chunk.
     if (a_width_ == kFlashWidth && !D.fsplit.o) {
-      const uint32_t kSplitTok = flash_split_v2_enabled() ? 16u : 8u;
+      const uint32_t kSplitTok = (flash_tok_cap16_enabled() || flash_split_v2_enabled()) ? 16u : 8u;
       constexpr uint32_t kSplitSlots = 32;
       uint64_t mlb = 0;
       const uint64_t ob = flash_split_bytes(kSplitTok, a_hpr_, kSplitSlots, &mlb);
@@ -6399,13 +6495,35 @@ bool DenseGpu::reserve_runtime(uint32_t n_layer, const uint32_t* ratios, uint32_
     // top-k keeps the mask and attention keeps walking every row, which is correct and slow rather
     // than wrong. 512 is what this model asks for.
     if (!D.a_adm) {
+      const size_t badm_b = (size_t)cap * kAdmCap * sizeof(uint32_t);
       rt_items.push_back({reinterpret_cast<void**>(&D.a_adm),
                           (size_t)kAdmCap * sizeof(uint32_t), false});
       rt_items.push_back({reinterpret_cast<void**>(&D.a_admn), sizeof(uint32_t), true});
-      rt_items.push_back({reinterpret_cast<void**>(&D.b_adm),
-                          (size_t)cap * kAdmCap * sizeof(uint32_t), false});
+      rt_items.push_back({reinterpret_cast<void**>(&D.b_adm), badm_b, false});
+      D.b_adm_bytes = badm_b;
       rt_items.push_back({reinterpret_cast<void**>(&D.b_admn),
                           (size_t)cap * sizeof(uint32_t), true});
+    }
+    if (impl_->dev.size() >= 2u && b_cap_ > 0u && n_router_ > 0u && vram_loan_enabled() &&
+        loan_extra_ranges_enabled() && !D.m_ring) {
+      bool need_mirror = false;
+      for (uint32_t rh = 0u; rh < n_router_; ++rh) {
+        const size_t owner = router_rank0_only_enabled() ? impl_->router_owner_for((int32_t)rh) : 0u;
+        if (d != owner) { need_mirror = true; break; }
+      }
+      if (need_mirror) {
+        const size_t need_stride =
+            std::max(impl_->route_slot_stride, router_back_bytes(b_cap_, 8u));
+        const size_t ring_bytes = need_stride * Impl::Dev::kRouteSlots;
+        if (!hip_try(hipMalloc(&D.m_ring, ring_bytes), "route mirror ring", err)) return false;
+        D.m_ring_bytes = ring_bytes;
+        if (!D.m_ring_dec) {
+          const size_t dec_bytes = Impl::Dev::kRouteDecSlotStride * Impl::Dev::kRouteSlots;
+          if (!hip_try(hipMalloc(&D.m_ring_dec, dec_bytes), "route decode mirror ring", err))
+            return false;
+        }
+        impl_->route_slot_stride = need_stride;
+      }
     }
     if (!runtime_slab_alloc(D, rt_items.data(), rt_items.size(), "runtime slab", err))
       return false;
@@ -6459,14 +6577,24 @@ bool DenseGpu::q_slot(size_t r, uint32_t dim) {
   Impl::Dev& D = impl_->dev[r];
   if (dim % 128u) return false;
   if (D.q_cap < dim) {
+    if (D.q8_loan_hi > D.q8_loan_lo && !vram_loan_reclaimed_) {
+      if (b_nb_ <= kNarrowTok) return false;
+      reclaim_vram_loan_for_prefill();
+    }
     if (!impl_->draft_graphs.empty()) invalidate_draft_graphs();
     norm_q8_invalidate(D.id, D.b_norm);
     D.q8_src = nullptr;
     D.clear_q8_tail();
     for (void** p : {(void**)&D.q8, (void**)&D.qs}) if (*p) { (void)hipFree(*p); *p = nullptr; }
-    if (hipMalloc(&D.q8, (size_t)b_cap_ * dim) != hipSuccess) return false;
+    D.q8_bytes = 0u;
+    D.q8_loan_lo = 0u;
+    D.q8_loan_hi = 0u;
+    D.q8_reclaimed_hi = 0u;
+    const size_t q8_b = (size_t)b_cap_ * dim;
+    if (hipMalloc(&D.q8, q8_b) != hipSuccess) return false;
     if (hipMalloc(&D.qs, (size_t)b_cap_ * (dim / 128u) * sizeof(float)) != hipSuccess) return false;
     D.q_cap = dim;
+    D.q8_bytes = q8_b;
   }
   D.q_dim = dim;
   return true;
@@ -6482,6 +6610,9 @@ bool DenseGpu::quant_act_tail(size_t r, uint32_t dim, uint32_t col_stride, uint8
   const size_t qs_off = (size_t)b_nb_ * (b_norm_rows_ / 128u);
   if (q8_off + (size_t)col_stride * dim > (size_t)b_cap_ * D.q_cap) return false;
   if (qs_off + (size_t)col_stride * (dim / 128u) > (size_t)b_cap_ * (D.q_cap / 128u))
+    return false;
+  if (!loan_range_clear(D.q8_loan_lo, D.q8_loan_hi, D.q8_reclaimed_hi,
+                        q8_off + (size_t)col_stride * dim))
     return false;
   D.clear_q8_tail();
   *q8_out = D.q8 + q8_off;
@@ -6512,6 +6643,7 @@ bool DenseGpu::quant_act(size_t r, const float* src, uint32_t dim) {
     D.q8_act = D.q8; D.qs_act = D.qs; D.q_active_dim = dim;
     return true;
   }
+  if (b_nb_ <= kNarrowTok) D.check_q8_loan_write("quant_act(q8)", r, D.q8, (size_t)b_nb_ * dim);
   // Note: b_nb_ (not b_live_) is required here because batch_quant_fp8_hip uses nb as the row
   // stride of dim-major `src`, and downstream gemm/norm_q8_lookup consume full nb-strided rows.
   D.clear_q8_tail();
@@ -6544,6 +6676,9 @@ bool DenseGpu::quant_act_swiglu(size_t r, const float* g, const float* u, uint32
     }
   }
   if (!q_slot(r, dim)) return false;
+  if (b_nb_ <= kNarrowTok) {
+    D.check_q8_loan_write("quant_act_swiglu(q8)", r, D.q8, (size_t)b_nb_ * dim);
+  }
   batch_swiglu_quant_fp8_hip(g, u, D.q8, D.qs, dim, b_nb_, limit, D.stream);
   D.q8_src = nullptr;
   D.clear_q8_tail();
@@ -6592,6 +6727,7 @@ bool DenseGpu::batch_begin(uint32_t n_live, uint32_t pos0, const float* emb, uin
   // token count and are garbage past it. batch_indexer re-arms this for its own layer.
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
+  b_cand_bypassed_[slot_] = false;
   b_kvn_pending_ = false;
   b_kvn_nb_ = 0;
   draft_seed_dm_in_by_ = false;
@@ -6660,6 +6796,7 @@ bool DenseGpu::batch_begin_bf16(uint32_t n_live, uint32_t pos0, const uint16_t* 
   if (!b_cap_ || !n_live || !emb_bf16) return false;
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
+  b_cand_bypassed_[slot_] = false;
   b_kvn_pending_ = false;
   b_kvn_nb_ = 0;
   draft_seed_dm_in_by_ = false;
@@ -6716,6 +6853,7 @@ bool DenseGpu::batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint
   if (!b_cap_ || !n_live || !row0_bf16 || !noise_bf16) return false;
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
+  b_cand_bypassed_[slot_] = false;
   b_kvn_pending_ = false;
   b_kvn_nb_ = 0;
   draft_seed_dm_in_by_ = false;
@@ -6790,6 +6928,7 @@ bool DenseGpu::batch_begin_ids_uva(uint32_t n_live, uint32_t pos0, const uint32_
   }
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
+  b_cand_bypassed_[slot_] = false;
   b_kvn_pending_ = false;
   b_kvn_nb_ = 0;
   draft_seed_dm_in_by_ = false;
@@ -6870,9 +7009,9 @@ bool DenseGpu::batch_hc_pre(int32_t fn, int32_t sv, int32_t bv, int32_t nw, uint
       // b_hc is bf16, so this is the bf16-activation entry rather than batch_gemm_ent: the same
       // operand at the matrix core — the f32 form truncated it in LDS staging — and half the bytes.
       const Entry& F = ent_[fn];
-      if (!batch_gemm_bf16x_hip(F.quant, F.sh[d].data, F.sh[d].scales, D.b_hc, D.b_mix,
-                                (uint32_t)(2ull * n_hc + (uint64_t)n_hc * n_hc),
-                                (uint32_t)((uint64_t)n_embd * n_hc), b_nb_, D.stream))
+      if (!batch_gemm_bf16x_live_hip(F.quant, F.sh[d].data, F.sh[d].scales, D.b_hc, D.b_mix,
+                                     (uint32_t)(2ull * n_hc + (uint64_t)n_hc * n_hc),
+                                     (uint32_t)((uint64_t)n_embd * n_hc), b_nb_, b_live_, D.stream))
         return false;
     }
     const float* nwp = (nw >= 0 && (size_t)nw < n_vec_) ? D.vec[nw] : nullptr;
@@ -6884,6 +7023,7 @@ bool DenseGpu::batch_hc_pre(int32_t fn, int32_t sv, int32_t bv, int32_t nw, uint
       // Quantise `norm` inside the kernel that writes it, when the slot can be sized for it: every
       // W8A8 consumer of norm calls batch_quant_fp8_hip on it as its very next act.
       const bool fold = (n_embd % kHcnThreads) == 0 && q_slot(d, (uint32_t)n_embd);
+      if (fold) D.check_q8_loan_write("batch_hc_pre(q8)", d, D.q8, (size_t)b_nb_ * n_embd);
       if (all_precollapsed) {
         batch_hc_norm_v41_only_hip(D.b_cur, D.b_mix, D.vec[sv], D.vec[bv], nwp, D.b_pre, D.b_post,
                                    D.b_comb, D.b_norm, D.b_hcp, fold ? D.q8 : nullptr,
@@ -6964,6 +7104,7 @@ bool DenseGpu::batch_attn_q_norm_proj(size_t d, int32_t qb, int32_t qnorm, uint6
   float* tail_qs = nullptr;
   D.clear_q8_tail();
   if (q8 && quant_act_tail(d, (uint32_t)qr, b_nb_, &tail_q8, &tail_qs)) {
+    if (b_nb_ <= kNarrowTok) D.check_q8_loan_write("batch_attn_qkv(q8_tail)", d, tail_q8, (size_t)b_nb_ * qr);
     qr_q8 = batch_rms_norm_q8_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, tail_q8, tail_qs,
                                   (uint32_t)qr, b_nb_, eps, D.stream);
     if (!qr_q8) {
@@ -6978,9 +7119,11 @@ bool DenseGpu::batch_attn_q_norm_proj(size_t d, int32_t qb, int32_t qnorm, uint6
     D.q8_tail_ptr = tail_q8;
     D.qs_tail_ptr = tail_qs;
   } else {
-    if (q8 && q_slot(d, (uint32_t)qr))
+    if (q8 && q_slot(d, (uint32_t)qr)) {
+      if (b_nb_ <= kNarrowTok) D.check_q8_loan_write("batch_attn_qkv(q8)", d, D.q8, (size_t)b_nb_ * qr);
       qr_q8 = batch_rms_norm_q8_hip(D.b_g, D.vec[qnorm], nullptr, D.b_qr, D.q8, D.qs,
                                     (uint32_t)qr, b_nb_, eps, D.stream);
+    }
     if (qr_q8) {
       D.q8_src = D.b_qr;
       D.q8_act = D.q8; D.qs_act = D.qs; D.q_active_dim = (uint32_t)qr;
@@ -6990,6 +7133,7 @@ bool DenseGpu::batch_attn_q_norm_proj(size_t d, int32_t qb, int32_t qnorm, uint6
                          D.stream);
     }
   }
+  if (b_nb_ <= kNarrowTok) D.check_bq_loan_write("batch_attn_qkv(b_q)", d, D.b_q, (size_t)nq * b_nb_ * sizeof(float));
   if (q8 && (qr_q8 || quant_act(d, D.b_qr, (uint32_t)qr)))
     batch_gemm_ent_q8(d, qb, D.b_q, nq, qr);
   else
@@ -7384,33 +7528,10 @@ bool DenseGpu::batch_kv_commit(uint32_t layer, uint32_t b0, uint32_t n, uint32_t
 bool DenseGpu::idx_grow(void* devp, uint32_t n, uint32_t n_head, uint32_t dim,
                         void* rt_items_v) {
   Impl::Dev& D = *(Impl::Dev*)devp;
-  if (D.i_cap_tok >= n) return true;
-  const uint32_t cap = n;
-  for (void** p : {(void**)&D.i_q, (void**)&D.i_q8, (void**)&D.i_qs, (void**)&D.i_w,
-                   (void**)&D.i_sc, (void**)&D.i_nc, (void**)&D.i_ncb}) {
-    if (*p && !D.is_bq_alias(*p) && !runtime_slab_owns(D, *p)) (void)hipFree(*p);
-    *p = nullptr;
-  }
-  D.ncomp_idx.free();
-  D.ncomp_idxb.free();
-  D.i_q8_bytes = 0;
-  D.b_q_i_tail_off = 0u;
-  D.i_cap_tok = 0u;
-  // The score plane is the only buffer here that scales with CONTEXT as well as the chunk —
-  // [tokens][every candidate compressed row] — so it is capped rather than sized. Below the budget
-  // nothing changes (one tile, one pass of batch_indexer's loop); above it the chunk is tiled.
-  // 36 MiB keeps per-card scratch strictly <= 64 MiB and preserves >= 200 MiB free VRAM headroom
-  // on production cards at 128K-262K context.
+  if (D.i_cap_tok >= n && D.i_tok_view >= n && (!D.i_dec_mode || n <= kNarrowTok)) return true;
+  const bool need_counts = (D.i_cap_tok < n);
   const size_t kScoreBudget = indexer_score_budget_bytes();
   const size_t row = (size_t)a_maxcomp_ * sizeof(float);
-  i_tile_ = (uint32_t)std::min<size_t>(cap, std::max<size_t>(1, row ? kScoreBudget / row : cap));
-  const size_t q_bytes = align256((size_t)cap * n_head * dim * sizeof(float));
-  const size_t q8_bytes = align256((size_t)cap * n_head * dim);
-  const size_t qs_bytes = align256((size_t)cap * sizeof(float));
-  const size_t w_bytes = align256((size_t)cap * n_head * sizeof(float));
-  const size_t sc_bytes = align256((size_t)i_tile_ * row);
-  const size_t tail_bytes = q8_bytes + qs_bytes + w_bytes;
-  const size_t bot_bytes = std::max(q_bytes, sc_bytes);
   const size_t usable_bq =
       (D.b_q && D.b_q_floats) ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u)) : 0u;
   const size_t c_used =
@@ -7419,27 +7540,82 @@ bool DenseGpu::idx_grow(void* devp, uint32_t n, uint32_t n_head, uint32_t dim,
                      D.is_bq_alias(D.c_py) ? (D.b_q_c_end + align256((size_t)D.c_py_cap * sizeof(float)))
                                            : 0u)
           : 0u;
-  const size_t head_floor = std::max(bot_bytes, c_used);
-  const size_t cand_tail_off = (tail_bytes <= usable_bq) ? (usable_bq - tail_bytes) : 0u;
-  const bool loan_ok = !(D.b_q_loan_hi > D.b_q_loan_lo && cand_tail_off < D.b_q_loan_hi);
-  // Persistent tail [i_q8, i_qs, i_w] sits at the top of b_q so i_w written during batch_compress
-  // never overlaps c_* in [0, c_used) or i_q/i_sc in [0, bot_bytes) or loaned decode slices.
-  if (dense_arena_alias_enabled() && D.b_q && tail_bytes <= usable_bq &&
-      head_floor <= usable_bq - tail_bytes && loan_ok) {
-    const size_t tail_off = usable_bq - tail_bytes;
-    uint8_t* const base = reinterpret_cast<uint8_t*>(D.b_q);
-    D.i_q = reinterpret_cast<float*>(base);
-    // Disjoint in time: idx_quant_rows finishes reading i_q before indexer_scores writes i_sc.
-    D.i_sc = reinterpret_cast<float*>(base);
-    D.i_q8 = base + tail_off;
-    D.i_qs = reinterpret_cast<float*>(base + tail_off + q8_bytes);
-    D.i_w = reinterpret_cast<float*>(base + tail_off + q8_bytes + qs_bytes);
-    D.i_q8_bytes = (size_t)cap * n_head * dim;
-    D.i_sc_bytes = idx_full_bq_enabled(b_cap_) ? (usable_bq - tail_bytes) : bot_bytes;
-    if (idx_full_bq_enabled(b_cap_)) {
-      i_tile_ = (uint32_t)std::min<size_t>(cap, std::max<size_t>(1, row ? D.i_sc_bytes / row : cap));
+  if (!need_counts && D.is_bq_alias(D.i_q8) && D.i_head_cap == n_head && D.i_dim_cap == dim) {
+    const size_t full_tail = idx_tail_layout_bytes(D.i_cap_tok, n_head, dim);
+    const size_t full_tile_b = align256(
+        std::min<size_t>(D.i_cap_tok, std::max<size_t>(1, row ? kScoreBudget / row : D.i_cap_tok)) *
+        row);
+    const size_t full_bot = std::max(align256((size_t)D.i_cap_tok * n_head * dim * sizeof(float)),
+                                     full_tile_b);
+    const bool loan_clear_top =
+        vram_loan_reclaimed_ || D.b_q_loan_hi <= D.b_q_loan_lo || D.b_q_reclaimed_hi >= D.b_q_loan_hi;
+    if (loan_clear_top && dense_arena_alias_enabled() && full_tail <= usable_bq &&
+        std::max(full_bot, c_used) <= usable_bq - full_tail &&
+        idx_apply_bq_view(&D, D.i_cap_tok, 0u, false, true)) {
+      return true;
     }
-    D.b_q_i_tail_off = tail_off;
+    const size_t n_tile_b = align256(
+        std::min<size_t>(n, std::max<size_t>(1, row ? kScoreBudget / row : n)) * row);
+    const size_t n_bot = std::max(align256((size_t)n * n_head * dim * sizeof(float)), n_tile_b);
+    const size_t floor_n = std::max(n_bot, c_used);
+    const size_t tail_n = idx_tail_layout_bytes(n, n_head, dim);
+    const size_t bq_avail =
+        (!vram_loan_reclaimed_ && D.b_q_loan_hi > D.b_q_loan_lo && D.b_q_reclaimed_hi < D.b_q_loan_hi)
+            ? std::min(usable_bq, std::max(D.b_q_loan_lo, D.b_q_reclaimed_hi))
+            : usable_bq;
+    if (dense_arena_alias_enabled() && align256(floor_n) + tail_n <= bq_avail &&
+        idx_apply_bq_view(&D, n, floor_n, n <= kNarrowTok, false)) {
+      return true;
+    }
+  }
+  const uint32_t cap = std::max(n, D.i_cap_tok);
+  for (void** p : {(void**)&D.i_q, (void**)&D.i_q8, (void**)&D.i_qs, (void**)&D.i_w,
+                   (void**)&D.i_sc}) {
+    if (*p && !D.is_bq_alias(*p) && !runtime_slab_owns(D, *p)) (void)hipFree(*p);
+    *p = nullptr;
+  }
+  if (need_counts) {
+    for (void** p : {(void**)&D.i_nc, (void**)&D.i_ncb}) {
+      if (*p && !runtime_slab_owns(D, *p)) (void)hipFree(*p);
+      *p = nullptr;
+    }
+    D.ncomp_idx.free();
+    D.ncomp_idxb.free();
+    D.i_cap_tok = 0u;
+  }
+  D.i_q8_bytes = 0;
+  D.b_q_i_tail_off = 0u;
+  D.i_tok_view = 0u;
+  D.i_dec_mode = false;
+  D.i_head_cap = n_head;
+  D.i_dim_cap = dim;
+  // The score plane is the only buffer here that scales with CONTEXT as well as the chunk —
+  // [tokens][every candidate compressed row] — so it is capped rather than sized. Below the budget
+  // nothing changes (one tile, one pass of batch_indexer's loop); above it the chunk is tiled.
+  // 36 MiB keeps per-card scratch strictly <= 64 MiB and preserves >= 200 MiB free VRAM headroom
+  // on production cards at 128K-262K context.
+  i_tile_ = (uint32_t)std::min<size_t>(cap, std::max<size_t>(1, row ? kScoreBudget / row : cap));
+  const size_t q_bytes = align256((size_t)cap * n_head * dim * sizeof(float));
+  size_t q8_bytes = 0u, qs_bytes = 0u, w_bytes = 0u;
+  const size_t tail_bytes = idx_tail_layout_bytes(cap, n_head, dim, &q8_bytes, &qs_bytes, &w_bytes);
+  const size_t sc_bytes = align256((size_t)i_tile_ * row);
+  const size_t bot_bytes = std::max(q_bytes, sc_bytes);
+  const size_t head_floor = std::max(bot_bytes, c_used);
+  const bool loan_clear_top =
+      vram_loan_reclaimed_ || D.b_q_loan_hi <= D.b_q_loan_lo || D.b_q_reclaimed_hi >= D.b_q_loan_hi;
+  const size_t bq_avail =
+      loan_clear_top ? usable_bq : std::min(usable_bq, std::max(D.b_q_loan_lo, D.b_q_reclaimed_hi));
+  const size_t n_tile_b = align256(
+      std::min<size_t>(n, std::max<size_t>(1, row ? kScoreBudget / row : n)) * row);
+  const size_t n_floor = std::max({align256((size_t)n * n_head * dim * sizeof(float)), n_tile_b, c_used});
+  const size_t n_tail = idx_tail_layout_bytes(n, n_head, dim);
+  // Persistent tail [i_q8, i_qs, i_w] sits at the top of b_q when the loan tail is clear, or
+  // safely inside [0, bq_avail) below any un-reclaimed loan tail.
+  if (dense_arena_alias_enabled() && D.b_q && loan_clear_top && tail_bytes <= usable_bq &&
+      head_floor <= usable_bq - tail_bytes && idx_apply_bq_view(&D, cap, 0u, false, true)) {
+  } else if (dense_arena_alias_enabled() && D.b_q && !loan_clear_top &&
+             align256(n_floor) + n_tail <= bq_avail &&
+             idx_apply_bq_view(&D, n, n_floor, n <= kNarrowTok, false)) {
   } else {
     if (hipMalloc(&D.i_q, (size_t)cap * n_head * dim * sizeof(float)) != hipSuccess) return false;
     if (hipMalloc(&D.i_q8, (size_t)cap * n_head * dim) != hipSuccess) return false;
@@ -7448,20 +7624,23 @@ bool DenseGpu::idx_grow(void* devp, uint32_t n, uint32_t n_head, uint32_t dim,
     if (hipMalloc(&D.i_w, (size_t)cap * n_head * sizeof(float)) != hipSuccess) return false;
     if (hipMalloc(&D.i_sc, (size_t)i_tile_ * row) != hipSuccess) return false;
     D.i_sc_bytes = sc_bytes;
+    D.i_tok_view = cap;
   }
-  auto* rt_items = static_cast<std::vector<RuntimeAllocItem>*>(rt_items_v);
-  if (rt_items) {
-    rt_items->push_back({reinterpret_cast<void**>(&D.i_nc), (size_t)cap * sizeof(uint32_t), false});
-    rt_items->push_back({reinterpret_cast<void**>(&D.i_ncb), (size_t)cap * sizeof(uint32_t), false});
-  } else {
-    if (hipMalloc(&D.i_nc, (size_t)cap * sizeof(uint32_t)) != hipSuccess) return false;
-    if (hipMalloc(&D.i_ncb, (size_t)cap * sizeof(uint32_t)) != hipSuccess) return false;
+  if (need_counts) {
+    auto* rt_items = static_cast<std::vector<RuntimeAllocItem>*>(rt_items_v);
+    if (rt_items) {
+      rt_items->push_back({reinterpret_cast<void**>(&D.i_nc), (size_t)cap * sizeof(uint32_t), false});
+      rt_items->push_back({reinterpret_cast<void**>(&D.i_ncb), (size_t)cap * sizeof(uint32_t), false});
+    } else {
+      if (hipMalloc(&D.i_nc, (size_t)cap * sizeof(uint32_t)) != hipSuccess) return false;
+      if (hipMalloc(&D.i_ncb, (size_t)cap * sizeof(uint32_t)) != hipSuccess) return false;
+    }
+    if (!D.ncomp_idx.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget)) return false;
+    // The same counts in BLOCKS, for the candidate pre-filter's select. Allocated whether or not the
+    // model has one: two arrays of `cap` uint32 against branching this function on a config value.
+    if (!D.ncomp_idxb.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget)) return false;
+    D.i_cap_tok = cap;
   }
-  if (!D.ncomp_idx.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget)) return false;
-  // The same counts in BLOCKS, for the candidate pre-filter's select. Allocated whether or not the
-  // model has one: two arrays of `cap` uint32 against branching this function on a config value.
-  if (!D.ncomp_idxb.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget)) return false;
-  D.i_cap_tok = cap;
   D.i_q_row_elems = n_head * dim;
   return true;
 }
@@ -7508,6 +7687,9 @@ bool DenseGpu::batch_indexer_q(int32_t h, uint64_t rows, uint64_t cols, uint32_t
         D.q8_act = D.q8_tail_ptr; D.qs_act = D.qs_tail_ptr; D.q_active_dim = (uint32_t)cols;
         qr_q8 = true;
       } else if (quant_act_tail(d, (uint32_t)cols, b_nb_, &tq8, &tqs)) {
+        if (b_nb_ <= kNarrowTok) {
+          D.check_q8_loan_write("batch_indexer_q(q8_tail)", d, tq8, (size_t)b_nb_ * cols);
+        }
         batch_quant_fp8_hip(D.b_qr, tq8, tqs, (uint32_t)cols, b_nb_, 0u, D.stream);
         D.q8_act = tq8; D.qs_act = tqs; D.q_active_dim = (uint32_t)cols;
         D.q8_tail_src = D.b_qr;
@@ -7760,6 +7942,9 @@ void DenseGpu::build_v41_keys(void* devp, size_t rank, const Model::CompressArgs
                          a.idx_dim, a.width, n_out, 0u, 0u, st, e.sh[rank].ps, a.width,
                          a.width / 128u);
     } else if (q_slot(rank, a.width)) {
+      if (b_nb_ <= kNarrowTok && D.q8_loan_hi > D.q8_loan_lo && !vram_loan_reclaimed_) {
+        D.check_q8_loan_write("build_v41_keys(q8)", rank, D.q8, (size_t)n_out * a.width);
+      }
       D.q8_src = nullptr;
       D.clear_q8_tail();
       norm_q8_invalidate(D.id, D.b_norm);
@@ -8196,7 +8381,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
       (r0[v_owner] - (part_peer_off[v_owner] + part_rows) >= (v_rows + 1u) / 2u);
   for (uint32_t off = 0, tile_idx = 0; off < n; off += tile, ++tile_idx) {
     const uint32_t nt = std::min(tile, n - off);
-    const bool use_bf16_p2p = bf16_p2p_ok && (nt >= 16u);
+    const bool use_bf16_p2p = bf16_p2p_ok && (nt >= 2u);
     uint16_t* const v_bf16_owner =
         use_bf16_p2p
             ? reinterpret_cast<uint16_t*>(impl_->dev[v_owner].e_out +
@@ -8671,14 +8856,24 @@ bool DenseGpu::indexer_one(const Model::IndexArgs& a) {
     const bool gather = topk <= kAdmCap;
     const bool flash_ok = a_dt_ == KvDtype::FP8R && a_width_ == kFlashWidth && (a_hpr_ % 16u) == 0u;
     const uint32_t mlen = a.n_mask > a_maxcomp_ ? a_maxcomp_ : a.n_mask;
+    const uint32_t nblk = cand_block_ ? (a.n_keys + cand_block_ - 1u) / cand_block_ : 0u;
+    if (cand_block_ && a.cand_source >= 0 && (int64_t)layer > (int64_t)a.cand_source &&
+        a_cand_src_[slot_] != (int64_t)a.cand_source)
+      return false;
+    const bool bypass_cand =
+        idx_dec_v2_enabled() && cand_block_ && a.cand_source >= 0 && a.cand_topk_blocks > 0u &&
+        nblk <= a.cand_topk_blocks &&
+        ((layer == (uint32_t)a.cand_source) ||
+         ((int64_t)layer > (int64_t)a.cand_source && a_cand_bypassed_[slot_]));
+    if (cand_block_ && a.cand_source >= 0 && (int64_t)layer > (int64_t)a.cand_source &&
+        a_cand_bypassed_[slot_] && !bypass_cand)
+      return false;
     const bool use_gather_cand = idx_cand_gather_enabled() && cand_block_ && cand_topk_cap_ &&
                                  a.cand_source >= 0 && D.a_cand_ids && D.a_cand_n &&
                                  a.cand_topk_blocks <= cand_topk_cap_ &&
                                  (uint64_t)a.cand_topk_blocks * cand_block_ <= a_maxcomp_;
-    if (use_gather_cand && (int64_t)layer > (int64_t)a.cand_source) {
-      const uint32_t nblk = (a.n_keys + cand_block_ - 1u) / cand_block_;
+    if (use_gather_cand && !bypass_cand && (int64_t)layer > (int64_t)a.cand_source) {
       if (nblk > cand_blocks_cap_ || !idx_cand_blocks_fit_u16(nblk)) return false;
-      if (a_cand_src_[slot_] != (int64_t)a.cand_source) return false;
       const uint32_t cand_keys_stride = a.cand_topk_blocks * cand_block_;
       indexer_scores_cand_hip(D.i_q8, D.i_qs, D.a_idx8_s[slot_][kl], D.a_idxs_s[slot_][kl], D.i_w,
                               D.a_cand_ids, D.a_cand_n, nullptr, D.i_sc, 1, a.n_keys, n_head,
@@ -8695,8 +8890,7 @@ bool DenseGpu::indexer_one(const Model::IndexArgs& a) {
       // The SOURCE publishes from its own unmasked scores and then takes its own top-k over those
       // same unmasked scores — the reference's `if is_candidate_source: ... elif uses_candidates:`,
       // which is an either/or and never both. A layer BEFORE the source does neither.
-      if (cand_block_ && a.cand_source >= 0) {
-        const uint32_t nblk = (a.n_keys + cand_block_ - 1u) / cand_block_;
+      if (cand_block_ && a.cand_source >= 0 && !bypass_cand) {
         if (nblk > cand_blocks_cap_) return false;
         if (layer == (uint32_t)a.cand_source) {
           D.check_by_loan_write("indexer_one(i_bsc)", d, D.i_bsc,
@@ -8733,7 +8927,12 @@ bool DenseGpu::indexer_one(const Model::IndexArgs& a) {
                         gather ? D.a_adm : nullptr, gather ? D.a_admn : nullptr, kAdmCap);
     }
   }
-  if (cand_block_ && a.cand_source >= 0 && layer == (uint32_t)a.cand_source) a_cand_src_[slot_] = (int64_t)a.cand_source;
+  if (cand_block_ && a.cand_source >= 0 && layer == (uint32_t)a.cand_source) {
+    a_cand_src_[slot_] = (int64_t)a.cand_source;
+    a_cand_bypassed_[slot_] =
+        idx_dec_v2_enabled() && a.cand_topk_blocks > 0u &&
+        ((a.n_keys + cand_block_ - 1u) / cand_block_) <= a.cand_topk_blocks;
+  }
   // Stamped with the layer that OWNS these admissions, which on V4.1 is the index source and on
   // V4 is `layer` itself — attend() asks idxl(), so the layers between sources match too.
   a_idx_layer_[slot_] = (int64_t)idxl(layer);
@@ -8776,16 +8975,25 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
   const bool gather = topk <= kAdmCap;
   const bool flash_ok = a_dt_ == KvDtype::FP8R && a_width_ == kFlashWidth && (a_hpr_ % 16u) == 0u;
   const uint32_t nblk = cand_block_ ? (n_keys + cand_block_ - 1u) / cand_block_ : 0u;
+  if (cand_block_ && a.cand_source >= 0 && (int64_t)layer > (int64_t)a.cand_source &&
+      b_cand_src_[slot_] != (int64_t)a.cand_source)
+    return false;
+  const bool bypass_cand =
+      idx_dec_v2_enabled() && cand_block_ && a.cand_source >= 0 && a.cand_topk_blocks > 0u &&
+      nblk <= a.cand_topk_blocks &&
+      ((layer == (uint32_t)a.cand_source) ||
+       ((int64_t)layer > (int64_t)a.cand_source && b_cand_bypassed_[slot_]));
+  if (cand_block_ && a.cand_source >= 0 && (int64_t)layer > (int64_t)a.cand_source &&
+      b_cand_bypassed_[slot_] && !bypass_cand)
+    return false;
   bool use_gather_cand = idx_cand_gather_enabled() && cand_block_ && cand_topk_cap_ &&
                          a.cand_source >= 0 && a.cand_topk_blocks <= cand_topk_cap_ &&
                          (uint64_t)a.cand_topk_blocks * cand_block_ <= a_maxcomp_;
   for (size_t d = 0; d < R && use_gather_cand; ++d) {
     if (!impl_->dev[d].b_cand_ids || !impl_->dev[d].b_cand_n) use_gather_cand = false;
   }
-  if (use_gather_cand) {
+  if (use_gather_cand && !bypass_cand) {
     if (nblk > cand_blocks_cap_ || !idx_cand_blocks_fit_u16(nblk)) return false;
-    if ((int64_t)layer > (int64_t)a.cand_source && b_cand_src_[slot_] != (int64_t)a.cand_source)
-      return false;
   }
   const bool tp_split = idx_tp_split_enabled() && R == 2u && n >= 64u && gather && flash_ok &&
                         (!cand_block_ || a.cand_source < 0 || use_gather_cand);
@@ -8829,7 +9037,7 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
     // The same prefix in BLOCKS, which is what the candidate select's per-token count has to be:
     // ceil, so the partly-filled block holding a token's newest position is INSIDE its own count —
     // that block is the one the reference pins, and a floor here would put it out of reach.
-    if (cand_block_ && a.cand_source >= 0) {
+    if (cand_block_ && a.cand_source >= 0 && layer == (uint32_t)a.cand_source && !bypass_cand) {
       if (!D.ncomp_idxb.fit((size_t)n * sizeof(uint32_t), kRingCountBudget)) return false;
       uint32_t bs = 0;
       uint32_t* const pinb = reinterpret_cast<uint32_t*>(D.ncomp_idxb.claim(&bs));
@@ -8848,7 +9056,7 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
     uint8_t* const q8_ptr = D.i_q8 + (size_t)rank_t0 * n_head * a.dim;
     float* const qs_ptr = D.i_qs + rank_t0;
     const uint32_t rank_pos0 = a.pos0 + rank_t0;
-    if (rank_n < 64u || !fuse_idx_q_enabled() ||
+    if ((!idx_dec_v2_enabled() && rank_n < 64u) || !fuse_idx_q_enabled() ||
         !idx_rope_qat_quant_hip(q_ptr, q8_ptr, qs_ptr, rank_n, n_head, a.n_rot, rank_pos0,
                                 a.rope.freq_scale, a.rope.theta_scale, a.rope.ext_factor, a.rope.lo,
                                 a.rope.hi, st, a.hadamard)) {
@@ -8867,17 +9075,19 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
     //
     // Each token's row is independent, so tiling cannot move a score or a tie.
     if (!(gather && flash_ok) && !D.b_allow) return false;
+    const bool use_cand_gather_step =
+        use_gather_cand && !bypass_cand && (int64_t)layer > (int64_t)a.cand_source;
+    const bool use_cand_emit_step =
+        cand_block_ && a.cand_source >= 0 && !bypass_cand && layer == (uint32_t)a.cand_source;
     uint32_t eff_tile = i_tile_;
     if (idx_dyn_tile_enabled() && D.i_sc_bytes) {
-      const uint32_t eff_row_elems = (use_gather_cand && (int64_t)layer > (int64_t)a.cand_source)
-                                       ? (a.cand_topk_blocks * cand_block_)
-                                       : n_keys;
+      const uint32_t eff_row_elems =
+          use_cand_gather_step ? (a.cand_topk_blocks * cand_block_) : n_keys;
       const size_t row_b = (size_t)std::max<uint32_t>(1u, eff_row_elems) * sizeof(float);
       eff_tile = (uint32_t)std::min<size_t>(rank_n, std::max<size_t>(1u, D.i_sc_bytes / row_b));
-      if (cand_block_ && a.cand_source >= 0 &&
-          ((layer == (uint32_t)a.cand_source) || (!use_gather_cand && D.b_cand))) {
+      if (use_cand_emit_step) {
         const uint32_t bsc_cap = D.i_bsc_rows ? D.i_bsc_rows : i_tile_;
-        if (layer == (uint32_t)a.cand_source) eff_tile = std::min(eff_tile, bsc_cap);
+        eff_tile = std::min(eff_tile, bsc_cap);
       }
       if (!(gather && flash_ok) && !b_allow_dense_ && D.b_allow_rows)
         eff_tile = std::min(eff_tile, D.b_allow_rows);
@@ -8894,7 +9104,11 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
                                 : (D.b_allow ? (b_allow_dense_ ? D.b_allow + (size_t)t0 * a_maxcomp_
                                                                : D.b_allow)
                                              : nullptr);
-      if (use_gather_cand && (int64_t)layer > (int64_t)a.cand_source) {
+      if (b_nb_ <= kNarrowTok && gather) {
+        D.check_badm_loan_write("batch_indexer(b_adm)", d, D.b_adm + (size_t)t0 * kAdmCap,
+                                (size_t)nt * kAdmCap * sizeof(uint32_t));
+      }
+      if (use_cand_gather_step) {
         const uint32_t cand_keys_stride = a.cand_topk_blocks * cand_block_;
         const uint16_t* cids = D.b_cand_ids + (size_t)t0 * cand_topk_cap_;
         const uint32_t* cn = D.b_cand_n + t0;
@@ -8913,13 +9127,18 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
                            D.i_w + (size_t)t0 * n_head, D.i_sc, nt, n_keys, n_head, st,
                            D.i_nc + t0);
         // The candidate pre-filter, per tile.
-        if (cand_block_ && a.cand_source >= 0) {
+        if (cand_block_ && a.cand_source >= 0 && !bypass_cand) {
           if (nblk > cand_blocks_cap_) return false;
           if (b_nb_ <= kNarrowTok && layer == (uint32_t)a.cand_source) {
             D.check_by_loan_write("batch_indexer(i_bsc)", d, D.i_bsc,
                                   (size_t)nt * cand_blocks_cap_ * sizeof(float));
           }
           if (use_gather_cand && layer == (uint32_t)a.cand_source) {
+            if (b_nb_ <= kNarrowTok) {
+              D.check_bcand_loan_write("batch_indexer(b_cand_ids)", d,
+                                       D.b_cand_ids + (size_t)t0 * cand_topk_cap_,
+                                       (size_t)nt * cand_topk_cap_ * sizeof(uint16_t));
+            }
             cand_note(layer, n_keys, nblk, a.cand_topk_blocks);
             idx_block_max_hip(D.i_sc, D.i_bsc, D.i_nc + t0, nt, n_keys, cand_blocks_cap_, nblk,
                               cand_block_, n_keys, st);
@@ -8967,7 +9186,7 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
                                        (size_t)p_n * kAdmCap * sizeof(uint32_t), D.stream));
       AFF_HIP_CHECK(hipMemcpyPeerAsync(D.b_admn + p_t0, D.id, P.b_admn + p_t0, P.id,
                                        (size_t)p_n * sizeof(uint32_t), D.stream));
-      if (use_gather_cand && layer == (uint32_t)a.cand_source) {
+      if (use_gather_cand && !bypass_cand && layer == (uint32_t)a.cand_source) {
         AFF_HIP_CHECK(hipMemcpyPeerAsync(D.b_cand_ids + (size_t)p_t0 * cand_topk_cap_, D.id,
                                          P.b_cand_ids + (size_t)p_t0 * cand_topk_cap_, P.id,
                                          (size_t)p_n * cand_topk_cap_ * sizeof(uint16_t), D.stream));
@@ -8978,8 +9197,10 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
     }
     b_idx_tp_read_pending_ = true;
   }
-  if (cand_block_ && a.cand_source >= 0 && layer == (uint32_t)a.cand_source)
+  if (cand_block_ && a.cand_source >= 0 && layer == (uint32_t)a.cand_source) {
     b_cand_src_[slot_] = (int64_t)a.cand_source;
+    b_cand_bypassed_[slot_] = bypass_cand;
+  }
   // The index source that OWNS these admissions — see indexer_one for why the stamp is the owner
   // and not the caller.
   b_idx_layer_[slot_] = (int64_t)idxl(layer);
@@ -9152,6 +9373,9 @@ bool DenseGpu::batch_attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_
       if (fuse_woa_q8_enabled() && q8_ok(hwb, B.sh[d].ncols) &&
           B.sh[d].ncols == (uint64_t)ng * rank && !xrank_trace_enabled() &&
           q_slot(d, (uint32_t)B.sh[d].ncols)) {
+        if (b_nb_ <= kNarrowTok) {
+          D.check_q8_loan_write("batch_attn_out(q8)", d, D.q8, (size_t)b_nb_ * B.sh[d].ncols);
+        }
         D.clear_q8_tail();
         AFF_TRACE(43);
         did_fused_woa_q8 = batch_gemm_fp8_grouped_b32_q8_hip(
@@ -9554,22 +9778,40 @@ bool DenseGpu::route_mirror(size_t owner, uint32_t n_expert, uint32_t k) {
     }
     for (size_t r = 0; r < R; ++r) {
       Impl::Dev& Dr = impl_->dev[r];
+      if (Dr.m_ring_loan_hi > Dr.m_ring_loan_lo && !vram_loan_reclaimed_) {
+        reclaim_vram_loan_for_prefill();
+      }
       if (Dr.m_ring && !runtime_slab_owns(Dr, Dr.m_ring)) (void)hipFree(Dr.m_ring);
       Dr.m_ring = nullptr;
+      Dr.m_ring_bytes = 0u;
+      Dr.m_ring_loan_lo = 0u;
+      Dr.m_ring_loan_hi = 0u;
+      Dr.m_ring_reclaimed_hi = 0u;
       Dr.route_cons_pending = false;
       Dr.route_cons_slot = 0u;
       for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s) Dr.route_cons_recorded[s] = false;
     }
+    for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s) impl_->route_dec_slot[s] = false;
     for (size_t rr = 0; rr < kMaxRanks; ++rr) impl_->route_ready_owner[rr] = 0;
   }
   for (size_t r = 0; r < R; ++r) {
     if (r == owner) continue;
     Impl::Dev& D = impl_->dev[r];
-    if (D.m_ring) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
-    void* p = nullptr;
-    if (hipMalloc(&p, need_stride * Impl::Dev::kRouteSlots) != hipSuccess) return false;
-    D.m_ring = p;
+    if (!D.m_ring) {
+      AFF_HIP_CHECK(hipSetDevice(D.id));
+      void* p = nullptr;
+      const size_t ring_bytes = need_stride * Impl::Dev::kRouteSlots;
+      if (hipMalloc(&p, ring_bytes) != hipSuccess) return false;
+      D.m_ring = p;
+      D.m_ring_bytes = ring_bytes;
+    }
+    if (loan_extra_ranges_enabled() && !D.m_ring_dec) {
+      AFF_HIP_CHECK(hipSetDevice(D.id));
+      void* pdec = nullptr;
+      if (hipMalloc(&pdec, Impl::Dev::kRouteDecSlotStride * Impl::Dev::kRouteSlots) != hipSuccess)
+        return false;
+      D.m_ring_dec = pdec;
+    }
   }
   if (impl_->route_slot_stride < need_stride) impl_->route_slot_stride = need_stride;
   for (size_t r = 0; r < R; ++r) {
@@ -9644,10 +9886,20 @@ void DenseGpu::route_publish(size_t owner) {
     copy_bytes = live_nk * (sizeof(uint32_t) + sizeof(float));
   }
   const size_t stride = impl_->route_slot_stride ? impl_->route_slot_stride : D.r_back;
+  bool use_dec_ring =
+      loan_extra_ranges_enabled() && b_nb_ <= kNarrowTok && copy_bytes <= Impl::Dev::kRouteDecSlotStride;
+  if (use_dec_ring) {
+    for (size_t r = 0; r < R; ++r) {
+      if (r != owner && !impl_->dev[r].m_ring_dec) {
+        use_dec_ring = false;
+        break;
+      }
+    }
+  }
   for (size_t r = 0; r < R; ++r) {
     if (r == owner) continue;
     Impl::Dev& Dr = impl_->dev[r];
-    if (!Dr.m_ring) continue;
+    if (use_dec_ring ? !Dr.m_ring_dec : !Dr.m_ring) continue;
     if (async_ring) {
       if (Dr.route_cons_pending && Dr.route_cons_slot == slot && Dr.ev_route_cons[slot]) {
         AFF_HIP_CHECK(hipSetDevice(Dr.id));
@@ -9668,11 +9920,19 @@ void DenseGpu::route_publish(size_t owner) {
     // push is free. Recomputing would buy at most that, while putting the two cards back in the
     // business of deciding something independently — the failure mode the FP8 all-reduce asymmetry
     // already cost a long hunt to find.
-    AFF_HIP_CHECK(hipMemcpyPeerAsync((uint8_t*)Dr.m_ring + (size_t)slot * stride, Dr.id,
-                                     D.b_rsel, D.id, copy_bytes, D.stream));
+    if (use_dec_ring) {
+      AFF_HIP_CHECK(hipMemcpyPeerAsync(
+          (uint8_t*)Dr.m_ring_dec + (size_t)slot * Impl::Dev::kRouteDecSlotStride, Dr.id,
+          D.b_rsel, D.id, copy_bytes, D.stream));
+    } else {
+      uint8_t* const dst = (uint8_t*)Dr.m_ring + (size_t)slot * stride;
+      if (b_nb_ <= kNarrowTok) Dr.check_mring_loan_write("route_publish(m_ring)", r, dst, copy_bytes);
+      AFF_HIP_CHECK(hipMemcpyPeerAsync(dst, Dr.id, D.b_rsel, D.id, copy_bytes, D.stream));
+    }
   }
   impl_->route_owner_slot[slot] = owner;
   impl_->route_woff_slot[slot] = peer_woff;
+  impl_->route_dec_slot[slot] = use_dec_ring;
   impl_->last_route_owner = owner;
   AFF_HIP_CHECK(hipEventRecord((hipEvent_t)D.ev_route[slot], D.stream));
   ++route_seq_;
@@ -9705,7 +9965,9 @@ DenseGpu::RouteDev DenseGpu::route_dev(size_t r) const {
     R.sel = D.b_rsel_m; R.wt = D.b_rwt_m;
   } else {
     const size_t stride = impl_->route_slot_stride ? impl_->route_slot_stride : Downer.r_back;
-    uint8_t* const base = (uint8_t*)D.m_ring + (size_t)slot * stride;
+    uint8_t* const base = (loan_extra_ranges_enabled() && impl_->route_dec_slot[slot] && D.m_ring_dec)
+                              ? ((uint8_t*)D.m_ring_dec + (size_t)slot * Impl::Dev::kRouteDecSlotStride)
+                              : ((uint8_t*)D.m_ring + (size_t)slot * stride);
     R.sel = (const uint32_t*)base;
     R.wt = (const float*)(base + impl_->route_woff_slot[slot]);
     if (route_async_ring_enabled()) {
@@ -9801,8 +10063,8 @@ bool DenseGpu::batch_router_hash(int32_t h, uint32_t n_expert, uint64_t n_embd, 
   AFF_HIP_CHECK(D.rsel.done(rs, D.stream));
 
   { AFF_TRACE(33);
-    batch_gemm_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
-                   (uint32_t)n_embd, b_nb_, D.stream); }
+    batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
+                        (uint32_t)n_embd, b_nb_, b_live_, D.stream); }
   { AFF_TRACE(34);
     router_hash_wt_hip(D.b_y, D.b_rsel, D.b_rn, wt_dst, b_nb_, b_live_, k, norm_topk_prob,
                        routed_scaling, D.stream); }
@@ -9881,8 +10143,8 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
       }
       float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
       { AFF_TRACE(33);
-        batch_gemm_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
-                       (uint32_t)n_embd, b_nb_, D.stream); }
+        batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
+                            (uint32_t)n_embd, b_nb_, b_live_, D.stream); }
       { AFF_TRACE(34);
         router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
                         wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
@@ -9953,8 +10215,8 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
   const bool pack_alias = route_wt_alias_enabled() && b_live_ > 0 && (nk <= UINT32_MAX);
   float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
   { AFF_TRACE(33);
-    batch_gemm_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
-                   (uint32_t)n_embd, b_nb_, D.stream); }
+    batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
+                        (uint32_t)n_embd, b_nb_, b_live_, D.stream); }
   { AFF_TRACE(34);
     router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
                     wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
@@ -11536,8 +11798,8 @@ bool DenseGpu::draft_collapse(int32_t fn, int32_t sv, int32_t bv, int32_t nw, ui
     Impl::Dev& D = impl_->dev[d];
     if (!D.b_hc || !D.b_mix || !D.b_cur || !D.b_norm || !D.b_hcp) return false;
     AFF_HIP_CHECK(hipSetDevice(D.id));
-    if (!batch_gemm_bf16x_hip(F.quant, F.sh[d].data, F.sh[d].scales, D.b_hc, D.b_mix, n_hc,
-                              (uint32_t)((uint64_t)n_embd * n_hc), b_nb_, D.stream))
+    if (!batch_gemm_bf16x_live_hip(F.quant, F.sh[d].data, F.sh[d].scales, D.b_hc, D.b_mix, n_hc,
+                                   (uint32_t)((uint64_t)n_embd * n_hc), b_nb_, b_live_, D.stream))
       return false;
     // Both layouts, because the head takes whichever of its two kernels the shard allows: b_norm
     // dim-major for the WMMA GEMM, b_emb token-major for the multi-x matvec. The second is a store,
@@ -12027,6 +12289,7 @@ bool DenseGpu::batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, ui
   pending_pf1_ = -1;
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
+  b_cand_bypassed_[slot_] = false;
   return true;
 }
 
@@ -12238,26 +12501,10 @@ void DenseGpu::set_prefill_reclaim_range_cb(
   prefill_reclaim_range_ctx_ = ctx;
 }
 
-void DenseGpu::reset_vram_loan_reclaimed_hw() {
-  if (!impl_) return;
-  for (Impl::Dev& D : impl_->dev) {
-    D.b_q_reclaimed_hi = 0u;
-    D.b_qtm_reclaimed_hi = 0u;
-    D.b_y_reclaimed_hi = 0u;
-  }
-}
-
-void DenseGpu::mark_all_vram_loan_reclaimed_hw() {
-  if (!impl_) return;
-  for (Impl::Dev& D : impl_->dev) {
-    D.b_q_reclaimed_hi = std::max(D.b_q_reclaimed_hi, D.b_q_loan_hi);
-    D.b_qtm_reclaimed_hi = std::max(D.b_qtm_reclaimed_hi, D.b_qtm_loan_hi);
-    D.b_y_reclaimed_hi = std::max(D.b_y_reclaimed_hi, D.b_y_loan_hi);
-  }
-}
-
 namespace {
-constexpr size_t kLoanTailPad = 4u << 20;
+inline size_t loan_tail_pad() {
+  return loan_extra_ranges_enabled() ? (1u << 20) : (4u << 20);
+}
 
 template <typename DevT>
 size_t bq_reclaim_hi_bound(const DevT& D) {
@@ -12297,9 +12544,116 @@ size_t qtm_need_for_nb(const DevT& D, uint32_t nb, size_t b_nq, uint32_t a_width
       (D.b_head == reinterpret_cast<float*>(D.b_qtm))
           ? ((size_t)b_vocab * kNarrowTok * sizeof(float))
           : 0u;
-  return std::max({qtm_bf16, qtm_q8, qtm_u, qtm_head}) + kLoanTailPad;
+  return std::max({qtm_bf16, qtm_q8, qtm_u, qtm_head}) + loan_tail_pad();
 }
 }  // namespace
+
+size_t DenseGpu::bq_decode_layout_guard(const void* devp, size_t* out_iq_off,
+                                        size_t* out_tail_bytes) const {
+  const Impl::Dev& D = *(const Impl::Dev*)devp;
+  const uint32_t dec_tok = std::min<uint32_t>(kNarrowTok, b_cap_ ? b_cap_ : kNarrowTok);
+  const size_t c_used =
+      D.is_bq_alias(D.c_kv)
+          ? std::max(D.b_q_c_end,
+                     D.is_bq_alias(D.c_py) ? (D.b_q_c_end + align256((size_t)D.c_py_cap * sizeof(float)))
+                                           : 0u)
+          : 0u;
+  const size_t ext_end = moe_cross_alias_enabled() ? (12u << 20) : 0u;
+  const size_t bq_dec = align256((size_t)b_nq_ * dec_tok * sizeof(float));
+  const size_t dx_dec = b_tapin_ ? align256((size_t)b_tapin_ * dec_tok * sizeof(float)) : 0u;
+  size_t eng_dec = bq_engram_alias_end(D);
+  if (e_in_dim_ > 0u && e_out_dim_ > 0u) {
+    size_t ri = 0, ro = 0, rs = 0;
+    const uint32_t eng_tile = std::min<uint32_t>(dec_tok, kEngramTileMax);
+    engram_buf_bytes(eng_tile, e_in_dim_, e_out_dim_, e_raw_mxfp8_, &ri, &ro, &rs);
+    eng_dec = std::max(eng_dec, align256(ri) + align256(ro) + 2u * align256(rs));
+  }
+  const size_t iq_dec = (D.is_bq_alias(D.i_q) && D.i_head_cap && D.i_dim_cap)
+                            ? align256((size_t)dec_tok * D.i_head_cap * D.i_dim_cap * sizeof(float))
+                            : 0u;
+  const size_t sc_budget = std::max<size_t>(
+      align256(indexer_score_budget_bytes()),
+      a_maxcomp_ ? align256((size_t)a_maxcomp_ * sizeof(float)) : 0u);
+  const size_t isc_dec =
+      (D.is_bq_alias(D.i_sc) && a_maxcomp_)
+          ? std::min<size_t>(sc_budget, align256((size_t)dec_tok * a_maxcomp_ * sizeof(float)))
+          : 0u;
+  const size_t iq_off = align256(std::max({ext_end, c_used, bq_dec, dx_dec, eng_dec, iq_dec, isc_dec}));
+  const size_t tail_bytes = (D.is_bq_alias(D.i_q8) && D.i_head_cap && D.i_dim_cap)
+                                ? idx_tail_layout_bytes(dec_tok, D.i_head_cap, D.i_dim_cap)
+                                : 0u;
+  if (out_iq_off) *out_iq_off = iq_off;
+  if (out_tail_bytes) *out_tail_bytes = tail_bytes;
+  return align256(iq_off + tail_bytes) + loan_tail_pad();
+}
+
+bool DenseGpu::idx_apply_bq_view(void* devp, uint32_t tok_cap, size_t floor_off, bool is_dec,
+                                 bool at_top) const {
+  Impl::Dev& D = *(Impl::Dev*)devp;
+  const size_t usable_bq =
+      (D.b_q && D.b_q_floats) ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u)) : 0u;
+  if (!D.b_q || !usable_bq || !D.i_head_cap || !D.i_dim_cap || !tok_cap) return false;
+  size_t q8_b = 0u, qs_b = 0u, w_b = 0u;
+  const size_t tail_bytes = idx_tail_layout_bytes(tok_cap, D.i_head_cap, D.i_dim_cap, &q8_b, &qs_b, &w_b);
+  if (tail_bytes > usable_bq) return false;
+  size_t tail_off = at_top ? (usable_bq - tail_bytes) : align256(floor_off);
+  if (!at_top && tail_off + tail_bytes > usable_bq) tail_off = usable_bq - tail_bytes;
+  if (at_top && floor_off > tail_off) return false;
+  uint8_t* const base = reinterpret_cast<uint8_t*>(D.b_q);
+  D.i_q = reinterpret_cast<float*>(base);
+  D.i_sc = reinterpret_cast<float*>(base);
+  D.i_q8 = base + tail_off;
+  D.i_qs = reinterpret_cast<float*>(base + tail_off + q8_b);
+  D.i_w = reinterpret_cast<float*>(base + tail_off + q8_b + qs_b);
+  D.i_q8_bytes = (size_t)tok_cap * D.i_head_cap * D.i_dim_cap;
+  if (is_dec) {
+    D.i_sc_bytes = tail_off;
+    D.b_q_i_tail_off = 0u;
+  } else {
+    const size_t row = (size_t)a_maxcomp_ * sizeof(float);
+    const size_t sc_budget = indexer_score_budget_bytes();
+    const uint32_t tile = (uint32_t)std::min<size_t>(
+        tok_cap, std::max<size_t>(1, row ? sc_budget / row : tok_cap));
+    const size_t bot = std::max(align256((size_t)tok_cap * D.i_head_cap * D.i_dim_cap * sizeof(float)),
+                                align256((size_t)tile * row));
+    D.i_sc_bytes =
+        at_top ? (idx_full_bq_enabled(b_cap_) ? tail_off : std::min(tail_off, bot)) : tail_off;
+    D.b_q_i_tail_off = tail_off;
+  }
+  D.i_tok_view = tok_cap;
+  D.i_dec_mode = is_dec;
+  return true;
+}
+
+void DenseGpu::reset_vram_loan_reclaimed_hw() {
+  if (!impl_) return;
+  for (Impl::Dev& D : impl_->dev) {
+    D.b_q_reclaimed_hi = 0u;
+    D.b_qtm_reclaimed_hi = 0u;
+    D.b_y_reclaimed_hi = 0u;
+    D.q8_reclaimed_hi = 0u;
+    D.m_ring_reclaimed_hi = 0u;
+    D.b_adm_reclaimed_hi = 0u;
+    D.b_cand_ids_reclaimed_hi = 0u;
+  }
+}
+
+void DenseGpu::mark_all_vram_loan_reclaimed_hw() {
+  if (!impl_) return;
+  for (Impl::Dev& D : impl_->dev) {
+    D.b_q_reclaimed_hi = std::max(D.b_q_reclaimed_hi, D.b_q_loan_hi);
+    D.b_qtm_reclaimed_hi = std::max(D.b_qtm_reclaimed_hi, D.b_qtm_loan_hi);
+    D.b_y_reclaimed_hi = std::max(D.b_y_reclaimed_hi, D.b_y_loan_hi);
+    D.q8_reclaimed_hi = std::max(D.q8_reclaimed_hi, D.q8_loan_hi);
+    D.m_ring_reclaimed_hi = std::max(D.m_ring_reclaimed_hi, D.m_ring_loan_hi);
+    D.b_adm_reclaimed_hi = std::max(D.b_adm_reclaimed_hi, D.b_adm_loan_hi);
+    D.b_cand_ids_reclaimed_hi = std::max(D.b_cand_ids_reclaimed_hi, D.b_cand_ids_loan_hi);
+    if (D.i_dec_mode && D.is_bq_alias(D.i_q8)) {
+      const uint32_t full_tok = std::max(D.i_cap_tok, b_cap_);
+      if (!idx_apply_bq_view(&D, full_tok, 0u, false, true)) D.i_tok_view = 0u;
+    }
+  }
+}
 
 void DenseGpu::reclaim_vram_loan_for_engram() {
   if (vram_loan_reclaimed_ || !impl_) return;
@@ -12313,12 +12667,19 @@ void DenseGpu::reclaim_vram_loan_for_engram() {
   const VramLoanRange* ptrs[kMaxRanks] = {};
   size_t counts[kMaxRanks] = {};
   size_t span_clamped[kMaxRanks] = {};
+  const size_t tail_pad = loan_tail_pad();
   for (size_t d = 0; d < R; ++d) {
     const Impl::Dev& D = impl_->dev[d];
-    const size_t bq_hi = bq_reclaim_hi_bound(D);
+    const size_t usable_bq =
+        (D.b_q && D.b_q_floats) ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u)) : 0u;
     const size_t eng_end = bq_engram_alias_end(D);
-    const size_t clamped =
-        (eng_end > 0u && bq_hi > 0u) ? std::min(bq_hi, align256(eng_end + kLoanTailPad)) : 0u;
+    size_t clamped =
+        (eng_end > 0u && usable_bq > 0u) ? std::min(usable_bq, align256(eng_end + tail_pad)) : 0u;
+    if (D.b_q_i_tail_off > 0u && clamped > D.b_q_i_tail_off && D.b_q_loan_hi > D.b_q_reclaimed_hi) {
+      // Lazy Engram expanded past an active prefill intermediate idx tail; clear to full usable_bq
+      // so the next idx_grow relocates cleanly without re-aliasing the loaned top.
+      clamped = usable_bq;
+    }
     span_clamped[d] = clamped;
     if (D.b_q_loan_hi > D.b_q_loan_lo && clamped > D.b_q_loan_lo && clamped > D.b_q_reclaimed_hi) {
       need_any = true;
@@ -12336,8 +12697,14 @@ void DenseGpu::reclaim_vram_loan_for_engram() {
   }
   prefill_reclaim_range_cb_(prefill_reclaim_range_ctx_, R, ptrs, counts);
   for (size_t d = 0; d < R; ++d) {
-    const Impl::Dev& D = impl_->dev[d];
+    Impl::Dev& D = impl_->dev[d];
     D.b_q_reclaimed_hi = std::max(D.b_q_reclaimed_hi, span_clamped[d]);
+    if (D.is_bq_alias(D.i_q8) &&
+        span_clamped[d] > (size_t)(reinterpret_cast<const uint8_t*>(D.i_q8) -
+                                   reinterpret_cast<const uint8_t*>(D.b_q))) {
+      D.i_tok_view = 0u;
+      if (!D.i_dec_mode) D.b_q_i_tail_off = 0u;
+    }
   }
 }
 
@@ -12349,15 +12716,17 @@ void DenseGpu::reclaim_vram_loan_for_draft_wide(uint64_t cols, uint64_t rows) {
     return;
   }
   bool need_any = false;
-  VramLoanRange ranges[kMaxRanks][3] = {};
+  VramLoanRange ranges[kMaxRanks][4] = {};
   const VramLoanRange* ptrs[kMaxRanks] = {};
   size_t counts[kMaxRanks] = {};
-  size_t q_clamped[kMaxRanks] = {}, qtm_clamped[kMaxRanks] = {}, y_clamped[kMaxRanks] = {};
+  size_t q_clamped[kMaxRanks] = {}, qtm_clamped[kMaxRanks] = {}, y_clamped[kMaxRanks] = {},
+         q8_clamped[kMaxRanks] = {};
+  const size_t tail_pad = loan_tail_pad();
   for (size_t d = 0; d < R; ++d) {
     const Impl::Dev& D = impl_->dev[d];
     size_t n = 0u;
     auto push_span = [&](void* ptr, size_t total, size_t need, size_t* out_clamped) {
-      if (!ptr || !total || !need || n >= 3u) return;
+      if (!ptr || !total || !need || n >= 4u) return;
       const size_t clamped = std::min(total, align256(need));
       if (clamped > 0u) {
         ranges[d][n++] = {ptr, clamped};
@@ -12365,19 +12734,25 @@ void DenseGpu::reclaim_vram_loan_for_draft_wide(uint64_t cols, uint64_t rows) {
       }
     };
     const size_t bq_hi = bq_reclaim_hi_bound(D);
-    const size_t bq_128 = (size_t)cols * 128u * sizeof(float) + kLoanTailPad;
+    const size_t bq_128 = (size_t)cols * 128u * sizeof(float) + tail_pad;
     push_span(D.b_q, bq_hi, bq_128, &q_clamped[d]);
     const size_t qtm_128 = qtm_need_for_nb(D, 128u, b_nq_, a_width_, b_u_cap_, b_vocab_);
     push_span(D.b_qtm, D.b_qtm_bytes, qtm_128, &qtm_clamped[d]);
     const size_t by_rows = std::max<size_t>(b_y_cap_, rows);
-    const size_t by_128 = by_rows * 128u * sizeof(float) + kLoanTailPad;
+    const size_t by_128 = by_rows * 128u * sizeof(float) + tail_pad;
     push_span(D.b_y, D.b_y_bytes, by_128, &y_clamped[d]);
+    if (loan_extra_ranges_enabled() && draft_kv_fp8_wmma_enabled() && D.q8 && D.q8_bytes) {
+      const size_t q8_128 = 128u * std::max<size_t>(D.q_cap, b_embd_) + tail_pad;
+      push_span(D.q8, D.q8_bytes, q8_128, &q8_clamped[d]);
+    }
     if ((D.b_q_loan_hi > D.b_q_loan_lo && q_clamped[d] > D.b_q_loan_lo &&
          q_clamped[d] > D.b_q_reclaimed_hi) ||
         (D.b_qtm_loan_hi > D.b_qtm_loan_lo && qtm_clamped[d] > D.b_qtm_loan_lo &&
          qtm_clamped[d] > D.b_qtm_reclaimed_hi) ||
         (D.b_y_loan_hi > D.b_y_loan_lo && y_clamped[d] > D.b_y_loan_lo &&
-         y_clamped[d] > D.b_y_reclaimed_hi)) {
+         y_clamped[d] > D.b_y_reclaimed_hi) ||
+        (D.q8_loan_hi > D.q8_loan_lo && q8_clamped[d] > D.q8_loan_lo &&
+         q8_clamped[d] > D.q8_reclaimed_hi)) {
       need_any = true;
     }
     ptrs[d] = ranges[d];
@@ -12394,6 +12769,7 @@ void DenseGpu::reclaim_vram_loan_for_draft_wide(uint64_t cols, uint64_t rows) {
     D.b_q_reclaimed_hi = std::max(D.b_q_reclaimed_hi, q_clamped[d]);
     D.b_qtm_reclaimed_hi = std::max(D.b_qtm_reclaimed_hi, qtm_clamped[d]);
     D.b_y_reclaimed_hi = std::max(D.b_y_reclaimed_hi, y_clamped[d]);
+    D.q8_reclaimed_hi = std::max(D.q8_reclaimed_hi, q8_clamped[d]);
   }
 }
 
@@ -12423,6 +12799,7 @@ void DenseGpu::shrink_comp_scratch_for_decode() {
 void DenseGpu::release_vram_loan_for_decode() {
   if (impl_) {
     const uint32_t qr_tok = std::min<uint32_t>(kNarrowTok, b_cap_ ? b_cap_ : kNarrowTok);
+    const bool extra = loan_extra_ranges_enabled() && vram_loan_enabled();
     for (Impl::Dev& D : impl_->dev) {
       if (D.b_g && D.b_g == D.b_block && D.b_qr >= D.b_block &&
           reinterpret_cast<uintptr_t>(D.b_qr) <
@@ -12431,6 +12808,14 @@ void DenseGpu::release_vram_loan_for_decode() {
         D.clear_q8_tail();
       }
       shrink_comp_scratch_dev(D, a_width_);
+      if (extra && D.b_q && D.b_q_floats && D.is_bq_alias(D.i_q8) && D.i_head_cap && D.i_dim_cap) {
+        const size_t usable_bq = (D.b_q_floats * sizeof(float)) & ~size_t(255u);
+        size_t iq_off = 0u, dec_tail = 0u;
+        (void)bq_decode_layout_guard(&D, &iq_off, &dec_tail);
+        if (iq_off + dec_tail <= usable_bq) {
+          idx_apply_bq_view(&D, qr_tok, iq_off, true, false);
+        }
+      }
     }
   }
   if (prefill_reclaim_post_cb_) {
@@ -12452,17 +12837,27 @@ void DenseGpu::reclaim_vram_loan_for_prefill_n(uint32_t nb) {
     reclaim_vram_loan_for_prefill();
     return;
   }
-  constexpr size_t kTailPad = kLoanTailPad;
+  const size_t kTailPad = loan_tail_pad();
+  const bool extra = loan_extra_ranges_enabled();
   const bool reclaim_full_by = pref_by_stage_env_enabled() && nb >= pref_by_min_tok_env();
-  VramLoanRange ranges[kMaxRanks][8] = {};
+  struct BqRelayout {
+    bool active = false;
+    uint32_t tok = 0u;
+    size_t floor_off = 0u;
+    bool at_top = false;
+  };
+  BqRelayout bq_relayout[kMaxRanks] = {};
+  VramLoanRange ranges[kMaxRanks][16] = {};
   const VramLoanRange* ptrs[kMaxRanks] = {};
   size_t counts[kMaxRanks] = {};
-  size_t q_clamped[kMaxRanks] = {}, qtm_clamped[kMaxRanks] = {}, y_clamped[kMaxRanks] = {};
+  size_t q_clamped[kMaxRanks] = {}, qtm_clamped[kMaxRanks] = {}, y_clamped[kMaxRanks] = {},
+         q8_clamped[kMaxRanks] = {}, mring_clamped[kMaxRanks] = {}, badm_clamped[kMaxRanks] = {},
+         bcand_clamped[kMaxRanks] = {};
   for (size_t d = 0; d < R; ++d) {
     const Impl::Dev& D = impl_->dev[d];
     size_t n = 0;
     auto push_span = [&](void* ptr, size_t total, size_t need, size_t* hw_out = nullptr) {
-      if (!ptr || !total || !need || n >= 8u) return;
+      if (!ptr || !total || !need || n >= 16u) return;
       const size_t clamped = std::min(total, align256(need));
       if (clamped > 0u) {
         ranges[d][n++] = {ptr, clamped};
@@ -12475,14 +12870,29 @@ void DenseGpu::reclaim_vram_loan_for_prefill_n(uint32_t nb) {
     push_span(D.b_hc_next_alloc, D.b_hc_next_bytes, hc_need);
 
     if (D.b_q && D.b_q_floats) {
-      const size_t bq_hi = bq_reclaim_hi_bound(D);
+      const size_t usable_bq = (D.b_q_floats * sizeof(float)) & ~size_t(255u);
+      const bool reloc_idx =
+          extra && D.is_bq_alias(D.i_q8) && D.i_head_cap && D.i_dim_cap &&
+          (D.i_dec_mode || D.i_tok_view < nb);
+      const size_t bq_hi = reloc_idx ? usable_bq : bq_reclaim_hi_bound(D);
       const size_t bq_q = (size_t)b_nq_ * nb * sizeof(float);
       const size_t bq_shexp = ((size_t)b_mid_ + b_embd_) * nb * sizeof(float);
+      const uint32_t iq_elems =
+          D.i_q_row_elems ? D.i_q_row_elems : (D.i_head_cap * D.i_dim_cap);
       const size_t bq_iq =
-          (D.i_q == D.b_q && D.i_q_row_elems) ? ((size_t)nb * D.i_q_row_elems * sizeof(float)) : 0u;
+          ((D.i_q == D.b_q || reloc_idx) && iq_elems) ? ((size_t)nb * iq_elems * sizeof(float)) : 0u;
+      const uint32_t full_tok = std::max(D.i_cap_tok, b_cap_);
+      const size_t full_tail = (reloc_idx && D.i_head_cap && D.i_dim_cap)
+                                   ? idx_tail_layout_bytes(full_tok, D.i_head_cap, D.i_dim_cap)
+                                   : 0u;
+      const size_t sc_avail = (usable_bq > full_tail) ? (usable_bq - full_tail) : usable_bq;
+      const size_t max_sc_pref =
+          reloc_idx ? (idx_full_bq_enabled(b_cap_) ? sc_avail
+                                                   : std::min(sc_avail, indexer_score_budget_bytes()))
+                    : D.i_sc_bytes;
       const size_t bq_isc =
-          (D.i_sc == D.b_q && D.i_sc_bytes && a_maxcomp_)
-              ? std::min(D.i_sc_bytes, (size_t)nb * a_maxcomp_ * sizeof(float))
+          (D.i_sc == D.b_q && max_sc_pref && a_maxcomp_)
+              ? std::min(max_sc_pref, (size_t)nb * a_maxcomp_ * sizeof(float))
               : 0u;
       size_t bq_c = 0u;
       if (D.is_bq_alias(D.c_kv)) {
@@ -12511,7 +12921,21 @@ void DenseGpu::reclaim_vram_loan_for_prefill_n(uint32_t nb) {
         if (eng2 <= bq_hi) bq_eng = std::max(bq_eng, eng2);
         else if (eng1 <= bq_hi) bq_eng = std::max(bq_eng, eng1);
       }
-      const size_t bq_need = std::max({bq_q, bq_shexp, bq_iq, bq_isc, bq_c, bq_eng}) + kTailPad;
+      const size_t head_floor = std::max({bq_q, bq_shexp, bq_iq, bq_isc, bq_c, bq_eng});
+      size_t bq_need = head_floor + kTailPad;
+      if (reloc_idx) {
+        const size_t tail_nb = idx_tail_layout_bytes(nb, D.i_head_cap, D.i_dim_cap);
+        const bool want_top = (idx_full_bq_enabled(b_cap_) && max_sc_pref > 0u &&
+                               bq_isc >= max_sc_pref) ||
+                              (align256(head_floor) + tail_nb + full_tail > usable_bq);
+        if (want_top) {
+          bq_need = usable_bq;
+          bq_relayout[d] = {true, full_tok, 0u, true};
+        } else {
+          bq_need = align256(head_floor) + tail_nb + kTailPad;
+          bq_relayout[d] = {true, nb, head_floor, false};
+        }
+      }
       push_span(D.b_q, bq_hi, bq_need, &q_clamped[d]);
     }
 
@@ -12563,15 +12987,44 @@ void DenseGpu::reclaim_vram_loan_for_prefill_n(uint32_t nb) {
       }
     }
 
+    if (extra) {
+      if (D.q8 && D.q8_bytes) {
+        const size_t q8_dims = std::max<size_t>(D.q_cap, (size_t)b_embd_ + b_qr_cap_);
+        const size_t q8_need = (size_t)nb * q8_dims + kTailPad;
+        push_span(D.q8, D.q8_bytes, q8_need, &q8_clamped[d]);
+      }
+      if (D.m_ring && D.m_ring_bytes && D.m_ring_loan_hi > D.m_ring_loan_lo) {
+        push_span(D.m_ring, D.m_ring_bytes, D.m_ring_bytes, &mring_clamped[d]);
+      }
+      if (D.b_adm && D.b_adm_bytes) {
+        const size_t badm_need = (size_t)nb * kAdmCap * sizeof(uint32_t) + kTailPad;
+        push_span(D.b_adm, D.b_adm_bytes, badm_need, &badm_clamped[d]);
+      }
+      if (D.b_cand_ids && D.b_cand_ids_bytes && cand_topk_cap_) {
+        const size_t bcand_need = (size_t)nb * cand_topk_cap_ * sizeof(uint16_t) + kTailPad;
+        push_span(D.b_cand_ids, D.b_cand_ids_bytes, bcand_need, &bcand_clamped[d]);
+      }
+    }
+
     ptrs[d] = ranges[d];
     counts[d] = n;
   }
   prefill_reclaim_range_cb_(prefill_reclaim_range_ctx_, R, ptrs, counts);
   for (size_t d = 0; d < R; ++d) {
-    const Impl::Dev& D = impl_->dev[d];
+    Impl::Dev& D = impl_->dev[d];
     D.b_q_reclaimed_hi = std::max(D.b_q_reclaimed_hi, q_clamped[d]);
     D.b_qtm_reclaimed_hi = std::max(D.b_qtm_reclaimed_hi, qtm_clamped[d]);
     D.b_y_reclaimed_hi = std::max(D.b_y_reclaimed_hi, y_clamped[d]);
+    D.q8_reclaimed_hi = std::max(D.q8_reclaimed_hi, q8_clamped[d]);
+    D.m_ring_reclaimed_hi = std::max(D.m_ring_reclaimed_hi, mring_clamped[d]);
+    D.b_adm_reclaimed_hi = std::max(D.b_adm_reclaimed_hi, badm_clamped[d]);
+    D.b_cand_ids_reclaimed_hi = std::max(D.b_cand_ids_reclaimed_hi, bcand_clamped[d]);
+    if (bq_relayout[d].active) {
+      if (!idx_apply_bq_view(&D, bq_relayout[d].tok, bq_relayout[d].floor_off, false,
+                             bq_relayout[d].at_top)) {
+        D.i_tok_view = 0u;
+      }
+    }
   }
   vram_loan_by_reclaimed_ = reclaim_full_by;
 }
@@ -12587,9 +13040,18 @@ void DenseGpu::vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) co
   D.b_qtm_loan_hi = 0u;
   D.b_y_loan_lo = 0u;
   D.b_y_loan_hi = 0u;
+  D.q8_loan_lo = 0u;
+  D.q8_loan_hi = 0u;
+  D.m_ring_loan_lo = 0u;
+  D.m_ring_loan_hi = 0u;
+  D.b_adm_loan_lo = 0u;
+  D.b_adm_loan_hi = 0u;
+  D.b_cand_ids_loan_lo = 0u;
+  D.b_cand_ids_loan_hi = 0u;
   if (!vram_loan_enabled() || !b_cap_) return;
-  constexpr size_t kGuard = 64u << 20;
-  constexpr size_t kTailPad = 4u << 20;
+  const bool extra = loan_extra_ranges_enabled();
+  const size_t kTailPad = loan_tail_pad();
+  const uint32_t dec_tok = std::min<uint32_t>(kNarrowTok, b_cap_ ? b_cap_ : kNarrowTok);
   auto push_tail = [&](void* base, size_t total, size_t guard_off,
                        size_t* out_lo = nullptr, size_t* out_hi = nullptr) {
     if (!base || total <= guard_off) return;
@@ -12618,20 +13080,31 @@ void DenseGpu::vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) co
     shrink_comp_scratch_dev(const_cast<Impl::Dev&>(D), a_width_);
     const size_t usable_bq =
         (D.b_q && D.b_q_floats) ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u)) : 0u;
-    const size_t bq_hi =
-        (D.b_q_i_tail_off > 0u) ? std::min(usable_bq, D.b_q_i_tail_off) : usable_bq;
-    size_t bq_guard = kGuard;
-    if (D.is_bq_alias(D.c_kv)) bq_guard = std::max(bq_guard, align256(D.b_q_c_end) + kTailPad);
-    if (D.i_sc == D.b_q && a_maxcomp_)
-      bq_guard = std::max(bq_guard, align256((size_t)kNarrowTok * a_maxcomp_ * sizeof(float)));
-    push_tail(D.b_q, bq_hi, bq_guard, &D.b_q_loan_lo, &D.b_q_loan_hi);
+    if (extra) {
+      size_t iq_off = 0u, dec_tail = 0u;
+      const size_t dec_guard = bq_decode_layout_guard(&D, &iq_off, &dec_tail);
+      if (D.is_bq_alias(D.i_q8) && D.i_head_cap && D.i_dim_cap && iq_off + dec_tail <= usable_bq) {
+        idx_apply_bq_view(&const_cast<Impl::Dev&>(D), dec_tok, iq_off, true, false);
+      }
+      const size_t bq_hi = bq_reclaim_hi_bound(D);
+      push_tail(D.b_q, bq_hi, dec_guard, &D.b_q_loan_lo, &D.b_q_loan_hi);
+    } else {
+      constexpr size_t kLegacyGuard = 64u << 20;
+      const size_t bq_hi = bq_reclaim_hi_bound(D);
+      size_t bq_guard = kLegacyGuard;
+      if (D.is_bq_alias(D.c_kv)) bq_guard = std::max(bq_guard, align256(D.b_q_c_end) + kTailPad);
+      if (D.i_sc == D.b_q && a_maxcomp_)
+        bq_guard = std::max(bq_guard, align256((size_t)kNarrowTok * a_maxcomp_ * sizeof(float)));
+      push_tail(D.b_q, bq_hi, bq_guard, &D.b_q_loan_lo, &D.b_q_loan_hi);
+    }
   }
   {
     const size_t u_narrow = compute_qtm_narrow_guard(
         b_nq_, b_u_cap_, b_vocab_, D.b_u == reinterpret_cast<float*>(D.b_qtm));
     // Reserve [0, u_narrow) for decode b_qtm/b_heads/b_u/b_head and [u_narrow, qtm_guard) for
-    // StaticPlacement's decode-mode ext_ba8_narrow_ slice.
-    const size_t qtm_guard = align256(u_narrow) + kTailPad;
+    // StaticPlacement's decode-mode ext_ba8_narrow_ slice (4 MiB).
+    const size_t qtm_pad = moe_cross_alias_enabled() ? std::max<size_t>(kTailPad, 4u << 20) : kTailPad;
+    const size_t qtm_guard = align256(u_narrow) + qtm_pad;
     push_tail(D.b_qtm, D.b_qtm_bytes, qtm_guard, &D.b_qtm_loan_lo, &D.b_qtm_loan_hi);
   }
   {
@@ -12645,8 +13118,7 @@ void DenseGpu::vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) co
         reinterpret_cast<uintptr_t>(D.b_qr) <
             reinterpret_cast<uintptr_t>(D.b_block) + D.b_block_bytes;
     if (qr_in_blk) {
-      const uint32_t qr_tok = std::min<uint32_t>(kNarrowTok, b_cap_ ? b_cap_ : kNarrowTok);
-      D.b_qr = D.b_g + (size_t)2048u * qr_tok;
+      D.b_qr = D.b_g + (size_t)2048u * dec_tok;
       D.clear_q8_tail();
     }
     size_t blk_guard =
@@ -12669,12 +13141,32 @@ void DenseGpu::vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) co
             : 0u;
     const size_t by_ibsc_narrow =
         (D.i_bsc && D.i_bsc == D.b_y && cand_blocks_cap_)
-            ? align256((size_t)std::min<uint32_t>(kNarrowTok, b_cap_) * cand_blocks_cap_ *
-                       sizeof(float))
+            ? align256((size_t)dec_tok * cand_blocks_cap_ * sizeof(float))
             : 0u;
     const size_t by_guard =
         align256(std::max({by_act_narrow, by_fsplit_narrow, by_ibsc_narrow}) + kTailPad);
     push_tail(D.b_y, D.b_y_bytes, by_guard, &D.b_y_loan_lo, &D.b_y_loan_hi);
+  }
+  if (extra) {
+    if (D.q8 && D.q8_bytes) {
+      const size_t q8_dec_dims = std::max<size_t>(2u * D.q_cap, (size_t)b_embd_ + b_qr_cap_);
+      const size_t q8_guard = align256((size_t)dec_tok * q8_dec_dims) + kTailPad;
+      push_tail(D.q8, D.q8_bytes, q8_guard, &D.q8_loan_lo, &D.q8_loan_hi);
+    }
+    if (D.m_ring && D.m_ring_bytes && D.m_ring_dec) {
+      push_tail(D.m_ring, D.m_ring_bytes, 0u, &D.m_ring_loan_lo, &D.m_ring_loan_hi);
+    }
+    if (D.b_adm && D.b_adm_bytes) {
+      const size_t badm_guard =
+          align256((size_t)dec_tok * kAdmCap * sizeof(uint32_t)) + kTailPad;
+      push_tail(D.b_adm, D.b_adm_bytes, badm_guard, &D.b_adm_loan_lo, &D.b_adm_loan_hi);
+    }
+    if (D.b_cand_ids && D.b_cand_ids_bytes && cand_topk_cap_) {
+      const size_t bcand_guard =
+          align256((size_t)dec_tok * cand_topk_cap_ * sizeof(uint16_t)) + kTailPad;
+      push_tail(D.b_cand_ids, D.b_cand_ids_bytes, bcand_guard, &D.b_cand_ids_loan_lo,
+                &D.b_cand_ids_loan_hi);
+    }
   }
 }
 

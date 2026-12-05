@@ -604,6 +604,7 @@ private:
     for (uint32_t i = 0; i < kMaxSlots; ++i) {
       a_idx_layer_[i] = -1; b_idx_layer_[i] = -1;
       a_cand_src_[i] = -1;  b_cand_src_[i] = -1;
+      a_cand_bypassed_[i] = false; b_cand_bypassed_[i] = false;
       a_idx_gather_[i] = false; a_idx_topk_[i] = 0;
     }
     b_idx_tp_read_pending_ = false;
@@ -622,6 +623,8 @@ private:
   // another token or another chunk.
   int64_t  a_cand_src_[kMaxSlots];
   int64_t  b_cand_src_[kMaxSlots];
+  bool     a_cand_bypassed_[kMaxSlots];
+  bool     b_cand_bypassed_[kMaxSlots];
                                      // hold, for the CURRENT chunk only; batch_begin invalidates it.
                                      // One shared key let a stale layer match hand batch_attend
                                      // counts written for a DIFFERENT chunk length — slots past that
@@ -902,6 +905,10 @@ private:
   void reclaim_vram_loan_for_prefill_n(uint32_t nb);
   void shrink_comp_scratch_for_decode();
   void release_vram_loan_for_decode();
+  size_t bq_decode_layout_guard(const void* devp, size_t* out_iq_off = nullptr,
+                                size_t* out_tail_bytes = nullptr) const;
+  bool idx_apply_bq_view(void* devp, uint32_t tok_cap, size_t floor_off, bool is_dec,
+                         bool at_top) const;
   bool loan_range_clear(size_t lo, size_t hi, size_t reclaimed_hi = 0u,
                         size_t need_bytes = SIZE_MAX) const {
     if (hi <= lo || vram_loan_reclaimed_) return true;

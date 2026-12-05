@@ -58,6 +58,13 @@ void expert_set_mxfp4_preshuffle(int mode);
 bool expert_mxfp4_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant,
                                     uint32_t row_parts = 1u);
 
+// Load-time WMMA-lane preshuffle for AFF_Q2P875_Q4 weight planes (`AFF_Q2_PRESHUFFLE=1`, default OFF).
+bool expert_q2_preshuffle_enabled();
+// Override at runtime for tests: -1 = follow env (`AFF_Q2_PRESHUFFLE`), 0 = off, 1 = on.
+void expert_set_q2_preshuffle(int mode);
+bool expert_q2_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant,
+                                 uint32_t row_parts = 1u, uint32_t col_parts = 1u);
+
 // Which decode the packed codes are, as an `expert_kernel.hip` kFmt* value:
 //
 //   0  kFmtPair16   5-bit codes over a 32-entry 2-D codebook, 4 variants x 16 integer block scales
@@ -216,7 +223,8 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
                           const uint8_t* x8, const float* xs, const float* cb, uint32_t rows,
                           uint32_t cols, float wscale, void* stream = nullptr,
                           bool y_bf16 = false, bool allow_recon = true,
-                          const ExpertTile* tiles2 = nullptr, uint32_t quant = 0);
+                          const ExpertTile* tiles2 = nullptr, uint32_t quant = 0,
+                          bool y_slot_major = false);
 
 void expert_set_recon_tiles(uint32_t max_tiles);
 uint32_t expert_recon_tiles();
@@ -233,7 +241,8 @@ void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* 
                              float* scales, uint32_t dim, uint32_t total, float limit,
                              void* stream = nullptr, bool allow_hadamard = true);
 
-// Reduce a [dim][total] slot arena into the chunk's [dim][nb] accumulator.
+// Reduce a [dim][total] (or [total][dim] when `y_slot_major == true`) slot arena into the chunk's
+// [dim][nb] accumulator.
 //
 // `ord` lists the slots sorted by token and `run` is its nb+1 prefix, so token t owns
 // ord[run[t] .. run[t+1]). One block a dim: the whole `total`-wide row it reads is contiguous, so
@@ -242,11 +251,19 @@ void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* 
 // The reduction order is FIXED, unlike the per-tile scatter's atomicAdd. Same arithmetic every run.
 void expert_scatter_slots_hip(const uint16_t* y, float* block, const uint32_t* ord,
                               const uint32_t* run, uint32_t dim, uint32_t nb_tok,
-                              uint32_t nb_stride, uint32_t total, void* stream = nullptr);
+                              uint32_t nb_stride, uint32_t total, void* stream = nullptr,
+                              bool y_slot_major = false);
 
 // Wave 2 Phase 2B: Summed MoE Down GEMM & Tail Skip control (Avalon e09e775, 3370955, 4021443, 9e4f26f)
 bool moe_summed_down_enabled();
 bool moe_tail_skip_enabled(uint32_t n_tokens);
+bool moe_wide_slot_major_enabled();
+
+// Track 68B decode & MoE runtime toggles (all default ON; set AFF_*=0 for A/B comparison).
+bool expert_mxfp4_ps_direct_b_enabled();
+bool expert_q2_direct_b_enabled();
+bool moe_gu_z_outer_enabled();
+bool swiglu_narrow_tok_enabled();
 
 void expert_scatter_slots_summed_hip(const uint16_t* y, float* block, const uint32_t* ord,
                                      const uint32_t* run, uint32_t dim, uint32_t nb_tok,

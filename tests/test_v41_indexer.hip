@@ -1,6 +1,11 @@
+#include "format/aff_format.h"
+#include "gpu/attn_flash.h"
+#include "gpu/dense_gpu.h"
 #include "gpu/indexer_gpu.h"
 #include "gpu/hip_common.h"
 #include <hip/hip_runtime.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <algorithm>
 #ifdef NDEBUG
 #undef NDEBUG
@@ -11,6 +16,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <vector>
 
 using namespace aff;
@@ -30,7 +37,464 @@ static float f32_from_e4m3(uint8_t b) {
   return sign ? -val : val;
 }
 
-int main() {
+namespace {
+
+uint16_t f32_to_bf16_cpu(float f) {
+  uint32_t u = 0;
+  std::memcpy(&u, &f, sizeof(u));
+  if ((u & 0x7f800000u) == 0x7f800000u && (u & 0x007fffffu)) return (uint16_t)((u >> 16) | 0x40u);
+  return (uint16_t)((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+struct TempFileGuard {
+  std::string path;
+  ~TempFileGuard() {
+    if (!path.empty()) ::unlink(path.c_str());
+  }
+};
+
+void write_bytes_file(const char* path, const void* data, size_t bytes) {
+  std::FILE* f = std::fopen(path, "wb");
+  assert(f != nullptr);
+  if (bytes > 0u) assert(std::fwrite(data, 1, bytes, f) == bytes);
+  assert(std::fclose(f) == 0);
+}
+
+std::vector<uint8_t> read_bytes_file(const char* path) {
+  std::FILE* f = std::fopen(path, "rb");
+  if (!f) return {};
+  assert(std::fseek(f, 0, SEEK_END) == 0);
+  const long sz = std::ftell(f);
+  assert(sz >= 0);
+  assert(std::fseek(f, 0, SEEK_SET) == 0);
+  std::vector<uint8_t> out((size_t)sz);
+  if (sz > 0) assert(std::fread(out.data(), 1, (size_t)sz, f) == (size_t)sz);
+  assert(std::fclose(f) == 0);
+  return out;
+}
+
+std::vector<uint8_t> run_child_capture(const char* mode,
+                                       const std::vector<std::pair<std::string, std::string>>& envs) {
+  static uint64_t seq = 0;
+  TempFileGuard tmp;
+  tmp.path = "/tmp/aff_v41_idx_child_" + std::to_string((long)::getpid()) + "_" +
+             std::to_string(++seq) + ".bin";
+  const pid_t pid = ::fork();
+  assert(pid >= 0);
+  if (pid == 0) {
+    for (const auto& kv : envs) {
+      if (kv.second.empty()) ::unsetenv(kv.first.c_str());
+      else ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+    }
+    char* const argv_c[] = {
+        const_cast<char*>("test_v41_indexer"),
+        const_cast<char*>("--child"),
+        const_cast<char*>(mode),
+        const_cast<char*>(tmp.path.c_str()),
+        nullptr,
+    };
+    ::execv("/proc/self/exe", argv_c);
+    _exit(127);
+  }
+  int status = 0;
+  assert(::waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  return read_bytes_file(tmp.path.c_str());
+}
+
+// ------------------------------------------------------------------------------------------------
+// Track 68C Test 5: AFF_IDX_DEC_V2 kernel parity (MultiTok gx>=8 & use_spread=16385 threshold)
+// ------------------------------------------------------------------------------------------------
+int child_run_idx_dec_v2_kernels(const char* out_path) {
+  int dev_count = 0;
+  assert(hipGetDeviceCount(&dev_count) == hipSuccess && dev_count >= 1);
+  assert(hipSetDevice(0) == hipSuccess);
+
+  constexpr uint32_t n_head = 64u, dim = kIdxDim, topk = 512u, max_nb = 16u;
+  constexpr uint32_t max_keys = 16385u, max_cblk = 2050u, cand_block = 8u;
+  constexpr uint32_t cand_cstride = max_cblk * cand_block;
+  constexpr uint32_t adm_stride = 512u;
+
+  std::vector<uint8_t> h_q8((size_t)max_nb * n_head * dim);
+  std::vector<uint8_t> h_k8((size_t)max_keys * dim);
+  std::vector<float> h_qs(max_nb), h_ks(max_keys), h_hw((size_t)max_nb * n_head);
+  for (size_t i = 0; i < h_q8.size(); ++i) {
+    const uint8_t code = (uint8_t)((i * 37u + 11u) % 0x38u);
+    h_q8[i] = (uint8_t)((i & 1u) ? (0x80u | code) : code);
+  }
+  for (size_t i = 0; i < h_k8.size(); ++i) {
+    const uint8_t code = (uint8_t)((i * 29u + 7u) % 0x38u);
+    h_k8[i] = (uint8_t)(((i * 3u) & 1u) ? (0x80u | code) : code);
+  }
+  for (uint32_t t = 0; t < max_nb; ++t) h_qs[t] = 0.015f + 0.003f * (float)(t % 7u);
+  for (uint32_t s = 0; s < max_keys; ++s) h_ks[s] = 0.018f + 0.002f * (float)(s % 11u);
+  for (size_t i = 0; i < h_hw.size(); ++i) {
+    h_hw[i] = 0.02f * (float)(((int)(i % 19u)) - 4);
+  }
+
+  uint8_t *d_q8 = nullptr, *d_k8 = nullptr, *d_mask = nullptr;
+  float *d_qs = nullptr, *d_ks = nullptr, *d_hw = nullptr, *d_sc = nullptr;
+  uint32_t *d_nk = nullptr, *d_adm = nullptr, *d_admn = nullptr, *d_cn = nullptr;
+  uint16_t *d_cids = nullptr;
+  assert(hipMalloc(&d_q8, h_q8.size()) == hipSuccess);
+  assert(hipMalloc(&d_k8, h_k8.size()) == hipSuccess);
+  assert(hipMalloc(&d_mask, (size_t)max_nb * std::max(max_keys, cand_cstride)) == hipSuccess);
+  assert(hipMalloc(&d_qs, h_qs.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_ks, h_ks.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_hw, h_hw.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_sc, (size_t)max_nb * std::max(max_keys, cand_cstride) * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_nk, max_nb * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_adm, (size_t)max_nb * adm_stride * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_admn, max_nb * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_cids, (size_t)max_nb * max_cblk * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_cn, max_nb * sizeof(uint32_t)) == hipSuccess);
+
+  assert(hipMemcpy(d_q8, h_q8.data(), h_q8.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_k8, h_k8.data(), h_k8.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_qs, h_qs.data(), h_qs.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_ks, h_ks.data(), h_ks.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_hw, h_hw.data(), h_hw.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+
+  TopkScratch sp{};
+  sp.tok_cap = max_nb;
+  uint64_t sb = 0, tb = 0;
+  const uint64_t hb = idx_topk_scratch_bytes(max_nb, &sb, &tb);
+  assert(hipMalloc(&sp.hist, hb) == hipSuccess);
+  assert(hipMalloc(&sp.state, sb) == hipSuccess);
+  assert(hipMalloc(&sp.tie, tb) == hipSuccess);
+  assert(hipMemset(sp.hist, 0, hb) == hipSuccess);
+  assert(hipMemset(sp.state, 0, sb) == hipSuccess);
+  assert(hipMemset(sp.tie, 0, tb) == hipSuccess);
+
+  std::vector<uint8_t> out_all;
+  auto append_vec = [&](const void* ptr, size_t bytes) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+    out_all.insert(out_all.end(), p, p + bytes);
+  };
+
+  for (uint32_t nb : {5u, 16u}) {
+    for (uint32_t n_keys : {2015u, 4031u, 16384u, 16385u}) {
+      for (bool causal : {false, true}) {
+        std::vector<uint32_t> h_nk(nb);
+        for (uint32_t t = 0; t < nb; ++t) {
+          h_nk[t] = causal ? (n_keys - 3u * (nb - 1u - t)) : n_keys;
+        }
+        assert(hipMemcpy(d_nk, h_nk.data(), (size_t)nb * sizeof(uint32_t),
+                         hipMemcpyHostToDevice) == hipSuccess);
+        assert(hipMemset(d_mask, 0xA5, (size_t)nb * n_keys) == hipSuccess);
+        assert(hipMemset(d_adm, 0, (size_t)nb * adm_stride * sizeof(uint32_t)) == hipSuccess);
+        assert(hipMemset(d_admn, 0, (size_t)nb * sizeof(uint32_t)) == hipSuccess);
+
+        indexer_scores_hip(d_q8, d_qs, d_k8, d_ks, d_hw, d_sc, nb, n_keys, n_head, nullptr,
+                           causal ? d_nk : nullptr);
+        idx_topk_mask_hip(d_sc, d_mask, causal ? d_nk : nullptr, nb, n_keys, n_keys, n_keys, topk,
+                          nullptr, &sp, d_adm, d_admn, adm_stride);
+        assert(hipDeviceSynchronize() == hipSuccess);
+        assert(hipGetLastError() == hipSuccess);
+
+        std::vector<float> h_sc((size_t)nb * n_keys);
+        std::vector<uint8_t> h_mask((size_t)nb * n_keys);
+        std::vector<uint32_t> h_adm((size_t)nb * adm_stride), h_admn(nb);
+        assert(hipMemcpy(h_sc.data(), d_sc, h_sc.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(h_mask.data(), d_mask, h_mask.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(h_adm.data(), d_adm, h_adm.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(h_admn.data(), d_admn, h_admn.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess);
+        append_vec(h_sc.data(), h_sc.size() * sizeof(float));
+        append_vec(h_mask.data(), h_mask.size());
+        append_vec(h_adm.data(), h_adm.size() * sizeof(uint32_t));
+        append_vec(h_admn.data(), h_admn.size() * sizeof(uint32_t));
+      }
+    }
+
+    // Exercise idx_topk_mask_cand_hip at spread threshold boundary (2048*8=16384 vs 2050*8=16400).
+    for (uint32_t cblk : {2048u, 2050u}) {
+      const uint32_t mlen = cblk * cand_block;
+      const uint32_t nk_full = mlen - 3u;
+      std::vector<uint16_t> h_cids((size_t)nb * cblk);
+      std::vector<uint32_t> h_cn(nb, cblk);
+      std::vector<float> h_sc_c((size_t)nb * mlen);
+      for (uint32_t t = 0; t < nb; ++t) {
+        for (uint32_t j = 0; j < cblk; ++j) h_cids[(size_t)t * cblk + j] = (uint16_t)j;
+        for (uint32_t u = 0; u < mlen; ++u) {
+          h_sc_c[(size_t)t * mlen + u] =
+              (u < nk_full) ? std::sin((float)(t * 173u + u * 19u) * 0.011f) * 50.0f : -INFINITY;
+        }
+      }
+      assert(hipMemcpy(d_cids, h_cids.data(), h_cids.size() * sizeof(uint16_t),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_cn, h_cn.data(), h_cn.size() * sizeof(uint32_t),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_sc, h_sc_c.data(), h_sc_c.size() * sizeof(float),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemset(d_mask, 0x5A, (size_t)nb * mlen) == hipSuccess);
+      assert(hipMemset(d_adm, 0, (size_t)nb * adm_stride * sizeof(uint32_t)) == hipSuccess);
+      assert(hipMemset(d_admn, 0, (size_t)nb * sizeof(uint32_t)) == hipSuccess);
+
+      idx_topk_mask_cand_hip(d_sc, d_mask, d_cids, d_cn, nb, mlen, cblk, cand_block, cblk, mlen,
+                             mlen, topk, nullptr, &sp, d_adm, d_admn, adm_stride);
+      assert(hipDeviceSynchronize() == hipSuccess);
+      assert(hipGetLastError() == hipSuccess);
+
+      std::vector<uint8_t> h_mask((size_t)nb * mlen);
+      std::vector<uint32_t> h_adm((size_t)nb * adm_stride), h_admn(nb);
+      assert(hipMemcpy(h_mask.data(), d_mask, h_mask.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(h_adm.data(), d_adm, h_adm.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(h_admn.data(), d_admn, h_admn.size() * sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess);
+      append_vec(h_mask.data(), h_mask.size());
+      append_vec(h_adm.data(), h_adm.size() * sizeof(uint32_t));
+      append_vec(h_admn.data(), h_admn.size() * sizeof(uint32_t));
+    }
+  }
+
+  for (void* p : {(void*)d_q8, (void*)d_k8, (void*)d_mask, (void*)d_qs, (void*)d_ks, (void*)d_hw,
+                  (void*)d_sc, (void*)d_nk, (void*)d_adm, (void*)d_admn, (void*)d_cids, (void*)d_cn,
+                  (void*)sp.hist, (void*)sp.state, (void*)sp.tie})
+    (void)hipFree(p);
+
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_idx_dec_v2_scores_topk_parity() {
+  const auto on_b = run_child_capture("idx_dec_v2_kernels", {{"AFF_IDX_DEC_V2", "1"}});
+  const auto off_b = run_child_capture("idx_dec_v2_kernels", {{"AFF_IDX_DEC_V2", "0"}});
+  assert(!on_b.empty() && on_b.size() == off_b.size());
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  std::printf("PASS: check_idx_dec_v2_scores_topk_parity (MultiTok gx>=8 + use_spread=16385 nb=5,16 n_keys=2015,4031,16384,16385 memcmp==0)\n");
+  return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Track 68C Test 6: DenseGpu L20 candidate bypass + fused idx_rope_qat_quant parity (<64 tokens)
+// ------------------------------------------------------------------------------------------------
+int child_run_idx_dec_v2_densegpu(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+
+  constexpr uint32_t n_layer = 25u, src_layer = 20u, cons_layer = 24u;
+  constexpr uint32_t n_embd = 512u, n_hc = 4u, n_head = 64u, width = kFlashWidth, n_rot = 64u;
+  constexpr uint32_t qr_dim = 256u, n_groups = 8u, rank_wo = 128u;
+  constexpr uint32_t idx_head = 64u, idx_dim = kIdxDim, topk = 512u, vocab = 256u, max_mid = 2048u;
+  constexpr uint32_t max_pos = 16400u, cap = 64u, sliding = 64u, nb = 5u;
+
+  auto make_fp8 = [&](uint64_t rows, uint64_t cols, float phase, std::vector<uint8_t>& w,
+                      std::vector<uint8_t>& sc) {
+    w.resize((size_t)rows * cols);
+    sc.assign((size_t)((rows + 127u) / 128u) * ((cols + 127u) / 128u), 0x7fu);
+    for (size_t i = 0; i < w.size(); ++i) {
+      const uint8_t mag = (uint8_t)((i * 7u + (uint32_t)(phase * 13.0f)) % 0x38u);
+      w[i] = (uint8_t)((i & 1u) ? (0x80u | mag) : mag);
+    }
+  };
+  auto make_bf16 = [&](uint64_t rows, uint64_t cols, float amp, std::vector<uint16_t>& w) {
+    w.resize((size_t)rows * cols);
+    for (size_t i = 0; i < w.size(); ++i)
+      w[i] = f32_to_bf16_cpu(amp * std::sin((float)((i % 211u) + 1u) * 0.13f));
+  };
+
+  std::vector<uint8_t> w_qa, s_qa, w_qb, s_qb, w_kv, s_kv, w_iqb20, s_iqb20, w_iqb24, s_iqb24, w_ob, s_ob;
+  std::vector<uint16_t> w_fn, w_oa, w_ip20, w_ip24;
+  make_fp8(qr_dim, n_embd, 1.0f, w_qa, s_qa);
+  make_fp8((uint64_t)n_head * width, qr_dim, 2.0f, w_qb, s_qb);
+  make_fp8(width, n_embd, 3.0f, w_kv, s_kv);
+  make_fp8((uint64_t)idx_head * idx_dim, qr_dim, 4.0f, w_iqb20, s_iqb20);
+  make_fp8((uint64_t)idx_head * idx_dim, qr_dim, 5.0f, w_iqb24, s_iqb24);
+  make_fp8(n_embd, (uint64_t)n_groups * rank_wo, 6.0f, w_ob, s_ob);
+  make_bf16(n_hc * 2u + n_hc * n_hc, (uint64_t)n_embd * n_hc, 0.02f, w_fn);
+  make_bf16((uint64_t)n_groups * rank_wo, (uint64_t)(n_head / n_groups) * width, 0.03f, w_oa);
+  make_bf16(idx_head, n_embd, 0.04f, w_ip20);
+  make_bf16(idx_head, n_embd, 0.05f, w_ip24);
+
+  std::vector<float> v_sv(n_hc * 2u + n_hc * n_hc, 0.0f);
+  std::vector<float> v_bv(n_hc * 2u + n_hc * n_hc, 0.0f);
+  for (uint32_t i = 0; i < n_hc; ++i) {
+    v_bv[i] = 1.0f;
+    v_bv[n_hc + i] = 0.25f;
+    v_bv[2u * n_hc + i * n_hc + i] = 1.0f;
+  }
+  std::vector<float> v_nw(n_embd, 1.0f), v_qn(qr_dim, 1.0f), v_kn(width, 1.0f),
+      v_sinks(n_head, -2.0f);
+
+  aff::DenseGpu dg;
+  std::string err;
+  assert(dg.init(max_mid, n_embd, &err, 1u));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  std::vector<uint32_t> comp_rows(n_layer, 0u);
+  comp_rows[src_layer] = max_pos;
+  assert(dg.attn_init(n_layer, n_head, width, n_rot, sliding, comp_rows.data(), aff::KvDtype::FP8R,
+                      max_pos, max_pos, &err));
+  assert(dg.batch_init(cap, n_embd, n_hc, n_head, width, max_mid, vocab, topk, &err));
+  std::vector<uint32_t> ratios(n_layer, 0u);
+  std::vector<uint8_t> key_layers(n_layer, 0u);
+  ratios[src_layer] = 1u;
+  key_layers[src_layer] = 1u;
+  assert(dg.reserve_runtime(n_layer, ratios.data(), width, idx_dim, idx_head, &err,
+                            key_layers.data(), /*cand_block=*/8u, /*cand_topk_blocks=*/2048u));
+
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  dops.set_no_qrms(dops.ctx, true);
+  dops.set_shift_pre(dops.ctx, true);
+  std::vector<uint32_t> kv_own(n_layer), idx_own(n_layer);
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    kv_own[l] = (l == cons_layer) ? src_layer : l;
+    idx_own[l] = l;
+  }
+  dops.set_kv_owner(dops.ctx, kv_own.data(), n_layer);
+  dops.set_idx_owner(dops.ctx, idx_own.data(), n_layer);
+  dg.attn_set_sinks(src_layer, v_sinks.data(), n_head);
+  dg.attn_set_sinks(cons_layer, v_sinks.data(), n_head);
+
+  // Seed compressed KV cache + indexer E4M3 keys + scales on src_layer=20 for up to 16,385 keys.
+  constexpr uint32_t seed_keys = 16385u;
+  std::vector<uint8_t> h_comp((size_t)seed_keys * kFlashRowBytes);
+  std::vector<float> tmp_row(width);
+  for (uint32_t r = 0; r < seed_keys; ++r) {
+    for (uint32_t d = 0; d < width; ++d) {
+      tmp_row[d] = 0.25f * std::sin((float)((r * 13u + d * 7u) % 311u) * 0.037f);
+    }
+    kv_encode_fp8r_row(tmp_row.data(), &h_comp[(size_t)r * kFlashRowBytes]);
+  }
+  std::vector<uint8_t> h_idx8((size_t)seed_keys * idx_dim);
+  std::vector<float> h_idxs(seed_keys);
+  for (size_t i = 0; i < h_idx8.size(); ++i) {
+    const uint8_t code = (uint8_t)((i * 23u + 5u) % 0x38u);
+    h_idx8[i] = (uint8_t)((i & 1u) ? (0x80u | code) : code);
+  }
+  for (uint32_t r = 0; r < seed_keys; ++r) h_idxs[r] = 0.02f + 0.001f * (float)(r % 13u);
+  assert(dg.kv_part_load(DenseGpu::KvPart::Comp, src_layer, 0u, 0u, seed_keys, h_comp.data()));
+  assert(dg.kv_part_load(DenseGpu::KvPart::Idx8, src_layer, 0u, 0u, seed_keys, h_idx8.data()));
+  assert(dg.kv_part_load(DenseGpu::KvPart::IdxScale, src_layer, 0u, 0u, seed_keys, h_idxs.data()));
+
+  const int32_t h_fn = dops.reg(dops.ctx, "blk.20.hc_0_fn", w_fn.data(), nullptr, AFF_BF16,
+                                n_hc * 2u + n_hc * n_hc, (uint64_t)n_embd * n_hc);
+  const int32_t h_sv = dops.reg_vec(dops.ctx, v_sv.data(), v_sv.size());
+  const int32_t h_bv = dops.reg_vec(dops.ctx, v_bv.data(), v_bv.size());
+  const int32_t h_nw = dops.reg_vec(dops.ctx, v_nw.data(), v_nw.size());
+  const int32_t h_qa = dops.reg(dops.ctx, "blk.20.attn_q_a", w_qa.data(), s_qa.data(),
+                                AFF_FP8_E4M3, qr_dim, n_embd);
+  const int32_t h_qb = dops.reg(dops.ctx, "blk.20.attn_q_b", w_qb.data(), s_qb.data(),
+                                AFF_FP8_E4M3, (uint64_t)n_head * width, qr_dim);
+  const int32_t h_kv = dops.reg(dops.ctx, "blk.20.attn_kv", w_kv.data(), s_kv.data(),
+                                AFF_FP8_E4M3, width, n_embd);
+  const int32_t h_qn = dops.reg_vec(dops.ctx, v_qn.data(), v_qn.size());
+  const int32_t h_kn = dops.reg_vec(dops.ctx, v_kn.data(), v_kn.size());
+  const int32_t h_oa = dops.reg(dops.ctx, "blk.20.attn_out_a", w_oa.data(), nullptr, AFF_BF16,
+                                (uint64_t)n_groups * rank_wo, (uint64_t)(n_head / n_groups) * width);
+  const int32_t h_ob = dops.reg(dops.ctx, "blk.20.attn_out_b", w_ob.data(), s_ob.data(),
+                                AFF_FP8_E4M3, n_embd, (uint64_t)n_groups * rank_wo);
+  const int32_t h_iqb20 = dops.reg(dops.ctx, "blk.20.idx_wq_b", w_iqb20.data(), s_iqb20.data(),
+                                   AFF_FP8_E4M3, (uint64_t)idx_head * idx_dim, qr_dim);
+  const int32_t h_iqb24 = dops.reg(dops.ctx, "blk.24.idx_wq_b", w_iqb24.data(), s_iqb24.data(),
+                                   AFF_FP8_E4M3, (uint64_t)idx_head * idx_dim, qr_dim);
+  const int32_t h_ip20 = dops.reg(dops.ctx, "blk.20.idx_proj", w_ip20.data(), nullptr, AFF_BF16,
+                                  idx_head, n_embd);
+  const int32_t h_ip24 = dops.reg(dops.ctx, "blk.24.idx_proj", w_ip24.data(), nullptr, AFF_BF16,
+                                  idx_head, n_embd);
+  assert(h_fn >= 0 && h_sv >= 0 && h_bv >= 0 && h_nw >= 0 && h_qa >= 0 && h_qb >= 0 && h_kv >= 0 &&
+         h_qn >= 0 && h_kn >= 0 && h_oa >= 0 && h_ob >= 0 && h_iqb20 >= 0 && h_iqb24 >= 0 &&
+         h_ip20 >= 0 && h_ip24 >= 0);
+
+  const RopeDerived rope{1.0f, 1.0f, 1.0f, 0.0f, 1.0f};
+  std::vector<float> emb((size_t)nb * n_embd);
+  for (size_t i = 0; i < emb.size(); ++i) emb[i] = 0.25f * std::sin((float)(i % 293u) * 0.043f);
+
+  std::vector<float> out_all;
+  // 4031 & 16384 trigger L20 bypass_cand + fused idx_rope_qat_quant (<64 toks); 16385 disables bypass.
+  for (uint32_t n_keys : {4031u, 16384u, 16385u}) {
+    const uint32_t pos0 = n_keys - nb;
+    std::vector<uint32_t> n_comp(nb, n_keys);
+    assert(bops.begin(bops.ctx, nb, pos0, emb.data(), n_embd, n_hc));
+
+    auto run_layer = [&](uint32_t layer, int32_t h_iqb, int32_t h_ip) {
+      assert(bops.hc_pre(bops.ctx, h_fn, h_sv, h_bv, h_nw, n_embd, n_hc, 2u, 1e-6f, 1e-6f, nullptr));
+      assert(bops.attn_qkv(bops.ctx, h_qa, h_qb, h_qn, h_kv, h_kn, n_embd, qr_dim, n_head, width,
+                           n_rot, rope, 1e-6f, nullptr, true));
+      assert(bops.indexer_q(bops.ctx, h_iqb, (uint64_t)idx_head * idx_dim, qr_dim, idx_head,
+                            idx_dim, h_ip, n_embd, 0.015625f));
+      Model::IndexArgs ia{};
+      ia.layer = layer;
+      ia.n = nb;
+      ia.h_wq_b = h_iqb;
+      ia.qr = qr_dim;
+      ia.n_head = idx_head;
+      ia.dim = idx_dim;
+      ia.n_keys = n_keys;
+      ia.n_mask = n_keys;
+      ia.topk = topk;
+      ia.pos0 = pos0;
+      ia.n_rot = n_rot;
+      ia.rope = rope;
+      ia.n_comp = n_comp.data();
+      ia.h_proj = h_ip;
+      ia.n_embd = n_embd;
+      ia.scale = 0.015625f;
+      ia.hadamard = false;
+      ia.cand_source = (int32_t)src_layer;
+      ia.cand_topk_blocks = 2048u;
+      ia.cand_block = 8u;
+      assert(bops.indexer(bops.ctx, ia));
+      assert(bops.kv_commit(bops.ctx, layer, 0u, nb, pos0, width, n_rot));
+      assert(bops.attend(bops.ctx, layer, 0u, nb, pos0, nullptr, 0u, n_comp.data(),
+                         1.0f / std::sqrt((float)width), pos0));
+      assert(bops.attn_out(bops.ctx, h_oa, h_ob, n_head, width, n_rot, rope, n_groups, rank_wo,
+                           n_embd));
+      assert(bops.block_reduce(bops.ctx, n_embd));
+      assert(bops.hc_post(bops.ctx, true, n_embd, n_hc));
+    };
+
+    run_layer(src_layer, h_iqb20, h_ip20);
+    run_layer(cons_layer, h_iqb24, h_ip24);
+
+    std::vector<float> hc_tok((size_t)n_hc * n_embd);
+    for (uint32_t t = 0; t < nb; ++t) {
+      assert(bops.hc_read(bops.ctx, t, hc_tok.data(), n_embd, n_hc));
+      out_all.insert(out_all.end(), hc_tok.begin(), hc_tok.end());
+    }
+  }
+  dg.sync_devices();
+  write_bytes_file(out_path, out_all.data(), out_all.size() * sizeof(float));
+  return 0;
+}
+
+int check_idx_dec_v2_densegpu_l20_bypass_parity() {
+  // Verify exact bit parity with AFF_FUSE_IDX_Q=0 (isolates L20 cand bypass + MultiTok + use_spread)
+  const auto on_nofuse = run_child_capture(
+      "idx_dec_v2_densegpu", {{"AFF_IDX_DEC_V2", "1"}, {"AFF_FUSE_IDX_Q", "0"}});
+  const auto off_nofuse = run_child_capture(
+      "idx_dec_v2_densegpu", {{"AFF_IDX_DEC_V2", "0"}, {"AFF_FUSE_IDX_Q", "0"}});
+  assert(!on_nofuse.empty() && on_nofuse.size() == off_nofuse.size());
+  assert(std::memcmp(on_nofuse.data(), off_nofuse.data(), on_nofuse.size()) == 0);
+
+  // Also verify fused idx_rope_qat_quant (<64 tokens) + L20 cand bypass end-to-end parity.
+  const auto on_fused = run_child_capture(
+      "idx_dec_v2_densegpu", {{"AFF_IDX_DEC_V2", "1"}, {"AFF_FUSE_IDX_Q", "1"}});
+  assert(on_fused.size() == off_nofuse.size());
+  const float* a = reinterpret_cast<const float*>(on_fused.data());
+  const float* b = reinterpret_cast<const float*>(off_nofuse.data());
+  const size_t n = on_fused.size() / sizeof(float);
+  float max_rel = 0.0f;
+  for (size_t i = 0; i < n; ++i) {
+    assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+    max_rel = std::max(max_rel, std::fabs(a[i] - b[i]) / (1.0f + std::fabs(b[i])));
+  }
+  assert(max_rel < 2e-2f);
+  std::printf("PASS: check_idx_dec_v2_densegpu_l20_bypass_parity (L20/L24 n_keys=4031,16384,16385 nofuse memcmp==0 + fused max_rel=%.3e)\n",
+              max_rel);
+  return 0;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+  if (argc == 4 && std::strcmp(argv[1], "--child") == 0) {
+    const char* mode = argv[2];
+    const char* out_path = argv[3];
+    if (std::strcmp(mode, "idx_dec_v2_kernels") == 0) return child_run_idx_dec_v2_kernels(out_path);
+    if (std::strcmp(mode, "idx_dec_v2_densegpu") == 0) return child_run_idx_dec_v2_densegpu(out_path);
+    std::fprintf(stderr, "Unknown child mode: %s\n", mode);
+    return 2;
+  }
   std::printf("=== test_v41_indexer standalone unit & parity tests ===\n");
 
   int dev_count = 0;
@@ -660,6 +1124,12 @@ int main() {
     else unsetenv("AFF_IDX_NARROW");
     std::printf("PASS: Test 4 - W3-2a gather-only candidate indexer bit-exact parity\n");
   }
+
+  // ------------------------------------------------------------------------------------------------
+  // Test 5 & 6 (Track 68C): AFF_IDX_DEC_V2 MultiTok gx>=8, use_spread=16385 & DenseGpu L20 bypass
+  // ------------------------------------------------------------------------------------------------
+  if (check_idx_dec_v2_scores_topk_parity() != 0) return 1;
+  if (check_idx_dec_v2_densegpu_l20_bypass_parity() != 0) return 1;
 
   std::printf("ALL TEST_V41_INDEXER CHECKS PASSED SUCCESSFULLY!\n");
   return 0;

@@ -218,6 +218,8 @@ public:
   // VRAM the slab must not take, MiB a card; 0 keeps the value derived from the card. Also before
   // init(). See the note at its use for what it covers.
   void set_driver_headroom_mib(double m) { headroom_mib_ = m; }
+  // Optional per-card budget ceiling (GiB) overriding `vram_budget_gib_per_gpu` before init().
+  void set_card_cap_gib(size_t dv, double gib) { if (dv < 8) card_cap_gib_[dv] = gib; }
 
   // Elastic VRAM (Strata #533 equivalent): allocate expert slabs in `VirtualSpan` segments of
   // `seg_mib` MiB (min 64, default 512) so `vram_elastic_resize()` can unmap/remap physical
@@ -365,6 +367,9 @@ public:
   bool vram_loan_eligible() const { return loan_eligible_; }
   size_t loan_slot_count(size_t dv) const;
   size_t loan_active_count(size_t dv) const;
+  size_t loan_cls_free_count(size_t dv, uint32_t cls) const;
+  size_t loan_paired_count() const;
+  uint64_t loan_cold_window_bytes(size_t dv) const;
   bool loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert, void* copy_stream = nullptr);
   size_t prefill_stage_slot_count() const { return pstage_cap_; }
 
@@ -647,9 +652,11 @@ private:
   PlacementEngineStats estats_;
   ExpertHeat heat_;
   bool engine_on_ = false;
+  mutable bool reported_ = false;
   bool pool_full_ = false;
   uint32_t shadow_slots_ = 0;
   double headroom_mib_ = 0.0;                 // 0 = the derived fraction; see set_driver_headroom_mib
+  double card_cap_gib_[8] = {-1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0};
   uint64_t resident_now_ = 0, resident_target_ = 0;
   std::vector<uint32_t> resident_at_load_;    // per layer, for the before/after histogram
   std::vector<uint64_t> bonus_off_;           // [card][layer*n_expert + e], UINT64_MAX if absent

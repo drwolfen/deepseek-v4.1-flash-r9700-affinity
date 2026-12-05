@@ -160,6 +160,43 @@ inline uint32_t sp_loan_refill_stride() {
 inline bool sp_loan_yield_primary_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_loan_yield_primary, env_default_on("AFF_LOAN_YIELD_PRIMARY"));
 }
+inline bool sp_loan_cold_burst_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_loan_cold_burst, [] {
+    const char* s = std::getenv("AFF_LOAN_COLD_BURST");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+}
+inline uint32_t sp_loan_cold_stride() {
+  return AFF_CACHED_ENV_U32(sp_loan_cold_stride, []() -> uint32_t {
+    const char* s = std::getenv("AFF_LOAN_COLD_STRIDE");
+    if (!s || !*s) return 2u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 1u : (uint32_t)v;
+  }());
+}
+inline uint32_t sp_loan_cold_burst_admit() {
+  return AFF_CACHED_ENV_U32(sp_loan_cold_burst_admit, []() -> uint32_t {
+    const char* s = std::getenv("AFF_LOAN_COLD_BURST_ADMIT");
+    if (!s || !*s) return 2u;
+    const long v = std::strtol(s, nullptr, 10);
+    if (v <= 0) return 1u;
+    return (uint32_t)std::min<long>(v, 16l);
+  }());
+}
+inline uint32_t sp_loan_cold_max_mib_per_pass() {
+  return AFF_CACHED_ENV_U32(sp_loan_cold_max_mib_per_pass, []() -> uint32_t {
+    const char* s = std::getenv("AFF_LOAN_COLD_MAX_MIB_PER_PASS");
+    if (!s || !*s) return 96u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 0u : (uint32_t)v;
+  }());
+}
+inline bool sp_loan_per_class_cand_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_loan_per_class_cand, env_default_on("AFF_LOAN_PER_CLASS_CAND"));
+}
+inline bool sp_loan_pair_symmetric_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_loan_pair_symmetric, env_default_on("AFF_LOAN_PAIR_SYMMETRIC"));
+}
 inline bool sp_act_ring_v2_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_act_ring_v2, env_default_on("AFF_ACT_RING_V2"));
 }
@@ -421,8 +458,11 @@ struct StaticPlacement::Impl {
   std::vector<hipEvent_t> loan_prefill_barrier;
   std::vector<uint8_t> loan_need_barrier;
   uint64_t loan_calls = 0;
-  std::vector<uint32_t> loan_cand_cache[kMaxGpuDevices];
+  std::vector<std::vector<uint32_t>> loan_cand_cls_t1[kMaxGpuDevices];
+  std::vector<std::vector<uint32_t>> loan_cand_cls_t2[kMaxGpuDevices];
   uint64_t loan_cand_tick[kMaxGpuDevices] = {};
+  uint64_t loan_cold_win_start[kMaxGpuDevices] = {};
+  uint64_t loan_cold_win_bytes[kMaxGpuDevices] = {};
 
   // W4: Bounded prefill SDMA staging slots overlapped across layers via mv[dv].
   struct PStageSlot {
@@ -492,6 +532,17 @@ void StaticPlacement::free_batch_arenas() {
 }
 
 StaticPlacement::~StaticPlacement() {
+  if (engine_on_ && !reported_ &&
+      (estats_.loan_promotes || estats_.loan_evicts || estats_.loan_reclaims ||
+       estats_.loan_bytes)) {
+    const double gib = 1.0 / 1073741824.0;
+    aff::ui::err("  vram loan: %llu promotes, %llu evicts, %llu reclaims (%.2f GiB H2D)\n",
+                 (unsigned long long)estats_.loan_promotes,
+                 (unsigned long long)estats_.loan_evicts,
+                 (unsigned long long)estats_.loan_reclaims,
+                 (double)estats_.loan_bytes * gib);
+    reported_ = true;
+  }
   drain_prefill_stager();
   free_prefill_stager();
   if (impl_) {
@@ -1661,6 +1712,14 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   if (has_q2 || aff::expert_wire_format() == 0u) {
     aff::expert_set_wire_format(wire);
   }
+  if (has_q2 && q2_wire_quant == (uint32_t)AFF_Q2P875_Q4) {
+    (void)aff::expert_q2_preshuffle_enabled();
+    (void)aff::expert_q2_direct_b_enabled();
+  }
+  if (has_mxfp4) {
+    (void)aff::expert_mxfp4_preshuffle_enabled();
+    (void)aff::expert_mxfp4_ps_direct_b_enabled();
+  }
   if (!has_q2 && has_mxfp4) {
     if (const char* hr = std::getenv("AFF_HADAMARD_ROT"); hr && *hr && std::strcmp(hr, "0") != 0) {
       unsetenv("AFF_HADAMARD_ROT");
@@ -1731,8 +1790,10 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
             : 0u;
     const uint64_t engine_after = shadow_bytes_total + (uint64_t)ps_want * max_slot_stride_ +
                                   (uint64_t)cb_bytes + 4096;
+    const uint64_t want_i =
+        (i < 8 && card_cap_gib_[i] >= 0.0) ? (uint64_t)(card_cap_gib_[i] * 1073741824.0) : want;
     const uint64_t avail = freeb > keep + engine_after ? freeb - keep - engine_after : 0;
-    cap_bytes[i] = std::min<uint64_t>(want, avail);
+    cap_bytes[i] = std::min<uint64_t>(want_i, avail);
     per_gpu[i] = max_slot_stride_ > 0 ? cap_bytes[i] / max_slot_stride_ : 0;
     size_t hip_freeb = 0, hip_totalb = 0;
     (void)hipMemGetInfo(&hip_freeb, &hip_totalb);
@@ -1858,10 +1919,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   I.d_cb.assign(devs_.size(), nullptr);
   slab_alloc_bytes_.clear();
 
-  static const bool bonus_slab_on = [] {
-    const char* s = std::getenv("AFF_BONUS_SLAB");
-    return !s || !*s || std::strcmp(s, "0") != 0;
-  }();
+  const bool bonus_slab_on = AFF_CACHED_ENV_BOOL(bonus_slab, env_default_on("AFF_BONUS_SLAB"));
   std::vector<std::vector<uint32_t>> bonus_items(devs_.size());
 
   for (size_t i = 0; i < devs_.size(); ++i) {
@@ -2788,6 +2846,10 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
   const bool unified_stream =
       plan_on && sp_moe_unified_stream_enabled() && (hybrid_cu_frac() == 1.0);
   const bool interleave_ranks = (R > 1u) && sp_moe_interleave_ranks_enabled();
+  const bool summed_down = moe_summed_down_enabled();
+  const bool dn_slot_major =
+      (nb_tok > 32u && !summed_down && hidden > 0u && (hidden % 64u == 0u) &&
+       (inter % 128u == 0u) && moe_wide_slot_major_enabled());
   const size_t n_total = (size_t)n_layer_ * n_expert_;
 
   struct RankState {
@@ -3063,6 +3125,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       A.hybrid_tile128 = hybrid_tile128;
       A.res_tile128 = res_tile128;
       A.unified_stream = unified_stream;
+      A.dn_slot_major_dim = dn_slot_major ? hidden : 0u;
       if (!moe_plan_hip(A, st)) {
         aff::ui::fatal("fatal: the plan kernel refused nb_tok %u k %u experts %u on card "
                      "%zu\n", nb_tok, k, n_expert_, dv);
@@ -3177,7 +3240,9 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         set(h_tiles[i], de.gate, (const uint32_t*)btok_[dv] + off, (uint16_t*)bg_[dv] + off);
         set(h_tiles[nt_tiles + i], de.up, (const uint32_t*)btok_[dv] + off, (uint16_t*)bu_[dv] + off);
         set(h_tiles[2 * nt_tiles + i], de.down,
-            (const uint32_t*)btok_[dv] + taken + off, (uint16_t*)bydn_[dv] + off);
+            (const uint32_t*)btok_[dv] + taken + off,
+            dn_slot_major ? (void*)((uint16_t*)bydn_[dv] + (size_t)off * hidden)
+                          : (void*)((uint16_t*)bydn_[dv] + off));
       }
 
       for (uint32_t b = 0; b < 8; ++b) {
@@ -3355,7 +3420,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         if (!GRP.n[b]) continue;
         expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
                              (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, hyb,
-                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down);
+                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
       } }
       AFF_HIP_CHECK(hipEventRecord(I.ev_dn[dv][es], hyb));
       if (dv < I.last_ev_dn.size()) I.last_ev_dn[dv] = I.ev_dn[dv][es];
@@ -3368,7 +3434,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         if (!GRP.n[b]) continue;
         expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
                              (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
-                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down);
+                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
       } }
       AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_dn[dv][es], 0));
     } else {
@@ -3403,14 +3470,16 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         if (!GRP.n[b]) continue;
         expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
                              (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, hyb, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, nullptr, q_down);
+                             /*allow_recon=*/!plan_on, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
       } }
       { AFF_XTRACE((int)dv, 5, st);
       for (uint32_t b = 0; b < 4; ++b) {
         if (!GRP.n[b]) continue;
         expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
                              (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, nullptr, q_down);
+                             /*allow_recon=*/!plan_on, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
       } }
       if (Rst.split) {
         AFF_HIP_CHECK(hipEventRecord(I.ev_dn[dv][es], hyb));
@@ -3423,13 +3492,14 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       if (block_wait_done) block_wait_done[dv] = 1u;
     }
     { AFF_XTRACE((int)dv, 6, st);
-    if (moe_summed_down_enabled()) {
+    if (summed_down) {
       expert_scatter_slots_summed_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
                                       (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken,
                                       /*first_pass=*/false, st);
     } else {
       expert_scatter_slots_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
-                               (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken, st);
+                               (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken, st,
+                               /*y_slot_major=*/dn_slot_major);
     } }
     trace::g_xt.hyb_tiles[dv] += Rst.n_miss_tiles;
 
@@ -3657,6 +3727,7 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
     ecfg_.heat.cooldown_steps = sp_plc_cooldown_steps();
   }
   estats_ = {};
+  reported_ = false;
   Impl& I = *impl_;
   const size_t R = devs_.size();
 
@@ -4774,6 +4845,7 @@ void StaticPlacement::seed_heat(const float* p, size_t n) {
 }
 
 void StaticPlacement::engine_report() const {
+  reported_ = true;
   if (std::getenv("AFF_MOVE_VERIFY"))
     aff::ui::err("move-verify: %llu promoted shards read back, %llu mismatched\n", mv_verified_, mv_bad_);
   if (std::getenv("AFF_PLC_VERIFY")) {
@@ -4819,12 +4891,22 @@ void StaticPlacement::engine_report() const {
                  (unsigned long long)estats_.bonus_d2d_demotes,
                  (double)estats_.bonus_d2d_bytes * gib, (unsigned long long)bonus_shards_);
   }
-  if (estats_.loan_promotes || estats_.loan_reclaims) {
-    aff::ui::err("  vram loan: %llu promotes, %llu evicts, %llu reclaims (%.2f GiB H2D)\n",
-                 (unsigned long long)estats_.loan_promotes,
-                 (unsigned long long)estats_.loan_evicts,
-                 (unsigned long long)estats_.loan_reclaims,
-                 (double)estats_.loan_bytes * gib);
+  if (estats_.loan_promotes || estats_.loan_evicts || estats_.loan_reclaims ||
+      estats_.loan_bytes) {
+    if (devs_.size() > 1u && loan_any_active_) {
+      aff::ui::err("  vram loan: %llu promotes, %llu evicts, %llu reclaims (%.2f GiB H2D, %zu paired)\n",
+                   (unsigned long long)estats_.loan_promotes,
+                   (unsigned long long)estats_.loan_evicts,
+                   (unsigned long long)estats_.loan_reclaims,
+                   (double)estats_.loan_bytes * gib,
+                   loan_paired_count());
+    } else {
+      aff::ui::err("  vram loan: %llu promotes, %llu evicts, %llu reclaims (%.2f GiB H2D)\n",
+                   (unsigned long long)estats_.loan_promotes,
+                   (unsigned long long)estats_.loan_evicts,
+                   (unsigned long long)estats_.loan_reclaims,
+                   (double)estats_.loan_bytes * gib);
+    }
   }
   if (estats_.prefill_stage_hits || estats_.prefill_stage_bytes) {
     aff::ui::err("  prefill stager: %llu hits (%.2f GiB SDMA over %u slots/card)\n",
@@ -5103,6 +5185,13 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
     if (ls.ev_use) (void)hipEventDestroy(ls.ev_use);
   }
   I.loan_slots[dv].clear();
+  if (dv < kMaxGpuDevices) {
+    I.loan_cand_cls_t1[dv].clear();
+    I.loan_cand_cls_t2[dv].clear();
+    I.loan_cand_tick[dv] = 0u;
+    I.loan_cold_win_start[dv] = 0u;
+    I.loan_cold_win_bytes[dv] = 0ull;
+  }
 
   if (!sp_vram_loan_enabled() || !ranges || !n || !max_slot_stride_) {
     if (have_prev) (void)hipSetDevice(prev);
@@ -5337,6 +5426,51 @@ size_t StaticPlacement::loan_active_count(size_t dv) const {
   return cnt;
 }
 
+size_t StaticPlacement::loan_cls_free_count(size_t dv, uint32_t cls) const {
+  if (!impl_ || dv >= impl_->loan_slots.size()) return 0u;
+  size_t cnt = 0u;
+  for (const auto& ls : impl_->loan_slots[dv]) {
+    if (!ls.copying && !ls.published && !ls.pending_use_record && ls.cls == cls) ++cnt;
+  }
+  return cnt;
+}
+
+size_t StaticPlacement::loan_paired_count() const {
+  if (!enabled_ || !impl_ || !loan_any_active_ || devs_.size() < 2u) return 0u;
+  const Impl& I = *impl_;
+  const size_t R = devs_.size();
+  const size_t n_total = (size_t)n_layer_ * n_expert_;
+  if (!n_total || loan_addr_.size() < R * n_total) return 0u;
+  const bool chk_bonus =
+      !I.bonus_slab.empty() && bonus_off_.size() >= R * n_total;
+  std::unique_lock<std::mutex> bonus_lk;
+  if (chk_bonus) bonus_lk = std::unique_lock<std::mutex>(I.bonus_mu);
+  size_t paired = 0u;
+  for (uint32_t idx = 0; idx < n_total; ++idx) {
+    bool any_loan = false;
+    bool all_vram = true;
+    for (size_t d = 0; d < R; ++d) {
+      const bool on_loan = (loan_addr_[d * n_total + idx] != 0ull);
+      const bool on_bonus = chk_bonus && d < I.bonus_slab.size() &&
+                            I.bonus_slab[d] != nullptr &&
+                            bonus_off_[d * n_total + idx] != UINT64_MAX;
+      const bool on_res = is_resident_on_card(d, idx);
+      any_loan |= on_loan;
+      if (!on_loan && !on_bonus && !on_res) {
+        all_vram = false;
+        break;
+      }
+    }
+    if (any_loan && all_vram) ++paired;
+  }
+  return paired;
+}
+
+uint64_t StaticPlacement::loan_cold_window_bytes(size_t dv) const {
+  if (!impl_ || dv >= kMaxGpuDevices) return 0ull;
+  return impl_->loan_cold_win_bytes[dv];
+}
+
 void StaticPlacement::loan_free_expert_on_promote(uint32_t idx) {
   if (!impl_) return;
   Impl& I = *impl_;
@@ -5433,27 +5567,47 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
 
 void StaticPlacement::loan_tick_admit(void* const* streams) {
   if (!enabled_ || !impl_ || !pool_full_ || !pool_enabled() || !loan_eligible_ ||
-      !sp_vram_loan_enabled())
+      !sp_vram_loan_enabled() || n_cls_ == 0u)
     return;
   Impl& I = *impl_;
   const size_t R = devs_.size();
+  const size_t R_lim = std::min<size_t>(R, kMaxGpuDevices);
   const size_t n_total = (size_t)n_layer_ * n_expert_;
-  const uint64_t ss = max_slot_stride_;
+  if (!n_total || !streams) return;
   if (loan_addr_.size() != R * n_total) loan_addr_.assign(R * n_total, 0ull);
   if (!ensure_loan_streams_and_stager()) return;
   const uint64_t tick = ++I.loan_calls;
-  bool refreshed_this_tick = false;
   int prev = 0;
   const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
 
-  for (size_t dv = 0; dv < R; ++dv) {
-    if (dv >= I.loan_slots.size() || I.loan_slots[dv].empty() || !streams[dv]) continue;
+  const uint32_t nc = n_cls_;
+  static thread_local std::vector<uint8_t> dv_ready;
+  static thread_local std::vector<size_t> n_free_total_dv, n_free_univ_dv;
+  static thread_local std::vector<uint64_t> max_free_dv, max_free_univ_dv, max_pub_univ_dv;
+  static thread_local std::vector<uint8_t> has_pub_univ_dv;
+  static thread_local std::vector<size_t> n_free_cls_dv;
+  static thread_local std::vector<uint64_t> max_free_cls_dv;
+  static thread_local std::vector<uint8_t> has_pub_cls_dv, cls_has_free_dv, cls_can_evict_dv;
+  dv_ready.assign(R_lim, 0u);
+  n_free_total_dv.assign(R_lim, 0u);
+  n_free_univ_dv.assign(R_lim, 0u);
+  max_free_dv.assign(R_lim, 0ull);
+  max_free_univ_dv.assign(R_lim, 0ull);
+  max_pub_univ_dv.assign(R_lim, 0ull);
+  has_pub_univ_dv.assign(R_lim, 0u);
+  n_free_cls_dv.assign(R_lim * nc, 0u);
+  max_free_cls_dv.assign(R_lim * nc, 0ull);
+  has_pub_cls_dv.assign(R_lim * nc, 0u);
+  cls_has_free_dv.assign(R_lim * nc, 0u);
+  cls_can_evict_dv.assign(R_lim * nc, 0u);
+
+  // 1. Retire landed loan copies across all cards first so peer residency is consistent.
+  for (size_t dv = 0; dv < R_lim; ++dv) {
+    if (dv >= I.loan_slots.size() || I.loan_slots[dv].empty() || !streams[dv] || !I.mv[dv])
+      continue;
+    dv_ready[dv] = 1u;
     AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
     hipStream_t cst = (hipStream_t)streams[dv];
-    hipStream_t mst = I.mv[dv];
-    if (!mst) continue;
-
-    // 1. Retire landed loan copies on mv[dv] and publish to plc_[dv] on cst.
     PlcPatch patch_dv;
     auto flush_dv = [&] {
       if (!patch_dv.n) return;
@@ -5462,8 +5616,6 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
       }
       patch_dv.n = 0;
     };
-    size_t n_free = 0;
-    uint64_t max_free_bytes = 0ull;
     for (auto& ls : I.loan_slots[dv]) {
       if (ls.copying) {
         if (ls.ev_copy && hipEventQuery(ls.ev_copy) == hipSuccess) {
@@ -5479,187 +5631,446 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
           }
         }
       }
+      const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
       if (!ls.copying && !ls.published && !ls.pending_use_record) {
-        ++n_free;
-        const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
-        if (lbytes > max_free_bytes) max_free_bytes = lbytes;
+        ++n_free_total_dv[dv];
+        if (lbytes > max_free_dv[dv]) max_free_dv[dv] = lbytes;
+        if (ls.cls < nc) {
+          ++n_free_cls_dv[dv * nc + ls.cls];
+          if (lbytes > max_free_cls_dv[dv * nc + ls.cls]) max_free_cls_dv[dv * nc + ls.cls] = lbytes;
+        } else {
+          ++n_free_univ_dv[dv];
+          if (lbytes > max_free_univ_dv[dv]) max_free_univ_dv[dv] = lbytes;
+        }
+      } else if (ls.published && ls.owner < n_total) {
+        if (ls.cls < nc) {
+          has_pub_cls_dv[dv * nc + ls.cls] = 1u;
+        } else {
+          has_pub_univ_dv[dv] = 1u;
+          if (lbytes > max_pub_univ_dv[dv]) max_pub_univ_dv[dv] = lbytes;
+        }
       }
     }
     flush_dv();
+  }
 
-    // 2. Periodically admit hot pooled experts into free loan slots (or evict cold ones),
-    // yielding whenever primary slab moves are in flight (if AFF_LOAN_YIELD_PRIMARY=1 or n_free==0)
-    // or shadow free_slab drops below half so background VRAM loans never starve primary promotions.
-    bool primary_copying = false;
-    for (const Impl::Move& M : I.moves) {
-      if (M.state == Impl::Move::State::Copying) { primary_copying = true; break; }
+  // 2. Admit hot pooled experts into free loan slots (cold burst when free slots exist) or run
+  // steady-state per-class eviction once all slots of a class are full, while never starving
+  // primary slab promotions when shadow free_slab drops below half.
+  bool primary_copying = false;
+  for (const Impl::Move& M : I.moves) {
+    if (M.state == Impl::Move::State::Copying) { primary_copying = true; break; }
+  }
+  size_t free_slab_total = 0;
+  for (const auto& fs : I.free_slab_cls) free_slab_total += fs.size();
+  const size_t min_free_slab = std::max<size_t>(2u, shadow_slots_ / 2u);
+  if (free_slab_total < min_free_slab || !heat_.ready()) {
+    if (have_prev) (void)hipSetDevice(prev);
+    return;
+  }
+
+  const bool yield_primary = sp_loan_yield_primary_enabled();
+  const bool cold_burst = sp_loan_cold_burst_enabled();
+  const bool per_class_cand = sp_loan_per_class_cand_enabled();
+  const bool pair_symmetric = sp_loan_pair_symmetric_enabled() && (R_lim > 1u);
+  const uint32_t admit_stride = cold_burst ? sp_loan_cold_stride() : sp_loan_refill_stride();
+  const bool admit_stride_ok = (admit_stride <= 1u || (tick % admit_stride) == 0u);
+  const bool evict_tick = !(primary_copying && yield_primary) && ((tick & 31u) == 0u);
+  const uint64_t pass_ticks = std::max<uint64_t>(1ull, n_layer_);
+  const uint64_t cold_max_bytes = (uint64_t)sp_loan_cold_max_mib_per_pass() << 20;
+
+  bool any_dv_work = false;
+  static thread_local std::vector<uint8_t> dv_do_admit, dv_do_evict;
+  dv_do_admit.assign(R_lim, 0u);
+  dv_do_evict.assign(R_lim, 0u);
+  for (size_t dv = 0; dv < R_lim; ++dv) {
+    if (!dv_ready[dv]) continue;
+    if (cold_burst && (I.loan_cold_win_start[dv] == 0u ||
+                       (tick - I.loan_cold_win_start[dv]) >= pass_ticks)) {
+      I.loan_cold_win_start[dv] = tick;
+      I.loan_cold_win_bytes[dv] = 0ull;
     }
-    size_t free_slab_total = 0;
-    for (const auto& fs : I.free_slab_cls) free_slab_total += fs.size();
-    const size_t min_free_slab = std::max<size_t>(2u, shadow_slots_ / 2u);
-    if (free_slab_total < min_free_slab) continue;
-    const bool yield_primary = sp_loan_yield_primary_enabled();
-    const uint32_t refill_stride = sp_loan_refill_stride();
-    const bool do_admit = (n_free > 0u) && !(primary_copying && yield_primary) &&
-                          (refill_stride <= 1u || (tick % refill_stride) == 0u);
-    const bool evict_tick = !primary_copying && ((tick & 31u) == 0u);
-    const uint64_t prev_max_free_bytes = max_free_bytes;
-    if (!do_admit && !(evict_tick && prev_max_free_bytes < max_slot_stride_)) continue;
-    if (!heat_.ready()) continue;
-    const size_t burst_admit = sp_loan_burst_admit();
-    const size_t kMaxAdmitPerTick =
-        (n_free > 0u) ? (primary_copying ? std::min<size_t>(burst_admit, 2u) : burst_admit) : 1u;
-    size_t issued = 0u;
-    const size_t bonus_limit = bonus_off_.size();
-    static thread_local std::vector<uint8_t> copying_mask;
-    if (copying_mask.size() != n_total) copying_mask.assign(n_total, 0u);
-    for (const auto& ls : I.loan_slots[dv]) {
-      if (ls.copying && ls.owner < n_total) copying_mask[ls.owner] = 1u;
-    }
-    auto is_loan_cand_unlocked = [&](uint32_t idx) -> bool {
-      if (is_resident_on_card(dv, idx) || loan_addr_[dv * n_total + idx] != 0ull) return false;
-      const size_t bpos = dv * n_total + idx;
-      if (bpos < bonus_limit && bonus_off_[bpos] != UINT64_MAX) return false;
-      if (copying_mask[idx]) return false;
-      return true;
-    };
-    auto refresh_loan_cand_cache = [&] {
-      struct Cand { uint32_t idx; float h; };
-      static thread_local std::vector<Cand> cands;
-      cands.clear();
-      {
-        std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
-        for (uint32_t idx = 0; idx < n_total; ++idx) {
-          if (!is_loan_cand_unlocked(idx)) continue;
-          const float h = heat_.heat(idx);
-          if (h <= 0.0f) continue;
-          cands.push_back({idx, h});
+    bool any_cls_free = false, any_cls_evict = false;
+    uint64_t min_free_ss = UINT64_MAX;
+    for (uint32_t c = 0; c < nc; ++c) {
+      const uint64_t css = (c < cls_stride_.size()) ? cls_stride_[c] : max_slot_stride_;
+      if (per_class_cand) {
+        const bool cfree = (n_free_cls_dv[dv * nc + c] > 0u &&
+                            max_free_cls_dv[dv * nc + c] >= css) ||
+                           (n_free_univ_dv[dv] > 0u && max_free_univ_dv[dv] >= css);
+        const bool cev = !cfree && (has_pub_cls_dv[dv * nc + c] ||
+                                    (has_pub_univ_dv[dv] && max_pub_univ_dv[dv] >= css));
+        cls_has_free_dv[dv * nc + c] = cfree ? 1u : 0u;
+        cls_can_evict_dv[dv * nc + c] = cev ? 1u : 0u;
+        if (cfree) {
+          any_cls_free = true;
+          if (css < min_free_ss) min_free_ss = css;
+        }
+        any_cls_evict |= cev;
+      } else {
+        const bool cfree = (n_free_total_dv[dv] > 0u && max_free_dv[dv] >= css);
+        cls_has_free_dv[dv * nc + c] = cfree ? 1u : 0u;
+        if (cfree) {
+          any_cls_free = true;
+          if (css < min_free_ss) min_free_ss = css;
         }
       }
-      constexpr size_t kCacheTop = 256u;
-      const size_t keep = std::min(kCacheTop, cands.size());
-      if (keep > 0u) {
-        std::partial_sort(cands.begin(), cands.begin() + keep, cands.end(),
-                          [](const Cand& a, const Cand& b) {
-                            if (a.h != b.h) return a.h > b.h;
-                            return a.idx < b.idx;
-                          });
+    }
+    if (!per_class_cand) {
+      any_cls_evict = (max_free_dv[dv] < max_slot_stride_);
+      for (uint32_t c = 0; c < nc; ++c) cls_can_evict_dv[dv * nc + c] = any_cls_evict ? 1u : 0u;
+    }
+    bool can_admit = any_cls_free && admit_stride_ok &&
+                     (cold_burst || !(primary_copying && yield_primary));
+    if (can_admit && cold_burst && cold_max_bytes > 0ull &&
+        min_free_ss != UINT64_MAX && I.loan_cold_win_bytes[dv] + min_free_ss > cold_max_bytes) {
+      can_admit = false;
+    }
+    const bool can_evict = evict_tick && any_cls_evict;
+    dv_do_admit[dv] = can_admit ? 1u : 0u;
+    dv_do_evict[dv] = can_evict ? 1u : 0u;
+    any_dv_work |= (can_admit || can_evict);
+  }
+  if (!any_dv_work) {
+    if (have_prev) (void)hipSetDevice(prev);
+    return;
+  }
+
+  static thread_local std::vector<uint8_t> pre_copying, copying_cur;
+  static thread_local std::vector<uint32_t> copying_dirty;
+  if (pre_copying.size() != R_lim * n_total) {
+    pre_copying.assign(R_lim * n_total, 0u);
+    copying_cur.assign(R_lim * n_total, 0u);
+    copying_dirty.clear();
+  } else {
+    for (uint32_t k : copying_dirty) {
+      pre_copying[k] = 0u;
+      copying_cur[k] = 0u;
+    }
+    copying_dirty.clear();
+  }
+  for (size_t d = 0; d < R_lim && d < I.loan_slots.size(); ++d) {
+    for (const auto& ls : I.loan_slots[d]) {
+      if (ls.copying && ls.owner < n_total) {
+        const uint32_t k = (uint32_t)(d * n_total + ls.owner);
+        pre_copying[k] = 1u;
+        copying_cur[k] = 1u;
+        copying_dirty.push_back(k);
       }
-      I.loan_cand_cache[dv].clear();
-      for (size_t ci = 0; ci < keep; ++ci) I.loan_cand_cache[dv].push_back(cands[ci].idx);
-      I.loan_cand_tick[dv] = tick;
-    };
-    constexpr uint64_t kCandRefreshTicks = 256u;
-    constexpr uint64_t kCandFallbackMinTicks = 64u;
-    const bool never_scanned = (I.loan_cand_tick[dv] == 0u);
+    }
+  }
+
+  const size_t bonus_limit = bonus_off_.size();
+  const uint32_t num_buckets = per_class_cand ? nc : 1u;
+  const size_t bucket_cap = per_class_cand ? 128u : 256u;
+  const uint64_t kCandRefreshTicks = per_class_cand ? 64u : 256u;
+  const uint64_t kCandFallbackMinTicks = per_class_cand ? 16u : 64u;
+  const size_t kMaxAdmitCold = (size_t)sp_loan_cold_burst_admit();
+  const size_t burst_legacy = (size_t)sp_loan_burst_admit();
+  const size_t kMaxAdmitPerTick = cold_burst
+      ? kMaxAdmitCold
+      : (primary_copying ? std::min<size_t>(burst_legacy, 2u) : burst_legacy);
+
+  auto has_vram_pre_unlocked = [&](size_t d, uint32_t idx) -> bool {
+    const size_t bpos = d * n_total + idx;
+    if (is_resident_on_card(d, idx) || loan_addr_[bpos] != 0ull) return true;
+    if (bpos < bonus_limit && bonus_off_[bpos] != UINT64_MAX) return true;
+    return pre_copying[bpos] != 0u || copying_cur[bpos] != 0u;
+  };
+  auto classify_cand_unlocked = [&](size_t card, uint32_t idx, bool* out_peer) -> bool {
+    if (idx >= n_total) return false;
+    const size_t bpos = card * n_total + idx;
+    if (is_resident_on_card(card, idx) || loan_addr_[bpos] != 0ull ||
+        (bpos < bonus_limit && bonus_off_[bpos] != UINT64_MAX) || copying_cur[bpos])
+      return false;
+    bool peer = false;
+    if (pair_symmetric) {
+      for (size_t od = 0; od < R_lim; ++od) {
+        if (od != card && has_vram_pre_unlocked(od, idx)) {
+          peer = true;
+          break;
+        }
+      }
+    }
+    *out_peer = peer;
+    return true;
+  };
+
+  struct Cand { uint32_t idx; float h; };
+  auto cand_cmp = [](const Cand& a, const Cand& b) {
+    if (a.h != b.h) return a.h > b.h;
+    return a.idx < b.idx;
+  };
+  auto refresh_cache = [&](bool all_devs, size_t single_dv) {
+    const size_t d_beg = all_devs ? 0u : single_dv;
+    const size_t d_end = all_devs ? R_lim : (single_dv + 1u);
+    static thread_local std::vector<std::vector<Cand>> b_t1, b_t2;
+    b_t1.resize(R_lim * num_buckets);
+    b_t2.resize(R_lim * num_buckets);
+    for (size_t d = d_beg; d < d_end; ++d) {
+      for (uint32_t b = 0; b < num_buckets; ++b) {
+        b_t1[d * num_buckets + b].clear();
+        b_t2[d * num_buckets + b].clear();
+      }
+    }
+    {
+      std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
+      for (uint32_t idx = 0; idx < n_total; ++idx) {
+        const float h = heat_.heat(idx);
+        if (h <= 0.0f) continue;
+        const uint32_t b = per_class_cand ? layer_class(idx / n_expert_) : 0u;
+        if (b >= num_buckets) continue;
+        uint32_t has_mask = 0u;
+        if (pair_symmetric) {
+          for (size_t od = 0; od < R_lim; ++od) {
+            if (has_vram_pre_unlocked(od, idx)) has_mask |= (1u << od);
+          }
+          if (has_mask == ((1u << R_lim) - 1u)) continue;
+        }
+        for (size_t d = d_beg; d < d_end; ++d) {
+          const size_t bpos = d * n_total + idx;
+          if (has_vram_pre_unlocked(d, idx) || copying_cur[bpos]) continue;
+          const bool peer = pair_symmetric && ((has_mask & ~(1u << d)) != 0u);
+          if (peer) b_t1[d * num_buckets + b].push_back({idx, h});
+          else b_t2[d * num_buckets + b].push_back({idx, h});
+        }
+      }
+    }
+    for (size_t d = d_beg; d < d_end; ++d) {
+      I.loan_cand_cls_t1[d].resize(num_buckets);
+      I.loan_cand_cls_t2[d].resize(num_buckets);
+      for (uint32_t b = 0; b < num_buckets; ++b) {
+        auto& v1 = b_t1[d * num_buckets + b];
+        const size_t k1 = std::min(bucket_cap, v1.size());
+        if (k1 > 0u) std::partial_sort(v1.begin(), v1.begin() + k1, v1.end(), cand_cmp);
+        I.loan_cand_cls_t1[d][b].clear();
+        for (size_t ci = 0; ci < k1; ++ci) I.loan_cand_cls_t1[d][b].push_back(v1[ci].idx);
+
+        auto& v2 = b_t2[d * num_buckets + b];
+        const size_t k2 = std::min(bucket_cap, v2.size());
+        if (k2 > 0u) std::partial_sort(v2.begin(), v2.begin() + k2, v2.end(), cand_cmp);
+        I.loan_cand_cls_t2[d][b].clear();
+        for (size_t ci = 0; ci < k2; ++ci) I.loan_cand_cls_t2[d][b].push_back(v2[ci].idx);
+      }
+      I.loan_cand_tick[d] = tick;
+    }
+  };
+
+  bool refreshed_this_tick = false;
+  for (size_t dv = 0; dv < R_lim; ++dv) {
+    if (!dv_do_admit[dv] && !dv_do_evict[dv]) continue;
+    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    hipStream_t cst = (hipStream_t)streams[dv];
+    hipStream_t mst = I.mv[dv];
+    size_t issued = 0u;
+
+    const bool never_scanned = (I.loan_cand_tick[dv] == 0u) ||
+                               (I.loan_cand_cls_t2[dv].size() != num_buckets);
     const bool due_refresh = never_scanned || ((tick - I.loan_cand_tick[dv]) >= kCandRefreshTicks);
+    bool caches_empty = true;
+    for (uint32_t b = 0; b < num_buckets && caches_empty; ++b) {
+      if ((b < I.loan_cand_cls_t1[dv].size() && !I.loan_cand_cls_t1[dv][b].empty()) ||
+          (b < I.loan_cand_cls_t2[dv].size() && !I.loan_cand_cls_t2[dv][b].empty())) {
+        caches_empty = false;
+      }
+    }
     const bool need_refresh =
-        due_refresh && (never_scanned || !refreshed_this_tick || I.loan_cand_cache[dv].empty());
+        due_refresh && (never_scanned || !refreshed_this_tick || caches_empty || pair_symmetric);
     if (need_refresh) {
-      refresh_loan_cand_cache();
+      refresh_cache(pair_symmetric, dv);
       refreshed_this_tick = true;
     }
-    if (do_admit) {
-      struct Cand { uint32_t idx; float h; };
-      static thread_local std::vector<Cand> top_cands;
+
+    if (dv_do_admit[dv]) {
+      static thread_local std::vector<Cand> top_t1, top_t2;
+      static thread_local std::vector<size_t> rem_free_cls;
+      rem_free_cls.resize(nc);
+      for (uint32_t c = 0; c < nc; ++c) rem_free_cls[c] = n_free_cls_dv[dv * nc + c];
+      size_t rem_free_univ = n_free_univ_dv[dv];
+
       auto gather_from_cache = [&] {
-        top_cands.clear();
+        top_t1.clear();
+        top_t2.clear();
         std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
-        for (uint32_t idx : I.loan_cand_cache[dv]) {
-          if (idx >= n_total || !is_loan_cand_unlocked(idx)) continue;
-          const float h = heat_.heat(idx);
-          if (h > 0.0f) top_cands.push_back({idx, h});
+        for (uint32_t b = 0; b < num_buckets; ++b) {
+          if (per_class_cand && !cls_has_free_dv[dv * nc + b]) continue;
+          const std::vector<uint32_t>* vecs[2] = {
+              b < I.loan_cand_cls_t1[dv].size() ? &I.loan_cand_cls_t1[dv][b] : nullptr,
+              b < I.loan_cand_cls_t2[dv].size() ? &I.loan_cand_cls_t2[dv][b] : nullptr,
+          };
+          for (const std::vector<uint32_t>* vec : vecs) {
+            if (!vec) continue;
+            for (uint32_t idx : *vec) {
+              bool peer = false;
+              if (!classify_cand_unlocked(dv, idx, &peer)) continue;
+              const float h = heat_.heat(idx);
+              if (h <= 0.0f) continue;
+              if (peer) top_t1.push_back({idx, h});
+              else top_t2.push_back({idx, h});
+            }
+          }
+        }
+      };
+      auto admit_list = [&](const std::vector<Cand>& list) {
+        for (size_t ci = 0; ci < list.size() && issued < kMaxAdmitPerTick; ++ci) {
+          const uint32_t idx = list[ci].idx;
+          const uint32_t l = idx / n_expert_, e = idx % n_expert_;
+          const uint32_t c = layer_class(l);
+          const uint64_t cand_ss = slot_stride(l);
+          bool fits_exact = false, fits_univ = false;
+          if (per_class_cand) {
+            if (c >= nc) continue;
+            fits_exact = (rem_free_cls[c] > 0u && max_free_cls_dv[dv * nc + c] >= cand_ss);
+            fits_univ = (rem_free_univ > 0u && max_free_univ_dv[dv] >= cand_ss);
+            if (!fits_exact && !fits_univ) continue;
+          } else {
+            if (cand_ss > max_free_dv[dv]) continue;
+          }
+          if (cold_burst && cold_max_bytes > 0ull &&
+              I.loan_cold_win_bytes[dv] + cand_ss > cold_max_bytes) {
+            continue;
+          }
+          if (loan_admit_slot(dv, l, e, mst)) {
+            ++issued;
+            if (cold_burst) I.loan_cold_win_bytes[dv] += cand_ss;
+            if (per_class_cand) {
+              if (fits_exact) --rem_free_cls[c];
+              else --rem_free_univ;
+            }
+            const uint32_t ck = (uint32_t)(dv * n_total + idx);
+            if (!copying_cur[ck]) {
+              copying_cur[ck] = 1u;
+              copying_dirty.push_back(ck);
+            }
+          }
         }
       };
       auto admit_pass = [&] {
-        std::sort(top_cands.begin(), top_cands.end(),
-                  [](const Cand& a, const Cand& b) {
-                    if (a.h != b.h) return a.h > b.h;
-                    return a.idx < b.idx;
-                  });
-        for (size_t ci = 0; ci < top_cands.size() && issued < kMaxAdmitPerTick; ++ci) {
-          const uint32_t idx = top_cands[ci].idx;
-          const uint32_t l = idx / n_expert_, e = idx % n_expert_;
-          if (slot_stride(l) > max_free_bytes) continue;
-          if (loan_admit_slot(dv, l, e, mst)) ++issued;
-        }
+        std::sort(top_t1.begin(), top_t1.end(), cand_cmp);
+        std::sort(top_t2.begin(), top_t2.end(), cand_cmp);
+        admit_list(top_t1);
+        if (issued < kMaxAdmitPerTick) admit_list(top_t2);
       };
       gather_from_cache();
       admit_pass();
-      if (issued == 0u && !need_refresh && !refreshed_this_tick &&
+      if (issued == 0u && !need_refresh && (!refreshed_this_tick || pair_symmetric) &&
           (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
-        refresh_loan_cand_cache();
+        refresh_cache(pair_symmetric, dv);
         refreshed_this_tick = true;
         gather_from_cache();
         admit_pass();
       }
     }
-    if (evict_tick && prev_max_free_bytes < max_slot_stride_) {
-      // Per-class coldest published loan slot whose capacity fits a class-c candidate.
+
+    if (dv_do_evict[dv]) {
       static thread_local std::vector<Impl::LoanSlot*> cold_exact, cold_compat;
       static thread_local std::vector<float> cold_exact_h, cold_compat_h;
-      cold_exact.assign(n_cls_, nullptr);
-      cold_compat.assign(n_cls_, nullptr);
-      cold_exact_h.assign(n_cls_, 1e30f);
-      cold_compat_h.assign(n_cls_, 1e30f);
-      for (auto& ls : I.loan_slots[dv]) {
-        if (!ls.published || ls.owner >= n_total) continue;
-        const float h = heat_.heat(ls.owner);
-        const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
-        for (uint32_t c = 0; c < n_cls_; ++c) {
-          if (c >= cls_stride_.size() || lbytes < cls_stride_[c]) continue;
-          if (ls.cls == c) {
-            if (!cold_exact[c] || h < cold_exact_h[c]) {
-              cold_exact[c] = &ls;
-              cold_exact_h[c] = h;
+      static thread_local std::vector<uint8_t> cold_exact_paired;
+      cold_exact.assign(nc, nullptr);
+      cold_compat.assign(nc, nullptr);
+      cold_exact_h.assign(nc, 1e30f);
+      cold_compat_h.assign(nc, 1e30f);
+      cold_exact_paired.assign(nc, 1u);
+      {
+        std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
+        for (auto& ls : I.loan_slots[dv]) {
+          if (!ls.published || ls.owner >= n_total) continue;
+          const float h = heat_.heat(ls.owner);
+          const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
+          uint8_t paired = 0u;
+          if (pair_symmetric) {
+            paired = 1u;
+            for (size_t od = 0; od < R_lim; ++od) {
+              if (od != dv && !has_vram_pre_unlocked(od, ls.owner)) {
+                paired = 0u;
+                break;
+              }
             }
           }
-          const uint64_t cur_b =
-              cold_compat[c] ? (cold_compat[c]->bytes ? cold_compat[c]->bytes : max_slot_stride_)
-                             : UINT64_MAX;
-          const bool better =
-              !cold_compat[c] || h < cold_compat_h[c] ||
-              (h == cold_compat_h[c] &&
-               ((ls.cls == c) > (cold_compat[c]->cls == c) ||
-                ((ls.cls == c) == (cold_compat[c]->cls == c) && lbytes < cur_b)));
-          if (better) {
-            cold_compat[c] = &ls;
-            cold_compat_h[c] = h;
+          for (uint32_t c = 0; c < nc; ++c) {
+            if (per_class_cand && !cls_can_evict_dv[dv * nc + c]) continue;
+            if (c >= cls_stride_.size() || lbytes < cls_stride_[c]) continue;
+            const bool exact_match = (ls.cls == c) || (per_class_cand && ls.cls >= nc);
+            if (exact_match) {
+              const bool better_exact =
+                  !cold_exact[c] || h < cold_exact_h[c] ||
+                  (h == cold_exact_h[c] && paired < cold_exact_paired[c]) ||
+                  (h == cold_exact_h[c] && paired == cold_exact_paired[c] &&
+                   ls.owner < cold_exact[c]->owner);
+              if (better_exact) {
+                cold_exact[c] = &ls;
+                cold_exact_h[c] = h;
+                cold_exact_paired[c] = paired;
+              }
+            }
+            if (!per_class_cand) {
+              const uint64_t cur_b =
+                  cold_compat[c] ? (cold_compat[c]->bytes ? cold_compat[c]->bytes : max_slot_stride_)
+                                 : UINT64_MAX;
+              const bool better =
+                  !cold_compat[c] || h < cold_compat_h[c] ||
+                  (h == cold_compat_h[c] &&
+                   ((ls.cls == c) > (cold_compat[c]->cls == c) ||
+                    ((ls.cls == c) == (cold_compat[c]->cls == c) && lbytes < cur_b)));
+              if (better) {
+                cold_compat[c] = &ls;
+                cold_compat_h[c] = h;
+              }
+            }
           }
         }
       }
       uint32_t hot_idx = UINT32_MAX;
       Impl::LoanSlot* cold_slot = nullptr;
       float hot_h = 0.0f;
+      bool hot_peer = false;
       auto scan_evict = [&] {
         std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
-        for (uint32_t idx : I.loan_cand_cache[dv]) {
-          if (idx >= n_total || !is_loan_cand_unlocked(idx)) continue;
-          const uint32_t l = idx / n_expert_;
-          if (slot_stride(l) <= prev_max_free_bytes) continue;
-          const uint32_t c = layer_class(l);
-          if (c >= n_cls_) continue;
-          const float h = heat_.heat(idx);
-          if (h <= 0.0f) continue;
-          Impl::LoanSlot* victim = nullptr;
-          if (cold_exact[c] &&
-              h > cold_exact_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
-            victim = cold_exact[c];
-          } else if (cold_compat[c] &&
-                     h > cold_compat_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
-            victim = cold_compat[c];
-          }
-          if (victim && (hot_idx == UINT32_MAX || h > hot_h)) {
-            hot_h = h;
-            hot_idx = idx;
-            cold_slot = victim;
+        for (uint32_t b = 0; b < num_buckets; ++b) {
+          if (per_class_cand && (!cls_can_evict_dv[dv * nc + b] || !cold_exact[b])) continue;
+          const std::vector<uint32_t>* vecs[2] = {
+              b < I.loan_cand_cls_t1[dv].size() ? &I.loan_cand_cls_t1[dv][b] : nullptr,
+              b < I.loan_cand_cls_t2[dv].size() ? &I.loan_cand_cls_t2[dv][b] : nullptr,
+          };
+          for (const std::vector<uint32_t>* vec : vecs) {
+            if (!vec) continue;
+            for (uint32_t idx : *vec) {
+              bool peer = false;
+              if (!classify_cand_unlocked(dv, idx, &peer)) continue;
+              const uint32_t l = idx / n_expert_;
+              if (!per_class_cand && slot_stride(l) <= max_free_dv[dv]) continue;
+              const uint32_t c = layer_class(l);
+              if (c >= nc || (per_class_cand && !cls_can_evict_dv[dv * nc + c])) continue;
+              const float h = heat_.heat(idx);
+              if (h <= 0.0f) continue;
+              Impl::LoanSlot* victim = nullptr;
+              if (cold_exact[c] &&
+                  h > cold_exact_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
+                victim = cold_exact[c];
+              } else if (!per_class_cand && cold_compat[c] &&
+                         h > cold_compat_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
+                victim = cold_compat[c];
+              }
+              if (victim) {
+                const bool better =
+                    (hot_idx == UINT32_MAX) ||
+                    (peer != hot_peer ? peer > hot_peer
+                                      : (h != hot_h ? h > hot_h : idx < hot_idx));
+                if (better) {
+                  hot_h = h;
+                  hot_idx = idx;
+                  hot_peer = peer;
+                  cold_slot = victim;
+                }
+              }
+            }
           }
         }
       };
       scan_evict();
-      if (hot_idx == UINT32_MAX && !need_refresh && !refreshed_this_tick &&
+      if (hot_idx == UINT32_MAX && !need_refresh && (!refreshed_this_tick || pair_symmetric) &&
           (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
-        refresh_loan_cand_cache();
+        refresh_cache(pair_symmetric, dv);
         refreshed_this_tick = true;
         scan_evict();
       }
@@ -5678,13 +6089,15 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
           cold_slot->use_pending = true;
         }
         ++estats_.loan_evicts;
-        (void)loan_admit_slot(dv, hot_idx / n_expert_, hot_idx % n_expert_, mst);
+        if (loan_admit_slot(dv, hot_idx / n_expert_, hot_idx % n_expert_, mst)) {
+          const uint32_t ck = (uint32_t)(dv * n_total + hot_idx);
+          if (!copying_cur[ck]) {
+            copying_cur[ck] = 1u;
+            copying_dirty.push_back(ck);
+          }
+        }
       }
     }
-    for (const auto& ls : I.loan_slots[dv]) {
-      if (ls.copying && ls.owner < n_total) copying_mask[ls.owner] = 0u;
-    }
-    (void)ss;
     (void)issued;
   }
   if (have_prev) (void)hipSetDevice(prev);
@@ -5697,6 +6110,11 @@ void StaticPlacement::reclaim_vram_loan() {
   const size_t R = devs_.size();
   if (I.loan_need_barrier.size() != R) I.loan_need_barrier.assign(R, 1u);
   else std::fill(I.loan_need_barrier.begin(), I.loan_need_barrier.end(), 1u);
+  for (size_t dv = 0; dv < R && dv < kMaxGpuDevices; ++dv) {
+    I.loan_cand_tick[dv] = 0u;
+    I.loan_cold_win_start[dv] = 0u;
+    I.loan_cold_win_bytes[dv] = 0ull;
+  }
   if (!loan_any_active_) return;
   const size_t n_total = (size_t)n_layer_ * n_expert_;
   int prev = 0;
@@ -5830,6 +6248,7 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
       if (!had_state) continue;
       any_state = true;
       any_reclaimed_all = true;
+      if (dv < kMaxGpuDevices) I.loan_cand_tick[dv] = 0u;
       if (ls.copying) any_copy = true;
       if (ls.published && ls.owner < n_total) {
         if (dv * n_total + ls.owner < loan_addr_.size())

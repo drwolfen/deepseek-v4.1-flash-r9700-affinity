@@ -204,6 +204,9 @@ struct MoePlanArgs {
   bool            unified_stream = false;
   bool            res_mall_multi = true;
   uint32_t        pref_min_hits = 0u;
+  // When > 0, Down (`pl == 2`) writes [taken][dn_slot_major_dim] BF16 instead of [dim][taken], so
+  // `T.y = bydn + (size_t)off * dn_slot_major_dim` (`T.ld` keeps `taken` + pooled bit unchanged).
+  uint32_t        dn_slot_major_dim = 0u;
 };
 
 // Bit 31 of ExpertTile::ld: marks pooled (host/non-resident) multi-tile experts (`ce > 128`)
