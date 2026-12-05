@@ -574,7 +574,11 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
         // gate and up read the chunk's token columns; down reads the slot arena, so its token list
         // is the identity half of `tok`.
         T.tok = a.tok + (pl == 2u ? taken : 0u) + off;
-        T.y = (pl == 0u ? a.bg : pl == 1u ? a.bu : a.bydn) + off;
+        T.y = (pl == 0u) ? (a.bg + off)
+            : (pl == 1u) ? (a.bu + off)
+                         : (a.bydn + (a.dn_slot_major_dim
+                                          ? (size_t)off * a.dn_slot_major_dim
+                                          : (size_t)off));
         T.nt = nt;
         const bool cp =
             (c > 128u) && ((is_pooled && (pbase == base)) ? cache_pooled_multi : a.res_mall_multi);
@@ -997,7 +1001,11 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
         T.fields = pbase + a.shard.scale_off[pl];
         T.rscales = (const uint16_t*)(pbase + a.shard.rscale_off[pl]);
         T.tok = a.tok + (pl == 2u ? taken : 0u) + off;
-        T.y = (pl == 0u ? a.bg : pl == 1u ? a.bu : a.bydn) + off;
+        T.y = (pl == 0u) ? (a.bg + off)
+            : (pl == 1u) ? (a.bu + off)
+                         : (a.bydn + (a.dn_slot_major_dim
+                                          ? (size_t)off * a.dn_slot_major_dim
+                                          : (size_t)off));
         T.nt = nt;
         T.ld = taken;
       }

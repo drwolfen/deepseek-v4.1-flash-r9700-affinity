@@ -109,6 +109,13 @@ void batch_gemm_hip(uint32_t quant, const void* W, const uint8_t* S, const float
                     const char* aff_file = __builtin_FILE(),
                     uint32_t aff_line = __builtin_LINE());
 
+// Active-column variant where X and Y stay dim-major at physical stride `nb` while only columns
+// [0, n_live) hold active tokens and trailing columns [n_live, nb) in Y are zeroed.
+void batch_gemm_live_hip(uint32_t quant, const void* W, const uint8_t* S, const float* X, float* Y,
+                         uint32_t rows, uint32_t cols, uint32_t nb, uint32_t n_live, void* stream,
+                         const char* aff_file = __builtin_FILE(),
+                         uint32_t aff_line = __builtin_LINE());
+
 // The same, with a bf16 activation. Not a precision trade: the f32 form has always truncated X to
 // bf16 while staging it into LDS for the matrix core, so this hands the WMMA the identical operand
 // and merely halves the bytes read to get there. False for an AFF_F32 weight, which takes a
@@ -117,6 +124,12 @@ bool batch_gemm_bf16x_hip(uint32_t quant, const void* W, const uint8_t* S, const
                           float* Y, uint32_t rows, uint32_t cols, uint32_t nb, void* stream,
                           const char* aff_file = __builtin_FILE(),
                           uint32_t aff_line = __builtin_LINE());
+
+bool batch_gemm_bf16x_live_hip(uint32_t quant, const void* W, const uint8_t* S, const uint16_t* X,
+                               float* Y, uint32_t rows, uint32_t cols, uint32_t nb,
+                               uint32_t n_live, void* stream,
+                               const char* aff_file = __builtin_FILE(),
+                               uint32_t aff_line = __builtin_LINE());
 
 // Quantise a dim-major f32 activation into the token-major E4M3 + per-(token, 128-column) scale
 // that `batch_gemm_fp8_hip` consumes. `dim % 128 == 0`. This is a transpose as well as a quantise,

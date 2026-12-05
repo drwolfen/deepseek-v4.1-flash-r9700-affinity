@@ -264,22 +264,46 @@ __global__ __launch_bounds__(QTok * 8u) void batch_quant_fp8_kernel(
 // construction, which is what the fixed order above requires.
 __global__ __launch_bounds__(256) void splitk_reduce_kernel(
     const float* __restrict__ ws, float* __restrict__ y, uint32_t rows, uint32_t nb,
-    uint32_t ksplit) {
+    uint32_t ksplit, uint32_t out_ld = 0u) {
   const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
-  const size_t n = (size_t)rows * nb;
-  if (i >= n) return;
-  const float* __restrict__ p = ws + i;
+  const uint32_t ld = out_ld ? out_ld : nb;
+  const size_t total = (size_t)rows * ld;
+  if (i >= total) return;
   constexpr uint32_t U = 8;
+  if (ld == nb) {
+    const size_t n = total;
+    const float* __restrict__ p = ws + i;
+    float acc = 0.0f;
+    uint32_t z = 0;
+    for (; z + U <= ksplit; z += U) {
+      float v[U];
+#pragma unroll
+      for (uint32_t u = 0; u < U; ++u) v[u] = p[(size_t)(z + u) * n];
+#pragma unroll
+      for (uint32_t u = 0; u < U; ++u) acc += v[u];
+    }
+    for (; z < ksplit; ++z) acc += p[(size_t)z * n];
+    y[i] = acc;
+    return;
+  }
+  const uint32_t r = (uint32_t)(i / ld);
+  const uint32_t col = (uint32_t)(i - (size_t)r * ld);
+  if (col >= nb) {
+    y[i] = 0.0f;
+    return;
+  }
+  const size_t plane = (size_t)rows * nb;
+  const float* __restrict__ p = ws + (size_t)r * nb + col;
   float acc = 0.0f;
   uint32_t z = 0;
   for (; z + U <= ksplit; z += U) {
     float v[U];
 #pragma unroll
-    for (uint32_t u = 0; u < U; ++u) v[u] = p[(size_t)(z + u) * n];
+    for (uint32_t u = 0; u < U; ++u) v[u] = p[(size_t)(z + u) * plane];
 #pragma unroll
     for (uint32_t u = 0; u < U; ++u) acc += v[u];
   }
-  for (; z < ksplit; ++z) acc += p[(size_t)z * n];
+  for (; z < ksplit; ++z) acc += p[(size_t)z * plane];
   y[i] = acc;
 }
 
@@ -1049,6 +1073,284 @@ __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_multi_kernel(
       ck ? total : 0u, tile_id);
 }
 
+// Unpack 32 contiguous FP8 columns for one 16-token tile from register-resident uint4 loads
+// (h=0 holds cols [0..15], h=1 holds cols [16..31]) into two consecutive kK=16 WMMA B fragments
+// using two Wave32 v_permlanex16_b32 exchanges (all 32 lanes must participate).
+__device__ __forceinline__ void fp8_direct_b_unpack_x32(uint4 v, uint32_t h, wmma::i2v& bf0,
+                                                        wmma::i2v& bf1) {
+  const uint32_t send0 = (h == 0u) ? v.z : v.x;
+  const uint32_t send1 = (h == 0u) ? v.w : v.y;
+  const uint32_t recv0 = aff::dpp_xor_lane<16u>(send0);
+  const uint32_t recv1 = aff::dpp_xor_lane<16u>(send1);
+  bf0[0] = (int)((h == 0u) ? v.x : recv0);
+  bf0[1] = (int)((h == 0u) ? v.y : recv1);
+  bf1[0] = (int)((h == 0u) ? recv0 : v.z);
+  bf1[1] = (int)((h == 0u) ? recv1 : v.w);
+}
+
+__device__ __forceinline__ void fp8_direct_b_swizzle_xy(uint32_t group_m, uint32_t& bx,
+                                                        uint32_t& by) {
+  if (group_m > 1u && gridDim.x > group_m && gridDim.y > 1u) {
+    const uint32_t per = group_m * gridDim.y;
+    const uint32_t lin = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t first = (lin / per) * group_m, rem = lin % per;
+    const uint32_t gm = min(gridDim.x - first, group_m);
+    bx = first + (rem % gm);
+    by = rem / gm;
+  }
+}
+
+// Register-direct B-matrix specialization for narrow (NT == 1 && PS == true, nb <= 16) preshuffled
+// dense FP8 WMMA: loads X (`uint4`) and Sx directly into wave registers, exchanges the two
+// 16-lane halves via `fp8_direct_b_unpack_x32` (`dpp_xor_lane<16u>`), and ping-pongs A fragments
+// in 2 registers (`apf_pp[2]`) with zero `s_b`/`s_ws`/`s_sx` LDS staging and zero K-loop barriers.
+template <bool Full>
+__device__ __forceinline__ void gemm_fp8_ps_direct_b_body(
+    const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Sw, const uint8_t* __restrict__ Xp,
+    const float* __restrict__ Sx, float* __restrict__ Y, float* __restrict__ FinalY,
+    unsigned int* __restrict__ Ctr, uint32_t rows, uint32_t cols, uint32_t nb, uint32_t sc_cols,
+    uint32_t x_off, uint32_t w_row_off, uint32_t x_ld, uint32_t sx_ld, int accum, uint32_t bx,
+    uint32_t by, uint32_t kbeg, uint32_t kend, uint32_t ws_rows, uint32_t tile_id) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & (kWave - 1u);
+  const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  constexpr uint32_t FN = 16u;
+  const uint32_t FM = blockDim.x >> 1;
+  const uint32_t m0 = bx * FM;
+  const uint32_t n0 = by * FN;
+  const uint32_t wm = wave * 16u;
+
+  wmma::f8v raw = wmma::acc_zero();
+  wmma::f8v out = wmma::acc_zero();
+
+  const uint32_t fc = wmma::frag_c(lane);
+  const uint32_t h = lane >> 4;
+  const uint32_t tok = n0 + fc;
+  const bool valid_tok = Full || (tok < nb);
+  const bool wave_live = Full || ((m0 + wm) < rows);
+  const uint32_t ktiles = cols >> 4;
+  const uint32_t rt0 = (w_row_off + m0 + wm) >> 4;
+  const uint32_t srow = (w_row_off + m0) >> 7;
+  const uint8_t* const x_row = Xp + (size_t)tok * x_ld + x_off;
+  const float* const sx_row = Sx + (size_t)tok * sx_ld + (x_off >> 7);
+
+  auto load_a = [&](uint32_t kt) __attribute__((always_inline)) -> wmma::i2v {
+    if (wave_live) return load_frag8_ps<0>(Wp, aff::make_gfx12_rsrc(Wp), rt0, kt, ktiles, lane);
+    wmma::i2v z;
+    z[0] = 0;
+    z[1] = 0;
+    return z;
+  };
+  auto load_x = [&](uint32_t k_base) __attribute__((always_inline)) -> uint4 {
+    return valid_tok ? *(const uint4*)(x_row + k_base + h * 16u) : make_uint4(0u, 0u, 0u, 0u);
+  };
+
+  wmma::i2v apf_pp[2];
+  uint4 bx_cur = make_uint4(0u, 0u, 0u, 0u);
+  if (kbeg < kend) {
+    bx_cur = load_x(kbeg);
+    apf_pp[0] = load_a(kbeg >> 4);
+  }
+
+#pragma unroll 1
+  for (uint32_t c0 = kbeg; c0 < kend; c0 += 128u) {
+    const uint32_t kb = c0 >> 7;
+    const uint32_t e_w = (Full || kb < sc_cols) ? (uint32_t)Sw[(size_t)srow * sc_cols + kb] : 0u;
+    const float sx = (valid_tok && (Full || kb < sc_cols)) ? sx_row[kb] : 0.0f;
+
+#pragma unroll
+    for (uint32_t k32 = 0u; k32 < 128u; k32 += 32u) {
+      const uint32_t k_cur = c0 + k32;
+      const uint32_t kt_cur = k_cur >> 4;
+      const bool has_next_32 = (k32 < 96u) || (c0 + 128u < kend);
+      const uint32_t k_next = (k32 < 96u) ? (k_cur + 32u) : (c0 + 128u);
+
+      apf_pp[1] = load_a(kt_cur + 1u);
+      wmma::i2v bf0, bf1;
+      fp8_direct_b_unpack_x32(bx_cur, h, bf0, bf1);
+      if (has_next_32) bx_cur = load_x(k_next);
+      raw = wmma::mma_fp8(apf_pp[0], bf0, raw);
+      if (has_next_32) apf_pp[0] = load_a(k_next >> 4);
+      raw = wmma::mma_fp8(apf_pp[1], bf1, raw);
+    }
+
+    const float ws = __uint_as_float(e_w ? (e_w << 23) : 0u);
+    const float s = ws * sx;
+#pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) {
+      out[t] += raw[t] * s;
+      raw[t] = 0.0f;
+    }
+  }
+
+  const bool split_active = (ws_rows != 0u);
+  float* const dst_y = split_active ? (Y + (size_t)blockIdx.z * ws_rows * nb) : Y;
+  const uint32_t col = n0 + fc;
+  if (Full || col < nb) {
+    const uint32_t rb = m0 + wm;
+    if (accum && !split_active) {
+#pragma unroll
+      for (uint32_t t = 0u; t < 8u; ++t) {
+        const uint32_t r = rb + wmma::acc_row(lane, t);
+        if (!Full && r >= rows) continue;
+        dst_y[(size_t)r * nb + col] += out[t];
+      }
+    } else {
+#pragma unroll
+      for (uint32_t t = 0u; t < 8u; ++t) {
+        const uint32_t r = rb + wmma::acc_row(lane, t);
+        if (!Full && r >= rows) continue;
+        dst_y[(size_t)r * nb + col] = out[t];
+      }
+    }
+  }
+
+  if (split_active && Ctr) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+    __threadfence();
+#endif
+    aff::lds_barrier();
+    __shared__ unsigned int s_arrived;
+    if (tid == 0u) {
+      s_arrived = __hip_atomic_fetch_add(&Ctr[tile_id], 1u, __ATOMIC_RELEASE,
+                                         __HIP_MEMORY_SCOPE_AGENT);
+    }
+    aff::lds_barrier();
+    if (s_arrived + 1u == gridDim.z) {
+      if (tid == 0u) {
+        __hip_atomic_store(&Ctr[tile_id], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      }
+#ifdef __HIP_DEVICE_COMPILE__
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
+      __threadfence();
+#endif
+      const uint32_t rlo = m0, rhi = min(m0 + FM, rows);
+      const uint32_t clo = n0, chi = min(n0 + FN, nb);
+      const uint32_t ncols = chi - clo;
+      if (rlo < rhi && clo < chi) {
+        const size_t plane = (size_t)ws_rows * nb;
+        const uint32_t ksplit = gridDim.z;
+        const uint32_t nrows = rhi - rlo;
+        constexpr uint32_t kSplitVecU = 4u;
+        const uint32_t vec_cols = ncols & ~3u;
+        const bool vec4_ok = (ncols >= 4u) && ((nb & 3u) == 0u) && ((plane & 3u) == 0u) &&
+                             ((clo & 3u) == 0u) && (((uintptr_t)Y & 15u) == 0u) &&
+                             (((uintptr_t)FinalY & 15u) == 0u);
+        if (vec4_ok) {
+          const uint32_t nvec = vec_cols >> 2;
+          const uint32_t total_v = nrows * nvec;
+          for (uint32_t idx = tid; idx < total_v; idx += blockDim.x) {
+            const uint32_t r = rlo + idx / nvec;
+            const uint32_t c_vec = clo + (idx % nvec) * 4u;
+            const size_t o = (size_t)r * nb + c_vec;
+            const float* __restrict__ p = Y + o;
+            constexpr uint32_t U = kSplitVecU;
+            float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            uint32_t z = 0u;
+            for (; z + U <= ksplit; z += U) {
+              float4 v[U];
+#pragma unroll
+              for (uint32_t u = 0u; u < U; ++u) v[u] = *(const float4*)(p + (size_t)(z + u) * plane);
+#pragma unroll
+              for (uint32_t u = 0u; u < U; ++u) {
+                acc.x += v[u].x;
+                acc.y += v[u].y;
+                acc.z += v[u].z;
+                acc.w += v[u].w;
+              }
+            }
+            for (; z < ksplit; ++z) {
+              const float4 v = *(const float4*)(p + (size_t)z * plane);
+              acc.x += v.x;
+              acc.y += v.y;
+              acc.z += v.z;
+              acc.w += v.w;
+            }
+            if (accum) {
+              const float4 cur = *(const float4*)(FinalY + o);
+              *(float4*)(FinalY + o) =
+                  make_float4(cur.x + acc.x, cur.y + acc.y, cur.z + acc.z, cur.w + acc.w);
+            } else {
+              *(float4*)(FinalY + o) = acc;
+            }
+          }
+        }
+        const uint32_t tail_cols = vec4_ok ? (ncols - vec_cols) : ncols;
+        if (tail_cols > 0u) {
+          const uint32_t tail_clo = vec4_ok ? (clo + vec_cols) : clo;
+          const uint32_t total_el = nrows * tail_cols;
+          for (uint32_t idx = tid; idx < total_el; idx += blockDim.x) {
+            const uint32_t r = rlo + idx / tail_cols;
+            const uint32_t c_el = tail_clo + idx % tail_cols;
+            const size_t o = (size_t)r * nb + c_el;
+            const float* __restrict__ p = Y + o;
+            constexpr uint32_t U = kSplitVecU;
+            float acc = 0.0f;
+            uint32_t z = 0u;
+            for (; z + U <= ksplit; z += U) {
+              float v[U];
+#pragma unroll
+              for (uint32_t u = 0u; u < U; ++u) v[u] = p[(size_t)(z + u) * plane];
+#pragma unroll
+              for (uint32_t u = 0u; u < U; ++u) acc += v[u];
+            }
+            for (; z < ksplit; ++z) acc += p[(size_t)z * plane];
+            if (accum) FinalY[o] += acc;
+            else       FinalY[o]  = acc;
+          }
+        }
+      }
+    }
+  }
+}
+
+template <bool Full>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(1, 16)))
+#endif
+__global__ __launch_bounds__(8u * kWave) void batch_gemm_fp8_ps_direct_b_kernel(
+    const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Sw, const uint8_t* __restrict__ Xp,
+    const float* __restrict__ Sx, float* __restrict__ Y, float* __restrict__ FinalY,
+    unsigned int* __restrict__ Ctr, uint32_t rows, uint32_t cols, uint32_t nb, uint32_t sc_cols,
+    uint32_t x_off, uint32_t w_row_off, uint32_t x_ld, uint32_t sx_ld, int accum, uint32_t ck,
+    uint32_t group_m = 8u) {
+  uint32_t bx = blockIdx.x, by = blockIdx.y;
+  fp8_direct_b_swizzle_xy(group_m, bx, by);
+  const uint32_t kbeg = ck ? blockIdx.z * ck : 0u;
+  const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
+  const uint32_t ws_rows = ck ? rows : 0u;
+  const uint32_t tile_id = by * gridDim.x + bx;
+  gemm_fp8_ps_direct_b_body<Full>(
+      Wp, Sw, Xp, Sx, Y, FinalY, Ctr, rows, cols, nb, sc_cols, x_off, w_row_off, x_ld, sx_ld,
+      accum, bx, by, kbeg, kend, ws_rows, tile_id);
+}
+
+template <bool Full>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(1, 16)))
+#endif
+__global__ __launch_bounds__(8u * kWave) void batch_gemm_fp8_multi_ps_direct_b_kernel(
+    GemmJobsArgs J, const uint8_t* __restrict__ Xp, const float* __restrict__ Sx,
+    float* __restrict__ FinalY0, unsigned int* __restrict__ Ctr, uint32_t cols, uint32_t nb,
+    uint32_t sc_cols, uint32_t x_ld, uint32_t sx_ld, uint32_t ck, uint32_t total) {
+  uint32_t j = 0;
+  while (j + 1u < J.n && blockIdx.x >= J.tile_end[j]) ++j;
+  const uint32_t tbeg = j ? J.tile_end[j - 1] : 0u;
+  const uint32_t kbeg = ck ? blockIdx.z * ck : 0u;
+  const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
+  float* const y_job = (float*)J.y[j];
+  const size_t band_off = (size_t)(y_job - (const float*)J.y[0]);
+  float* const final_job = (ck && FinalY0) ? (FinalY0 + band_off) : nullptr;
+  const uint32_t tile_id = blockIdx.y * gridDim.x + blockIdx.x;
+  gemm_fp8_ps_direct_b_body<Full>(
+      (const uint8_t*)J.w[j], J.s[j], Xp, Sx, y_job, final_job, Ctr, J.rows[j], cols, nb, sc_cols,
+      J.xoff[j], J.woff[j], x_ld, sx_ld, 0, blockIdx.x - tbeg, blockIdx.y, kbeg, kend,
+      ck ? total : 0u, tile_id);
+}
+
 // Grouped W8A8 FP8 WMMA with per-32 UE8M0 activation scales (`Sx`: [ng][nb][group_dim >> 5])
 // folded every 2 K=16 WMMA steps (`b32 = 0 .. FK/32 - 1`) and 128x128 UE8M0 weight scales (`Ws`).
 template <bool Full, bool PS, uint32_t NT, uint32_t MW, uint32_t FK, uint32_t MTW = 1u,
@@ -1562,6 +1864,331 @@ __global__ __launch_bounds__(MW * kWave) void batch_gemm_fp8_b32_kernel(
       sx_ld, w_row_off, bx, by, kbeg, kend, ws_rows, tile_id, rows);
 }
 
+// Register-direct B-matrix specialization for narrow (NT == 1 && PS == true, nb <= 16) grouped and
+// single-matrix per-32 scale (b32 / E8M0 MXFP8) preshuffled FP8 WMMA kernels.
+template <bool Full, bool Q8Out, bool E8M0_MXFP8>
+__device__ __forceinline__ void gemm_fp8_grouped_b32_ps_direct_b_body(
+    const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, const uint8_t* __restrict__ Xp,
+    const uint8_t* __restrict__ Sx, float* __restrict__ Y, float* __restrict__ FinalY,
+    unsigned int* __restrict__ Ctr, uint8_t* __restrict__ Q8, float* __restrict__ Qs,
+    uint32_t rank, uint32_t cols, uint32_t nb, uint32_t sc_cols, uint32_t sx_cols,
+    uint32_t x_ld, uint32_t sx_ld, uint32_t w_row_off, uint32_t bx, uint32_t by, uint32_t kbeg,
+    uint32_t kend, uint32_t ws_rows, uint32_t tile_id, uint32_t total_rows) {
+  __shared__ float qt[Q8Out ? 128u : 1u][Q8Out ? 17u : 1u];
+
+  const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u);
+  const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5);
+  constexpr uint32_t FN = 16u;
+  const uint32_t FM = Q8Out ? 128u : (blockDim.x >> 1);
+  const uint32_t m0 = bx * FM;
+  const uint32_t n0 = by * FN;
+  const uint32_t wm = wave * 16u;
+
+  wmma::f8v raw = wmma::acc_zero();
+  wmma::f8v out = wmma::acc_zero();
+
+  const uint32_t fc = wmma::frag_c(lane);
+  const uint32_t h = lane >> 4;
+  const uint32_t tok = n0 + fc;
+  const bool valid_tok = Full || (tok < nb);
+  const bool wave_live = Full || ((m0 + wm) < rank);
+  const uint32_t ktiles = cols >> 4;
+  const uint32_t rt0 = (w_row_off + m0 + wm) >> 4;
+  const uint32_t wave_srow = (w_row_off + m0 + wm) >> 7;
+  const uint8_t* const x_row = Xp + (size_t)tok * x_ld;
+  const uint8_t* const sx_base = Sx + (size_t)tok * sx_ld;
+
+  auto load_a = [&](uint32_t kt) __attribute__((always_inline)) -> wmma::i2v {
+    if (wave_live) return load_frag8_ps<0>(Wp, aff::make_gfx12_rsrc(Wp), rt0, kt, ktiles, lane);
+    wmma::i2v z;
+    z[0] = 0;
+    z[1] = 0;
+    return z;
+  };
+  auto load_x = [&](uint32_t k_base) __attribute__((always_inline)) -> uint4 {
+    return valid_tok ? *(const uint4*)(x_row + k_base + h * 16u) : make_uint4(0u, 0u, 0u, 0u);
+  };
+  auto load_sx_b32 = [&](uint32_t c0, bool second_half) __attribute__((always_inline)) -> uint32_t {
+    if (!valid_tok) return 0x7F7F7F7Fu;
+    const uint32_t kb32 = c0 >> 5;
+    const uint8_t* const p = sx_base + kb32;
+    if constexpr (Full) {
+      return *(const uint32_t*)p;
+    } else {
+      if (second_half && (kb32 + 4u) <= sx_cols && (((uintptr_t)p & 3u) == 0u)) {
+        return *(const uint32_t*)p;
+      }
+      uint32_t w = 0x7F7F7F7Fu;
+      if (kb32 + 2u <= sx_cols) {
+        if (((uintptr_t)p & 1u) == 0u) {
+          w = (w & ~0xFFFFu) | (uint32_t)(*(const uint16_t*)p);
+        } else {
+          w = (w & ~0xFFFFu) | (uint32_t)p[0] | ((uint32_t)p[1] << 8);
+        }
+      }
+      if (second_half && (kb32 + 4u) <= sx_cols) {
+        if (((uintptr_t)(p + 2) & 1u) == 0u) {
+          w = (w & 0xFFFFu) | ((uint32_t)(*(const uint16_t*)(p + 2)) << 16);
+        } else {
+          w = (w & 0xFFFFu) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+        }
+      }
+      return w;
+    }
+  };
+
+  wmma::i2v apf_pp[2];
+  uint4 bx_cur = make_uint4(0u, 0u, 0u, 0u);
+  if (kbeg < kend) {
+    bx_cur = load_x(kbeg);
+    apf_pp[0] = load_a(kbeg >> 4);
+  }
+
+#pragma unroll 1
+  for (uint32_t c0 = kbeg; c0 < kend; c0 += 128u) {
+    const bool second_half = Full || (c0 + 64u < kend);
+    const uint32_t kb128 = c0 >> 7;
+    const uint32_t e_w = (wave_live && (Full || kb128 < sc_cols))
+                             ? (uint32_t)Ws[(size_t)wave_srow * sc_cols + kb128]
+                             : 0u;
+    const uint32_t sx4 = load_sx_b32(c0, second_half);
+    const float ws = __uint_as_float(e_w << 23);
+
+    auto run_b32 = [&](uint32_t b32, uint32_t k_cur, bool has_next_32, uint32_t k_next)
+        __attribute__((always_inline)) {
+      const uint32_t kt_cur = k_cur >> 4;
+      apf_pp[1] = load_a(kt_cur + 1u);
+      wmma::i2v bf0, bf1;
+      fp8_direct_b_unpack_x32(bx_cur, h, bf0, bf1);
+      if (has_next_32) bx_cur = load_x(k_next);
+      raw = wmma::mma_fp8(apf_pp[0], bf0, wmma::acc_zero());
+      if (has_next_32) apf_pp[0] = load_a(k_next >> 4);
+      raw = wmma::mma_fp8(apf_pp[1], bf1, raw);
+
+      const uint32_t sx_u8 = (sx4 >> (b32 * 8u)) & 0xFFu;
+      const float sx = E8M0_MXFP8
+          ? ((sx_u8 == 0xFFu) ? 0.0f
+             : (sx_u8 == 0u)  ? __uint_as_float(0x00400000u)
+                              : __uint_as_float(sx_u8 << 23))
+          : __uint_as_float(sx_u8 << 23);
+      const float s = ws * sx;
+#pragma unroll
+      for (uint32_t t = 0u; t < 8u; ++t) out[t] = fmaf(raw[t], s, out[t]);
+    };
+
+    run_b32(0u, c0, true, c0 + 32u);
+    if constexpr (Full) {
+      run_b32(1u, c0 + 32u, true, c0 + 64u);
+      run_b32(2u, c0 + 64u, true, c0 + 96u);
+      run_b32(3u, c0 + 96u, (c0 + 128u < kend), c0 + 128u);
+    } else {
+      run_b32(1u, c0 + 32u, second_half, c0 + 64u);
+      if (second_half) {
+        run_b32(2u, c0 + 64u, true, c0 + 96u);
+        run_b32(3u, c0 + 96u, (c0 + 128u < kend), c0 + 128u);
+      }
+    }
+  }
+
+  const bool split_active = (ws_rows != 0u);
+  auto quant_qt_strip = [&](uint32_t col_blk, uint32_t n_cols) __attribute__((always_inline)) {
+    if constexpr (Q8Out) {
+      const uint32_t kb = (w_row_off + m0) >> 7;
+      const uint32_t nkb = total_rows >> 7;
+      const uint32_t wt = tid >> 4;
+      const uint32_t rk = tid & 15u;
+      float vals[8];
+      float mm = 0.0f;
+      if (wt < n_cols) {
+#pragma unroll
+        for (uint32_t u = 0u; u < 8u; ++u) {
+          const float v = qt[rk * 8u + u][wt];
+          vals[u] = v;
+          mm = fmaxf(mm, fabsf(v));
+        }
+      }
+      mm = fmaxf(mm, aff::dpp_xor_lane<8u>(mm));
+      mm = fmaxf(mm, aff::dpp_xor_lane<4u>(mm));
+      mm = fmaxf(mm, aff::dpp_xor_lane<2u>(mm));
+      mm = fmaxf(mm, aff::dpp_xor_lane<1u>(mm));
+      if (wt < n_cols) {
+        const float scale = (mm > 0.0f) ? (mm * (1.0f / 448.0f)) : 1.0f;
+        if (rk == 0u) Qs[(size_t)(col_blk + wt) * nkb + kb] = scale;
+        const float inv = 1.0f / scale;
+        int pk0 = 0, pk1 = 0;
+        pk0 = __builtin_amdgcn_cvt_pk_fp8_f32(
+            fminf(fmaxf(vals[0] * inv, -448.0f), 448.0f),
+            fminf(fmaxf(vals[1] * inv, -448.0f), 448.0f), pk0, false);
+        pk0 = __builtin_amdgcn_cvt_pk_fp8_f32(
+            fminf(fmaxf(vals[2] * inv, -448.0f), 448.0f),
+            fminf(fmaxf(vals[3] * inv, -448.0f), 448.0f), pk0, true);
+        pk1 = __builtin_amdgcn_cvt_pk_fp8_f32(
+            fminf(fmaxf(vals[4] * inv, -448.0f), 448.0f),
+            fminf(fmaxf(vals[5] * inv, -448.0f), 448.0f), pk1, false);
+        pk1 = __builtin_amdgcn_cvt_pk_fp8_f32(
+            fminf(fmaxf(vals[6] * inv, -448.0f), 448.0f),
+            fminf(fmaxf(vals[7] * inv, -448.0f), 448.0f), pk1, true);
+        *(uint2*)(Q8 + (size_t)(col_blk + wt) * total_rows + (size_t)kb * 128u + rk * 8u) =
+            make_uint2((uint32_t)pk0, (uint32_t)pk1);
+      }
+    }
+  };
+
+  if constexpr (Q8Out) {
+    if (!split_active) {
+      const uint32_t col_blk = n0;
+      if (Full || col_blk < nb) {
+        const uint32_t n_cols = min(16u, nb - col_blk);
+        const uint32_t rb = wm;
+#pragma unroll
+        for (uint32_t t = 0u; t < 8u; ++t) {
+          qt[rb + wmma::acc_row(lane, t)][fc] = out[t];
+        }
+        aff::lds_barrier();
+        quant_qt_strip(col_blk, n_cols);
+      }
+      return;
+    }
+  }
+
+  float* const dst_y = split_active ? (Y + (size_t)blockIdx.z * ws_rows * nb) : Y;
+  const uint32_t col = n0 + fc;
+  if (Full || col < nb) {
+    const uint32_t rb = m0 + wm;
+#pragma unroll
+    for (uint32_t t = 0u; t < 8u; ++t) {
+      const uint32_t r = rb + wmma::acc_row(lane, t);
+      if (!Full && r >= rank) continue;
+      dst_y[(size_t)r * nb + col] = out[t];
+    }
+  }
+
+  if (split_active && Ctr) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+    __threadfence();
+#endif
+    aff::lds_barrier();
+    __shared__ unsigned int s_arrived;
+    if (tid == 0u) {
+      s_arrived = __hip_atomic_fetch_add(&Ctr[tile_id], 1u, __ATOMIC_RELEASE,
+                                         __HIP_MEMORY_SCOPE_AGENT);
+    }
+    aff::lds_barrier();
+    if (s_arrived + 1u == gridDim.z) {
+      if (tid == 0u) {
+        __hip_atomic_store(&Ctr[tile_id], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+      }
+#ifdef __HIP_DEVICE_COMPILE__
+      __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
+      __threadfence();
+#endif
+      const uint32_t rlo = m0, rhi = min(m0 + FM, rank);
+      const uint32_t clo = n0, chi = min(n0 + FN, nb);
+      const uint32_t ncols = chi - clo;
+      if (rlo < rhi && clo < chi) {
+        const size_t plane = (size_t)ws_rows * nb;
+        const uint32_t ksplit = gridDim.z;
+        const uint32_t total_el = (rhi - rlo) * ncols;
+        if constexpr (Q8Out) {
+          for (uint32_t idx = tid; idx < total_el; idx += blockDim.x) {
+            const uint32_t r_loc = idx / ncols;
+            const uint32_t col_loc = idx % ncols;
+            const size_t o = (size_t)(rlo + r_loc) * nb + (clo + col_loc);
+            const float* __restrict__ p = Y + o;
+            constexpr uint32_t U = 8;
+            float acc = 0.0f;
+            uint32_t z = 0;
+            for (; z + U <= ksplit; z += U) {
+              float v[U];
+#pragma unroll
+              for (uint32_t u = 0; u < U; ++u) v[u] = p[(size_t)(z + u) * plane];
+#pragma unroll
+              for (uint32_t u = 0; u < U; ++u) acc += v[u];
+            }
+            for (; z < ksplit; ++z) acc += p[(size_t)z * plane];
+            qt[r_loc][col_loc] = acc;
+          }
+          aff::lds_barrier();
+          quant_qt_strip(clo, ncols);
+        } else {
+          for (uint32_t idx = tid; idx < total_el; idx += blockDim.x) {
+            const uint32_t r = rlo + idx / ncols;
+            const uint32_t c_el = clo + idx % ncols;
+            const size_t o = (size_t)r * nb + c_el;
+            const float* __restrict__ p = Y + o;
+            constexpr uint32_t U = 8;
+            float acc = 0.0f;
+            uint32_t z = 0;
+            for (; z + U <= ksplit; z += U) {
+              float v[U];
+#pragma unroll
+              for (uint32_t u = 0; u < U; ++u) v[u] = p[(size_t)(z + u) * plane];
+#pragma unroll
+              for (uint32_t u = 0; u < U; ++u) acc += v[u];
+            }
+            for (; z < ksplit; ++z) acc += p[(size_t)z * plane];
+            FinalY[o] = acc;
+          }
+        }
+      }
+    }
+  }
+}
+
+template <bool Full, bool Q8Out>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(1, 16)))
+#endif
+__global__ __launch_bounds__(8u * kWave) void batch_gemm_fp8_grouped_b32_ps_direct_b_kernel(
+    const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, const uint8_t* __restrict__ Xp,
+    const uint8_t* __restrict__ Sx, float* __restrict__ Y, float* __restrict__ FinalY,
+    unsigned int* __restrict__ Ctr, uint8_t* __restrict__ Q8, float* __restrict__ Qs, uint32_t ng,
+    uint32_t rank, uint32_t cols, uint32_t nb, uint32_t sc_cols, uint32_t sx_cols,
+    uint32_t m_tiles_per_grp, uint32_t ck, uint32_t group_m = 8u) {
+  uint32_t lin_bx = blockIdx.x, by = blockIdx.y;
+  fp8_direct_b_swizzle_xy(group_m, lin_bx, by);
+  lin_bx = __builtin_amdgcn_readfirstlane(lin_bx);
+  by = __builtin_amdgcn_readfirstlane(by);
+  const uint32_t g = __builtin_amdgcn_readfirstlane(lin_bx / m_tiles_per_grp);
+  const uint32_t bx_g = __builtin_amdgcn_readfirstlane(lin_bx % m_tiles_per_grp);
+  const uint32_t w_row_off = g * rank;
+  const uint32_t kbeg = ck ? __builtin_amdgcn_readfirstlane(blockIdx.z * ck) : 0u;
+  const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
+  const uint32_t ws_rows = ck ? (ng * rank) : 0u;
+  const uint32_t tile_id = by * gridDim.x + lin_bx;
+  gemm_fp8_grouped_b32_ps_direct_b_body<Full, Q8Out, false>(
+      Wp, Ws, Xp + (size_t)g * nb * cols, Sx + (size_t)g * nb * sx_cols,
+      Y ? (Y + (size_t)g * rank * nb) : nullptr, FinalY ? (FinalY + (size_t)g * rank * nb) : nullptr,
+      Ctr, Q8, Qs, rank, cols, nb, sc_cols, sx_cols, cols, sx_cols, w_row_off, bx_g, by, kbeg,
+      kend, ws_rows, tile_id, ng * rank);
+}
+
+template <bool Full>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(1, 16)))
+#endif
+__global__ __launch_bounds__(8u * kWave) void batch_gemm_fp8_b32_ps_direct_b_kernel(
+    const uint8_t* __restrict__ Wp, const uint8_t* __restrict__ Ws, const uint8_t* __restrict__ Xp,
+    const uint8_t* __restrict__ Sx, float* __restrict__ Y, float* __restrict__ FinalY,
+    unsigned int* __restrict__ Ctr, uint32_t rows, uint32_t cols, uint32_t nb, uint32_t sc_cols,
+    uint32_t sx_cols, uint32_t x_ld, uint32_t sx_ld, uint32_t w_row_off, uint32_t ck,
+    uint32_t group_m = 8u) {
+  uint32_t bx = blockIdx.x, by = blockIdx.y;
+  fp8_direct_b_swizzle_xy(group_m, bx, by);
+  bx = __builtin_amdgcn_readfirstlane(bx);
+  by = __builtin_amdgcn_readfirstlane(by);
+  const uint32_t kbeg = ck ? __builtin_amdgcn_readfirstlane(blockIdx.z * ck) : 0u;
+  const uint32_t kend = ck ? min(cols, kbeg + ck) : cols;
+  const uint32_t ws_rows = ck ? rows : 0u;
+  const uint32_t tile_id = by * gridDim.x + bx;
+  gemm_fp8_grouped_b32_ps_direct_b_body<Full, false, true>(
+      Wp, Ws, Xp, Sx, Y, FinalY, Ctr, nullptr, nullptr, rows, cols, nb, sc_cols, sx_cols, x_ld,
+      sx_ld, w_row_off, bx, by, kbeg, kend, ws_rows, tile_id, rows);
+}
+
 // `Full` = every dimension is an exact multiple of its tile, which every dense tensor in this model
 // satisfies (rows and nb are 128-aligned, cols is 64-aligned). The checked variant compiled to 107
 // s_and_saveexec_b32 and 140 s_cbranch_execz — a predicated branch around every staged element and
@@ -1919,15 +2546,18 @@ __global__ __launch_bounds__(kWThreads) void batch_gemm_multi_kernel(
       ck ? total : 0u, tile_id);
 }
 
-// Wave32 small-M (rows <= 384), narrow-N (nb <= 16) BF16 -> F32 GEMM.
+// Wave32 small-M (rows <= 384), narrow-N (active nb <= 16) BF16 -> F32 GEMM.
 // Each wave owns one output row, loading 8 BF16 weights per lane across kTileK=256 and
 // reducing across 32 lanes via DPP without WMMA row/wave padding or LDS B-tile staging.
+// When nb < ld (live-token narrowing), stages/computes [0..nb) from stride-ld Xp and zeros
+// trailing [nb..ld) columns of Y / FinalY.
 template <uint32_t MAX_T, bool XB, bool NT_LOAD, uint32_t WAVES>
 __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
     const void* __restrict__ Wp, const void* __restrict__ Xp, float* __restrict__ Y,
     float* __restrict__ FinalY, unsigned int* __restrict__ Ctr, uint32_t rows, uint32_t cols,
-    uint32_t nb, uint32_t x_off, uint32_t w_row_off, uint32_t ck, uint32_t ws_rows,
-    aff::FastDivU32 nb_fd, aff::FastDivU32 qtok_fd, int w_vec8, int x_vec16) {
+    uint32_t nb, uint32_t ld, uint32_t x_off, uint32_t w_row_off, uint32_t ck, uint32_t ws_rows,
+    aff::FastDivU32 nb_fd, aff::FastDivU32 ld_fd, aff::FastDivU32 qtok_fd, int w_vec8,
+    int x_vec16) {
   constexpr uint32_t kThreads = WAVES * kWave;
   constexpr uint32_t kTileK = 256u;
   constexpr uint32_t kLdsPad = XB ? 8u : 4u;
@@ -1952,8 +2582,8 @@ __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
   for (uint32_t c0 = kbeg; c0 < kend; c0 += kTileK) {
     const uint32_t n_k = min(kTileK, kend - c0);
     if constexpr (XB) {
-      if (x_vec16 && n_k == kTileK && nb == 16u) {
-        const uint16_t* const xb = (const uint16_t*)Xp + (size_t)(x_off + c0) * 16u;
+      const uint16_t* const xb = (const uint16_t*)Xp + (size_t)(x_off + c0) * ld;
+      if (x_vec16 && n_k == kTileK && ld == 16u && nb == 16u) {
         for (uint32_t u = tid; u < 512u; u += kThreads) {
           const uint32_t ck_idx = u >> 1;
           const uint32_t tb = (u & 1u) * 8u;
@@ -1967,19 +2597,47 @@ __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
           s_x[tb + 6u][ck_idx] = (uint16_t)(v4.w & 0xFFFFu);
           s_x[tb + 7u][ck_idx] = (uint16_t)(v4.w >> 16);
         }
+      } else if (x_vec16 && n_k == kTileK && ld == 16u && MAX_T <= 8u) {
+        for (uint32_t ck_idx = tid; ck_idx < kTileK; ck_idx += kThreads) {
+          const uint4 v4 = *(const uint4*)(xb + (size_t)ck_idx * 16u);
+          const uint16_t h0[8] = {
+              (uint16_t)(v4.x & 0xFFFFu), (uint16_t)(v4.x >> 16),
+              (uint16_t)(v4.y & 0xFFFFu), (uint16_t)(v4.y >> 16),
+              (uint16_t)(v4.z & 0xFFFFu), (uint16_t)(v4.z >> 16),
+              (uint16_t)(v4.w & 0xFFFFu), (uint16_t)(v4.w >> 16),
+          };
+#pragma unroll
+          for (uint32_t t = 0u; t < MAX_T; ++t) s_x[t][ck_idx] = h0[t];
+        }
       } else {
-        const uint16_t* const xb = (const uint16_t*)Xp + (size_t)(x_off + c0) * nb;
         const uint32_t total = n_k * nb;
         for (uint32_t u = tid; u < total; u += kThreads) {
           uint32_t t = 0u;
           const uint32_t ck_idx = aff::fast_div_u32(u, nb_fd, &t);
-          s_x[t][ck_idx] = xb[u];
+          s_x[t][ck_idx] = (nb == ld) ? xb[u] : xb[(size_t)ck_idx * ld + t];
         }
       }
     } else {
-      if (x_vec16 && n_k == kTileK && (nb & 3u) == 0u) {
-        const float* const xb = (const float*)Xp + (size_t)(x_off + c0) * nb;
-        const uint32_t q_tok = nb >> 2;
+      const float* const xb = (const float*)Xp + (size_t)(x_off + c0) * ld;
+      if (x_vec16 && n_k == kTileK && (ld & 3u) == 0u && MAX_T <= 4u) {
+        for (uint32_t ck_idx = tid; ck_idx < kTileK; ck_idx += kThreads) {
+          const float4 vf = *(const float4*)(xb + (size_t)ck_idx * ld);
+          const float f0[4] = {vf.x, vf.y, vf.z, vf.w};
+#pragma unroll
+          for (uint32_t t = 0u; t < MAX_T; ++t) s_x[t][ck_idx] = f0[t];
+        }
+      } else if (x_vec16 && n_k == kTileK && (ld & 3u) == 0u && ld >= 8u && MAX_T == 8u) {
+        for (uint32_t u = tid; u < 512u; u += kThreads) {
+          const uint32_t ck_idx = u >> 1;
+          const uint32_t tb = (u & 1u) * 4u;
+          const float4 vf = *(const float4*)(xb + (size_t)ck_idx * ld + tb);
+          s_x[tb + 0u][ck_idx] = vf.x;
+          s_x[tb + 1u][ck_idx] = vf.y;
+          s_x[tb + 2u][ck_idx] = vf.z;
+          s_x[tb + 3u][ck_idx] = vf.w;
+        }
+      } else if (x_vec16 && n_k == kTileK && (ld & 3u) == 0u && nb == ld) {
+        const uint32_t q_tok = ld >> 2;
         const uint32_t total_q = n_k * q_tok;
         for (uint32_t u = tid; u < total_q; u += kThreads) {
           uint32_t q_i = 0u;
@@ -1992,12 +2650,11 @@ __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
           s_x[tb + 3u][ck_idx] = vf.w;
         }
       } else {
-        const float* const xb = (const float*)Xp + (size_t)(x_off + c0) * nb;
         const uint32_t total = n_k * nb;
         for (uint32_t u = tid; u < total; u += kThreads) {
           uint32_t t = 0u;
           const uint32_t ck_idx = aff::fast_div_u32(u, nb_fd, &t);
-          s_x[t][ck_idx] = xb[u];
+          s_x[t][ck_idx] = (nb == ld) ? xb[u] : xb[(size_t)ck_idx * ld + t];
         }
       }
     }
@@ -2080,13 +2737,19 @@ __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
   }
 
   const bool split_active = (ws_rows != 0u);
+  const uint32_t out_stride = split_active ? nb : ld;
   float* const dst_y = split_active ? (Y + (size_t)blockIdx.z * ws_rows * nb) : Y;
   if (row_ok) {
 #pragma unroll
     for (uint32_t t = 0u; t < MAX_T; ++t) {
       if (t >= nb) break;
       const float sum = aff::wave_reduce_add_dpp(acc[t]);
-      if (lane == 0u) dst_y[(size_t)row * nb + t] = sum;
+      if (lane == 0u) dst_y[(size_t)row * out_stride + t] = sum;
+    }
+    if (!split_active && nb < ld) {
+      for (uint32_t t = nb + lane; t < ld; t += 32u) {
+        dst_y[(size_t)row * ld + t] = 0.0f;
+      }
     }
   }
 
@@ -2114,18 +2777,22 @@ __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
 #endif
       const uint32_t rlo = blockIdx.x * WAVES;
       const uint32_t rhi = min(rlo + WAVES, rows);
-      if (rlo < rhi && nb > 0u) {
+      if (rlo < rhi && ld > 0u) {
         const size_t plane = (size_t)ws_rows * nb;
         const uint32_t ksplit = gridDim.z;
-        const uint32_t total_el = (rhi - rlo) * nb;
+        const uint32_t total_el = (rhi - rlo) * ld;
         for (uint32_t idx = tid; idx < total_el; idx += kThreads) {
           uint32_t col = 0u;
-          const uint32_t r = rlo + aff::fast_div_u32(idx, nb_fd, &col);
-          const size_t o = (size_t)r * nb + col;
-          const float* __restrict__ p = Y + o;
-          float acc_sum = 0.0f;
-          for (uint32_t z = 0u; z < ksplit; ++z) acc_sum += p[(size_t)z * plane];
-          FinalY[o] = acc_sum;
+          const uint32_t r = rlo + aff::fast_div_u32(idx, ld_fd, &col);
+          const size_t o = (size_t)r * ld + col;
+          if (col >= nb) {
+            FinalY[o] = 0.0f;
+          } else {
+            const float* __restrict__ p = Y + (size_t)r * nb + col;
+            float acc_sum = 0.0f;
+            for (uint32_t z = 0u; z < ksplit; ++z) acc_sum += p[(size_t)z * plane];
+            FinalY[o] = acc_sum;
+          }
         }
       }
     }
@@ -5355,10 +6022,17 @@ inline bool small_m_bf16_gemm_enabled() {
   }());
 }
 
+inline bool small_m_live_enabled() {
+  return AFF_CACHED_ENV_BOOL(small_m_live, []() {
+    const char* s = std::getenv("AFF_SMALL_M_LIVE");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
+}
+
 void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X, float* Y,
                  uint32_t rows, uint32_t cols, uint32_t nb, uint32_t x_off, uint32_t w_row_off,
                  hipStream_t st, bool x_bf16 = false, const char* site_file = "batch_kernels.hip",
-                 uint32_t site_line = 0) {
+                 uint32_t site_line = 0, uint32_t n_live = 0u) {
   const uint32_t sc_cols = (uint32_t)((cols + 127) / 128);
   if (gemm_profiling()) gemm_tally(quant, rows, cols, nb, x_bf16, site_file, site_line);
   // Everything goes to WMMA. For fp8 and bf16 the weight side of the conversion is exact (see
@@ -5378,8 +6052,11 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
                   cols, nb);
     return;
   }
-  if (quant == AFF_BF16 && x_bf16 && nb >= 1u && nb <= kNarrowN && rows >= 1u && rows <= 384u &&
-      cols >= 1u && small_m_bf16_gemm_enabled()) {
+  const bool live_on = small_m_live_enabled() && n_live > 0u;
+  const uint32_t n_act = (live_on && n_live < nb) ? n_live : nb;
+  const bool allow_small_m = x_bf16 || live_on;
+  if (quant == AFF_BF16 && allow_small_m && n_act >= 1u && n_act <= kNarrowN && rows >= 1u &&
+      rows <= 384u && cols >= 1u && small_m_bf16_gemm_enabled()) {
     const uint32_t waves = (rows <= 64u) ? 4u : 2u;
     const uint32_t gx = (rows + waves - 1u) / waves;
     const bool inline_split = bf16_split_inline_enabled();
@@ -5393,11 +6070,11 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
       const uint32_t k2 = (cols + ck_try - 1u) / ck_try;
       if (k2 > 1u) {
         if (inline_split && gx <= kSplitCtrFloats) {
-          ws = splitk_buf_with_ctr((size_t)k2 * rows * nb, &ctr_buf, st);
+          ws = splitk_buf_with_ctr((size_t)k2 * rows * n_act, &ctr_buf, st);
           if (ws) ksplit = k2;
           else ctr_buf = nullptr;
         } else {
-          ws = splitk_buf((size_t)k2 * rows * nb, st);
+          ws = splitk_buf((size_t)k2 * rows * n_act, st);
           if (ws) ksplit = k2;
         }
       }
@@ -5413,7 +6090,8 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
     float* const final_y = ksplit > 1u ? Y : nullptr;
     const dim3 grid(gx, 1u, ksplit);
     const dim3 thr(waves * kWave);
-    const aff::FastDivU32 nb_fd = aff::make_fast_div_u32(nb);
+    const aff::FastDivU32 nact_fd = aff::make_fast_div_u32(n_act);
+    const aff::FastDivU32 ld_fd = aff::make_fast_div_u32(nb);
     const uint32_t q_tok = (nb >= 4u) ? (nb >> 2) : 1u;
     const aff::FastDivU32 qtok_fd = aff::make_fast_div_u32(q_tok);
     const int w_vec8 = ((((uintptr_t)W & 15u) == 0u) && ((cols & 7u) == 0u)) ? 1 : 0;
@@ -5421,8 +6099,8 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
     const bool nt_load = aff::dense_nt_load_enabled();
 #define AFF_SM_BF16_L(MT_, XB_, NTL_, WV_)                                                         \
   AFF_BLAUNCH((batch_gemm_bf16_small_m_kernel<MT_, XB_, NTL_, WV_>), grid, thr, 0, st, W, X, dst,  \
-              final_y, ctr_buf, rows, cols, nb, x_off, w_row_off, ck, ws_rows, nb_fd, qtok_fd,     \
-              w_vec8, x_vec16)
+              final_y, ctr_buf, rows, cols, n_act, nb, x_off, w_row_off, ck, ws_rows, nact_fd,     \
+              ld_fd, qtok_fd, w_vec8, x_vec16)
 #define AFF_SM_BF16_WV(MT_, XB_, NTL_)                                                             \
   do {                                                                                             \
     if (waves == 4u) AFF_SM_BF16_L(MT_, XB_, NTL_, 4u);                                            \
@@ -5438,11 +6116,11 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
     if (x_bf16) AFF_SM_BF16_NTL(MT_, true);                                                        \
     else        AFF_SM_BF16_NTL(MT_, false);                                                       \
   } while (0)
-    if (nb <= 1u)      AFF_SM_BF16_XB(1u);
-    else if (nb <= 2u) AFF_SM_BF16_XB(2u);
-    else if (nb <= 4u) AFF_SM_BF16_XB(4u);
-    else if (nb <= 8u) AFF_SM_BF16_XB(8u);
-    else               AFF_SM_BF16_XB(16u);
+    if (n_act <= 1u)      AFF_SM_BF16_XB(1u);
+    else if (n_act <= 2u) AFF_SM_BF16_XB(2u);
+    else if (n_act <= 4u) AFF_SM_BF16_XB(4u);
+    else if (n_act <= 8u) AFF_SM_BF16_XB(8u);
+    else                  AFF_SM_BF16_XB(16u);
 #undef AFF_SM_BF16_XB
 #undef AFF_SM_BF16_NTL
 #undef AFF_SM_BF16_WV
@@ -5450,7 +6128,7 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
     if (ksplit > 1u && !ctr_buf) {
       const size_t n = (size_t)rows * nb;
       AFF_BLAUNCH(splitk_reduce_kernel, dim3((uint32_t)((n + 255u) / 256u)), dim3(256u), 0, st, ws,
-                  Y, rows, nb, ksplit);
+                  Y, rows, n_act, ksplit, nb);
     }
     return;
   }
@@ -5631,6 +6309,13 @@ void batch_gemm_hip(uint32_t quant, const void* W, const uint8_t* S, const float
               aff_line);
 }
 
+void batch_gemm_live_hip(uint32_t quant, const void* W, const uint8_t* S, const float* X, float* Y,
+                         uint32_t rows, uint32_t cols, uint32_t nb, uint32_t n_live, void* stream,
+                         const char* aff_file, uint32_t aff_line) {
+  gemm_launch(quant, W, S, X, Y, rows, cols, nb, 0, 0, (hipStream_t)stream, false, aff_file,
+              aff_line, n_live);
+}
+
 bool batch_gemm_bf16x_hip(uint32_t quant, const void* W, const uint8_t* S, const uint16_t* X,
                           float* Y, uint32_t rows, uint32_t cols, uint32_t nb, void* stream,
                           const char* aff_file, uint32_t aff_line) {
@@ -5640,6 +6325,16 @@ bool batch_gemm_bf16x_hip(uint32_t quant, const void* W, const uint8_t* S, const
   if (quant == AFF_F32) return false;
   gemm_launch(quant, W, S, X, Y, rows, cols, nb, 0, 0, (hipStream_t)stream, true, aff_file,
               aff_line);
+  return true;
+}
+
+bool batch_gemm_bf16x_live_hip(uint32_t quant, const void* W, const uint8_t* S, const uint16_t* X,
+                               float* Y, uint32_t rows, uint32_t cols, uint32_t nb,
+                               uint32_t n_live, void* stream, const char* aff_file,
+                               uint32_t aff_line) {
+  if (quant == AFF_F32) return false;
+  gemm_launch(quant, W, S, X, Y, rows, cols, nb, 0, 0, (hipStream_t)stream, true, aff_file,
+              aff_line, n_live);
   return true;
 }
 
@@ -5779,6 +6474,13 @@ inline bool fp8_prefill_fuse_multi_enabled() {
   return on;
 }
 
+inline bool fp8_direct_b_enabled() {
+  return AFF_CACHED_ENV_BOOL(fp8_direct_b, []() {
+    const char* s = std::getenv("AFF_FP8_DIRECT_B");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+}
+
 bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_t* X,
                               const float* Sx, uint32_t cols, uint32_t nb, uint32_t x_ld,
                               uint32_t sx_ld, void* stream, bool preshuffled, const char* aff_file,
@@ -5860,6 +6562,21 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
              ? 1
              : ((buf_fit && fp8_gemm_v2_enabled() && aff::gfx12_cache_hints_enabled()) ? 2 : 0))
       : 0;
+  bool x_align16 = ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) && ((x_ld & 15u) == 0u);
+  for (uint32_t i = 0; i < n && x_align16; ++i) {
+    if ((jobs[i].x_off & 15u) != 0u) x_align16 = false;
+  }
+  const bool direct_b =
+      narrow && preshuffled && cache_mode == 0 && x_align16 && fp8_direct_b_enabled();
+  if (direct_b) {
+    if (full) {
+      AFF_BLAUNCH(batch_gemm_fp8_multi_ps_direct_b_kernel<true>, grid, dim3(mw * kWave), 0, st, J,
+                  X, Sx, final_y0, ctr_buf, cols, nb, sc_cols, x_ld, sx_ld, ck, total);
+    } else {
+      AFF_BLAUNCH(batch_gemm_fp8_multi_ps_direct_b_kernel<false>, grid, dim3(mw * kWave), 0, st, J,
+                  X, Sx, final_y0, ctr_buf, cols, nb, sc_cols, x_ld, sx_ld, ck, total);
+    }
+  } else {
 #define AFF_F8M_MTW(f, ps, nt_, mw_, fk_, cm, mtw_, pp_)                                           \
   AFF_BLAUNCH((batch_gemm_fp8_multi_kernel<f, ps, nt_, mw_, fk_, cm, mtw_, pp_>), grid,            \
               dim3(mw_ * kWave), 0, st, J, X, Sx, final_y0, ctr_buf, cols, nb, sc_cols, x_ld,     \
@@ -5897,6 +6614,7 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
 #undef AFF_F8M_FK
 #undef AFF_F8M
 #undef AFF_F8M_MTW
+  }
   if (ksplit > 1 && !ctr_buf) {
     const size_t nn = (size_t)total * nb;
     AFF_BLAUNCH(splitk_reduce_kernel, dim3((uint32_t)((nn + 255) / 256)), dim3(256), 0, st, ws,
@@ -5976,6 +6694,21 @@ void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, c
                      ((uint64_t)(w_row_off + rows) * cols <= 0xffffff00ull);
   const int cache_mode = narrow ? (aff::dense_nt_load_enabled() ? 1 : (v2_ok ? 2 : 0)) : 0;
   const uint32_t group_m = gemm_swizzle_group_m();
+  const bool x_align16 = ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
+                         ((x_ld & 15u) == 0u) && ((x_off & 15u) == 0u);
+  const bool direct_b =
+      narrow && preshuffled && cache_mode == 0 && x_align16 && fp8_direct_b_enabled();
+  if (direct_b) {
+    if (full) {
+      AFF_BLAUNCH(batch_gemm_fp8_ps_direct_b_kernel<true>, grid, dim3(mw * kWave), 0,
+                  (hipStream_t)stream, W, Sw, X, Sx, dst, final_y, ctr_buf, rows, cols, nb,
+                  sc_cols, x_off, w_row_off, x_ld, sx_ld, accum ? 1 : 0, ck, group_m);
+    } else {
+      AFF_BLAUNCH(batch_gemm_fp8_ps_direct_b_kernel<false>, grid, dim3(mw * kWave), 0,
+                  (hipStream_t)stream, W, Sw, X, Sx, dst, final_y, ctr_buf, rows, cols, nb,
+                  sc_cols, x_off, w_row_off, x_ld, sx_ld, accum ? 1 : 0, ck, group_m);
+    }
+  } else {
 // FK: a whole 256-byte cacheline a row when cols % 256 == 0, 128 for odd multiples of 128, and 64
 // for the wide prefill instantiation.
 #define AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, mtw_, cm_, pp_)                                      \
@@ -6015,6 +6748,7 @@ void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, c
 #undef AFF_GEMM_F8_FK
 #undef AFF_GEMM_F8
 #undef AFF_GEMM_F8_MTW
+  }
   if (ksplit > 1 && !ctr_buf) {
     const size_t n = (size_t)rows * nb;
     AFF_BLAUNCH(splitk_reduce_kernel, dim3((uint32_t)((n + 255) / 256)), dim3(256), 0,
@@ -6130,6 +6864,21 @@ void batch_gemm_fp8_grouped_b32_hip(const uint8_t* W, const uint8_t* Ws, const u
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
   const bool nt_load = narrow && aff::dense_nt_load_enabled();
   const uint32_t group_m = gemm_swizzle_group_m();
+  const bool x_align16 =
+      ((reinterpret_cast<uintptr_t>(Xp) & 15u) == 0u) && ((group_dim & 15u) == 0u);
+  const bool direct_b =
+      narrow && preshuffled && !nt_load && x_align16 && fp8_direct_b_enabled();
+  if (direct_b) {
+    if (full) {
+      AFF_BLAUNCH((batch_gemm_fp8_grouped_b32_ps_direct_b_kernel<true, false>), grid,
+                  dim3(mw * kWave), 0, st, W, Ws, Xp, Sx, dst, final_y, ctr_buf, nullptr, nullptr,
+                  ng, rank, group_dim, nb, sc_cols, sx_cols, m_tiles_per_grp, ck, group_m);
+    } else {
+      AFF_BLAUNCH((batch_gemm_fp8_grouped_b32_ps_direct_b_kernel<false, false>), grid,
+                  dim3(mw * kWave), 0, st, W, Ws, Xp, Sx, dst, final_y, ctr_buf, nullptr, nullptr,
+                  ng, rank, group_dim, nb, sc_cols, sx_cols, m_tiles_per_grp, ck, group_m);
+    }
+  } else {
 #define AFF_GEMM_GB32_MTW(f, ps, nt_, mw_, fk_, mtw_, ntl_)                                       \
   AFF_BLAUNCH((batch_gemm_fp8_grouped_b32_kernel<f, ps, nt_, mw_, fk_, mtw_, ntl_, false>), grid, \
               dim3(mw_ * kWave), 0, st, W, Ws, Xp, Sx, dst, final_y, ctr_buf, nullptr, nullptr,   \
@@ -6162,6 +6911,7 @@ void batch_gemm_fp8_grouped_b32_hip(const uint8_t* W, const uint8_t* Ws, const u
 #undef AFF_GEMM_GB32_FK
 #undef AFF_GEMM_GB32
 #undef AFF_GEMM_GB32_MTW
+  }
   if (ksplit > 1u && !ctr_buf) {
     const size_t n = (size_t)total_rows * nb;
     AFF_BLAUNCH(splitk_reduce_kernel, dim3((uint32_t)((n + 255u) / 256u)), dim3(256), 0, st, ws, Y,
@@ -6223,6 +6973,21 @@ bool batch_gemm_fp8_grouped_b32_q8_hip(const uint8_t* W, const uint8_t* Ws, cons
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
   const bool nt_load = narrow && aff::dense_nt_load_enabled();
   const uint32_t group_m = gemm_swizzle_group_m();
+  const bool x_align16 =
+      ((reinterpret_cast<uintptr_t>(Xp) & 15u) == 0u) && ((group_dim & 15u) == 0u);
+  const bool direct_b =
+      narrow && preshuffled && !nt_load && x_align16 && fp8_direct_b_enabled();
+  if (direct_b) {
+    if (full) {
+      AFF_BLAUNCH((batch_gemm_fp8_grouped_b32_ps_direct_b_kernel<true, true>), grid,
+                  dim3(mw * kWave), 0, st, W, Ws, Xp, Sx, dst, nullptr, ctr_buf, Q8, Qs, ng, rank,
+                  group_dim, nb, sc_cols, sx_cols, m_tiles_per_grp, ck, group_m);
+    } else {
+      AFF_BLAUNCH((batch_gemm_fp8_grouped_b32_ps_direct_b_kernel<false, true>), grid,
+                  dim3(mw * kWave), 0, st, W, Ws, Xp, Sx, dst, nullptr, ctr_buf, Q8, Qs, ng, rank,
+                  group_dim, nb, sc_cols, sx_cols, m_tiles_per_grp, ck, group_m);
+    }
+  } else {
 #define AFF_GEMM_GB32Q_MTW(f, ps, nt_, mw_, fk_, mtw_, ntl_)                                       \
   AFF_BLAUNCH((batch_gemm_fp8_grouped_b32_kernel<f, ps, nt_, mw_, fk_, mtw_, ntl_, true>), grid,   \
               dim3(mw_ * kWave), 0, st, W, Ws, Xp, Sx, dst, nullptr, ctr_buf, Q8, Qs, ng, rank,    \
@@ -6255,6 +7020,7 @@ bool batch_gemm_fp8_grouped_b32_q8_hip(const uint8_t* W, const uint8_t* Ws, cons
 #undef AFF_GEMM_GB32Q_MODE
 #undef AFF_GEMM_GB32Q
 #undef AFF_GEMM_GB32Q_MTW
+  }
   return true;
 }
 
@@ -6342,6 +7108,19 @@ void batch_gemm_fp8_b32_hip(const uint8_t* W, const uint8_t* S, const uint8_t* X
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
   const bool nt_load = narrow && aff::dense_nt_load_enabled();
   const uint32_t group_m = gemm_swizzle_group_m();
+  const bool direct_b = narrow && preshuffled && !nt_load && fp8_direct_b_enabled();
+  if (direct_b) {
+    const bool full_db = full && ((sx_ld & 3u) == 0u) && (((uintptr_t)Sx & 3u) == 0u);
+    if (full_db) {
+      AFF_BLAUNCH(batch_gemm_fp8_b32_ps_direct_b_kernel<true>, grid, dim3(mw * kWave), 0, st, W, S,
+                  X, Sx, dst, final_y, ctr_buf, rows, cols, nb, sc_cols, sx_cols, x_ld, sx_ld,
+                  w_row_off, ck, group_m);
+    } else {
+      AFF_BLAUNCH(batch_gemm_fp8_b32_ps_direct_b_kernel<false>, grid, dim3(mw * kWave), 0, st, W,
+                  S, X, Sx, dst, final_y, ctr_buf, rows, cols, nb, sc_cols, sx_cols, x_ld, sx_ld,
+                  w_row_off, ck, group_m);
+    }
+  } else {
 #define AFF_GEMM_B32_MTW(f, ps, nt_, mw_, fk_, mtw_, ntl_)                                        \
   AFF_BLAUNCH((batch_gemm_fp8_b32_kernel<f, ps, nt_, mw_, fk_, mtw_, ntl_, true>), grid,          \
               dim3(mw_ * kWave), 0, st, W, S, X, Sx, dst, final_y, ctr_buf, rows, cols, nb,       \
@@ -6374,6 +7153,7 @@ void batch_gemm_fp8_b32_hip(const uint8_t* W, const uint8_t* S, const uint8_t* X
 #undef AFF_GEMM_B32_FK
 #undef AFF_GEMM_B32
 #undef AFF_GEMM_B32_MTW
+  }
   if (ksplit > 1u && !ctr_buf) {
     const size_t n = (size_t)rows * nb;
     AFF_BLAUNCH(splitk_reduce_kernel, dim3((uint32_t)((n + 255u) / 256u)), dim3(256), 0, st, ws, Y,

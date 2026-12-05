@@ -1161,9 +1161,298 @@ int test_mxfp4_preshuffle_bit_exact(int dev) {
   return 0;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Test 5: Track 68B AFF_MXFP4_PS_DIRECT_B=1 vs 0 and AFF_MOE_GU_Z_OUTER=1 vs 0 (memcmp == 0)
+// ------------------------------------------------------------------------------------------------
+int test_mxfp4_ps_direct_b_and_z_outer_env_offline() {
+  auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+    const char* v = std::getenv(k);
+    return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string{});
+  };
+  const char* keys[] = {
+      "AFF_MXFP4_PS_DIRECT_B",
+      "AFF_Q2_DIRECT_B",
+      "AFF_MOE_GU_Z_OUTER",
+      "AFF_SWIGLU_NARROW_TOK",
+  };
+  std::vector<std::pair<bool, std::string>> saved;
+  for (const char* k : keys) saved.push_back(save_env(k));
+  struct Restore {
+    const char* const* keys;
+    std::vector<std::pair<bool, std::string>> saved;
+    ~Restore() {
+      for (size_t i = 0; i < saved.size(); ++i) {
+        if (saved[i].first) ::setenv(keys[i], saved[i].second.c_str(), 1);
+        else ::unsetenv(keys[i]);
+      }
+    }
+  } guard{keys, saved};
+
+  for (const char* k : keys) ::unsetenv(k);
+  CHECK(!aff::expert_mxfp4_ps_direct_b_enabled(), "AFF_MXFP4_PS_DIRECT_B must default OFF");
+  CHECK(!aff::expert_q2_direct_b_enabled(), "AFF_Q2_DIRECT_B must default OFF");
+  CHECK(!aff::moe_gu_z_outer_enabled(), "AFF_MOE_GU_Z_OUTER must default OFF");
+  CHECK(aff::swiglu_narrow_tok_enabled(), "AFF_SWIGLU_NARROW_TOK must default ON");
+
+  for (const char* k : keys) ::setenv(k, "0", 1);
+  CHECK(!aff::expert_mxfp4_ps_direct_b_enabled(), "AFF_MXFP4_PS_DIRECT_B=0 must disable");
+  CHECK(!aff::expert_q2_direct_b_enabled(), "AFF_Q2_DIRECT_B=0 must disable");
+  CHECK(!aff::moe_gu_z_outer_enabled(), "AFF_MOE_GU_Z_OUTER=0 must disable");
+  CHECK(!aff::swiglu_narrow_tok_enabled(), "AFF_SWIGLU_NARROW_TOK=0 must disable");
+
+  for (const char* k : keys) ::setenv(k, "1", 1);
+  CHECK(aff::expert_mxfp4_ps_direct_b_enabled(), "AFF_MXFP4_PS_DIRECT_B=1 must enable");
+  CHECK(aff::expert_q2_direct_b_enabled(), "AFF_Q2_DIRECT_B=1 must enable");
+  CHECK(aff::moe_gu_z_outer_enabled(), "AFF_MOE_GU_Z_OUTER=1 must enable");
+  CHECK(aff::swiglu_narrow_tok_enabled(), "AFF_SWIGLU_NARROW_TOK=1 must enable");
+
+  std::printf("PASS: track68b_env_defaults (PS_DIRECT_B, Q2_DIRECT_B, GU_Z_OUTER, SWIGLU_NARROW_TOK)\n");
+  return 0;
+}
+
+int test_mxfp4_ps_direct_b_and_z_outer(int dev) {
+  CHECK_HIP(hipSetDevice(dev));
+
+  auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+    const char* v = std::getenv(k);
+    return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string{});
+  };
+  struct EnvGuard {
+    bool prev_cg;
+    uint32_t prev_rc;
+    std::pair<bool, std::string> db, zo, v2, ch, pm;
+    ~EnvGuard() {
+      aff::expert_set_plane_layout_colgroup(prev_cg);
+      aff::expert_set_recon_tiles(prev_rc);
+      aff::expert_set_mxfp4_preshuffle(-1);
+      auto put = [](const char* k, const std::pair<bool, std::string>& s) {
+        if (s.first) ::setenv(k, s.second.c_str(), 1);
+        else ::unsetenv(k);
+      };
+      put("AFF_MXFP4_PS_DIRECT_B", db);
+      put("AFF_MOE_GU_Z_OUTER", zo);
+      put("AFF_EXPERT_DECODE_V2", v2);
+      put("AFF_GFX12_CACHE_HINTS", ch);
+      put("AFF_POOLED_MALL_MULTI", pm);
+    }
+  } guard{
+      aff::expert_planes_are_colgroup_major(),
+      aff::expert_recon_tiles(),
+      save_env("AFF_MXFP4_PS_DIRECT_B"),
+      save_env("AFF_MOE_GU_Z_OUTER"),
+      save_env("AFF_EXPERT_DECODE_V2"),
+      save_env("AFF_GFX12_CACHE_HINTS"),
+      save_env("AFF_POOLED_MALL_MULTI"),
+  };
+
+  aff::expert_set_plane_layout_colgroup(true);
+  aff::expert_set_mxfp4_preshuffle(1);
+  aff::expert_set_recon_tiles(0u);
+  ::setenv("AFF_POOLED_MALL_MULTI", "1", 1);
+
+  struct Shape {
+    uint32_t rows;
+    uint32_t cols;
+  };
+  const Shape shapes[] = {
+      {144u, 1024u},
+      {128u, 2048u},
+      {144u, 5120u},
+  };
+  const uint32_t nt_list[] = {1u, 5u, 8u, 15u, 16u};
+  constexpr uint32_t max_nt = 32u;
+  constexpr uint32_t chunk_tok = 64u;
+  const float wscale = 0.75f;
+
+  for (const Shape& sh : shapes) {
+    const uint32_t rows = sh.rows;
+    const uint32_t cols = sh.cols;
+    const uint32_t sc_cols = cols / 128u;
+
+    const aff::ExpertGeometry geom{cols, rows, aff::AFF_MXFP4, aff::AFF_MXFP4, aff::AFF_MXFP4};
+    aff::AffLayerDesc L{};
+    L.stride = aff::compute_expert_layout(geom, L.gate, L.up, L.down);
+    CHECK(L.stride > 0u, "compute_expert_layout failed for %ux%u", rows, cols);
+
+    std::vector<uint8_t> raw(L.stride, 0u);
+    pack_synthetic_mxfp4(rows, cols, 23u, raw.data() + L.gate.data_off, raw.data() + L.gate.scale_off);
+    pack_synthetic_mxfp4(rows, cols, 61u, raw.data() + L.up.data_off, raw.data() + L.up.scale_off);
+    pack_synthetic_mxfp4(cols, rows, 97u, raw.data() + L.down.data_off, raw.data() + L.down.scale_off);
+
+    std::vector<uint8_t> tr_ps = raw, scratch;
+    aff::expert_transpose_planes_host(tr_ps.data(), L, scratch, 1u);
+
+    std::vector<uint8_t> h_x8(static_cast<size_t>(chunk_tok) * cols);
+    std::vector<float> h_xs(static_cast<size_t>(chunk_tok) * sc_cols);
+    for (uint32_t t = 0; t < chunk_tok; ++t) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        const uint32_t sign = ((t * 5u + c * 7u) & 1u) << 7;
+        const uint32_t ex = 4u + ((t * 3u + c * 5u) % 7u);
+        const uint32_t mn = (t * 9u + c * 3u) & 7u;
+        h_x8[static_cast<size_t>(t) * cols + c] = static_cast<uint8_t>(sign | (ex << 3) | mn);
+      }
+      for (uint32_t kb = 0; kb < sc_cols; ++kb) {
+        h_xs[static_cast<size_t>(t) * sc_cols + kb] =
+            0.25f + 0.125f * static_cast<float>((t * 5u + kb * 3u) % 7u);
+      }
+    }
+    std::vector<uint32_t> h_tok(max_nt);
+    for (uint32_t i = 0; i < max_nt; ++i) h_tok[i] = (i * 11u + 3u) % chunk_tok;
+
+    uint8_t *d_slab = nullptr, *d_x8 = nullptr;
+    float *d_xs = nullptr, *d_yg_ref = nullptr, *d_yu_ref = nullptr, *d_yg_got = nullptr,
+          *d_yu_got = nullptr;
+    uint32_t* d_tok = nullptr;
+    aff::ExpertTile *d_tg = nullptr, *d_tu = nullptr;
+    const size_t y_bytes_max = static_cast<size_t>(rows) * max_nt * sizeof(float);
+
+    CHECK_HIP(hipMalloc(&d_slab, tr_ps.size()));
+    CHECK_HIP(hipMalloc(&d_x8, h_x8.size()));
+    CHECK_HIP(hipMalloc(&d_xs, h_xs.size() * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_tok, h_tok.size() * sizeof(uint32_t)));
+    CHECK_HIP(hipMalloc(&d_yg_ref, y_bytes_max));
+    CHECK_HIP(hipMalloc(&d_yu_ref, y_bytes_max));
+    CHECK_HIP(hipMalloc(&d_yg_got, y_bytes_max));
+    CHECK_HIP(hipMalloc(&d_yu_got, y_bytes_max));
+    CHECK_HIP(hipMalloc(&d_tg, 4u * sizeof(aff::ExpertTile)));
+    CHECK_HIP(hipMalloc(&d_tu, 4u * sizeof(aff::ExpertTile)));
+
+    CHECK_HIP(hipMemcpy(d_slab, tr_ps.data(), tr_ps.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_x8, h_x8.data(), h_x8.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_tok, h_tok.data(), h_tok.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+    std::vector<uint8_t> ref_g(y_bytes_max), ref_u(y_bytes_max), got_g(y_bytes_max),
+        got_u(y_bytes_max);
+
+    for (int buf_v2 : {0, 1}) {
+      ::setenv("AFF_EXPERT_DECODE_V2", buf_v2 ? "1" : "0", 1);
+      ::setenv("AFF_GFX12_CACHE_HINTS", buf_v2 ? "1" : "0", 1);
+
+      for (uint32_t nt : nt_list) {
+        for (bool use_tok : {false, true}) {
+          for (bool y_bf16 : {false, true}) {
+            const uint32_t ld_base = use_tok ? 16u : nt;
+            const size_t y_bytes =
+                static_cast<size_t>(rows) * ld_base * (y_bf16 ? sizeof(uint16_t) : sizeof(float));
+            const uint32_t ld =
+                ld_base | ((nt == 5u || nt == 16u) ? aff::kExpertTileCachePooledBit : 0u);
+            for (bool use_tiles2 : {false, true}) {
+              auto run_cfg = [&](int direct_b, int z_outer, void* yg, void* yu,
+                                 std::vector<uint8_t>& out_g, std::vector<uint8_t>& out_u) -> int {
+                ::setenv("AFF_MXFP4_PS_DIRECT_B", direct_b ? "1" : "0", 1);
+                ::setenv("AFF_MOE_GU_Z_OUTER", z_outer ? "1" : "0", 1);
+
+                aff::ExpertTile hg{};
+                hg.data = d_slab + L.gate.data_off;
+                hg.fields = d_slab + L.gate.scale_off;
+                hg.tok = use_tok ? d_tok : nullptr;
+                hg.y = yg;
+                hg.nt = nt;
+                hg.ld = ld;
+
+                aff::ExpertTile hu{};
+                hu.data = d_slab + L.up.data_off;
+                hu.fields = d_slab + L.up.scale_off;
+                hu.tok = use_tok ? d_tok : nullptr;
+                hu.y = yu;
+                hu.nt = nt;
+                hu.ld = ld;
+
+                CHECK_HIP(hipMemset(yg, 0x2A, y_bytes));
+                CHECK_HIP(hipMemcpy(d_tg, &hg, sizeof(hg), hipMemcpyHostToDevice));
+                if (use_tiles2) {
+                  CHECK_HIP(hipMemset(yu, 0x55, y_bytes));
+                  CHECK_HIP(hipMemcpy(d_tu, &hu, sizeof(hu), hipMemcpyHostToDevice));
+                }
+                aff::expert_gemm_wmma_hip(d_tg, 1u, nt, d_x8, d_xs, nullptr, rows, cols, wscale,
+                                          nullptr, y_bf16, false, use_tiles2 ? d_tu : nullptr,
+                                          aff::AFF_MXFP4);
+                CHECK_HIP(hipDeviceSynchronize());
+                CHECK_HIP(hipGetLastError());
+                CHECK_HIP(hipMemcpy(out_g.data(), yg, y_bytes, hipMemcpyDeviceToHost));
+                if (use_tiles2) {
+                  CHECK_HIP(hipMemcpy(out_u.data(), yu, y_bytes, hipMemcpyDeviceToHost));
+                }
+                return 0;
+              };
+
+              if (run_cfg(0, 0, d_yg_ref, d_yu_ref, ref_g, ref_u) != 0) return 1;
+              if (run_cfg(1, 0, d_yg_got, d_yu_got, got_g, got_u) != 0) return 1;
+              CHECK(std::memcmp(ref_g.data(), got_g.data(), y_bytes) == 0,
+                    "PS_DIRECT_B=1 vs 0 gate mismatch rows=%u cols=%u nt=%u tok=%d bf16=%d v2=%d t2=%d",
+                    rows, cols, nt, use_tok ? 1 : 0, y_bf16 ? 1 : 0, buf_v2, use_tiles2 ? 1 : 0);
+              if (use_tiles2) {
+                CHECK(std::memcmp(ref_u.data(), got_u.data(), y_bytes) == 0,
+                      "PS_DIRECT_B=1 vs 0 up mismatch rows=%u cols=%u nt=%u tok=%d bf16=%d v2=%d",
+                      rows, cols, nt, use_tok ? 1 : 0, y_bf16 ? 1 : 0, buf_v2);
+                if (run_cfg(1, 1, d_yg_got, d_yu_got, got_g, got_u) != 0) return 1;
+                CHECK(std::memcmp(ref_g.data(), got_g.data(), y_bytes) == 0,
+                      "PS_DIRECT_B=1+Z_OUTER=1 gate mismatch rows=%u cols=%u nt=%u tok=%d bf16=%d v2=%d",
+                      rows, cols, nt, use_tok ? 1 : 0, y_bf16 ? 1 : 0, buf_v2);
+                CHECK(std::memcmp(ref_u.data(), got_u.data(), y_bytes) == 0,
+                      "PS_DIRECT_B=1+Z_OUTER=1 up mismatch rows=%u cols=%u nt=%u tok=%d bf16=%d v2=%d",
+                      rows, cols, nt, use_tok ? 1 : 0, y_bf16 ? 1 : 0, buf_v2);
+              }
+            }
+          }
+        }
+      }
+
+      // Multi-tile with nt=0 empty pad tiles + tiles2 (both nt<=16 DIRECT_B and nt=20 NT=2).
+      for (uint32_t nt_b : {15u, 20u}) {
+        const uint32_t nt_a = 5u;
+        const uint32_t ld_tot = nt_a + nt_b;
+        const size_t y_bytes = static_cast<size_t>(rows) * ld_tot * sizeof(uint16_t);
+        auto run_multi = [&](int direct_b, int z_outer, void* yg, void* yu,
+                             std::vector<uint8_t>& out_g, std::vector<uint8_t>& out_u) -> int {
+          ::setenv("AFF_MXFP4_PS_DIRECT_B", direct_b ? "1" : "0", 1);
+          ::setenv("AFF_MOE_GU_Z_OUTER", z_outer ? "1" : "0", 1);
+          aff::ExpertTile hg[4]{};
+          aff::ExpertTile hu[4]{};
+          hg[0] = {d_slab + L.gate.data_off, d_slab + L.gate.scale_off, nullptr, d_tok, yg, nt_a,
+                   ld_tot | aff::kExpertTileCachePooledBit};
+          hg[2] = {d_slab + L.gate.data_off, d_slab + L.gate.scale_off, nullptr, d_tok + nt_a,
+                   static_cast<uint16_t*>(yg) + nt_a, nt_b, ld_tot};
+          hu[0] = {d_slab + L.up.data_off, d_slab + L.up.scale_off, nullptr, d_tok, yu, nt_a,
+                   ld_tot | aff::kExpertTileCachePooledBit};
+          hu[2] = {d_slab + L.up.data_off, d_slab + L.up.scale_off, nullptr, d_tok + nt_a,
+                   static_cast<uint16_t*>(yu) + nt_a, nt_b, ld_tot};
+          CHECK_HIP(hipMemset(yg, 0x11, y_bytes));
+          CHECK_HIP(hipMemset(yu, 0x22, y_bytes));
+          CHECK_HIP(hipMemcpy(d_tg, hg, sizeof(hg), hipMemcpyHostToDevice));
+          CHECK_HIP(hipMemcpy(d_tu, hu, sizeof(hu), hipMemcpyHostToDevice));
+          aff::expert_gemm_wmma_hip(d_tg, 4u, std::max(nt_a, nt_b), d_x8, d_xs, nullptr, rows,
+                                    cols, wscale, nullptr, true, false, d_tu, aff::AFF_MXFP4);
+          CHECK_HIP(hipDeviceSynchronize());
+          CHECK_HIP(hipGetLastError());
+          CHECK_HIP(hipMemcpy(out_g.data(), yg, y_bytes, hipMemcpyDeviceToHost));
+          CHECK_HIP(hipMemcpy(out_u.data(), yu, y_bytes, hipMemcpyDeviceToHost));
+          return 0;
+        };
+        if (run_multi(0, 0, d_yg_ref, d_yu_ref, ref_g, ref_u) != 0) return 1;
+        if (run_multi(1, 1, d_yg_got, d_yu_got, got_g, got_u) != 0) return 1;
+        CHECK(std::memcmp(ref_g.data(), got_g.data(), y_bytes) == 0,
+              "MXFP4 multi-tile padded Z_OUTER gate mismatch rows=%u cols=%u nt_b=%u v2=%d",
+              rows, cols, nt_b, buf_v2);
+        CHECK(std::memcmp(ref_u.data(), got_u.data(), y_bytes) == 0,
+              "MXFP4 multi-tile padded Z_OUTER up mismatch rows=%u cols=%u nt_b=%u v2=%d",
+              rows, cols, nt_b, buf_v2);
+      }
+    }
+
+    void* to_free[] = {d_slab, d_x8, d_xs, d_tok, d_yg_ref, d_yu_ref, d_yg_got, d_yu_got, d_tg, d_tu};
+    for (void* p : to_free) (void)hipFree(p);
+  }
+
+  std::printf("PASS: mxfp4_ps_direct_b_and_z_outer (memcmp==0 cols=1024/2048/5120 nt=1,5,8,15,16,20 tiles2+padded)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
+  if (test_mxfp4_ps_direct_b_and_z_outer_env_offline() != 0) return 1;
   if (test_mxfp4_transpose_and_shard() != 0) return 1;
 
   int n_dev = 0;
@@ -1181,6 +1470,7 @@ int main() {
   if (test_mxfp4_wmma_accuracy(devs[0]) != 0) return 1;
   if (test_mxfp4_moe_plan_and_multitile(devs[0]) != 0) return 1;
   if (test_mxfp4_preshuffle_bit_exact(devs[0]) != 0) return 1;
+  if (test_mxfp4_ps_direct_b_and_z_outer(devs[0]) != 0) return 1;
   std::printf("PASS: test_mxfp4_kernels\n");
   return 0;
 }

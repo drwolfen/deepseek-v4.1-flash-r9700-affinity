@@ -656,6 +656,7 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
   const auto prev_scale = save_env("AFF_PLC_CLASS_GAIN_SCALE");
   const auto prev_cd = save_env("AFF_PLC_COOLDOWN_STEPS");
   const auto prev_refill = save_env("AFF_LOAN_REFILL_STRIDE");
+  const auto prev_cold_burst = save_env("AFF_LOAN_COLD_BURST");
   auto restore_envs = [&]() {
     auto put = [](const char* name, const std::pair<bool, std::string>& s) {
       if (s.first) ::setenv(name, s.second.c_str(), 1);
@@ -667,6 +668,7 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
     put("AFF_PLC_CLASS_GAIN_SCALE", prev_scale);
     put("AFF_PLC_COOLDOWN_STEPS", prev_cd);
     put("AFF_LOAN_REFILL_STRIDE", prev_refill);
+    put("AFF_LOAN_COLD_BURST", prev_cold_burst);
   };
   ::setenv("AFF_VRAM_LOAN", "1", 1);
   ::setenv("AFF_LOAN_MULTI_CLASS", "1", 1);
@@ -674,6 +676,7 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
   ::setenv("AFF_PLC_CLASS_GAIN_SCALE", "1", 1);
   ::unsetenv("AFF_PLC_COOLDOWN_STEPS");
   ::setenv("AFF_LOAN_REFILL_STRIDE", "1000000", 1);
+  ::setenv("AFF_LOAN_COLD_BURST", "0", 1);
 
   const size_t R = devs.size();
   struct LoanBufGuard {
@@ -2651,6 +2654,400 @@ int check_l20_split_kv_tail_q_only_parity() {
   return 0;
 }
 
+int check_v680_loan_cold_burst_per_class_and_tp2_pairing() {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+
+  auto save_env = [](const char* name) -> std::pair<bool, std::string> {
+    const char* v = std::getenv(name);
+    return {v != nullptr, v ? std::string(v) : std::string()};
+  };
+  const char* kEnvNames[] = {
+      "AFF_VRAM_LOAN",
+      "AFF_LOAN_MULTI_CLASS",
+      "AFF_LOAN_YIELD_PRIMARY",
+      "AFF_LOAN_COLD_BURST",
+      "AFF_LOAN_COLD_STRIDE",
+      "AFF_LOAN_COLD_BURST_ADMIT",
+      "AFF_LOAN_COLD_MAX_MIB_PER_PASS",
+      "AFF_LOAN_PER_CLASS_CAND",
+      "AFF_LOAN_PAIR_SYMMETRIC",
+      "AFF_MOVER_SKIP_LOANED",
+      "AFF_PLC_CLASS_GAIN_SCALE",
+      "AFF_BONUS_SLAB",
+  };
+  std::vector<std::pair<bool, std::string>> saved_envs;
+  for (const char* name : kEnvNames) saved_envs.push_back(save_env(name));
+  auto restore_envs = [&]() {
+    for (size_t i = 0; i < saved_envs.size(); ++i) {
+      if (saved_envs[i].first) ::setenv(kEnvNames[i], saved_envs[i].second.c_str(), 1);
+      else ::unsetenv(kEnvNames[i]);
+    }
+  };
+
+  // Part 1 & 2: Multi-class cold burst (stride=2, burst=2, !yield_primary, MiB/pass window cap),
+  // per-class cand cache (> 256 global experts), and per-class evict_tick while another class
+  // still has free slots.
+  {
+    TempFileGuard tmp;
+    tmp.path = "/tmp/aff_v680_loan_mc_" + std::to_string((long)::getpid()) + ".aff";
+
+    const uint32_t n_layer = 4u, n_expert = 116u, k = 1u;
+    const uint64_t hidden = 4096u, inter = 1024u;
+    const std::vector<aff::ExpertGeometry> geoms = {
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_MXFP4},
+        {hidden, inter, aff::AFF_MXFP4, aff::AFF_MXFP4, aff::AFF_MXFP4},
+    };
+    std::vector<float> prof;
+    write_elastic_test_aff_geoms(tmp.path, geoms, n_expert, &prof, /*interleave_profile=*/true);
+
+    aff::AffReader rd;
+    std::string err;
+    assert(rd.open(tmp.path, &err));
+
+    aff::Codebook cb;
+    cb.pair = 4u;
+    cb.variants = 2u;
+    cb.k = 1024u;
+    cb.v.assign((size_t)cb.variants * cb.k * cb.pair, 0.5f);
+
+    ::setenv("AFF_VRAM_LOAN", "1", 1);
+    ::setenv("AFF_LOAN_MULTI_CLASS", "1", 1);
+    ::setenv("AFF_LOAN_YIELD_PRIMARY", "1", 1);
+    ::setenv("AFF_LOAN_COLD_BURST", "1", 1);
+    ::setenv("AFF_LOAN_COLD_STRIDE", "2", 1);
+    ::setenv("AFF_LOAN_COLD_BURST_ADMIT", "2", 1);
+    ::setenv("AFF_LOAN_PER_CLASS_CAND", "1", 1);
+    ::setenv("AFF_LOAN_PAIR_SYMMETRIC", "1", 1);
+    ::setenv("AFF_MOVER_SKIP_LOANED", "1", 1);
+    ::setenv("AFF_PLC_CLASS_GAIN_SCALE", "0", 1);
+    ::setenv("AFF_BONUS_SLAB", "0", 1);
+
+    const size_t R = devs.size();
+    aff::StaticPlacement sp;
+    sp.set_rank_plan(devs.data(), R);
+    sp.reserve_shadow_slots(16u);
+    sp.set_driver_headroom_mib(64.0);
+    const double mc_budget = (R > 1u) ? 0.08 : 0.16;
+    assert(sp.init(&rd, cb, mc_budget, n_layer, n_expert, /*batch_tok=*/2u, k, &err));
+
+    std::vector<hipStream_t> comp_st(R, nullptr);
+    std::vector<void*> comp_ptrs(R, nullptr);
+    std::vector<float*> d_x(R, nullptr), d_block(R, nullptr);
+    std::vector<const float*> dx_ro(R, nullptr);
+    for (size_t d = 0; d < R; ++d) {
+      assert(hipSetDevice(devs[d]) == hipSuccess);
+      assert(hipStreamCreateWithFlags(&comp_st[d], hipStreamNonBlocking) == hipSuccess);
+      comp_ptrs[d] = (void*)comp_st[d];
+      assert(hipMalloc(&d_x[d], hidden * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_block[d], hidden * sizeof(float)) == hipSuccess);
+      assert(hipMemset(d_x[d], 0, hidden * sizeof(float)) == hipSuccess);
+      dx_ro[d] = d_x[d];
+    }
+    sp.set_compute_streams(comp_ptrs.data(), R);
+
+    std::vector<uint64_t> lstrides(n_layer, 0ull);
+    for (uint32_t l = 0; l < n_layer; ++l) lstrides[l] = sp.pool_out_stride(l);
+    aff::HostExpertPool pool;
+    assert(pool.init(&rd, /*budget_bytes=*/(2816ull << 20),
+                     [](void*, uint32_t, uint32_t) { return true; }, nullptr, n_layer, n_expert,
+                     &err, &aff::StaticPlacement::pool_tf, &sp, sp.pool_out_stride(), 0u, 0u,
+                     lstrides.data()));
+    assert(sp.set_host_pool(&pool));
+    assert(sp.pool_full());
+
+    aff::PlacementEngineConfig ecfg;
+    ecfg.strategy = aff::PlacementEngineConfig::Strategy::Demand;
+    ecfg.heat.hysteresis = 1.6f;
+    ecfg.heat.min_gain = 3.0f;
+    ecfg.moves_per_tick = 2u;
+    assert(sp.placement_engine_init(&pool, ecfg, &err));
+
+    const uint64_t s0 = (sp.pool_out_stride(0u) / R + 255ull) & ~255ull;
+    const uint64_t s2 = (sp.pool_out_stride(3u) / R + 255ull) & ~255ull;
+    assert(s0 > 0ull && s0 < s2);
+
+    // Carve 6 exact class-0 slots and 1 class-2 slot per card using separate gapped slices.
+    constexpr size_t kNumRanges = 7u;
+    const size_t range_lens[kNumRanges] = {
+        (size_t)(s0 + 512ull), (size_t)(s0 + 512ull), (size_t)(s2 + 512ull),
+        (size_t)(s0 + 512ull), (size_t)(s0 + 512ull), (size_t)(s0 + 512ull),
+        (size_t)(s0 + 512ull),
+    };
+    const size_t gap = 1024u;
+    size_t buf_bytes = 0u;
+    for (size_t rl : range_lens) buf_bytes += rl + gap;
+    std::vector<void*> loan_buf(R, nullptr);
+    for (size_t d = 0; d < R; ++d) {
+      assert(hipSetDevice(devs[d]) == hipSuccess);
+      assert(hipMalloc(&loan_buf[d], buf_bytes) == hipSuccess);
+      std::vector<aff::StaticPlacement::LoanRange> lr(kNumRanges);
+      uintptr_t p = reinterpret_cast<uintptr_t>(loan_buf[d]);
+      for (size_t ri = 0; ri < kNumRanges; ++ri) {
+        p = (p + 255u) & ~uintptr_t(255u);
+        lr[ri] = {reinterpret_cast<void*>(p), range_lens[ri]};
+        p += range_lens[ri] + gap;
+      }
+      assert(sp.set_vram_loan_ranges(d, lr.data(), lr.size()));
+    }
+    const size_t c0_slots = sp.loan_cls_free_count(0u, 0u);
+    const size_t c2_slots = sp.loan_cls_free_count(0u, 2u);
+    assert(c0_slots >= 4u && c2_slots >= 1u);
+    sp.mark_vram_loan_eligible(true);
+
+    // Cap each n_layer=4 window to 2 * s0 bytes so cold burst admits <= 2 slots/pass.
+    const uint64_t cap_mib = std::max<uint64_t>(1ull, (2ull * s0 + (1ull << 20) - 1ull) >> 20);
+    assert(s0 > (1ull << 20));
+    assert((cap_mib << 20) >= 2ull * s0 && (cap_mib << 20) < 3ull * s0);
+    const std::string cap_mib_str = std::to_string(cap_mib);
+    ::setenv("AFF_LOAN_COLD_MAX_MIB_PER_PASS", cap_mib_str.c_str(), 1);
+
+    uint32_t res_c0 = UINT32_MAX, prim_e1 = UINT32_MAX, prim_e2 = UINT32_MAX;
+    std::vector<uint32_t> pool_c0, pool_c1, pool_c2;
+    for (uint32_t e = 0; e < n_expert; ++e) {
+      if (sp.resident(0u, e)) {
+        if (res_c0 == UINT32_MAX) res_c0 = e;
+      } else {
+        if (prim_e1 == UINT32_MAX) prim_e1 = e;
+        else if (prim_e2 == UINT32_MAX) prim_e2 = e;
+        else pool_c0.push_back(e);
+      }
+      if (!sp.resident(1u, e)) pool_c0.push_back(n_expert + e);
+      if (!sp.resident(2u, e)) pool_c1.push_back(2u * n_expert + e);
+      if (!sp.resident(3u, e)) pool_c2.push_back(3u * n_expert + e);
+    }
+    assert(res_c0 != UINT32_MAX && prim_e1 != UINT32_MAX && prim_e2 != UINT32_MAX);
+    assert(pool_c0.size() > 200u && pool_c1.size() > 100u && pool_c2.size() > 10u);
+    assert(pool_c0.size() + pool_c1.size() > 260u);
+
+    const uint32_t n_total = n_layer * n_expert;
+    std::vector<float> seed(n_total, 0.0f);
+    // Keep prim_e1/2 above hysteresis min_gain (3.0) for Demand promotion, but below initial
+    // pooled loan candidates (20.0) so prim_e2 is not temporarily loaned and reclaimed mid-window.
+    seed[prim_e1] = 10.0f;
+    seed[prim_e2] = 10.0f;
+    for (size_t i = 0; i < 8u; ++i) seed[pool_c0[i]] = 20.0f;
+    sp.seed_heat(seed.data(), n_total);
+
+    auto dispatch_one = [&](uint32_t layer, uint32_t e) {
+      const float w = 1.0f;
+      uint8_t handled = 0u;
+      const uint32_t taken = sp.run_batch_device(layer, &e, &w, 1u, 1u, dx_ro.data(),
+                                                 d_block.data(), 1u, (uint32_t)hidden,
+                                                 (uint32_t)inter, 7.0f, comp_ptrs.data(),
+                                                 &handled, nullptr);
+      assert(taken == (uint32_t)R && handled == 1u);
+      for (size_t d = 0; d < R; ++d) {
+        assert(hipSetDevice(devs[d]) == hipSuccess);
+        assert(hipDeviceSynchronize() == hipSuccess);
+      }
+    };
+
+    // Tick 1 (odd): starts primary copy of prim_e1; loan_tick_admit skips on cold stride 2.
+    dispatch_one(0u, prim_e1);
+    assert(sp.loan_active_count(0u) == 0u);
+    // Tick 2 (even): starts primary copy of prim_e2 (primary_copying=true during loan_tick_admit);
+    // AFF_LOAN_COLD_BURST=1 must still cold-fill 2 slots despite AFF_LOAN_YIELD_PRIMARY=1.
+    dispatch_one(0u, prim_e2);
+    assert(sp.loan_active_count(0u) == 2u);
+    assert(sp.loan_cold_window_bytes(0u) == 2ull * s0);
+    // Ticks 3..4 (same n_layer=4 window): byte cap blocks further cold-fill in window 1.
+    dispatch_one(0u, res_c0);
+    dispatch_one(0u, res_c0);
+    assert(sp.loan_active_count(0u) == 2u);
+    // Ticks 5..6 (window 2): admits 2 more class-0 slots.
+    dispatch_one(0u, res_c0);
+    dispatch_one(0u, res_c0);
+    assert(sp.loan_active_count(0u) == 4u);
+
+    // Raise cap and finish filling all class-0 slots while keeping class-2 empty (heat==0).
+    ::setenv("AFF_LOAN_COLD_MAX_MIB_PER_PASS", "96", 1);
+    for (int t = 0; t < 10 && sp.loan_cls_free_count(0u, 0u) > 0u; ++t) {
+      dispatch_one(0u, res_c0);
+    }
+    assert(sp.loan_cls_free_count(0u, 0u) == 0u);
+    assert(sp.loan_cls_free_count(0u, 2u) == c2_slots);
+
+    // Per-class evict_tick must fire for full class 0 even though class 2 still has free slots.
+    const uint32_t hot_c0 = pool_c0[10u];
+    seed[hot_c0] = 200.0f;
+    sp.seed_heat(seed.data(), n_total);
+    const uint64_t ev_before = sp.engine_stats().loan_evicts;
+    for (int t = 0; t < 68 && sp.engine_stats().loan_evicts == ev_before; ++t) {
+      dispatch_one(0u, res_c0);
+    }
+    assert(sp.engine_stats().loan_evicts > ev_before);
+    dispatch_one(0u, res_c0);
+    assert((sp.plc_at(0u, hot_c0 / n_expert, hot_c0 % n_expert) & 1ull) == 1ull);
+    assert(sp.loan_cls_free_count(0u, 2u) == c2_slots);
+
+    // Per-class cand cache: >256 hotter class-0/1 experts must NOT starve class-2 admission.
+    for (uint32_t idx : pool_c0) {
+      if (idx != prim_e1 && idx != prim_e2 && seed[idx] == 0.0f) seed[idx] = 200.0f;
+    }
+    for (uint32_t idx : pool_c1) seed[idx] = 150.0f;
+    for (uint32_t idx : pool_c2) seed[idx] = 10.0f;
+    const uint32_t hot_c2 = pool_c2[0u];
+    seed[hot_c2] = 25.0f;
+    sp.seed_heat(seed.data(), n_total);
+    for (int t = 0; t < 72 && sp.loan_cls_free_count(0u, 2u) > 0u; ++t) {
+      dispatch_one(0u, res_c0);
+    }
+    dispatch_one(0u, res_c0);
+    assert(sp.loan_cls_free_count(0u, 2u) == 0u);
+    assert((sp.plc_at(0u, 3u, hot_c2 % n_expert) & 1ull) == 1ull);
+
+    sp.reclaim_vram_loan();
+    for (size_t d = 0; d < R; ++d) {
+      (void)hipSetDevice(devs[d]);
+      if (comp_st[d]) (void)hipStreamDestroy(comp_st[d]);
+      (void)hipFree(d_x[d]);
+      (void)hipFree(d_block[d]);
+      (void)hipFree(loan_buf[d]);
+    }
+    rd.close();
+  }
+
+  // Part 3: Symmetric TP=2 bonus_slab + loan_slots pairing when Card 0 holds extra bonus_slab[0].
+  size_t tp2_paired = 0u;
+  if (devs.size() >= 2u) {
+    TempFileGuard tmp;
+    tmp.path = "/tmp/aff_v680_tp2_pair_" + std::to_string((long)::getpid()) + ".aff";
+
+    const uint32_t n_layer = 1u, n_expert = 48u, k = 1u;
+    const uint64_t hidden = 1024u, inter = 2048u;
+    std::vector<float> prof;
+    write_elastic_test_aff(tmp.path, n_layer, n_expert, hidden, inter, &prof);
+
+    aff::AffReader rd;
+    std::string err;
+    assert(rd.open(tmp.path, &err));
+    aff::ExpertShardLayout sh{};
+    assert(aff::expert_shard_layout(rd.layer(0u), 2u, &sh));
+
+    aff::Codebook cb;
+    cb.pair = 2u;
+    cb.v.assign(128u, 0.5f);
+
+    ::setenv("AFF_VRAM_LOAN", "1", 1);
+    ::setenv("AFF_LOAN_COLD_BURST", "1", 1);
+    ::setenv("AFF_LOAN_COLD_STRIDE", "1", 1);
+    ::setenv("AFF_LOAN_COLD_BURST_ADMIT", "2", 1);
+    ::setenv("AFF_LOAN_COLD_MAX_MIB_PER_PASS", "96", 1);
+    ::setenv("AFF_LOAN_PER_CLASS_CAND", "1", 1);
+    ::setenv("AFF_LOAN_PAIR_SYMMETRIC", "1", 1);
+    ::setenv("AFF_BONUS_SLAB", "1", 1);
+
+    const int dev_ids[2] = {devs[0], devs[1]};
+    aff::StaticPlacement sp;
+    sp.set_rank_plan(dev_ids, 2u);
+    sp.reserve_shadow_slots(4u);
+    sp.set_driver_headroom_mib(64.0);
+    // Card 0 fits 8 shards (4 shared + 4 asymmetric bonus_slab[0]); Card 1 fits 4 shared (0 bonus).
+    const double cap0_gib = (double)(8ull * sh.stride + 1024ull) / 1073741824.0;
+    const double cap1_gib = (double)(4ull * sh.stride + 1024ull) / 1073741824.0;
+    sp.set_card_cap_gib(1u, cap1_gib);
+    assert(sp.init(&rd, cb, cap0_gib, n_layer, n_expert, /*batch_tok=*/2u, k, &err));
+    assert(sp.stats().resident_experts == 4u);
+    assert(sp.bonus_shards() == 4u);
+    for (uint32_t e = 4u; e < 8u; ++e) {
+      assert(!sp.resident(0u, e));
+      assert((sp.plc_at(0u, 0u, e) & 1ull) == 1ull);
+      assert((sp.plc_at(1u, 0u, e) & 1ull) == 0ull);
+    }
+
+    hipStream_t cst[2] = {};
+    void* cst_ptrs[2] = {};
+    float *d_x[2] = {}, *d_blk[2] = {};
+    const float* dx_ro[2] = {};
+    for (size_t d = 0; d < 2u; ++d) {
+      assert(hipSetDevice(dev_ids[d]) == hipSuccess);
+      assert(hipStreamCreateWithFlags(&cst[d], hipStreamNonBlocking) == hipSuccess);
+      cst_ptrs[d] = (void*)cst[d];
+      assert(hipMalloc(&d_x[d], hidden * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_blk[d], hidden * sizeof(float)) == hipSuccess);
+      assert(hipMemset(d_x[d], 0, hidden * sizeof(float)) == hipSuccess);
+      dx_ro[d] = d_x[d];
+    }
+    sp.set_compute_streams(cst_ptrs, 2u);
+
+    aff::HostExpertPool pool;
+    assert(pool.init(&rd, /*budget_bytes=*/(512ull << 20),
+                     [](void*, uint32_t, uint32_t) { return true; }, nullptr, n_layer, n_expert,
+                     &err, &aff::StaticPlacement::pool_tf, &sp, sp.pool_out_stride(), 0u, 0u));
+    assert(sp.set_host_pool(&pool));
+    assert(sp.pool_full());
+
+    aff::PlacementEngineConfig ecfg;
+    ecfg.strategy = aff::PlacementEngineConfig::Strategy::Heat;
+    ecfg.heat.hysteresis = 5.0f;
+    ecfg.heat.min_gain = 100.0f;
+    ecfg.moves_per_tick = 1u;
+    assert(sp.placement_engine_init(&pool, ecfg, &err));
+
+    // Card 0 gets 10 loan slots; Card 1 gets 8 loan slots.
+    const uint64_t ss = (sp.pool_out_stride(0u) / 2u + 255ull) & ~255ull;
+    void* loan_buf[2] = {};
+    const size_t n_loan[2] = {10u, 8u};
+    for (size_t d = 0; d < 2u; ++d) {
+      assert(hipSetDevice(dev_ids[d]) == hipSuccess);
+      assert(hipMalloc(&loan_buf[d], n_loan[d] * ss + 512u) == hipSuccess);
+      const aff::StaticPlacement::LoanRange rng{loan_buf[d], n_loan[d] * ss + 512u};
+      assert(sp.set_vram_loan_ranges(d, &rng, 1u));
+      assert(sp.loan_slot_count(d) == n_loan[d]);
+    }
+    sp.mark_vram_loan_eligible(true);
+
+    // Give bonus_slab[0] experts (4..7) heat 3.0, pooled experts 8..11 heat 5.0, and 12..19 heat 2.0:
+    // Card 1 (8 slots) must lockstep-pair 8..11 (5.0) and mirror bonus_slab[0] 4..7 (3.0) ahead of 12..19 (2.0).
+    std::vector<float> seed(n_expert, 0.0f);
+    for (uint32_t e = 4u; e < 8u; ++e) seed[e] = 3.0f;
+    for (uint32_t e = 8u; e < 12u; ++e) seed[e] = 5.0f;
+    for (uint32_t e = 12u; e < 20u; ++e) seed[e] = 2.0f;
+    sp.seed_heat(seed.data(), n_expert);
+
+    for (int t = 0; t < 12; ++t) {
+      const uint32_t e0 = 0u;
+      const float w = 1.0f;
+      uint8_t handled = 0u;
+      const uint32_t taken = sp.run_batch_device(0u, &e0, &w, 1u, 1u, dx_ro, d_blk, 1u,
+                                                 (uint32_t)hidden, (uint32_t)inter, 7.0f,
+                                                 cst_ptrs, &handled, nullptr);
+      assert(taken == 2u && handled == 1u);
+      for (size_t d = 0; d < 2u; ++d) {
+        assert(hipSetDevice(dev_ids[d]) == hipSuccess);
+        assert(hipDeviceSynchronize() == hipSuccess);
+      }
+    }
+
+    assert(sp.loan_active_count(0u) == 10u);
+    assert(sp.loan_active_count(1u) == 8u);
+    for (uint32_t e = 4u; e < 12u; ++e) {
+      assert((sp.plc_at(0u, 0u, e) & 1ull) == 1ull);
+      assert((sp.plc_at(1u, 0u, e) & 1ull) == 1ull);
+    }
+    tp2_paired = sp.loan_paired_count();
+    assert(tp2_paired == 8u);
+
+    sp.reclaim_vram_loan();
+    for (size_t d = 0; d < 2u; ++d) {
+      (void)hipSetDevice(dev_ids[d]);
+      if (cst[d]) (void)hipStreamDestroy(cst[d]);
+      (void)hipFree(d_x[d]);
+      (void)hipFree(d_blk[d]);
+      (void)hipFree(loan_buf[d]);
+    }
+    rd.close();
+  }
+
+  restore_envs();
+  std::printf("PASS: check_v680_loan_cold_burst_per_class_and_tp2_pairing (R=%zu, tp2_paired=%zu)\n",
+              devs.size(), tp2_paired);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -2671,6 +3068,7 @@ int main() {
   if (check_khalf_tr_dpp_parity() != 0) return 1;
   if (check_pref_by_stage_parity() != 0) return 1;
   if (check_l20_split_kv_tail_q_only_parity() != 0) return 1;
+  if (check_v680_loan_cold_burst_per_class_and_tp2_pairing() != 0) return 1;
 #if __has_include("test_v513_prefill_checks.h")
   if (!run_v513_prefill_checks()) return 1;
 #endif

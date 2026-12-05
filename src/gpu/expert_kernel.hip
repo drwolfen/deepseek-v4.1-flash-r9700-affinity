@@ -78,6 +78,13 @@ __device__ __forceinline__ void s_wait_ds_only() {
 #endif
 }
 
+// Intra-wave LDS synchronization without a cross-wave s_barrier: waits for this wave's DS queue
+// to drain to LDS and prevents compiler reordering across the wave boundary.
+__device__ __forceinline__ void wave_lds_barrier() {
+  s_wait_ds_only();
+  __builtin_amdgcn_wave_barrier();
+}
+
 // `threadIdx.x / kWave` is constant across a wave, but LLVM's divergence analysis does not know the
 // wave size and calls the quotient divergent, so everything derived from it lands in VGPRs.
 // readfirstlane asserts what is true for one instruction, after which the loop bounds and the
@@ -240,7 +247,11 @@ constexpr bool     fmt_has_sign(uint32_t f) { return f == kFmtQuad4S || f == kFm
 constexpr bool     fmt_has_rot2(uint32_t f) { return f == kFmtQuad2S; }
 constexpr uint32_t kEWaves = 4, kEThreads = kEWaves * kWave;
 constexpr uint32_t kEK = 64;           // columns staged per iteration = bytes per LDS row
-constexpr uint32_t kEPitch = kEK + 8u; // padded LDS stride avoids 32-bank conflicts on 8B load_efrag
+// 8-byte XOR LDS swizzle for Q2 and MXFP4 (`kEMxPitch = 64u`): 8 qwords/row gives two row-parity
+// phases (`row * 8 mod 16` in {0, 8}), so XORing `qcol` by `(row >> 1) & 7u` maps each 16-row
+// tile across all 32 banks with zero bank conflicts for both half-waves (`lanes 0..15`, `16..31`)
+// and saves 1-2.5 KiB LDS/CTA vs `kEPitch = 72`.
+constexpr uint32_t kEMxPitch = 64u;
 
 // Single-buffer the A stage to cross an occupancy step. Compile-time so the two arms differ in the
 // kernel and nowhere else; see the note at the LDS declarations for why it is legal and what it
@@ -264,17 +275,21 @@ __device__ __forceinline__ uint32_t e4m3_pack2(float a, float b) {
   return (uint32_t)p & 0xffffu;
 }
 
+__device__ __forceinline__ uint32_t mxfp4_lds_off(uint32_t row, uint32_t k) {
+  return row * kEMxPitch + (((k >> 3) ^ ((row >> 1) & 7u)) << 3);
+}
+
 // NOT `__restrict__` on `lds`, and that is load-bearing under kSingleA. A noalias scope on the LDS
 // pointer licenses hoisting a later store to s_a above these loads, and under kSingleA the next
 // half's staging is exactly such a store to the rows these loads read. Dropping the qualifier denies
 // that reorder while still letting the compiler hoist stage_a's global loads above the MMA — a
 // different address space, so no aliasing question — which is the prefetch the single-buffered arm
 // depends on. A memory-clobber asm would block both.
-__device__ __forceinline__ wmma::i2v load_efrag(const uint8_t* lds, uint32_t row0,
-                                                uint32_t k0, uint32_t lane) {
+__device__ __forceinline__ wmma::i2v load_efrag_mx(const uint8_t* lds, uint32_t row0,
+                                                   uint32_t k0, uint32_t lane) {
   const uint32_t row = row0 + wmma::frag_c(lane);
   const uint32_t k = k0 + wmma::frag_k0(lane);
-  const uint2 v = *(const uint2*)(lds + row * kEPitch + k);
+  const uint2 v = *(const uint2*)(lds + mxfp4_lds_off(row, k));
   wmma::i2v f;
   f[0] = (int)v.x;
   f[1] = (int)v.y;
@@ -293,40 +308,152 @@ __device__ __forceinline__ wmma::i2v load_efrag(const uint8_t* lds, uint32_t row
 // the request size was never the problem, the addressing was.
 template <uint32_t NT, uint32_t MT, uint32_t FMT, bool TR>
 constexpr int expert_gemm_min_waves() {
-  if constexpr (NT == 2u && MT == 2u && FMT == kFmtQuad2S) return 5;
-  if constexpr (NT == 4u && MT == 2u && FMT == kFmtQuad2S && !TR) return 4;
+  if constexpr (kSingleAWanted) {
+    if constexpr (NT == 2u && MT == 2u && FMT == kFmtQuad2S) return 6;
+    if constexpr (NT == 4u && MT == 2u && FMT == kFmtQuad2S) return 5;
+  } else {
+    if constexpr (NT == 2u && MT == 2u && FMT == kFmtQuad2S) return 4;
+    if constexpr (NT == 4u && MT == 2u && FMT == kFmtQuad2S && !TR) return 3;
+  }
   return 1;
 }
 
 template <uint32_t NT, uint32_t MT, uint32_t FMT, bool TR>
 constexpr int expert_gemm_max_waves() {
-  if constexpr (NT == 2u && MT == 2u && FMT == kFmtQuad2S) return 5;
-  if constexpr (NT == 4u && MT == 2u && FMT == kFmtQuad2S && !TR) return 4;
+  if constexpr (kSingleAWanted) {
+    if constexpr (NT == 2u && MT == 2u && FMT == kFmtQuad2S) return 6;
+    if constexpr (NT == 4u && MT == 2u && FMT == kFmtQuad2S) return 5;
+  } else {
+    if constexpr (NT == 2u && MT == 2u && FMT == kFmtQuad2S) return 4;
+    if constexpr (NT == 4u && MT == 2u && FMT == kFmtQuad2S && !TR) return 3;
+  }
   return 16;
 }
 
-template <uint32_t NT, uint32_t MT, uint32_t FMT = kFmtPair16, bool TR = false, bool BUF_V2 = false>
-#ifdef __HIP_DEVICE_COMPILE__
-__attribute__((amdgpu_waves_per_eu((expert_gemm_min_waves<NT, MT, FMT, TR>()),
-                                   (expert_gemm_max_waves<NT, MT, FMT, TR>()))))
-#endif
-__global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
+template <uint32_t NT, uint32_t MT, uint32_t FMT, bool DIRECT_B>
+constexpr bool expert_gemm_is_single_a() {
+  constexpr uint32_t kEM = kEWaves * MT * 16u;
+  constexpr uint32_t kLutW = (FMT == kFmtPair16) ? 1024u : fmt_variants(FMT) * 1024u;
+  constexpr uint32_t kASz = kEM * kEMxPitch;
+  constexpr uint32_t kBSz = NT * 16u * kEMxPitch;
+  constexpr uint32_t kLdsRest =
+      kLutW * 4u + (DIRECT_B ? 0u : (2u * kBSz + NT * 16u * 4u));
+  return kSingleAWanted &&
+         kWgpLds / (kLdsRest + kASz) > kWgpLds / (kLdsRest + 2u * kASz);
+}
+
+constexpr uint32_t kExpertGemmZOuterFlag = 1u;
+constexpr uint32_t kExpertGemmSlotMajorFlag = 2u;
+
+template <uint32_t NT, uint32_t MT, bool HasRscales>
+__device__ __forceinline__ void expert_wmma_store_epilogue(
+    const wmma::f8v (&out)[MT][NT], void* __restrict__ y,
+    const uint16_t* __restrict__ rscales, float wscale, uint32_t m0, uint32_t wave,
+    uint32_t lane, uint32_t tok0, uint32_t nt, uint32_t rows, uint32_t yld,
+    int y_bf16, bool y_slot_major) {
+  if (y_slot_major) {
+    const uint32_t h_lane = lane >> 4;
+    const bool aligned16 = ((((uintptr_t)y & 15u) == 0u) && ((rows & 7u) == 0u));
+#pragma unroll
+    for (uint32_t i = 0u; i < MT; ++i) {
+      const uint32_t r0 = m0 + (wave * MT + i) * 16u + h_lane * 8u;
+      if (r0 >= rows) continue;
+      float rs[HasRscales ? 8u : 1u];
+      if constexpr (HasRscales) {
+#pragma unroll
+        for (uint32_t q = 0u; q < 8u; ++q) {
+          const uint32_t row = r0 + q;
+          rs[q] = (row < rows)
+                      ? (bf16_to_f32_dev(aff::load_nt<true>(&as_global(rscales)[row])) * wscale)
+                      : 0.0f;
+        }
+      }
+      if (y_bf16 && aligned16 && (r0 + 8u <= rows)) {
+#pragma unroll
+        for (uint32_t j = 0u; j < NT; ++j) {
+          const uint32_t t = tok0 + j * 16u;
+          if (t >= nt) continue;
+          uint32_t pk[4];
+#pragma unroll
+          for (uint32_t p = 0u; p < 4u; ++p) {
+            float s0 = wscale, s1 = wscale;
+            if constexpr (HasRscales) {
+              s0 = rs[2u * p + 0u];
+              s1 = rs[2u * p + 1u];
+            }
+            const float v0 = out[i][j][2u * p + 0u] * s0;
+            const float v1 = out[i][j][2u * p + 1u] * s1;
+            pk[p] = (uint32_t)f32_to_bf16_dev(v0) | ((uint32_t)f32_to_bf16_dev(v1) << 16);
+          }
+          *(AFF_GLOBAL aff::aff_u32x4*)((AFF_GLOBAL uint16_t*)y + (size_t)t * rows + r0) =
+              aff::aff_u32x4{pk[0], pk[1], pk[2], pk[3]};
+        }
+      } else {
+#pragma unroll
+        for (uint32_t j = 0u; j < NT; ++j) {
+          const uint32_t t = tok0 + j * 16u;
+          if (t >= nt) continue;
+#pragma unroll
+          for (uint32_t q = 0u; q < 8u; ++q) {
+            const uint32_t row = r0 + q;
+            if (row >= rows) continue;
+            float s = wscale;
+            if constexpr (HasRscales) s = rs[q];
+            const float v = out[i][j][q] * s;
+            if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)t * rows + row] = f32_to_bf16_dev(v);
+            else        ((AFF_GLOBAL float*)y)[(size_t)t * rows + row] = v;
+          }
+        }
+      }
+    }
+    return;
+  }
+
+#pragma unroll
+  for (uint32_t i = 0u; i < MT; ++i)
+#pragma unroll
+    for (uint32_t q = 0u; q < 8u; ++q) {
+      const uint32_t row = m0 + (wave * MT + i) * 16u + wmma::acc_row(lane, q);
+      if (row >= rows) continue;
+      float rs = wscale;
+      if constexpr (HasRscales) {
+        rs = bf16_to_f32_dev(aff::load_nt<true>(&as_global(rscales)[row])) * wscale;
+      }
+#pragma unroll
+      for (uint32_t j = 0u; j < NT; ++j) {
+        const uint32_t t = tok0 + j * 16u;
+        if (t >= nt) continue;
+        const float v = out[i][j][q] * rs;
+        if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
+        else        ((AFF_GLOBAL float*)y)[(size_t)row * yld + t] = v;
+      }
+    }
+}
+
+template <uint32_t NT, uint32_t MT, uint32_t FMT, bool TR, bool BUF_V2, bool DIRECT_B>
+__device__ __forceinline__ void expert_gemm_wmma_body(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, const float* __restrict__ cb,
     float wscale, uint32_t rows, uint32_t cols, int y_bf16,
-    const ExpertTile* __restrict__ tiles2 = nullptr,
-    uint32_t allow_cache_pooled = 0u) {
-  constexpr uint32_t kEM = kEWaves * MT * 16;     // weight rows a block owns
+    const ExpertTile* __restrict__ tiles2, uint32_t allow_cache_pooled,
+    uint32_t z_outer, uint32_t* s_lut, uint8_t* s_a_all,
+    [[maybe_unused]] uint8_t* s_b_all, [[maybe_unused]] uint32_t* s_tok) {
+  static_assert(!DIRECT_B || NT == 1u, "Q2 DIRECT_B requires NT == 1");
+  constexpr uint32_t kEM = kEWaves * MT * 16u;     // weight rows a block owns
   // Threads that cooperate on ONE row of the weight, and how many 16-column blocks each decodes.
   // At MT=2 the block owns 128 rows and there is one thread per row decoding all four; at MT=1 it
   // owns 64 and two threads split them. Both cover the same kEK columns.
   constexpr uint32_t kETPR = kEThreads / kEM;
-  constexpr uint32_t kEBPT = (kEK / 16) / kETPR;
-  static_assert(kEThreads % kEM == 0 && (kEK / 16) % kETPR == 0, "A staging does not divide");
-  const ExpertTile tile = (tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y];
+  constexpr uint32_t kEBPT = (kEK / 16u) / kETPR;
+  static_assert(kEThreads % kEM == 0u && (kEK / 16u) % kETPR == 0u, "A staging does not divide");
+  const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
+  const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
+  const ExpertTile tile = z_outer_on
+      ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
+      : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]);
   // AN EMPTY TILE IS A PAD, AND IT COSTS A RETURN.
   //
-  // The grid's y extent is the number of tiles, which is a fact about ROUTING — how many distinct
+  // The grid's y/z extent is the number of tiles, which is a fact about ROUTING — how many distinct
   // experts a dispatch touched. A host that has not seen the routing cannot know it, so the
   // device-built dispatch launches the worst case and fills the surplus with `nt = 0`. Cheaper than
   // it looks: falling through would rebuild the whole LDS codebook and walk every column to store
@@ -344,52 +471,16 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
       (allow_cache_pooled != 0u) && ((raw_ld & 0x80000000u) != 0u);
   const uint32_t clean_ld = raw_ld & 0x7fffffffu;
   const uint32_t yld = clean_ld ? clean_ld : nt;   // one shared arena, or this tile's own block
-  // 2048 packed pairs, 256 packed pairs, or FMT tables of 1024 packed quads. Declared as dwords
-  // whichever it is, so one array serves all three; the pair paths read it through a uint16_t*.
   constexpr uint32_t kLutW =
       FMT == kFmtPair16 ? 1024u : fmt_variants(FMT) * 1024u;
-  // The codebook stays in LDS. RDNA4 cannot co-issue VALU and WMMA within a wave, so waves-per-SIMD
-  // is the only thing that overlaps the decode with the matrix work, and LDS is what caps it. The
-  // decode's instruction count is not the lever — across formats at identical traffic, throughput
-  // tracks occupancy and not VALU slots.
-  __shared__ uint32_t s_lut[kLutW];
-  // s_b is double-buffered: with a single buffer the two __syncthreads() an iteration force every
-  // wave to finish staging before any starts WMMA and vice versa, so the dequant and the matrix work
-  // are phase-separated across the block. The only overlap available is between waves, and one
-  // buffer forbids exactly that.
-  //
-  // That argument does not apply to s_a, which is a within-wave transpose in every instantiation:
-  // thread `tid` decodes row `tid / kETPR`, so wave w writes rows [w*kWave/kETPR, +kWave/kETPR) and
-  // reads [w*MT*16, +MT*16) — the same range at every NT/MT pair here. A wave never touches another
-  // wave's A rows, so the barriers protect s_b alone and an s_a hazard needs only the compiler
-  // keeping the store below the load. That is what `kSingleA` relies on.
-  //
-  // Occupancy probe, ships at 0: moves the LDS allocation and nothing else, so one instantiation can
-  // be measured either side of an occupancy step. It hangs off a live array on purpose — as its own
-  // `__shared__` written under an unreachable guard the store is dead and the array is elided, and
-  // the allocation never moves. Verify with `.group_segment_fixed_size`, not the -Rpass remark,
-  // which interleaves across instantiations.
-  constexpr uint32_t kEPad = 0;
-  constexpr uint32_t kASz = kEM * kEPitch, kBSz = NT * 16 * kEPitch;
-  // kSingleA. Overwriting s_a is a write-after-read against this wave's own reads, so it needs only
-  // the lgkmcnt the compiler already emits between may-aliasing LDS ops, not a barrier. It costs
-  // ordering: stage_a for the next half moves after the mma_half that reads the current one, so that
-  // half's weight loads issue behind the MMA rather than in front of it.
-  //
-  // Occupancy is a floor division, so the saved bytes are worth nothing unless they move the
-  // quotient — while the ordering cost is paid either way. The predicate below enables the single
-  // buffer only where it actually crosses a step.
-  constexpr uint32_t kLdsRest = kLutW * 4u + 2u * kBSz + NT * 16u * 4u + kEPad;
-  constexpr bool kSingleA = kSingleAWanted &&
-      kWgpLds / (kLdsRest + kASz) > kWgpLds / (kLdsRest + 2 * kASz);
-  alignas(16) __shared__ uint8_t s_a_all[(kSingleA ? 1 : 2) * kASz];
-  alignas(16) __shared__ uint8_t s_b_all[2 * kBSz + kEPad];
-  __shared__ uint32_t s_tok[NT * 16];
+  constexpr uint32_t kASz = kEM * kEMxPitch;
+  [[maybe_unused]] constexpr uint32_t kBSz = NT * 16u * kEMxPitch;
+  constexpr bool kSingleA = expert_gemm_is_single_a<NT, MT, FMT, DIRECT_B>();
 
-  const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1), wave = tid / kWave;
+  const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u), wave = tid / kWave;
   const uint32_t m0 = blockIdx.x * kEM;
-  const uint32_t code_bytes_row = cols / 2 * 5 / 8;
-  const uint32_t field_bytes_row = cols / 16 * 6 / 8;
+  const uint32_t code_bytes_row = cols / 2u * 5u / 8u;
+  const uint32_t field_bytes_row = cols / 16u * 6u / 8u;
   const uint32_t sc_cols = cols >> 7;
 
   // The expanded codebook, strided so it does not depend on the block size. A fixed trip count here
@@ -403,15 +494,17 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
     for (uint32_t e = tid; e < kLutW; e += kEThreads) s_lut[e] = cb4[e];
   } else {
     auto* lut2 = (uint16_t*)s_lut;
-    for (uint32_t e = tid; e < 2048; e += kEThreads) {
+    for (uint32_t e = tid; e < 2048u; e += kEThreads) {
       const uint32_t code = e & 31u, sc = (e >> 5) & 15u, var = e >> 9;
       const float f = (float)sc;
-      lut2[e] = (uint16_t)e4m3_pack2(cb[var * 64 + code * 2 + 0] * f,
-                                     cb[var * 64 + code * 2 + 1] * f);
+      lut2[e] = (uint16_t)e4m3_pack2(cb[var * 64u + code * 2u + 0u] * f,
+                                     cb[var * 64u + code * 2u + 1u] * f);
     }
   }
-  for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
-    s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+  if constexpr (!DIRECT_B) {
+    for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
+      s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+    }
   }
 
   // `raw` is written before it is read on every iteration of the K loop below — the first WMMA of a
@@ -419,7 +512,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   wmma::f8v out[MT][NT];
   // Only the double-buffered arm carries a persistent `raw`; the kSingleA arm keeps its
   // accumulators local to a j-group inside mma_half, which is the whole point of the split.
-  [[maybe_unused]] wmma::f8v raw[kSingleA ? 1 : MT][kSingleA ? 1 : NT];
+  [[maybe_unused]] wmma::f8v raw[kSingleA ? 1u : MT][kSingleA ? 1u : NT];
 #pragma unroll
   for (uint32_t i = 0; i < MT; ++i)
 #pragma unroll
@@ -428,18 +521,27 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   const uint32_t sm = tid / kETPR;                      // A: the row this thread decodes into
   const uint32_t sblk = (tid % kETPR) * kEBPT;          // its first 16-column block
   const uint32_t tok0 = wmma::frag_c(lane);
+  const uint32_t k0_half = wmma::frag_k0(lane);
+  const bool live_t = (tok0 < nt);
+  const uint32_t tok_idx_0 = (DIRECT_B && live_t) ? (tok ? as_global(tok)[tok0] : tok0) : 0u;
+  const AFF_GLOBAL uint8_t* const x8_row =
+      DIRECT_B ? (as_global(x8) + (size_t)tok_idx_0 * cols) : nullptr;
+  const AFF_GLOBAL float* const xs_row0 =
+      DIRECT_B ? (as_global(xs) + (size_t)tok_idx_0 * sc_cols) : nullptr;
 
   // The activation scale row for each of this lane's NT token columns, hoisted out of the K loop.
   // `tok[t]` is loop-invariant, and reloading it inside the fold makes a dependent pair of global
   // loads — tok[t], then xs[tok[t]*sc_cols + kb] — so the fold stalls on a pointer chase every 128
   // columns. Dead columns (t >= nt) point at row 0 rather than branching: `stage` zeroes the B
   // fragment past `nt` so their `raw` is zero, and the epilogue does not store them.
-  const AFF_GLOBAL float* xrow[NT];
+  [[maybe_unused]] const AFF_GLOBAL float* xrow[DIRECT_B ? 1u : NT];
+  if constexpr (!DIRECT_B) {
 #pragma unroll
-  for (uint32_t j = 0; j < NT; ++j) {
-    const uint32_t t = tok0 + j * 16;
-    xrow[j] = as_global(xs) +
-              (t < nt ? (size_t)(tok ? as_global(tok)[t] : t) * sc_cols : (size_t)0);
+    for (uint32_t j = 0; j < NT; ++j) {
+      const uint32_t t = tok0 + j * 16u;
+      xrow[j] = as_global(xs) +
+                (t < nt ? (size_t)(tok ? as_global(tok)[t] : t) * sc_cols : (size_t)0);
+    }
   }
 
   // Everything that fills one LDS buffer, so the loop can call it for the NEXT column block while
@@ -731,10 +833,9 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
         for (uint32_t i = 0; i < kEBPT * 2; ++i) { d[i][0] = 0; d[i][1] = 0; }
       }
 #pragma unroll
-      for (uint32_t g = 0; g < kEBPT * 2; ++g) {
-        const uint32_t k = sblk * 16 + g * 8;
-        *(uint2*)(s_a + sm * kEPitch + k) =
-            make_uint2(d[g][0], d[g][1]);
+      for (uint32_t g = 0; g < kEBPT * 2u; ++g) {
+        const uint32_t k = sblk * 16u + g * 8u;
+        *(uint2*)(s_a + mxfp4_lds_off(sm, k)) = make_uint2(d[g][0], d[g][1]);
       }
     }
   };
@@ -743,35 +844,38 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
     decode_store_a(buf, c0, load_a_regs(c0));
   };
 
-  auto stage_b = [&](uint32_t buf, uint32_t c0) {
-    uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
-    // ---- B: the activation, already E4M3 and token-major, so a pure copy. Strided over
-    // (token, half) for the same reason the table build is: NT*16 tokens can exceed the block.
-    for (uint32_t idx = tid; idx < NT * 16 * 2; idx += kEThreads) {
-      const uint32_t sn = idx >> 1, sk = (idx & 1u) * 32;
-      const bool live = sn < nt && c0 + sk + 32 <= cols;
-      uint4 v = make_uint4(0, 0, 0, 0), w = make_uint4(0, 0, 0, 0);
-      if (live) {
-        // One indirection: an expert owns an arbitrary subset of the chunk's tokens.
-        const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c0 + sk);
-        v = *(const AFF_GLOBAL uint4*)p;
-        w = *(const AFF_GLOBAL uint4*)(p + 16);
-      }
-      const uint2 gr[4] = {make_uint2(v.x, v.y), make_uint2(v.z, v.w), make_uint2(w.x, w.y),
-                           make_uint2(w.z, w.w)};
+  [[maybe_unused]] auto stage_b = [&](uint32_t buf, uint32_t c0) {
+    if constexpr (!DIRECT_B) {
+      uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+      // ---- B: the activation, already E4M3 and token-major, so a pure copy. Strided over
+      // (token, half) for the same reason the table build is: NT*16 tokens can exceed the block.
+      for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) {
+        const uint32_t sn = idx >> 1, sk = (idx & 1u) * 32u;
+        const bool live = sn < nt && c0 + sk + 32u <= cols;
+        uint4 v = make_uint4(0, 0, 0, 0), w = make_uint4(0, 0, 0, 0);
+        if (live) {
+          // One indirection: an expert owns an arbitrary subset of the chunk's tokens.
+          const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c0 + sk);
+          v = *(const AFF_GLOBAL uint4*)p;
+          w = *(const AFF_GLOBAL uint4*)(p + 16);
+        }
+        const uint2 gr[4] = {make_uint2(v.x, v.y), make_uint2(v.z, v.w), make_uint2(w.x, w.y),
+                             make_uint2(w.z, w.w)};
 #pragma unroll
-      for (uint32_t g = 0; g < 4; ++g) {
-        const uint32_t k = sk + g * 8;
-        *(uint2*)(s_b + sn * kEPitch + k) = gr[g];
+        for (uint32_t g = 0; g < 4u; ++g) {
+          const uint32_t k = sk + g * 8u;
+          *(uint2*)(s_b + mxfp4_lds_off(sn, k)) = gr[g];
+        }
       }
     }
   };
 
   // The LUT is read by `stage`, so it has to be complete before the first call; the loop's own
-  // barrier comes too late to cover it.
+  // barrier comes too late to cover it. When DIRECT_B is enabled, this single barrier covers
+  // `s_lut` for the entire dispatch and `s_a` stays strictly wave-private.
   aff::lds_barrier();
   stage_a(0, 0);
-  stage_b(0, 0);
+  if constexpr (!DIRECT_B) stage_b(0, 0);
 
   // One 128-column block an iteration, two staged buffers, hand-unrolled. The point is not the
   // branch: it puts the activation-scale fold at a static point, so `raw` is dead at the top of
@@ -799,13 +903,33 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   // is a legitimate f32 reassociation, and it moves the output hash. The double-buffered body is
   // kept verbatim so arm 0 stays a fixed numeric reference.
   constexpr uint32_t kJG = (NT >= 2) ? 2u : 1u;
-  auto mma_half = [&](uint32_t buf, bool init, const float (&xs_cur)[NT]) {
+  auto mma_half = [&](uint32_t buf, bool init, const float (&xs_cur)[NT],
+                      [[maybe_unused]] uint32_t c_half) {
     // The same fold as stage_a's, and it has to be: with one A buffer, `s_a_all + buf * kASz` at
     // buf=1 walks off the end of the array and into s_b_all. Half 1 would then read activations as
     // weights — a wrong answer, and a faster one, since the LDS really is smaller. Only the
     // reference residual catches that.
     const uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
-    const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    [[maybe_unused]] const uint8_t* const s_b =
+        DIRECT_B ? nullptr : (s_b_all + (size_t)buf * kBSz);
+    auto load_b_frag = [&](uint32_t j_idx, uint32_t ks) -> wmma::i2v {
+      if constexpr (DIRECT_B) {
+        (void)j_idx;
+        wmma::i2v f{};
+        if (live_t) {
+          const aff::aff_u32x2 v =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c_half + ks + k0_half);
+          f[0] = (int)v[0];
+          f[1] = (int)v[1];
+        } else {
+          f[0] = 0;
+          f[1] = 0;
+        }
+        return f;
+      } else {
+        return load_efrag_mx(s_b, j_idx * 16u, ks, lane);
+      }
+    };
     if constexpr (kSingleA) {
       (void)init;
       if constexpr (NT == 4u && kJG == 2u) {
@@ -814,7 +938,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
         for (uint32_t ksi = 0; ksi < kEK / wmma::kK; ++ksi) {
 #pragma unroll
           for (uint32_t i = 0; i < MT; ++i)
-            af_all[i][ksi] = load_efrag(s_a, (wave * MT + i) * 16, ksi * wmma::kK, lane);
+            af_all[i][ksi] = load_efrag_mx(s_a, (wave * MT + i) * 16u, ksi * wmma::kK, lane);
         }
 #pragma unroll
         for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
@@ -824,7 +948,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
             const uint32_t ks = ksi * wmma::kK;
 #pragma unroll
             for (uint32_t jj = 0; jj < kJG; ++jj) {
-              const wmma::i2v bf = load_efrag(s_b, (j0 + jj) * 16, ks, lane);
+              const wmma::i2v bf = load_b_frag(j0 + jj, ks);
 #pragma unroll
               for (uint32_t i = 0; i < MT; ++i)
                 acc[i][jj] = wmma::mma_fp8(af_all[i][ksi], bf, ksi == 0 ? zero8 : acc[i][jj]);
@@ -849,10 +973,10 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
             wmma::i2v af[MT];
 #pragma unroll
             for (uint32_t i = 0; i < MT; ++i)
-              af[i] = load_efrag(s_a, (wave * MT + i) * 16, ks, lane);
+              af[i] = load_efrag_mx(s_a, (wave * MT + i) * 16u, ks, lane);
 #pragma unroll
             for (uint32_t jj = 0; jj < kJG; ++jj) {
-              const wmma::i2v bf = load_efrag(s_b, (j0 + jj) * 16, ks, lane);
+              const wmma::i2v bf = load_b_frag(j0 + jj, ks);
 #pragma unroll
               for (uint32_t i = 0; i < MT; ++i)
                 acc[i][jj] = wmma::mma_fp8(af[i], bf, ks == 0 ? zero8 : acc[i][jj]);
@@ -876,10 +1000,10 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
         wmma::i2v af[MT];
 #pragma unroll
         for (uint32_t i = 0; i < MT; ++i)
-          af[i] = load_efrag(s_a, (wave * MT + i) * 16, ks, lane);
+          af[i] = load_efrag_mx(s_a, (wave * MT + i) * 16u, ks, lane);
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) {
-          const wmma::i2v bf = load_efrag(s_b, j * 16, ks, lane);
+          const wmma::i2v bf = load_b_frag(j, ks);
 #pragma unroll
           for (uint32_t i = 0; i < MT; ++i)
             raw[i][j] = wmma::mma_fp8(af[i], bf, (init && ks == 0) ? zero8 : raw[i][j]);
@@ -889,13 +1013,9 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   };
 
   // Under kSingleA the A stage moves to after the mma_half that reads it. That is legal without a
-  // barrier only because s_a is wave-private (see the declarations); s_b keeps its position, so the
-  // barrier structure is the same in both arms.
-  //
-  // THE WRITE-AFTER-READ ON s_a IS ORDERED BY THE COMPILER, NOT BY A BARRIER. A wave's DS ops issue
-  // in order and the rows are wave-private, so the only thing that has to hold is that the compiler
-  // keeps the store below the loads — which is why `load_efrag` does not take its LDS pointer
-  // `__restrict__`.
+  // cross-wave barrier only because s_a is wave-private (see the declarations); s_b keeps its
+  // position when !DIRECT_B. When DIRECT_B is true, `wave_lds_barrier()` orders intra-wave LDS
+  // writes and reads on `s_a` without stalling any other wave in the workgroup.
   for (uint32_t c0 = 0; c0 < cols; c0 += 128) {
     if constexpr (TR) {
       if (c0 + 128 < cols) {
@@ -908,35 +1028,52 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
         }
       }
     }
-    aff::lds_barrier();
+    if constexpr (DIRECT_B) wave_lds_barrier();
+    else                    aff::lds_barrier();
     const uint32_t kb = c0 >> 7;
     float xs_cur[NT];
+    if constexpr (DIRECT_B) {
+      xs_cur[0] = live_t ? xs_row0[kb] : 0.0f;
+    } else {
 #pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = xrow[j][kb];
+      for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = xrow[j][kb];
+    }
     PrefA p1{};
     if (c0 + kEK < cols) {
       if constexpr (kPrefA) p1 = load_a_regs(c0 + kEK);
       else if constexpr (!kSingleA) stage_a(1, c0 + kEK);
-      stage_b(1, c0 + kEK);
+      if constexpr (!DIRECT_B) stage_b(1, c0 + kEK);
     }
-    mma_half(0, /*init=*/true, xs_cur);
+    mma_half(0, /*init=*/true, xs_cur, c0);
     // A tail half-block only happens if `cols` is not a multiple of 128, which no shipped shape is
     // — `sc_cols = cols >> 7` above already assumes it. The guard is a guard, not a path.
     if (c0 + kEK < cols) {
-      if constexpr (kPrefA) decode_store_a(1, c0 + kEK, p1);
-      else if constexpr (kSingleA) stage_a(1, c0 + kEK);
-      aff::lds_barrier();
+      if constexpr (kPrefA) {
+        if constexpr (DIRECT_B && kSingleA) wave_lds_barrier();
+        decode_store_a(1, c0 + kEK, p1);
+      } else if constexpr (kSingleA) {
+        if constexpr (DIRECT_B) wave_lds_barrier();
+        stage_a(1, c0 + kEK);
+      }
+      if constexpr (DIRECT_B) wave_lds_barrier();
+      else                    aff::lds_barrier();
       PrefA p0{};
       if (c0 + 128 < cols) {
         if constexpr (kPrefA) p0 = load_a_regs(c0 + 128);
         else if constexpr (!kSingleA) stage_a(0, c0 + 128);
-        stage_b(0, c0 + 128);
+        if constexpr (!DIRECT_B) stage_b(0, c0 + 128);
       }
-      mma_half(1, /*init=*/false, xs_cur);
+      mma_half(1, /*init=*/false, xs_cur, c0 + kEK);
       if constexpr (kPrefA) {
-        if (c0 + 128 < cols) decode_store_a(0, c0 + 128, p0);
+        if (c0 + 128 < cols) {
+          if constexpr (DIRECT_B && kSingleA) wave_lds_barrier();
+          decode_store_a(0, c0 + 128, p0);
+        }
       } else if constexpr (kSingleA) {
-        if (c0 + 128 < cols) stage_a(0, c0 + 128);
+        if (c0 + 128 < cols) {
+          if constexpr (DIRECT_B) wave_lds_barrier();
+          stage_a(0, c0 + 128);
+        }
       }
     }
 
@@ -959,48 +1096,54 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   }
 
   // The row rscale is constant along K, so it lands here and nowhere in the loop.
-#pragma unroll
-  for (uint32_t i = 0; i < MT; ++i)
-#pragma unroll
-    for (uint32_t q = 0; q < 8; ++q) {
-      const uint32_t row = m0 + (wave * MT + i) * 16 + wmma::acc_row(lane, q);
-      if (row >= rows) continue;
-      const float rs = bf16_to_f32_dev(ld_nt(&as_global(rscales)[row])) * wscale;
-#pragma unroll
-      for (uint32_t j = 0; j < NT; ++j) {
-        const uint32_t t = tok0 + j * 16;
-        if (t >= nt) continue;
-        // bf16 for the engine, f32 for bench/expert_wmma. These intermediates — gate/up on the way
-        // to the SwiGLU, `down` on the way to the scatter — are read exactly once each and are most
-        // of what those two kernels move, so halving them is worth a branch. It is uniform across
-        // the launch and sits in the epilogue, so it does not need to be a template.
-        const float v = out[i][j][q] * rs;
-        if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
-        else        ((AFF_GLOBAL float*)y)[(size_t)row * yld + t] = v;
-      }
-    }
+  expert_wmma_store_epilogue<NT, MT, true>(out, y, rscales, wscale, m0, wave, lane, tok0, nt, rows,
+                                           yld, y_bf16, y_slot_major);
 }
 
-// 8-byte XOR LDS swizzle for MXFP4 (`kEMxPitch = 64u`): 8 qwords/row gives two row-parity
-// phases (`row * 8 mod 16` in {0, 8}), so XORing `qcol` by `(row >> 1) & 7u` maps each 16-row
-// tile across all 32 banks with zero bank conflicts for both half-waves (`lanes 0..15`, `16..31`)
-// and saves 1-2.5 KiB LDS/CTA vs `kEPitch = 72`.
-constexpr uint32_t kEMxPitch = 64u;
-
-__device__ __forceinline__ uint32_t mxfp4_lds_off(uint32_t row, uint32_t k) {
-  return row * kEMxPitch + (((k >> 3) ^ ((row >> 1) & 7u)) << 3);
+template <uint32_t NT, uint32_t MT, uint32_t FMT = kFmtPair16, bool TR = false, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_min_waves<NT, MT, FMT, TR>()),
+                                   (expert_gemm_max_waves<NT, MT, FMT, TR>()))))
+#endif
+__global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, const float* __restrict__ cb,
+    float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr,
+    uint32_t allow_cache_pooled = 0u, uint32_t z_outer = 0u) {
+  constexpr uint32_t kEM = kEWaves * MT * 16u;
+  constexpr uint32_t kLutW = FMT == kFmtPair16 ? 1024u : fmt_variants(FMT) * 1024u;
+  constexpr uint32_t kASz = kEM * kEMxPitch, kBSz = NT * 16u * kEMxPitch;
+  constexpr bool kSingleA = expert_gemm_is_single_a<NT, MT, FMT, false>();
+  __shared__ uint32_t s_lut[kLutW];
+  alignas(16) __shared__ uint8_t s_a_all[(kSingleA ? 1u : 2u) * kASz];
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[NT * 16u];
+  expert_gemm_wmma_body<NT, MT, FMT, TR, BUF_V2, false>(
+      tiles, x8, xs, cb, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
+      s_lut, s_a_all, s_b_all, s_tok);
 }
 
-// Keep `lds` without `__restrict__` so under `kSingleA` the compiler preserves WAR ordering on `s_a`.
-__device__ __forceinline__ wmma::i2v load_efrag_mx(const uint8_t* lds, uint32_t row0,
-                                                   uint32_t k0, uint32_t lane) {
-  const uint32_t row = row0 + wmma::frag_c(lane);
-  const uint32_t k = k0 + wmma::frag_k0(lane);
-  const uint2 v = *(const uint2*)(lds + mxfp4_lds_off(row, k));
-  wmma::i2v f;
-  f[0] = (int)v.x;
-  f[1] = (int)v.y;
-  return f;
+template <uint32_t MT, uint32_t FMT = kFmtPair16, bool TR = false, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_min_waves<1u, MT, FMT, TR>()),
+                                   (expert_gemm_max_waves<1u, MT, FMT, TR>()))))
+#endif
+__global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_direct_b_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, const float* __restrict__ cb,
+    float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr,
+    uint32_t allow_cache_pooled = 0u, uint32_t z_outer = 0u) {
+  constexpr uint32_t kEM = kEWaves * MT * 16u;
+  constexpr uint32_t kLutW = FMT == kFmtPair16 ? 1024u : fmt_variants(FMT) * 1024u;
+  constexpr uint32_t kASz = kEM * kEMxPitch;
+  constexpr bool kSingleA = expert_gemm_is_single_a<1u, MT, FMT, true>();
+  __shared__ uint32_t s_lut[kLutW];
+  alignas(16) __shared__ uint8_t s_a_all[(kSingleA ? 1u : 2u) * kASz];
+  expert_gemm_wmma_body<1u, MT, FMT, TR, BUF_V2, true>(
+      tiles, x8, xs, cb, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
+      s_lut, s_a_all, nullptr, nullptr);
 }
 
 template <uint32_t NT, uint32_t MT>
@@ -1061,12 +1204,17 @@ __attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_min_waves<NT, MT>()),
 __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
-    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u) {
+    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u,
+    uint32_t z_outer = 0u) {
   constexpr uint32_t kEM = kEWaves * MT * 16;
   constexpr uint32_t kETPR = kEThreads / kEM;
   static_assert(kEThreads % kEM == 0 && (kEK / 16) % kETPR == 0 && (kETPR == 1u || kETPR == 2u),
                 "MXFP4 A staging requires kETPR 1 or 2");
-  const ExpertTile tile = (tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y];
+  const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
+  const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
+  const ExpertTile tile = z_outer_on
+      ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
+      : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]);
   if (!tile.nt) return;
   const uint8_t* __restrict__ data = tile.data;
   const uint8_t* __restrict__ fields = tile.fields;
@@ -1407,21 +1555,8 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     }
   }
 
-#pragma unroll
-  for (uint32_t i = 0; i < MT; ++i)
-#pragma unroll
-    for (uint32_t q = 0; q < 8; ++q) {
-      const uint32_t row = m0 + (wave * MT + i) * 16 + wmma::acc_row(lane, q);
-      if (row >= rows) continue;
-#pragma unroll
-      for (uint32_t j = 0; j < NT; ++j) {
-        const uint32_t t = tok0 + j * 16;
-        if (t >= nt) continue;
-        const float v = out[i][j][q] * wscale;
-        if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
-        else        ((AFF_GLOBAL float*)y)[(size_t)row * yld + t] = v;
-      }
-    }
+  expert_wmma_store_epilogue<NT, MT, false>(out, y, nullptr, wscale, m0, wave, lane, tok0, nt,
+                                            rows, yld, y_bf16, y_slot_major);
 }
 
 // Bank-conflict-free 32B-pitch LDS swizzle for register-direct preshuffled MXFP4 B staging.
@@ -1457,17 +1592,19 @@ constexpr int expert_gemm_mxfp4_ps_max_waves() {
   return 16;
 }
 
-template <uint32_t NT, uint32_t MT, bool BUF_V2 = false>
-#ifdef __HIP_DEVICE_COMPILE__
-__attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<NT, MT>()),
-                                   (expert_gemm_mxfp4_ps_max_waves<NT, MT>()))))
-#endif
-__global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
+template <uint32_t NT, uint32_t MT, bool BUF_V2, bool DIRECT_B>
+__device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
-    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u) {
+    const ExpertTile* __restrict__ tiles2, uint32_t allow_cache_pooled, uint32_t z_outer,
+    [[maybe_unused]] uint8_t* s_b_all, [[maybe_unused]] uint32_t* s_tok) {
+  static_assert(!DIRECT_B || NT == 1u, "MXFP4 PS DIRECT_B requires NT == 1");
   constexpr uint32_t kEM = kEWaves * MT * 16u;
-  const ExpertTile tile = (tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y];
+  const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
+  const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
+  const ExpertTile tile = z_outer_on
+      ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
+      : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]);
   if (!tile.nt || !rows || !cols) return;
   const uint8_t* __restrict__ data = tile.data;
   const uint8_t* __restrict__ fields = tile.fields;
@@ -1480,20 +1617,25 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
   const uint32_t clean_ld = raw_ld & 0x7fffffffu;
   const uint32_t yld = clean_ld ? clean_ld : nt;
 
-  // Zero s_a, zero s_sc LDS: only double-buffered 32B-pitch s_b and s_tok.
-  constexpr uint32_t kBSz = NT * 16u * 32u;
-  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
-  __shared__ uint32_t s_tok[NT * 16u];
-
+  [[maybe_unused]] constexpr uint32_t kBSz = NT * 16u * 32u;
   const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u), wave = tid / kWave;
   const uint32_t m0 = blockIdx.x * kEM;
   const uint32_t rt_cnt = rows >> 4;
   const uint32_t wave_rt0 = wave_uniform((m0 >> 4) + wave * MT);
   const uint32_t sc_cols = (cols + 127u) >> 7;
   const uint32_t tok0 = wmma::frag_c(lane);
+  const uint32_t k0_half = wmma::frag_k0(lane);
+  const bool live_t = (tok0 < nt);
+  const uint32_t tok_idx_0 = (DIRECT_B && live_t) ? (tok ? as_global(tok)[tok0] : tok0) : 0u;
+  const AFF_GLOBAL uint8_t* const x8_row =
+      DIRECT_B ? (as_global(x8) + (size_t)tok_idx_0 * cols) : nullptr;
+  const AFF_GLOBAL float* const xs_row0 =
+      DIRECT_B ? (as_global(xs) + (size_t)tok_idx_0 * sc_cols) : nullptr;
 
-  for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
-    s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+  if constexpr (!DIRECT_B) {
+    for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
+      s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+    }
   }
 
   wmma::f8v out[MT][NT];
@@ -1502,9 +1644,9 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) out[i][j] = wmma::acc_zero();
 
-  constexpr bool kCacheXRow = (NT <= 4u);
+  constexpr bool kCacheXRow = !DIRECT_B && (NT <= 4u);
   constexpr bool kCompactLoop = (NT >= 8u);
-  uint32_t xrow_off[kCacheXRow ? NT : 1u];
+  [[maybe_unused]] uint32_t xrow_off[kCacheXRow ? NT : 1u];
   if constexpr (kCacheXRow) {
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) {
@@ -1556,30 +1698,48 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
     else      load_a_regs_mode(c32, pa, std::false_type{});
   };
 
-  auto stage_b = [&](uint32_t buf, uint32_t c32) {
-    uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
-    auto copy_b16 = [&](uint32_t idx) {
-      const uint32_t sn = idx >> 1, sk = (idx & 1u) * 16u;
-      uint4 v = make_uint4(0u, 0u, 0u, 0u);
-      if (sn < nt) {
-        const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c32 + sk);
-        v = *(const AFF_GLOBAL uint4*)p;
-      }
-      *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 0u)) = make_uint2(v.x, v.y);
-      *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 8u)) = make_uint2(v.z, v.w);
-    };
-    if constexpr (kCompactLoop) {
+  [[maybe_unused]] auto stage_b = [&](uint32_t buf, uint32_t c32) {
+    if constexpr (!DIRECT_B) {
+      uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+      auto copy_b16 = [&](uint32_t idx) {
+        const uint32_t sn = idx >> 1, sk = (idx & 1u) * 16u;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (sn < nt) {
+          const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c32 + sk);
+          v = *(const AFF_GLOBAL uint4*)p;
+        }
+        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 0u)) = make_uint2(v.x, v.y);
+        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 8u)) = make_uint2(v.z, v.w);
+      };
+      if constexpr (kCompactLoop) {
 #pragma unroll 1
-      for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
-    } else {
-      for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
+        for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
+      } else {
+        for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
+      }
     }
   };
 
   const wmma::f8v zero8 = wmma::acc_zero();
-  auto mma_step = [&](uint32_t buf, uint32_t kb, const PrefPsA (&pa)[MT],
-                      const float (&xs_cur)[kCacheXRow ? NT : 1u]) {
-    const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+  auto mma_step = [&](uint32_t buf, [[maybe_unused]] uint32_t c32, uint32_t kb,
+                      const PrefPsA (&pa)[MT],
+                      const float (&xs_cur)[(DIRECT_B || kCacheXRow) ? NT : 1u]) {
+    wmma::i2v bf_direct[DIRECT_B ? 2u : 1u];
+    if constexpr (DIRECT_B) {
+      if (live_t) {
+        const aff::aff_u32x2 v0 =
+            *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + k0_half);
+        const aff::aff_u32x2 v1 =
+            *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + 16u + k0_half);
+        bf_direct[0][0] = (int)v0[0]; bf_direct[0][1] = (int)v0[1];
+        bf_direct[1][0] = (int)v1[0]; bf_direct[1][1] = (int)v1[1];
+      } else {
+        bf_direct[0][0] = 0; bf_direct[0][1] = 0;
+        bf_direct[1][0] = 0; bf_direct[1][1] = 0;
+      }
+    }
+    [[maybe_unused]] const uint8_t* const s_b =
+        DIRECT_B ? nullptr : (s_b_all + (size_t)buf * kBSz);
     wmma::i2v af[MT][2];
 #pragma unroll
     for (uint32_t i = 0; i < MT; ++i) {
@@ -1598,7 +1758,9 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
 #pragma unroll
     for (uint32_t j = 0; j < NT; ++j) {
       float xsv;
-      if constexpr (kCacheXRow) {
+      if constexpr (DIRECT_B) {
+        xsv = xs_cur[0];
+      } else if constexpr (kCacheXRow) {
         xsv = xs_cur[j];
       } else {
         const uint32_t t = tok0 + j * 16u;
@@ -1607,7 +1769,8 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
       wmma::f8v acc[MT];
 #pragma unroll
       for (uint32_t kk = 0; kk < 2u; ++kk) {
-        const wmma::i2v bf = load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
+        const wmma::i2v bf = DIRECT_B ? bf_direct[kk]
+                                      : load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
 #pragma unroll
         for (uint32_t i = 0; i < MT; ++i) {
           acc[i] = wmma::mma_fp8(af[i][kk], bf, kk == 0u ? zero8 : acc[i]);
@@ -1635,49 +1798,425 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
     }
   };
 
-  aff::lds_barrier();
+  if constexpr (!DIRECT_B) aff::lds_barrier();
   PrefPsA pa[MT];
   load_a_regs(0u, pa);
-  stage_b(0u, 0u);
+  if constexpr (!DIRECT_B) stage_b(0u, 0u);
 
-  float xs_cur[kCacheXRow ? NT : 1u];
+  float xs_cur[(DIRECT_B || kCacheXRow) ? NT : 1u];
 #pragma unroll 1
   for (uint32_t c64 = 0u; c64 < cols; c64 += 64u) {
     const uint32_t kb = c64 >> 7;
-    if constexpr (kCacheXRow) {
+    if constexpr (DIRECT_B) {
+      if ((c64 & 64u) == 0u) xs_cur[0] = live_t ? xs_row0[kb] : 0.0f;
+    } else if constexpr (kCacheXRow) {
       if ((c64 & 64u) == 0u) {
 #pragma unroll
         for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
       }
     }
-    aff::lds_barrier();
+    if constexpr (!DIRECT_B) aff::lds_barrier();
     PrefPsA pa1[MT];
     load_a_regs(c64 + 32u, pa1);
-    stage_b(1u, c64 + 32u);
-    mma_step(0u, kb, pa, xs_cur);
-    aff::lds_barrier();
+    if constexpr (!DIRECT_B) stage_b(1u, c64 + 32u);
+    mma_step(0u, c64, kb, pa, xs_cur);
+    if constexpr (!DIRECT_B) aff::lds_barrier();
     if (c64 + 64u < cols) {
       load_a_regs(c64 + 64u, pa);
-      stage_b(0u, c64 + 64u);
+      if constexpr (!DIRECT_B) stage_b(0u, c64 + 64u);
     }
-    mma_step(1u, kb, pa1, xs_cur);
+    mma_step(1u, c64 + 32u, kb, pa1, xs_cur);
   }
 
+  expert_wmma_store_epilogue<NT, MT, false>(out, y, nullptr, wscale, m0, wave, lane, tok0, nt,
+                                            rows, yld, y_bf16, y_slot_major);
+}
+
+template <uint32_t NT, uint32_t MT, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<NT, MT>()),
+                                   (expert_gemm_mxfp4_ps_max_waves<NT, MT>()))))
+#endif
+__global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u,
+    uint32_t z_outer = 0u) {
+  // Zero s_a, zero s_sc LDS: only double-buffered 32B-pitch s_b and s_tok.
+  constexpr uint32_t kBSz = NT * 16u * 32u;
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[NT * 16u];
+  expert_gemm_mxfp4_ps_wmma_body<NT, MT, BUF_V2, false>(
+      tiles, x8, xs, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
+      s_b_all, s_tok);
+}
+
+template <uint32_t MT, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<1u, MT>()),
+                                   (expert_gemm_mxfp4_ps_max_waves<1u, MT>()))))
+#endif
+__global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_direct_b_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u,
+    uint32_t z_outer = 0u) {
+  // Zero LDS (0 B) and zero lds_barrier() calls for NT=1 decode.
+  expert_gemm_mxfp4_ps_wmma_body<1u, MT, BUF_V2, true>(
+      tiles, x8, xs, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
+      nullptr, nullptr);
+}
+
+template <uint32_t NT, uint32_t MT, bool DIRECT_B>
+constexpr int expert_gemm_q2_ps_min_waves() {
+  if constexpr (NT == 1u && MT == 1u && DIRECT_B) return 12;
+  if constexpr (NT == 1u && MT == 1u && !DIRECT_B) return 10;
+  if constexpr (NT == 2u && MT == 2u) return 10;
+  if constexpr (NT == 4u && MT == 2u) return 8;
+  if constexpr (NT == 8u && MT == 1u) return 7;
+  return 1;
+}
+
+template <uint32_t NT, uint32_t MT, bool DIRECT_B>
+constexpr int expert_gemm_q2_ps_max_waves() {
+  if constexpr (NT == 1u && MT == 1u && DIRECT_B) return 16;
+  if constexpr (NT == 1u && MT == 1u && !DIRECT_B) return 12;
+  if constexpr (NT == 2u && MT == 2u) return 12;
+  if constexpr (NT == 4u && MT == 2u) return 10;
+  if constexpr (NT == 8u && MT == 1u) return 8;
+  return 16;
+}
+
+template <uint32_t NT, uint32_t MT, bool BUF_V2, bool DIRECT_B>
+__device__ __forceinline__ void expert_gemm_q2_ps_wmma_body(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, const float* __restrict__ cb,
+    float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2, uint32_t allow_cache_pooled, uint32_t z_outer,
+    uint32_t* s_lut, [[maybe_unused]] uint8_t* s_b_all,
+    [[maybe_unused]] uint32_t* s_tok) {
+  static_assert(!DIRECT_B || NT == 1u, "Q2 PS DIRECT_B requires NT == 1");
+  constexpr uint32_t kEM = kEWaves * MT * 16u;
+  const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
+  const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
+  const ExpertTile tile = z_outer_on
+      ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
+      : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]);
+  if (!tile.nt || !rows || !cols) return;
+  const uint8_t* __restrict__ data = tile.data;
+  const uint8_t* __restrict__ fields = tile.fields;
+  const uint16_t* __restrict__ rscales = tile.rscales;
+  const uint32_t* __restrict__ tok = tile.tok;
+  void* __restrict__ y = tile.y;
+  const uint32_t nt = tile.nt;
+  const uint32_t raw_ld = tile.ld;
+  const bool cache_pooled =
+      (allow_cache_pooled != 0u) && ((raw_ld & 0x80000000u) != 0u);
+  const uint32_t clean_ld = raw_ld & 0x7fffffffu;
+  const uint32_t yld = clean_ld ? clean_ld : nt;
+
+  [[maybe_unused]] constexpr uint32_t kBSz = NT * 16u * 32u;
+  const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u), wave = tid / kWave;
+  const uint32_t m_lane = lane & 15u, h = lane >> 4;
+  const uint32_t m0 = blockIdx.x * kEM;
+  const uint32_t rt_cnt = rows >> 4;
+  const uint32_t wave_rt0 = wave_uniform((m0 >> 4) + wave * MT);
+  const uint32_t sc_cols = cols >> 7;
+  const uint32_t tok0 = wmma::frag_c(lane);
+  const uint32_t k0_half = wmma::frag_k0(lane);
+  [[maybe_unused]] const bool live_t = (tok0 < nt);
+  [[maybe_unused]] const uint32_t tok_idx_0 =
+      (DIRECT_B && live_t) ? (tok ? as_global(tok)[tok0] : tok0) : 0u;
+  [[maybe_unused]] const AFF_GLOBAL uint8_t* const x8_row =
+      DIRECT_B ? (as_global(x8) + (size_t)tok_idx_0 * cols) : nullptr;
+  [[maybe_unused]] const AFF_GLOBAL float* const xs_row0 =
+      DIRECT_B ? (as_global(xs) + (size_t)tok_idx_0 * sc_cols) : nullptr;
+
+  {
+    const auto* cb4 = (const AFF_GLOBAL uint32_t*)cb;
+    for (uint32_t e = tid; e < 2048u; e += kEThreads) s_lut[e] = cb4[e];
+  }
+  if constexpr (!DIRECT_B) {
+    for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
+      s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+    }
+  }
+
+  wmma::f8v out[MT][NT];
 #pragma unroll
   for (uint32_t i = 0; i < MT; ++i)
 #pragma unroll
-    for (uint32_t q = 0; q < 8u; ++q) {
-      const uint32_t row = m0 + (wave * MT + i) * 16u + wmma::acc_row(lane, q);
-      if (row >= rows) continue;
+    for (uint32_t j = 0; j < NT; ++j) out[i][j] = wmma::acc_zero();
+
+  constexpr bool kCacheXRow = !DIRECT_B && (NT <= 4u);
+  constexpr bool kCompactLoop = (NT >= 8u);
+  [[maybe_unused]] uint32_t xrow_off[kCacheXRow ? NT : 1u];
+  if constexpr (kCacheXRow) {
 #pragma unroll
-      for (uint32_t j = 0; j < NT; ++j) {
-        const uint32_t t = tok0 + j * 16u;
-        if (t >= nt) continue;
-        const float v = out[i][j][q] * wscale;
-        if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
-        else        ((AFF_GLOBAL float*)y)[(size_t)row * yld + t] = v;
+    for (uint32_t j = 0; j < NT; ++j) {
+      const uint32_t t = tok0 + j * 16u;
+      xrow_off[j] = (t < nt) ? (tok ? as_global(tok)[t] : t) * sc_cols : 0u;
+    }
+  }
+
+  const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
+  const aff::gfx12_rsrc_t rsrc_d = aff::make_gfx12_rsrc(data);
+  const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
+
+  struct PrefQ2A {
+    uint2 d8;
+    uint32_t hi;
+    uint32_t f_half;
+  };
+
+  auto load_a_regs_mode = [&](uint32_t c64, PrefQ2A (&pa)[MT], auto cache_tag) {
+    constexpr bool kCachePooled = decltype(cache_tag)::value;
+    constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+    constexpr int kThFields = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNtHt;
+    const uint32_t g = c64 >> 6;
+#pragma unroll
+    for (uint32_t i = 0; i < MT; ++i) {
+      const uint32_t rt = wave_rt0 + i;
+      if (rt < rt_cnt) {
+        const size_t blk = (size_t)g * rt_cnt + rt;
+        if constexpr (BUF_V2) {
+          const uint32_t base_c = (uint32_t)(blk * 320u);
+          const uint32_t base_f = (uint32_t)(blk * 48u);
+          pa[i].d8 = aff::buf_load_u32x2<kThData>(rsrc_d, base_c + lane * 8u);
+          pa[i].hi = (uint32_t)aff::buf_load_u16<kThData>(rsrc_d, base_c + 256u + lane * 2u);
+          pa[i].f_half = (h == 0u)
+              ? (uint32_t)aff::buf_load_u16<kThFields>(rsrc_f, base_f + m_lane * 2u)
+              : (uint32_t)aff::buf_load_u8<kThFields>(rsrc_f, base_f + 32u + m_lane);
+        } else {
+          const size_t base_c = blk * 320u;
+          const size_t base_f = blk * 48u;
+          pa[i].d8 =
+              aff::load_uint2_nt<!kCachePooled>(as_global(data + base_c + (size_t)lane * 8u));
+          pa[i].hi = (uint32_t)aff::load_nt<!kCachePooled>(
+              (const AFF_GLOBAL uint16_t*)as_global(data + base_c + 256u + (size_t)lane * 2u));
+          pa[i].f_half = (h == 0u)
+              ? (uint32_t)aff::load_nt<!kCachePooled>(
+                    (const AFF_GLOBAL uint16_t*)as_global(fields + base_f + (size_t)m_lane * 2u))
+              : (uint32_t)aff::load_nt<!kCachePooled>(
+                    as_global(fields + base_f + 32u + (size_t)m_lane));
+        }
+      } else {
+        pa[i].d8 = make_uint2(0u, 0u);
+        pa[i].hi = 0u;
+        pa[i].f_half = 0u;
       }
     }
+  };
+
+  auto load_a_regs = [&](uint32_t c64, PrefQ2A (&pa)[MT]) {
+    if (cp_u) load_a_regs_mode(c64, pa, std::true_type{});
+    else      load_a_regs_mode(c64, pa, std::false_type{});
+  };
+
+  [[maybe_unused]] auto stage_b = [&]([[maybe_unused]] uint32_t c64) {
+    if constexpr (!DIRECT_B) {
+      auto copy_b16 = [&](uint32_t idx) {
+        const uint32_t sn = idx >> 2;
+        const uint32_t q16 = idx & 3u;
+        const uint32_t half32 = q16 >> 1;
+        const uint32_t sk = (q16 & 1u) * 16u;
+        uint8_t* const s_b = s_b_all + (size_t)half32 * kBSz;
+        uint4 v = make_uint4(0u, 0u, 0u, 0u);
+        if (sn < nt) {
+          const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c64 + q16 * 16u);
+          v = *(const AFF_GLOBAL uint4*)p;
+        }
+        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 0u)) = make_uint2(v.x, v.y);
+        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 8u)) = make_uint2(v.z, v.w);
+      };
+      if constexpr (NT == 1u) {
+        const uint32_t sn = tid >> 3;
+        const uint32_t q8 = tid & 7u;
+        const uint32_t half32 = q8 >> 2;
+        const uint32_t sk = (q8 & 3u) * 8u;
+        uint8_t* const s_b = s_b_all + (size_t)half32 * kBSz;
+        uint2 v = make_uint2(0u, 0u);
+        if (sn < nt) {
+          const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c64 + q8 * 8u);
+          v = *(const AFF_GLOBAL uint2*)p;
+        }
+        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk)) = v;
+      } else if constexpr (kCompactLoop) {
+#pragma unroll 1
+        for (uint32_t idx = tid; idx < NT * 16u * 4u; idx += kEThreads) copy_b16(idx);
+      } else {
+        for (uint32_t idx = tid; idx < NT * 16u * 4u; idx += kEThreads) copy_b16(idx);
+      }
+    }
+  };
+
+  const wmma::f8v zero8 = wmma::acc_zero();
+  auto mma_step = [&]([[maybe_unused]] uint32_t c64, [[maybe_unused]] uint32_t kb,
+                      const PrefQ2A (&pa)[MT],
+                      const float (&xs_cur)[(DIRECT_B || kCacheXRow) ? NT : 1u]) {
+    wmma::i2v bf_direct[DIRECT_B ? 4u : 1u];
+    if constexpr (DIRECT_B) {
+      if (live_t) {
+#pragma unroll
+        for (uint32_t b = 0; b < 4u; ++b) {
+          const aff::aff_u32x2 v =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c64 + b * 16u + k0_half);
+          bf_direct[b][0] = (int)v[0];
+          bf_direct[b][1] = (int)v[1];
+        }
+      } else {
+#pragma unroll
+        for (uint32_t b = 0; b < 4u; ++b) {
+          bf_direct[b][0] = 0;
+          bf_direct[b][1] = 0;
+        }
+      }
+    }
+    [[maybe_unused]] const uint8_t* const s_b0 = DIRECT_B ? nullptr : s_b_all;
+    [[maybe_unused]] const uint8_t* const s_b1 = DIRECT_B ? nullptr : (s_b_all + kBSz);
+
+    wmma::i2v af[MT][4];
+#pragma unroll
+    for (uint32_t i = 0; i < MT; ++i) {
+      const uint32_t f_other = aff::dpp_xor_lane<16u>(pa[i].f_half);
+      const uint32_t fb = (h == 0u) ? (pa[i].f_half | (f_other << 16))
+                                    : (f_other | (pa[i].f_half << 16));
+#pragma unroll
+      for (uint32_t b = 0; b < 4u; ++b) {
+        const uint32_t dw = (b < 2u) ? pa[i].d8.x : pa[i].d8.y;
+        const uint32_t hb = (b < 2u) ? (pa[i].hi & 0xffu) : (pa[i].hi >> 8);
+        const uint32_t c_lo = ((b & 1u) == 0u) ? (dw & 1023u) : ((dw >> 20) & 1023u);
+        const uint32_t c_hi = ((b & 1u) == 0u) ? ((dw >> 10) & 1023u)
+                                               : (((dw >> 30) | (hb << 2)) & 1023u);
+        const uint32_t fld = (fb >> (6u * b)) & 63u;
+        const uint32_t* tab = s_lut + ((fld >> 5) & 1u) * 1024u;
+        const uint32_t add = (fld & 7u) * 0x08080808u;
+        const uint32_t neg = (fld & 8u) * 0x10101010u;
+        const uint32_t rsh = (fld & 16u) ? 16u : 0u;
+        uint32_t qx = (tab[c_lo] + add) ^ neg;
+        uint32_t qy = (tab[c_hi] + add) ^ neg;
+        qx = __builtin_amdgcn_alignbit(qx, qx, rsh);
+        qy = __builtin_amdgcn_alignbit(qy, qy, rsh);
+        af[i][b][0] = (int)qx;
+        af[i][b][1] = (int)qy;
+      }
+    }
+
+    [[maybe_unused]] uint32_t seq_sgpr = 0u;
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+      float xsv;
+      if constexpr (DIRECT_B) {
+        xsv = xs_cur[0];
+      } else if constexpr (kCacheXRow) {
+        xsv = xs_cur[j];
+      } else {
+        const uint32_t t = tok0 + j * 16u;
+        xsv = (t < nt) ? as_global(xs)[(size_t)s_tok[t] * sc_cols + kb] : 0.0f;
+      }
+      wmma::f8v acc[MT];
+#pragma unroll
+      for (uint32_t b = 0; b < 4u; ++b) {
+        const wmma::i2v bf = DIRECT_B
+            ? bf_direct[b]
+            : load_efrag_mx_sb((b < 2u) ? s_b0 : s_b1, j * 16u, (b & 1u) * 16u, lane);
+#pragma unroll
+        for (uint32_t i = 0; i < MT; ++i) {
+          acc[i] = wmma::mma_fp8(af[i][b], bf, b == 0u ? zero8 : acc[i]);
+        }
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < MT; ++i) {
+#pragma unroll
+        for (uint32_t q = 0; q < 8u; ++q) {
+          out[i][j][q] = __builtin_fmaf(acc[i][q], xsv, out[i][j][q]);
+        }
+      }
+      if constexpr (NT >= 2u) {
+        if constexpr (MT == 1u) {
+          asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]) : "memory");
+        } else {
+          asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]), "v"(out[1][j]) : "memory");
+        }
+      }
+    }
+  };
+
+  // Single startup barrier covers s_lut (and s_tok when !DIRECT_B). DIRECT_B runs 0 K-loop barriers.
+  aff::lds_barrier();
+  if constexpr (!DIRECT_B) stage_b(0u);
+  PrefQ2A pa[MT];
+  load_a_regs(0u, pa);
+
+  float xs_cur[(DIRECT_B || kCacheXRow) ? NT : 1u];
+#pragma unroll 1
+  for (uint32_t c0 = 0u; c0 < cols; c0 += 128u) {
+    const uint32_t kb = c0 >> 7;
+    if constexpr (DIRECT_B) {
+      xs_cur[0] = live_t ? xs_row0[kb] : 0.0f;
+    } else if constexpr (kCacheXRow) {
+#pragma unroll
+      for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+    }
+    if constexpr (!DIRECT_B) aff::lds_barrier();
+    PrefQ2A pa1[MT];
+    load_a_regs(c0 + 64u, pa1);
+    mma_step(c0, kb, pa, xs_cur);
+    if constexpr (!DIRECT_B) {
+      aff::lds_barrier();
+      stage_b(c0 + 64u);
+    }
+    if (c0 + 128u < cols) load_a_regs(c0 + 128u, pa);
+    if constexpr (!DIRECT_B) aff::lds_barrier();
+    mma_step(c0 + 64u, kb, pa1, xs_cur);
+    if (c0 + 128u < cols) {
+      if constexpr (!DIRECT_B) {
+        aff::lds_barrier();
+        stage_b(c0 + 128u);
+      }
+    }
+  }
+
+  expert_wmma_store_epilogue<NT, MT, true>(out, y, rscales, wscale, m0, wave, lane, tok0, nt, rows,
+                                           yld, y_bf16, y_slot_major);
+}
+
+template <uint32_t NT, uint32_t MT, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_q2_ps_min_waves<NT, MT, false>()),
+                                   (expert_gemm_q2_ps_max_waves<NT, MT, false>()))))
+#endif
+__global__ __launch_bounds__(kEThreads) void expert_gemm_q2_ps_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, const float* __restrict__ cb,
+    float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u,
+    uint32_t z_outer = 0u) {
+  constexpr uint32_t kBSz = NT * 16u * 32u;
+  __shared__ uint32_t s_lut[2048u];
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[NT * 16u];
+  expert_gemm_q2_ps_wmma_body<NT, MT, BUF_V2, false>(
+      tiles, x8, xs, cb, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
+      s_lut, s_b_all, s_tok);
+}
+
+template <uint32_t MT, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_q2_ps_min_waves<1u, MT, true>()),
+                                   (expert_gemm_q2_ps_max_waves<1u, MT, true>()))))
+#endif
+__global__ __launch_bounds__(kEThreads) void expert_gemm_q2_ps_direct_b_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, const float* __restrict__ cb,
+    float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u,
+    uint32_t z_outer = 0u) {
+  // 8,192 B LDS (s_lut only; 0 s_a, 0 s_b, 0 s_tok) -> 16 waves/SIMD, 0 K-loop barriers.
+  __shared__ uint32_t s_lut[2048u];
+  expert_gemm_q2_ps_wmma_body<1u, MT, BUF_V2, true>(
+      tiles, x8, xs, cb, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
+      s_lut, nullptr, nullptr);
 }
 
 // SwiGLU and the requantise in one pass, so the f32 intermediate never reaches memory. This is
@@ -1693,6 +2232,22 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
 // gate bounded above only, `up` on both sides -- and is written out here rather than shared with
 // the dense SwiGLU so the two cannot drift by someone editing the other file.
 constexpr uint32_t kSQTok = 32, kSQThreads = 256;
+constexpr uint32_t kSQTokNarrow = 8, kSQThreadsNarrow = 128;
+
+__device__ __forceinline__ uint32_t swiglu_pack4_fp8(float v0, float v1, float v2, float v3,
+                                                       float inv) {
+  // Clamp, do not trust the round trip: smax is max/448, so max*(1/smax) can land an ulp
+  // above 448 in float, and v_cvt_pk_fp8_f32 answers an out-of-range input with NaN rather
+  // than saturating -- so the block's own maximum is the element that breaks.
+  const float c0 = fminf(fmaxf(v0 * inv, -448.0f), 448.0f);
+  const float c1 = fminf(fmaxf(v1 * inv, -448.0f), 448.0f);
+  const float c2 = fminf(fmaxf(v2 * inv, -448.0f), 448.0f);
+  const float c3 = fminf(fmaxf(v3 * inv, -448.0f), 448.0f);
+  int pk = 0;
+  pk = __builtin_amdgcn_cvt_pk_fp8_f32(c0, c1, pk, false);
+  pk = __builtin_amdgcn_cvt_pk_fp8_f32(c2, c3, pk, true);
+  return (uint32_t)pk;
+}
 
 template <bool Hadamard32 = false>
 __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
@@ -1776,20 +2331,71 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_kernel(
       uint32_t wo[4];
 #pragma unroll
       for (uint32_t q = 0; q < 4; ++q) {
-        float v[4];
-        // Clamp, do not trust the round trip: smax is max/448, so max*(1/smax) can land an ulp
-        // above 448 in float, and v_cvt_pk_fp8_f32 answers an out-of-range input with NaN rather
-        // than saturating -- so the block's own maximum is the element that breaks.
-#pragma unroll
-        for (uint32_t j = 0; j < 4; ++j)
-          v[j] = fminf(fmaxf(tile[wk + q * 4 + j][swz_wt] * inv, -448.0f), 448.0f);
-        int pk = 0;
-        pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[0], v[1], pk, false);
-        pk = __builtin_amdgcn_cvt_pk_fp8_f32(v[2], v[3], pk, true);
-        wo[q] = (uint32_t)pk;
+        wo[q] = swiglu_pack4_fp8(
+            tile[wk + q * 4 + 0][swz_wt], tile[wk + q * 4 + 1][swz_wt],
+            tile[wk + q * 4 + 2][swz_wt], tile[wk + q * 4 + 3][swz_wt], inv);
       }
       *(uint4*)(out + (size_t)(t0 + wt) * dim + kb * 128 + wk) =
           make_uint4(wo[0], wo[1], wo[2], wo[3]);
+    }
+  }
+}
+
+// Narrow-decode non-Hadamard SwiGLU+quant (`kSQTokNarrow = 8`, `4,096 B` tile LDS) for `total <= 64`:
+// yields 3-4x more WGs across 32 WGPs with bit-identical FP8 outputs and scales.
+__global__ __launch_bounds__(kSQThreadsNarrow) void expert_swiglu_quant_narrow_kernel(
+    const uint16_t* __restrict__ g, const uint16_t* __restrict__ u, const float* __restrict__ w,
+    uint8_t* __restrict__ out, float* __restrict__ scales, uint32_t dim, uint32_t total,
+    float limit) {
+  __shared__ float tile[128][kSQTokNarrow];
+  __shared__ float part[kSQThreadsNarrow >> 5][kSQTokNarrow];
+  __shared__ float smax[kSQTokNarrow];
+
+  const uint32_t tid = threadIdx.x, tt = tid & 7u, kk = tid >> 3;
+  const uint32_t t0 = blockIdx.x * kSQTokNarrow;
+  const uint32_t sl = t0 + tt;
+  const uint32_t nkb = dim >> 7;
+  const float wv = (sl < total && w) ? w[sl] : 1.0f;
+
+  for (uint32_t kb = blockIdx.y; kb < nkb; kb += gridDim.y) {
+    if (kb > blockIdx.y) aff::lds_barrier();
+    float m = 0.0f;
+#pragma unroll
+    for (uint32_t i = 0; i < 8u; ++i) {
+      const uint32_t k = kk + i * 16u;
+      float v = 0.0f;
+      if (sl < total) {
+        const size_t o = (size_t)(kb * 128u + k) * total + sl;
+        float gv = bf16_to_f32_dev(g[o]), uv = bf16_to_f32_dev(u[o]);
+        if (limit > 0.0f) { gv = fminf(gv, limit); uv = fminf(limit, fmaxf(-limit, uv)); }
+        v = (gv / (1.0f + expf(-gv))) * uv * wv;
+      }
+      tile[k][tt ^ ((k >> 4) & 7u)] = v;
+      m = fmaxf(m, fabsf(v));
+    }
+    m = fmaxf(m, aff::dpp_xor_lane<16u>(m));
+    m = fmaxf(m, aff::dpp_xor_lane<8u>(m));
+    if ((tid & 24u) == 0u) part[tid >> 5][tt] = m;
+    aff::lds_barrier();
+    if (tid < kSQTokNarrow) {
+      const float mm = fmaxf(fmaxf(part[0][tt], part[1][tt]), fmaxf(part[2][tt], part[3][tt]));
+      const float sc = mm > 0.0f ? mm * (1.0f / 448.0f) : 1.0f;
+      smax[tt] = sc;
+      if (sl < total) scales[(size_t)sl * nkb + kb] = sc;
+    }
+    aff::lds_barrier();
+
+    const uint32_t wt = tid >> 4, wk = (tid & 15u) * 8u;
+    const uint32_t swz_wt = wt ^ ((wk >> 4) & 7u);
+    if (t0 + wt < total) {
+      const float inv = 1.0f / smax[wt];
+      const uint32_t w0 = swiglu_pack4_fp8(
+          tile[wk + 0u][swz_wt], tile[wk + 1u][swz_wt],
+          tile[wk + 2u][swz_wt], tile[wk + 3u][swz_wt], inv);
+      const uint32_t w1 = swiglu_pack4_fp8(
+          tile[wk + 4u][swz_wt], tile[wk + 5u][swz_wt],
+          tile[wk + 6u][swz_wt], tile[wk + 7u][swz_wt], inv);
+      *(uint2*)(out + (size_t)(t0 + wt) * dim + kb * 128u + wk) = make_uint2(w0, w1);
     }
   }
 }
@@ -1951,6 +2557,89 @@ __global__ __launch_bounds__(256) void expert_scatter_slots_wide_kernel(
     for (uint32_t k = 0; k < D; ++k) {
       if (d0 + k < dim) block[(size_t)(d0 + k) * nb_stride + t] += acc[k];
     }
+  }
+}
+
+// Slot-major prefill scatter (`y` is [total][dim] BF16): each Wave32 streams 128 contiguous dims
+// (`256 B` = 1 full cacheline per slot via `uint2`), stages `[16][128]` FP32 in 8,448 B LDS, then
+// reads/writes `block[d][t0..t0+15]` as `64 B` coalesced bursts in exact `i = a..b-1` FP32 order.
+template <bool FullDim>
+__global__ __launch_bounds__(256) void expert_scatter_slots_wide_slot_major_kernel(
+    const uint16_t* __restrict__ y, float* __restrict__ block, const uint32_t* __restrict__ ord,
+    const uint32_t* __restrict__ run, uint32_t dim, uint32_t nb_tok, uint32_t nb_stride) {
+  using f32x4_t = float __attribute__((ext_vector_type(4)));
+  alignas(16) __shared__ float s_acc[16][132];
+  __shared__ uint8_t s_live[16];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = wave_uniform(tid >> 5);
+  const uint32_t lane = tid & 31u;
+  const uint32_t d0 = blockIdx.x * 128u;
+  const uint32_t t0 = blockIdx.y * 16u;
+  const uint32_t d_base = d0 + lane * 4u;
+  const bool full_blk = FullDim || (d0 + 128u <= dim);
+  const bool y_aligned8 = (((uintptr_t)y & 7u) == 0u) && ((dim & 3u) == 0u);
+
+#pragma unroll
+  for (uint32_t tt = 0u; tt < 2u; ++tt) {
+    const uint32_t tl = tt * 8u + wave;
+    const uint32_t t = t0 + tl;
+    bool live = false;
+    if (t < nb_tok) {
+      const uint32_t a = as_const(run)[t];
+      const uint32_t b = as_const(run)[t + 1u];
+      if (a < b) {
+        live = true;
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        if (full_blk && y_aligned8) {
+          for (uint32_t i = a; i < b; ++i) {
+            const uint32_t slot = as_const(ord)[i];
+            const aff::aff_u32x2 v2 =
+                *(const AFF_GLOBAL aff::aff_u32x2*)(as_global(y) + (size_t)slot * dim + d_base);
+            acc0 += bf16_to_f32_dev((uint16_t)(v2[0] & 0xFFFFu));
+            acc1 += bf16_to_f32_dev((uint16_t)(v2[0] >> 16));
+            acc2 += bf16_to_f32_dev((uint16_t)(v2[1] & 0xFFFFu));
+            acc3 += bf16_to_f32_dev((uint16_t)(v2[1] >> 16));
+          }
+        } else if (full_blk) {
+          for (uint32_t i = a; i < b; ++i) {
+            const uint32_t slot = as_const(ord)[i];
+            const AFF_GLOBAL uint16_t* const yp = as_global(y) + (size_t)slot * dim + d_base;
+            acc0 += bf16_to_f32_dev(yp[0]);
+            acc1 += bf16_to_f32_dev(yp[1]);
+            acc2 += bf16_to_f32_dev(yp[2]);
+            acc3 += bf16_to_f32_dev(yp[3]);
+          }
+        } else {
+          for (uint32_t i = a; i < b; ++i) {
+            const uint32_t slot = as_const(ord)[i];
+            const AFF_GLOBAL uint16_t* const yp = as_global(y) + (size_t)slot * dim;
+            if (d_base + 0u < dim) acc0 += bf16_to_f32_dev(yp[d_base + 0u]);
+            if (d_base + 1u < dim) acc1 += bf16_to_f32_dev(yp[d_base + 1u]);
+            if (d_base + 2u < dim) acc2 += bf16_to_f32_dev(yp[d_base + 2u]);
+            if (d_base + 3u < dim) acc3 += bf16_to_f32_dev(yp[d_base + 3u]);
+          }
+        }
+        *(f32x4_t*)(&s_acc[tl][lane * 4u]) = f32x4_t{acc0, acc1, acc2, acc3};
+      }
+    }
+    if (lane == 0u) s_live[tl] = live ? 1u : 0u;
+  }
+
+  aff::lds_barrier();
+
+  const uint32_t t_lane = tid & 15u;
+  const uint32_t d_sub = tid >> 4;
+  const uint32_t t_out = t0 + t_lane;
+  if (!s_live[t_lane]) return;
+#pragma unroll
+  for (uint32_t d_blk = 0u; d_blk < 8u; ++d_blk) {
+    const uint32_t d_local = d_blk * 16u + d_sub;
+    const uint32_t d = d0 + d_local;
+    if constexpr (!FullDim) {
+      if (d >= dim) break;
+    }
+    ((AFF_GLOBAL float*)block)[(size_t)d * nb_stride + t_out] += s_acc[t_lane][d_local];
   }
 }
 
@@ -3943,15 +4632,39 @@ void expert_gemv_hip(const DeviceMatrix& m, const float* cb, const float* x, flo
   AFF_HIP_CHECK(hipStreamSynchronize((hipStream_t)stream));
 }
 
+static inline bool env_default_on(const char* name) {
+  const char* s = std::getenv(name);
+  return !s || !*s || std::strcmp(s, "0") != 0;
+}
+
+static inline bool env_default_off(const char* name) {
+  const char* s = std::getenv(name);
+  return s && *s && std::strcmp(s, "0") != 0;
+}
+
+bool expert_mxfp4_ps_direct_b_enabled() {
+  return AFF_CACHED_ENV_BOOL(mxfp4_ps_direct_b, env_default_off("AFF_MXFP4_PS_DIRECT_B"));
+}
+
+bool expert_q2_direct_b_enabled() {
+  return AFF_CACHED_ENV_BOOL(q2_direct_b, env_default_off("AFF_Q2_DIRECT_B"));
+}
+
+bool moe_gu_z_outer_enabled() {
+  return AFF_CACHED_ENV_BOOL(moe_gu_z_outer, env_default_off("AFF_MOE_GU_Z_OUTER"));
+}
+
+bool swiglu_narrow_tok_enabled() {
+  return AFF_CACHED_ENV_BOOL(swiglu_narrow_tok, env_default_on("AFF_SWIGLU_NARROW_TOK"));
+}
+
 void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* w, uint8_t* out,
                              float* scales, uint32_t dim, uint32_t total, float limit,
                              void* stream, bool allow_hadamard) {
   if (!dim || !total) return;
   // Enough bands to keep every CU busy when the slot axis alone cannot: ~64 blocks, capped at the
   // band count. A prefill chunk already has more than that along the slot axis and takes gy = 1.
-  const uint32_t slot_blocks = (total + kSQTok - 1) / kSQTok;
   const uint32_t bands = dim >> 7;
-  const uint32_t gy = bands ? std::min(bands, std::max(1u, 64u / std::max(1u, slot_blocks))) : 1u;
   const bool had_env = AFF_CACHED_ENV_BOOL(hadamard_rot, [] {
     const char* had_s = std::getenv("AFF_HADAMARD_ROT");
     return had_s && *had_s && *had_s != '0';
@@ -3961,6 +4674,18 @@ void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* 
     const char* dpp_s = std::getenv("AFF_EXPERT_HAD32_DPP");
     return !(dpp_s && dpp_s[0] == '0' && dpp_s[1] == '\0');
   }());
+  if (!had && total <= 64u && swiglu_narrow_tok_enabled()) {
+    const uint32_t narrow_slot_blocks = (total + kSQTokNarrow - 1u) / kSQTokNarrow;
+    const uint32_t narrow_gy =
+        bands ? std::min(bands, std::max(1u, 128u / std::max(1u, narrow_slot_blocks))) : 1u;
+    hipLaunchKernelGGL(expert_swiglu_quant_narrow_kernel, dim3(narrow_slot_blocks, narrow_gy),
+                       dim3(kSQThreadsNarrow), 0, (hipStream_t)stream, g, u, w, out, scales, dim,
+                       total, limit);
+    AFF_HIP_CHECK(hipGetLastError());
+    return;
+  }
+  const uint32_t slot_blocks = (total + kSQTok - 1) / kSQTok;
+  const uint32_t gy = bands ? std::min(bands, std::max(1u, 64u / std::max(1u, slot_blocks))) : 1u;
   if (had && had_dpp) {
     hipLaunchKernelGGL(expert_swiglu_quant_dpp_kernel, dim3(slot_blocks, gy), dim3(kSQThreads),
                        0, (hipStream_t)stream, g, u, w, out, scales, dim, total, limit);
@@ -3978,8 +4703,21 @@ void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* 
 
 void expert_scatter_slots_hip(const uint16_t* y, float* block, const uint32_t* ord,
                               const uint32_t* run, uint32_t dim, uint32_t nb_tok,
-                              uint32_t nb_stride, uint32_t total, void* stream) {
+                              uint32_t nb_stride, uint32_t total, void* stream,
+                              bool y_slot_major) {
   if (!dim || !nb_tok || !total) return;
+  if (y_slot_major) {
+    const dim3 grid((dim + 127u) / 128u, (nb_tok + 15u) / 16u);
+    if ((dim & 127u) == 0u) {
+      hipLaunchKernelGGL((expert_scatter_slots_wide_slot_major_kernel<true>), grid, dim3(256), 0,
+                         (hipStream_t)stream, y, block, ord, run, dim, nb_tok, nb_stride);
+    } else {
+      hipLaunchKernelGGL((expert_scatter_slots_wide_slot_major_kernel<false>), grid, dim3(256), 0,
+                         (hipStream_t)stream, y, block, ord, run, dim, nb_tok, nb_stride);
+    }
+    AFF_HIP_CHECK(hipGetLastError());
+    return;
+  }
   const bool coal = AFF_CACHED_ENV_BOOL(moe_scatter_coal, [] {
     const char* s = std::getenv("AFF_MOE_SCATTER_COAL");
     return s && *s && std::strcmp(s, "0") != 0;
@@ -3999,6 +4737,10 @@ void expert_scatter_slots_hip(const uint16_t* y, float* block, const uint32_t* o
                        nb_stride, total);
   }
   AFF_HIP_CHECK(hipGetLastError());
+}
+
+bool moe_wide_slot_major_enabled() {
+  return AFF_CACHED_ENV_BOOL(moe_wide_slot_major, env_default_on("AFF_MOE_WIDE_SLOT_MAJOR"));
 }
 
 bool moe_summed_down_enabled() {
@@ -4060,6 +4802,35 @@ bool expert_mxfp4_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant
   return expert_mxfp4_preshuffle_enabled() &&
          quant == (uint32_t)AFF_MXFP4 && (cols % 64ull == 0ull) &&
          (rows % (16ull * (uint64_t)row_parts) == 0ull);
+}
+
+static int g_q2_preshuffle_mode = -1;
+
+bool expert_q2_preshuffle_enabled() {
+  if (g_q2_preshuffle_mode >= 0) return g_q2_preshuffle_mode != 0;
+  return AFF_CACHED_ENV_BOOL(q2_preshuffle, [] {
+    const char* s = std::getenv("AFF_Q2_PRESHUFFLE");
+    return s && *s && !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+void expert_set_q2_preshuffle(int mode) {
+  if (mode < 0) g_q2_preshuffle_mode = -1;
+  else g_q2_preshuffle_mode = (mode != 0) ? 1 : 0;
+}
+
+bool expert_q2_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant,
+                                 uint32_t row_parts, uint32_t col_parts) {
+  if (!row_parts) row_parts = 1u;
+  if (!col_parts) col_parts = 1u;
+  if (!rows || !cols) return false;
+  return expert_planes_are_colgroup_major() &&
+         expert_q2_preshuffle_enabled() &&
+         quant == (uint32_t)AFF_Q2P875_Q4 &&
+         (cols % (uint64_t)col_parts == 0ull) &&
+         ((cols / (uint64_t)col_parts) % 128ull == 0ull) &&
+         (rows % (uint64_t)row_parts == 0ull) &&
+         ((rows / (uint64_t)row_parts) % 64ull == 0ull);
 }
 
 // ---- the wire format -------------------------------------------------------------------------
@@ -4180,6 +4951,61 @@ void mxfp4_preshuffle_plane_host(const uint8_t* src_data, const uint8_t* src_sca
     }
   }
 }
+
+inline void q2_pack_lane_words(const uint8_t* crow_g, uint32_t h,
+                               uint32_t& out_w0_lo, uint32_t& out_w1_lo, uint16_t& out_hi) {
+  auto read_q = [&](uint32_t b, uint32_t idx_in_b) -> uint64_t {
+    const uint8_t* const bp = crow_g + (size_t)b * 5u;
+    uint64_t win = 0ull;
+    for (uint32_t k = 0u; k < 5u; ++k) win |= (uint64_t)bp[k] << (8u * k);
+    return (win >> (10u * idx_in_b)) & 1023ull;
+  };
+  const uint32_t q0 = 2u * h, q1 = q0 + 1u;
+  const uint64_t w0 = read_q(0u, q0) | (read_q(0u, q1) << 10) |
+                      (read_q(1u, q0) << 20) | (read_q(1u, q1) << 30);
+  const uint64_t w1 = read_q(2u, q0) | (read_q(2u, q1) << 10) |
+                      (read_q(3u, q0) << 20) | (read_q(3u, q1) << 30);
+  out_w0_lo = (uint32_t)(w0 & 0xffffffffull);
+  out_w1_lo = (uint32_t)(w1 & 0xffffffffull);
+  out_hi = (uint16_t)(((w0 >> 32) & 0xffull) | (((w1 >> 32) & 0xffull) << 8));
+}
+
+void q2_preshuffle_plane_host(const uint8_t* src_codes, const uint8_t* src_fields,
+                              uint8_t* dst_codes, uint8_t* dst_fields,
+                              uint32_t rows, uint32_t cols) {
+  const uint32_t ng = cols / kEK;
+  const uint32_t rt_cnt = rows / 16u;
+  const size_t cbr = (size_t)(cols / 2u * 5u / 8u);
+  const size_t fbr = (size_t)(cols / 16u * 6u / 8u);
+  for (uint32_t g = 0u; g < ng; ++g) {
+    for (uint32_t rt = 0u; rt < rt_cnt; ++rt) {
+      const size_t blk = (size_t)g * rt_cnt + rt;
+      uint8_t* const out_c = dst_codes + blk * 320u;
+      uint8_t* const out_f = dst_fields + blk * 48u;
+      for (uint32_t lane = 0u; lane < 32u; ++lane) {
+        const uint32_t m_lane = lane & 15u;
+        const uint32_t h = lane >> 4;
+        const uint32_t r = rt * 16u + m_lane;
+        const uint8_t* const sc = src_codes + (size_t)r * cbr + (size_t)g * 20u;
+        uint32_t w0_lo = 0u, w1_lo = 0u;
+        uint16_t hi16 = 0u;
+        q2_pack_lane_words(sc, h, w0_lo, w1_lo, hi16);
+        std::memcpy(out_c + (size_t)lane * 8u + 0u, &w0_lo, 4u);
+        std::memcpy(out_c + (size_t)lane * 8u + 4u, &w1_lo, 4u);
+        std::memcpy(out_c + 256u + (size_t)lane * 2u, &hi16, 2u);
+        if (h == 0u) {
+          const uint8_t* const sf = src_fields + (size_t)r * fbr + (size_t)g * 3u;
+          const uint32_t fb =
+              (uint32_t)sf[0] | ((uint32_t)sf[1] << 8) | ((uint32_t)sf[2] << 16);
+          const uint16_t fl = (uint16_t)(fb & 0xffffu);
+          const uint8_t fh = (uint8_t)((fb >> 16) & 0xffu);
+          std::memcpy(out_f + (size_t)m_lane * 2u, &fl, 2u);
+          out_f[32u + m_lane] = fh;
+        }
+      }
+    }
+  }
+}
 } // namespace
 
 void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fields,
@@ -4187,6 +5013,12 @@ void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fi
                                  uint32_t rows, uint32_t cols, uint32_t quant) {
   if (expert_mxfp4_plane_preshuffled(rows, cols, quant, 1u)) {
     mxfp4_preshuffle_plane_host(src_codes, src_fields, dst_codes, dst_fields, rows, cols);
+    return;
+  }
+  if (quant == (uint32_t)AFF_Q2P875_Q4 && expert_planes_are_colgroup_major() &&
+      expert_q2_preshuffle_enabled() &&
+      expert_q2_plane_preshuffled(rows, cols, quant, 1u, 1u)) {
+    q2_preshuffle_plane_host(src_codes, src_fields, dst_codes, dst_fields, rows, cols);
     return;
   }
   colgroup_transpose_plane_host(src_codes, src_fields, dst_codes, dst_fields, rows, cols, quant);
@@ -4309,6 +5141,47 @@ size_t expert_shard_check_host(const uint8_t* raw, const AffLayerDesc& L,
           }
         }
       }
+    } else if (ms[i]->quant == (uint32_t)AFF_Q2P875_Q4 &&
+               expert_planes_are_colgroup_major() && expert_q2_preshuffle_enabled() &&
+               expert_q2_plane_preshuffled(rs, S.cols[i], ms[i]->quant, 1u, 1u)) {
+      const uint32_t rt_cnt = rs / 16u;
+      for (uint32_t g = 0u; g < ngs; ++g) {
+        const uint32_t g_orig = grp0 + g;
+        for (uint32_t rt = 0u; rt < rt_cnt; ++rt) {
+          const size_t blk = (size_t)g * rt_cnt + rt;
+          const uint8_t* const ac_blk = shard + S.data_off[i] + blk * 320u;
+          const uint8_t* const af_blk = shard + S.scale_off[i] + blk * 48u;
+          for (uint32_t lane = 0u; lane < 32u; ++lane) {
+            const uint32_t m_lane = lane & 15u;
+            const uint32_t h = lane >> 4;
+            const uint32_t r_orig = row0 + rt * 16u + m_lane;
+            const uint8_t* const ec = raw + ms[i]->data_off + (size_t)r_orig * pg.cbr +
+                                      (size_t)g_orig * 20u;
+            uint32_t w0_lo = 0u, w1_lo = 0u;
+            uint16_t exp_hi = 0u;
+            q2_pack_lane_words(ec, h, w0_lo, w1_lo, exp_hi);
+            uint8_t exp_c8[8];
+            std::memcpy(exp_c8 + 0, &w0_lo, 4u);
+            std::memcpy(exp_c8 + 4, &w1_lo, 4u);
+            if (std::memcmp(exp_c8, ac_blk + (size_t)lane * 8u, 8u)) ++bad;
+            uint16_t got_hi = 0u;
+            std::memcpy(&got_hi, ac_blk + 256u + (size_t)lane * 2u, 2u);
+            if (exp_hi != got_hi) ++bad;
+            if (h == 0u) {
+              const uint8_t* const ef = raw + ms[i]->scale_off + (size_t)r_orig * pg.fbr +
+                                        (size_t)g_orig * 3u;
+              const uint32_t fb =
+                  (uint32_t)ef[0] | ((uint32_t)ef[1] << 8) | ((uint32_t)ef[2] << 16);
+              const uint16_t exp_fl = (uint16_t)(fb & 0xffffu);
+              const uint8_t exp_fh = (uint8_t)((fb >> 16) & 0xffu);
+              uint16_t got_fl = 0u;
+              std::memcpy(&got_fl, af_blk + (size_t)m_lane * 2u, 2u);
+              if (exp_fl != got_fl) ++bad;
+              if (exp_fh != af_blk[32u + m_lane]) ++bad;
+            }
+          }
+        }
+      }
     } else {
       for (uint32_t g = 0; g < ngs; ++g)
         for (uint32_t r = 0; r < rs; ++r) {
@@ -4336,12 +5209,18 @@ void expert_transpose_planes_host(uint8_t* buf, const AffLayerDesc& L,
     const AffMatrixDesc* d = ms[i];
     const uint32_t rows = (uint32_t)d->rows, cols = (uint32_t)d->cols;
     const uint32_t row_parts = (i < 2) ? tp_parts : 1u;
+    const uint32_t col_parts = (i == 2) ? tp_parts : 1u;
     const size_t cbytes = plane_codes(rows, cols, d->quant);
     const size_t fbytes = plane_fields(rows, cols, d->quant);
     scratch.resize(cbytes + fbytes);
     if (expert_mxfp4_plane_preshuffled(rows, cols, d->quant, row_parts)) {
       mxfp4_preshuffle_plane_host(buf + d->data_off, buf + d->scale_off, scratch.data(),
                                   scratch.data() + cbytes, rows, cols);
+    } else if (d->quant == (uint32_t)AFF_Q2P875_Q4 && expert_planes_are_colgroup_major() &&
+               expert_q2_preshuffle_enabled() &&
+               expert_q2_plane_preshuffled(rows, cols, d->quant, row_parts, col_parts)) {
+      q2_preshuffle_plane_host(buf + d->data_off, buf + d->scale_off, scratch.data(),
+                               scratch.data() + cbytes, rows, cols);
     } else {
       colgroup_transpose_plane_host(buf + d->data_off, buf + d->scale_off, scratch.data(),
                                     scratch.data() + cbytes, rows, cols, d->quant);
@@ -4380,7 +5259,8 @@ inline bool pooled_mall_multi_enabled() {
 static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
                                        const uint8_t* x8, const float* xs, uint32_t rows,
                                        uint32_t cols, float wscale, void* stream, bool y_bf16,
-                                       bool allow_recon, const ExpertTile* tiles2) {
+                                       bool allow_recon, const ExpertTile* tiles2,
+                                       bool y_slot_major) {
   const uint32_t ntiles = (max_nt + 15) / 16;
   const bool recon_devplan = AFF_CACHED_ENV_BOOL(moe_recon_devplan, [] {
     const char* s = std::getenv("AFF_MOE_RECON_DEVPLAN");
@@ -4393,18 +5273,41 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
   const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
                       ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
+  const bool ps_direct_b = expert_mxfp4_ps_direct_b_enabled();
+  const bool gu_z_outer = moe_gu_z_outer_enabled();
   for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
     const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
     const ExpertTile* cur_tiles = tiles + t0;
     const ExpertTile* cur_tiles2 = tiles2 ? (tiles2 + t0) : nullptr;
+    const bool use_z_outer = gu_z_outer && (cur_tiles2 != nullptr);
+    const uint32_t gy = use_z_outer ? 2u : chunk_tiles;
+    const uint32_t gz = use_z_outer ? chunk_tiles : (cur_tiles2 ? 2u : 1u);
+    const uint32_t z_outer_arg =
+        (use_z_outer ? kExpertGemmZOuterFlag : 0u) |
+        (y_slot_major ? kExpertGemmSlotMajorFlag : 0u);
     if (ps) {
 #define AFF_MXPS1(NTV, MTV, V2V)                                                                   \
   do {                                                                                             \
-    hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V>),                          \
-                       dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), chunk_tiles,   \
-                            cur_tiles2 ? 2u : 1u),                                                 \
-                       dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale, rows,   \
-                       cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled);                      \
+    if constexpr ((NTV) == 1u) {                                                                   \
+      if (ps_direct_b) {                                                                           \
+        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_direct_b_wmma_kernel<MTV, V2V>),                  \
+                           dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
+                           dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,     \
+                           rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
+                           z_outer_arg);                                                           \
+      } else {                                                                                     \
+        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V>),                      \
+                           dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
+                           dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,     \
+                           rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
+                           z_outer_arg);                                                           \
+      }                                                                                            \
+    } else {                                                                                       \
+      hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V>),                        \
+                         dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),     \
+                         dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,       \
+                         rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg); \
+    }                                                                                              \
     AFF_HIP_CHECK(hipGetLastError());                                                              \
   } while (0)
 #define AFF_MXPS(NTV, MTV)                                                                         \
@@ -4423,10 +5326,9 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
 #define AFF_MX1(NTV, MTV, TRV, V2V)                                                               \
   do {                                                                                             \
     hipLaunchKernelGGL((expert_gemm_mxfp4_wmma_kernel<NTV, MTV, TRV, V2V>),                        \
-                       dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), chunk_tiles,   \
-                            cur_tiles2 ? 2u : 1u),                                                 \
+                       dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),       \
                        dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale, rows,   \
-                       cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled);                      \
+                       cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg);         \
     AFF_HIP_CHECK(hipGetLastError());                                                              \
   } while (0)
 #define AFF_MX2(NTV, MTV, TRV)                                                                    \
@@ -4452,15 +5354,92 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
   }
 }
 
+static void expert_gemm_q2_ps_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
+                                       const uint8_t* x8, const float* xs, const float* cb,
+                                       uint32_t rows, uint32_t cols, float wscale, void* stream,
+                                       bool y_bf16, bool allow_recon, const ExpertTile* tiles2,
+                                       bool y_slot_major) {
+  const uint32_t ntiles = (max_nt + 15u) / 16u;
+  const bool recon_devplan = AFF_CACHED_ENV_BOOL(moe_recon_devplan, [] {
+    const char* s = std::getenv("AFF_MOE_RECON_DEVPLAN");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+  const uint32_t rcap = (allow_recon || recon_devplan) ? expert_recon_tiles() : 0u;
+  const uint32_t step = (ntiles > 1u && rcap > 0u && rcap < n_tiles) ? rcap : n_tiles;
+  const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
+                      ((uint64_t)rows * cols <= 0xffffff00ull);
+  const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
+  const bool q2_direct_b = expert_q2_direct_b_enabled();
+  const bool gu_z_outer = moe_gu_z_outer_enabled();
+  for (uint32_t t0 = 0u; t0 < n_tiles; t0 += step) {
+    const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
+    const ExpertTile* cur_tiles = tiles + t0;
+    const ExpertTile* cur_tiles2 = tiles2 ? (tiles2 + t0) : nullptr;
+    const bool use_z_outer = gu_z_outer && (cur_tiles2 != nullptr);
+    const uint32_t gy = use_z_outer ? 2u : chunk_tiles;
+    const uint32_t gz = use_z_outer ? chunk_tiles : (cur_tiles2 ? 2u : 1u);
+    const uint32_t z_outer_arg =
+        (use_z_outer ? kExpertGemmZOuterFlag : 0u) |
+        (y_slot_major ? kExpertGemmSlotMajorFlag : 0u);
+#define AFF_Q2PS1(NTV, MTV, V2V)                                                                   \
+  do {                                                                                             \
+    if constexpr ((NTV) == 1u) {                                                                   \
+      if (q2_direct_b) {                                                                           \
+        hipLaunchKernelGGL((expert_gemm_q2_ps_direct_b_wmma_kernel<MTV, V2V>),                    \
+                           dim3((rows + kEWaves * MTV * 16u - 1u) / (kEWaves * MTV * 16u),         \
+                                gy, gz),                                                           \
+                           dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale, \
+                           rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
+                           z_outer_arg);                                                           \
+      } else {                                                                                     \
+        hipLaunchKernelGGL((expert_gemm_q2_ps_wmma_kernel<NTV, MTV, V2V>),                         \
+                           dim3((rows + kEWaves * MTV * 16u - 1u) / (kEWaves * MTV * 16u),         \
+                                gy, gz),                                                           \
+                           dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale, \
+                           rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
+                           z_outer_arg);                                                           \
+      }                                                                                            \
+    } else {                                                                                       \
+      hipLaunchKernelGGL((expert_gemm_q2_ps_wmma_kernel<NTV, MTV, V2V>),                           \
+                         dim3((rows + kEWaves * MTV * 16u - 1u) / (kEWaves * MTV * 16u),           \
+                              gy, gz),                                                             \
+                         dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale,   \
+                         rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg); \
+    }                                                                                              \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_Q2PS(NTV, MTV)                                                                         \
+  do {                                                                                             \
+    if (buf_v2) AFF_Q2PS1(NTV, MTV, true);                                                         \
+    else        AFF_Q2PS1(NTV, MTV, false);                                                        \
+  } while (0)
+    if (ntiles <= 1u) AFF_Q2PS(1, 1);
+    else if (ntiles <= 2u) AFF_Q2PS(2, 2);
+    else if (ntiles <= 4u) AFF_Q2PS(4, 2);
+    else AFF_Q2PS(8, 1);
+#undef AFF_Q2PS
+#undef AFF_Q2PS1
+  }
+}
+
 void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
                           const uint8_t* x8, const float* xs, const float* cb, uint32_t rows,
                           uint32_t cols, float wscale, void* stream, bool y_bf16,
-                          bool allow_recon, const ExpertTile* tiles2, uint32_t quant) {
+                          bool allow_recon, const ExpertTile* tiles2, uint32_t quant,
+                          bool y_slot_major) {
   if (!n_tiles) return;
   const uint32_t eff_q = quant ? quant : expert_wire_format();
   if (eff_q == (uint32_t)AFF_MXFP4) {
     expert_gemm_mxfp4_wmma_hip(tiles, n_tiles, max_nt, x8, xs, rows, cols, wscale, stream,
-                               y_bf16, allow_recon, tiles2);
+                               y_bf16, allow_recon, tiles2, y_slot_major);
+    return;
+  }
+  if (eff_q == (uint32_t)AFF_Q2P875_Q4 &&
+      expert_planes_are_colgroup_major() &&
+      expert_q2_preshuffle_enabled() &&
+      expert_q2_plane_preshuffled(rows, cols, eff_q, 1u, 1u)) {
+    expert_gemm_q2_ps_wmma_hip(tiles, n_tiles, max_nt, x8, xs, cb, rows, cols, wscale, stream,
+                               y_bf16, allow_recon, tiles2, y_slot_major);
     return;
   }
   const uint32_t ntiles = (max_nt + 15) / 16;
@@ -4482,18 +5461,41 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
   const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
                       ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
+  const bool q2_direct_b = expert_q2_direct_b_enabled();
+  const bool gu_z_outer = moe_gu_z_outer_enabled();
   for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
     const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
     const ExpertTile* cur_tiles = tiles + t0;
     const ExpertTile* cur_tiles2 = tiles2 ? (tiles2 + t0) : nullptr;
+    const bool use_z_outer = gu_z_outer && (cur_tiles2 != nullptr);
+    const uint32_t gy = use_z_outer ? 2u : chunk_tiles;
+    const uint32_t gz = use_z_outer ? chunk_tiles : (cur_tiles2 ? 2u : 1u);
+    const uint32_t z_outer_arg =
+        (use_z_outer ? kExpertGemmZOuterFlag : 0u) |
+        (y_slot_major ? kExpertGemmSlotMajorFlag : 0u);
 #define AFF_EW1(NTV, MTV, FV, TRV, V2V)                                                           \
   do {                                                                                             \
-  hipLaunchKernelGGL((expert_gemm_wmma_kernel<NTV, MTV, FV, TRV, V2V>),                            \
-                     dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), chunk_tiles,     \
-                          cur_tiles2 ? 2u : 1u),                                                   \
-                     dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale, rows, \
-                     cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled);                        \
-  AFF_HIP_CHECK(hipGetLastError());                                                                \
+    if constexpr ((NTV) == 1u) {                                                                   \
+      if (q2_direct_b) {                                                                           \
+        hipLaunchKernelGGL((expert_gemm_wmma_direct_b_kernel<MTV, FV, TRV, V2V>),                  \
+                           dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
+                           dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale, \
+                           rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
+                           z_outer_arg);                                                           \
+      } else {                                                                                     \
+        hipLaunchKernelGGL((expert_gemm_wmma_kernel<NTV, MTV, FV, TRV, V2V>),                      \
+                           dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
+                           dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale, \
+                           rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
+                           z_outer_arg);                                                           \
+      }                                                                                            \
+    } else {                                                                                       \
+      hipLaunchKernelGGL((expert_gemm_wmma_kernel<NTV, MTV, FV, TRV, V2V>),                        \
+                         dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),     \
+                         dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale,   \
+                         rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg); \
+    }                                                                                              \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
   } while (0)
 #define AFF_EW2(NTV, MTV, FV, TRV)                                                                \
   do {                                                                                             \

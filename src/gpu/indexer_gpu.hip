@@ -21,6 +21,13 @@ inline bool idx_cand_multitok_enabled() {
   }());
 }
 
+inline bool idx_dec_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(idx_dec_v2, []() {
+    const char* s = std::getenv("AFF_IDX_DEC_V2");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
+}
+
 inline bool idx_topk_v2_enabled() {
   return AFF_CACHED_ENV_BOOL(idx_topk_v2, []() {
     const char* s = std::getenv("AFF_IDX_TOPK_V2");
@@ -2067,8 +2074,11 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
   // hipGetDeviceProperties is a driver call.
   const uint32_t blocks = topk_blocks();
   const bool topk_v2 = idx_topk_v2_enabled();
+  const bool dec_v2 = idx_dec_v2_enabled();
+  const uint32_t spread_min_keys = (dec_v2 && nb <= 16u) ? 16385u : 4096u;
   // Spread it only when the token count cannot fill the card by itself.
-  if (sp && sp->hist && sp->tie && nb <= sp->tok_cap && nb < blocks && max_keys >= 4096u) {
+  if (sp && sp->hist && sp->tie && nb <= sp->tok_cap && nb < blocks &&
+      max_keys >= spread_min_keys) {
     const dim3 g(blocks, nb), b(kTopkThr);
     if (topk_v2) {
       static constexpr int sh[3] = {21, 10, 0};
@@ -2145,7 +2155,8 @@ void indexer_scores_hip(const uint8_t* q8, const float* qs, const uint8_t* k8, c
       const char* mt_env = std::getenv("AFF_IDX_DEC_MULTITOK");
       return !(mt_env && *mt_env && std::strcmp(mt_env, "0") == 0);
     }());
-    const bool use_mt = dec_multitok && nb > 1u && (!idx_cand_multitok_enabled() || gx >= 64u);
+    const uint32_t min_gx = idx_dec_v2_enabled() ? 8u : 64u;
+    const bool use_mt = dec_multitok && nb > 1u && (!idx_cand_multitok_enabled() || gx >= min_gx);
     auto launch_dec = [&]<bool MT, uint32_t MH, bool NT>() {
       const dim3 g(gx, 1u, MT ? 1u : nb);
       hipLaunchKernelGGL((indexer_dec_kernel<MT, MH, NT>), g, dim3(kThreads), 0, (hipStream_t)stream,
@@ -2345,8 +2356,10 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
   const uint32_t max_cand_keys = std::min(sstride, eff_blocks * cand_block);
   const uint32_t blocks = topk_blocks();
   const bool topk_v2 = idx_topk_v2_enabled();
+  const uint32_t spread_min_keys = (idx_dec_v2_enabled() && nb <= 16u) ? 16385u : 4096u;
   const bool use_spread =
-      sp && sp->hist && sp->tie && nb <= sp->tok_cap && nb < blocks && max_cand_keys >= 4096u;
+      sp && sp->hist && sp->tie && nb <= sp->tok_cap && nb < blocks &&
+      max_cand_keys >= spread_min_keys;
 
   auto run = [&]<uint32_t FixedBlk>() {
     if (use_spread) {
