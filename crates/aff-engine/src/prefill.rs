@@ -756,7 +756,7 @@ impl Model {
 
             // Engram hashing + async background gather overlap.
             let async_eng = self.eng_on && eng_n_layer > 0 && live_orig >= async_min_live;
-            let mut pin_layer_raw: [*mut u8; 2] = [ptr::null_mut(); 2];
+            let mut pin_layer_raw: [*mut u8; 8] = [ptr::null_mut(); 8];
             let layer_raw_bytes = (live_orig as usize) * (eng_raw_stride as usize);
 
             if self.eng_on && eng_n_layer > 0 {
@@ -783,7 +783,7 @@ impl Model {
                     sc.eng_ids.resize(ids_need, 0);
                     let mut raw0_ptr = ptr::null_mut();
                     if use_raw_eng {
-                        let claimed = if async_eng && live_orig > 16 {
+                        let claimed = if async_eng {
                             self.bops
                                 .engram_stage_claim
                                 .map(|f| unsafe { f(self.bops.ctx, layer_raw_bytes, 0) })
@@ -953,7 +953,7 @@ impl Model {
                     if async_eng && i + 1 < eng_n_layer {
                         let next_si = (i + 1) as usize;
                         let next_raw_ptr = if use_raw_eng {
-                            let claimed = if live_orig > 16 && next_si < pin_layer_raw.len() {
+                            let claimed = if next_si < pin_layer_raw.len() {
                                 self.bops
                                     .engram_stage_claim
                                     .map(|f| unsafe { f(self.bops.ctx, layer_raw_bytes, next_si) })

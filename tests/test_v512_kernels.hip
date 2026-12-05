@@ -1513,6 +1513,185 @@ int check_draft_graph_per_stage_warmup_and_abort() {
   return 0;
 }
 
+int check_vram_loan_qr_comp_shrink_and_transitions() {
+  ::setenv("AFF_VRAM_LOAN", "1", 1);
+  ::setenv("AFF_ALIAS_BG", "1", 1);
+  ::setenv("AFF_DENSE_ARENA_ALIAS_V2", "1", 1);
+  aff::DenseGpu dg;
+  std::string err;
+  const uint32_t cap = 4096u, n_embd = 5120u, n_hc = 4u, n_head = 8u, width = 512u,
+                 max_mid = 8192u, vocab = 1024u, idx_topk = 64u;
+  assert(dg.init(max_mid, n_embd, &err, 1u));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  uint32_t comp_rows[2] = {64u, 64u};
+  assert(dg.attn_init(2u, n_head, width, 64u, 512u, comp_rows, aff::KvDtype::FP8R,
+                      8192u, 8192u, &err));
+  assert(dg.batch_init(cap, n_embd, n_hc, n_head, width, max_mid, vocab, idx_topk, &err));
+  const uint32_t ratios[2] = {4u, 128u};
+  const uint8_t key_layers[2] = {1u, 1u};
+  assert(dg.reserve_runtime(2u, ratios, width, aff::kIdxDim, n_head, &err, key_layers));
+
+  std::vector<aff::DenseGpu::VramLoanRange> ranges;
+  dg.vram_loan_ranges(0u, &ranges);
+  assert(!ranges.empty());
+
+  // With n_embd=5120, cap=4096, b_block is 80 MiB; shrinking b_qr for decode yields >= 74 MiB loan.
+  size_t max_single_loan = 0u;
+  for (const auto& r : ranges) max_single_loan = std::max(max_single_loan, r.bytes);
+  assert(max_single_loan >= (70u << 20));
+
+  struct CbState { int pre = 0, post = 0; } cbs{};
+  dg.set_prefill_reclaim_cb(
+      [](void* ctx) { ++static_cast<CbState*>(ctx)->pre; },
+      [](void* ctx) { ++static_cast<CbState*>(ctx)->post; }, &cbs);
+
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  std::vector<uint16_t> w_zero_kv((size_t)2u * width * n_embd, 0u);
+  std::vector<uint16_t> w_zero_wk((size_t)aff::kIdxDim * width, 0u);
+  std::vector<float> vec_w(width, 1.0f), vec_idx(aff::kIdxDim, 1.0f);
+  const int32_t h_kv = dops.reg(dops.ctx, "blk.1.comp_wkv", w_zero_kv.data(), nullptr,
+                                aff::AFF_BF16, 2u * width, n_embd);
+  const int32_t h_sc = dops.reg(dops.ctx, "blk.1.comp_wgate", w_zero_kv.data(), nullptr,
+                                aff::AFF_BF16, 2u * width, n_embd);
+  const int32_t h_wk = dops.reg(dops.ctx, "blk.1.idx_wk", w_zero_wk.data(), nullptr,
+                                aff::AFF_BF16, aff::kIdxDim, width);
+  assert(h_kv >= 0 && h_sc >= 0 && h_wk >= 0);
+
+  // Decode compress_one -> prefill batch_compress(4096) -> decode compress_one transitions.
+  std::vector<float> emb_dec((size_t)n_embd, 0.1f);
+  std::vector<float> emb_pref((size_t)cap * n_embd, 0.1f);
+  assert(bops.begin(bops.ctx, 1u, 0u, emb_dec.data(), n_embd, n_hc));
+  aff::RopeDerived rope{1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+  aff::Model::CompressArgs ca{};
+  ca.layer = 1u;
+  ca.pos0 = 0u;
+  ca.slot0 = 0u;
+  ca.n = 1u;
+  ca.ratio = 128u;
+  ca.n_out = 0u;
+  ca.n_embd = n_embd;
+  ca.width = width;
+  ca.idx_dim = aff::kIdxDim;
+  ca.n_rot = 64u;
+  ca.rope = rope;
+  ca.eps = 1e-6f;
+  ca.h_kv = h_kv;
+  ca.h_sc = h_sc;
+  ca.h_ikv = -1;
+  ca.h_isc = -1;
+  ca.norm = vec_w.data();
+  ca.h_iproj = -1;
+  ca.h_idx_wk = h_wk;
+  ca.idx_k_norm = vec_idx.data();
+  dops.hc_seed(dops.ctx, emb_dec.data(), n_embd, n_hc);
+  assert(dops.compress_one(dops.ctx, ca));
+
+  // Prefill batch_compress(4096) reclaims loan and re-grows c_kv/c_lat/ci_ky without OOM or abort.
+  assert(bops.begin(bops.ctx, cap, 1u, emb_pref.data(), n_embd, n_hc));
+  assert(cbs.pre == 1);
+  ca.pos0 = 1u;
+  ca.slot0 = 0u;
+  ca.n = cap;
+  ca.n_out = cap / 128u;
+  assert(bops.compress(bops.ctx, ca));
+
+  // Return to decode: shrinks comp scratch and resets b_qr without loan overlap.
+  assert(bops.begin(bops.ctx, 1u, cap + 1u, emb_dec.data(), n_embd, n_hc));
+  assert(cbs.post == 2);
+  ca.pos0 = cap + 1u;
+  ca.n = 1u;
+  ca.n_out = 0u;
+  dops.hc_seed(dops.ctx, emb_dec.data(), n_embd, n_hc);
+  assert(dops.compress_one(dops.ctx, ca));
+  dg.sync_devices();
+  assert(hipGetLastError() == hipSuccess);
+
+  ::unsetenv("AFF_DENSE_ARENA_ALIAS_V2");
+  ::unsetenv("AFF_ALIAS_BG");
+  ::unsetenv("AFF_VRAM_LOAN");
+  std::printf("PASS: DenseGpu vram_loan qr/comp shrink and decode<->prefill transitions\n");
+  return 0;
+}
+
+int check_shexp_preserve_q8_and_async_route_ring() {
+  // Verify synchronous batch_shexp (AFF_OVERLAP_SHEXP=0, AFF_SHEXP_PRESERVE_Q8=1) is
+  // deterministic across repeat dispatches without corrupting D.q8/D.qs or b_norm.
+  const uint32_t nb_emb = 256u, n_embd = 512u, n_hc = 4u, n_head = 16u, width = 128u,
+                 inter = 256u, vocab = 256u, idx_topk = 32u;
+  std::vector<uint8_t> wg((size_t)inter * n_embd, 0x38u), wu((size_t)inter * n_embd, 0x34u),
+      wd((size_t)n_embd * inter, 0x38u);
+  std::vector<uint8_t> sg((size_t)(inter / 128u) * (n_embd / 128u), 0x7fu),
+      su((size_t)(inter / 128u) * (n_embd / 128u), 0x7fu),
+      sd((size_t)(n_embd / 128u) * (inter / 128u), 0x7fu);
+  std::vector<float> emb((size_t)nb_emb * n_embd);
+  for (size_t i = 0; i < emb.size(); ++i) emb[i] = 0.25f * std::sin((float)(i % 199u) * 0.031f);
+
+  aff::DenseGpu dg;
+  std::string err;
+  assert(dg.init(n_embd * n_hc, n_embd * n_hc, &err, 1u));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  assert(dg.batch_init(nb_emb, n_embd, n_hc, n_head, width, 1024u, vocab, idx_topk, &err));
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  const int32_t hg = dops.reg(dops.ctx, "blk.0.shexp_gate", wg.data(), sg.data(),
+                              aff::AFF_FP8_E4M3, inter, n_embd);
+  const int32_t hu = dops.reg(dops.ctx, "blk.0.shexp_up", wu.data(), su.data(),
+                              aff::AFF_FP8_E4M3, inter, n_embd);
+  const int32_t hd = dops.reg(dops.ctx, "blk.0.shexp_down", wd.data(), sd.data(),
+                              aff::AFF_FP8_E4M3, n_embd, inter);
+  assert(hg >= 0 && hu >= 0 && hd >= 0);
+  auto run_once = [&]() {
+    assert(bops.begin(bops.ctx, nb_emb, 0u, emb.data(), n_embd, n_hc));
+    assert(bops.hc_pre(bops.ctx, -1, -1, -1, -1, n_embd, n_hc, 1u, 1e-6f, 1e-6f, nullptr));
+    assert(bops.shexp(bops.ctx, hg, hu, hd, n_embd, inter, 7.0f));
+    assert(bops.block_reduce(bops.ctx, n_embd));
+    assert(bops.hc_post(bops.ctx, false, n_embd, n_hc));
+    std::vector<float> out((size_t)n_embd * n_hc);
+    assert(bops.hc_read(bops.ctx, 0u, out.data(), n_embd, n_hc));
+    return out;
+  };
+  const auto r0 = run_once();
+  const auto r1 = run_once();
+  assert(std::memcmp(r0.data(), r1.data(), r0.size() * sizeof(float)) == 0);
+
+  // If 2+ P2P GPUs exist, also exercise >256 async route ring wraps (kRouteSlots=256).
+  const auto devs = aff::gfx12_devices();
+  int can01 = 0, can10 = 0;
+  if (devs.size() >= 2u && hipDeviceCanAccessPeer(&can01, devs[0], devs[1]) == hipSuccess && can01 &&
+      hipDeviceCanAccessPeer(&can10, devs[1], devs[0]) == hipSuccess && can10) {
+    aff::DenseGpu dg2;
+    std::string err2;
+    const uint32_t ne = 64u, rk = 4u;
+    assert(dg2.init(1024u, 1024u, &err2, 2u));
+    assert(dg2.hc_init(256u, 4u, &err2));
+    assert(dg2.batch_init(16u, 256u, 4u, 16u, 128u, 512u, 256u, 32u, &err2));
+    std::vector<uint16_t> w_rt((size_t)ne * 256u, 0x3c00u);
+    std::vector<float> bias_rt(ne, 0.0f);
+    std::vector<uint32_t> h_sel((size_t)16u * rk, 0u), h_nsel(16u, rk);
+    std::vector<float> e16((size_t)16u * 256u, 0.1f);
+    const auto d2 = dg2.ops();
+    const auto b2 = dg2.batch_ops();
+    const int32_t h_r0 = d2.reg_router(d2.ctx, w_rt.data(), bias_rt.data(), ne, 256u);
+    const int32_t h_r1 = d2.reg_router(d2.ctx, w_rt.data(), bias_rt.data(), ne, 256u);
+    assert(h_r0 >= 0 && h_r1 >= 0);
+    assert(b2.begin(b2.ctx, 8u, 0u, e16.data(), 256u, 4u));
+    assert(b2.hc_pre(b2.ctx, -1, -1, -1, -1, 256u, 4u, 1u, 1e-6f, 1e-6f, nullptr));
+    for (int iter = 0; iter < 300; ++iter) {
+      const int32_t hr = (iter & 1) ? h_r1 : h_r0;
+      assert(b2.router_hash(b2.ctx, hr, ne, 256u, rk, h_sel.data(), h_nsel.data(), 0, 1.0f,
+                            nullptr));
+      (void)dg2.route_dev(0u);
+      (void)dg2.route_dev(1u);
+      assert(b2.hc_post(b2.ctx, false, 256u, 4u));
+    }
+    dg2.sync_devices();
+    assert(hipGetLastError() == hipSuccess);
+  }
+  std::printf("PASS: DenseGpu synchronous shexp preserve q8 determinism + async route ring >256 wrap\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1539,6 +1718,8 @@ int main() {
   if (check_vram_loan_engram_and_lazy_grow_isolation() != 0) return 1;
   if (check_pinchunk_boundary_memcpy_parity() != 0) return 1;
   if (check_draft_graph_per_stage_warmup_and_abort() != 0) return 1;
+  if (check_vram_loan_qr_comp_shrink_and_transitions() != 0) return 1;
+  if (check_shexp_preserve_q8_and_async_route_ring() != 0) return 1;
   std::printf("PASS: test_v512_kernels\n");
   return 0;
 }

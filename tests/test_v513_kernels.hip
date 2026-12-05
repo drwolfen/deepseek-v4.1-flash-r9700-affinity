@@ -646,6 +646,59 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
   cb.k = 1024u;
   cb.v.assign((size_t)cb.variants * cb.k * cb.pair, 0.5f);
 
+  auto save_env = [](const char* name) -> std::pair<bool, std::string> {
+    const char* v = std::getenv(name);
+    return {v != nullptr, v ? std::string(v) : std::string()};
+  };
+  const auto prev_loan = save_env("AFF_VRAM_LOAN");
+  const auto prev_multi = save_env("AFF_LOAN_MULTI_CLASS");
+  const auto prev_skip = save_env("AFF_MOVER_SKIP_LOANED");
+  const auto prev_scale = save_env("AFF_PLC_CLASS_GAIN_SCALE");
+  const auto prev_cd = save_env("AFF_PLC_COOLDOWN_STEPS");
+  const auto prev_refill = save_env("AFF_LOAN_REFILL_STRIDE");
+  auto restore_envs = [&]() {
+    auto put = [](const char* name, const std::pair<bool, std::string>& s) {
+      if (s.first) ::setenv(name, s.second.c_str(), 1);
+      else ::unsetenv(name);
+    };
+    put("AFF_VRAM_LOAN", prev_loan);
+    put("AFF_LOAN_MULTI_CLASS", prev_multi);
+    put("AFF_MOVER_SKIP_LOANED", prev_skip);
+    put("AFF_PLC_CLASS_GAIN_SCALE", prev_scale);
+    put("AFF_PLC_COOLDOWN_STEPS", prev_cd);
+    put("AFF_LOAN_REFILL_STRIDE", prev_refill);
+  };
+  ::setenv("AFF_VRAM_LOAN", "1", 1);
+  ::setenv("AFF_LOAN_MULTI_CLASS", "1", 1);
+  ::setenv("AFF_MOVER_SKIP_LOANED", "1", 1);
+  ::setenv("AFF_PLC_CLASS_GAIN_SCALE", "1", 1);
+  ::unsetenv("AFF_PLC_COOLDOWN_STEPS");
+  ::setenv("AFF_LOAN_REFILL_STRIDE", "1000000", 1);
+
+  const size_t R = devs.size();
+  struct LoanBufGuard {
+    std::vector<int> devs;
+    std::vector<void*> ext_buf, loan_buf1, loan_buf2;
+    ~LoanBufGuard() {
+      for (size_t d = 0; d < devs.size(); ++d) {
+        (void)hipSetDevice(devs[d]);
+        if (d < ext_buf.size() && ext_buf[d]) (void)hipFree(ext_buf[d]);
+        if (d < loan_buf1.size() && loan_buf1[d]) (void)hipFree(loan_buf1[d]);
+        if (d < loan_buf2.size() && loan_buf2[d]) (void)hipFree(loan_buf2[d]);
+      }
+    }
+  } loan_bufs{devs, std::vector<void*>(R, nullptr), std::vector<void*>(R, nullptr),
+              std::vector<void*>(R, nullptr)};
+  constexpr size_t kExtBufBytes = 24u << 20;
+  constexpr size_t kLoanBuf1Bytes = 12u << 20;
+  constexpr size_t kLoanBuf2AllocBytes = 8u << 20;
+  for (size_t d = 0; d < R; ++d) {
+    assert(hipSetDevice(devs[d]) == hipSuccess);
+    assert(hipMalloc(&loan_bufs.ext_buf[d], kExtBufBytes) == hipSuccess);
+    assert(hipMalloc(&loan_bufs.loan_buf1[d], kLoanBuf1Bytes) == hipSuccess);
+    assert(hipMalloc(&loan_bufs.loan_buf2[d], kLoanBuf2AllocBytes) == hipSuccess);
+  }
+
   aff::StaticPlacement sp;
   sp.set_rank_plan(devs.data(), devs.size());
   sp.set_vram_elastic(true, 64u);
@@ -656,10 +709,10 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
   // and ensures class 0 exceeds the shrink floor so classes 1 and 2 collapse to 0 slots on shrink.
   if (!sp.init(&rd, cb, /*budget_gib=*/0.45, n_layer, n_expert, /*batch_tok=*/2, k, &err)) {
     std::fprintf(stderr, "check_heterogeneous_mxfp4 sp.init failed: %s\n", err.c_str());
+    restore_envs();
     return 1;
   }
 
-  const size_t R = devs.size();
   std::vector<hipStream_t> comp_st(R, nullptr);
   std::vector<void*> comp_ptrs(R, nullptr);
   std::vector<float*> d_x(R, nullptr), d_block(R, nullptr);
@@ -740,7 +793,12 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
   assert(sp.resident(1u, hot_c1));
   assert(sp.stats().resident_experts == res_init);
 
-  // Shrink hard so classes 1 and 2 collapse while class 0 stays partial, then grow back and verify exact count.
+  // Shrink hard so classes 1 and 2 collapse while class 0 stays partial, then grow back and verify
+  // exact total and per-class resident counts across all 3 size classes.
+  uint32_t res_by_cls_before[3] = {};
+  for (uint32_t l = 0; l < n_layer; ++l)
+    for (uint32_t e = 0; e < n_expert; ++e)
+      if (sp.resident(l, e)) ++res_by_cls_before[l];
   const aff::VramElasticStatus st_full = sp.vram_elastic_status();
   uint64_t max_free_mib = 0;
   for (int dev : devs) max_free_mib = std::max(max_free_mib, wait_sys_vram_settled(dev) >> 20);
@@ -755,7 +813,202 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
   assert(st_regrown.expert_slots == st_full.expert_slots);
   assert(sp.stats().resident_experts == res_init);
   assert(sp.bonus_shards() == bonus_init);
+  for (uint32_t l = 0; l < n_layer; ++l) {
+    uint32_t cnt_after = 0u;
+    for (uint32_t e = 0; e < n_expert; ++e)
+      if (sp.resident(l, e)) ++cnt_after;
+    assert(cnt_after == res_by_cls_before[l]);
+  }
   for (size_t d = 0; d < R; ++d) assert_unique_resident_slots(sp, d, n_layer, n_expert);
+
+  // (a) Multi-class vram_loan packing: significantly more slots than uniform max_slot_stride_,
+  // greedy remainder packing into < max_slot_stride_ range, 0 arena overlap, and exact
+  // range-selective reclaim_vram_loan_used.
+  const uint64_t s0 = (sp.pool_out_stride(0u) / R + 255ull) & ~255ull;
+  const uint64_t s1 = (sp.pool_out_stride(1u) / R + 255ull) & ~255ull;
+  const uint64_t s2 = (sp.pool_out_stride(2u) / R + 255ull) & ~255ull;
+  assert(s0 > 0ull && s0 < s1 && s1 < s2);
+  const size_t rem_range_bytes = (size_t)std::min<uint64_t>(s0 + 4096ull, s2 - 4096ull);
+  assert(rem_range_bytes >= s0 && rem_range_bytes < s2);
+
+  for (size_t d = 0; d < R; ++d) {
+    sp.set_ext_batch_arenas(d, loan_bufs.ext_buf[d], kExtBufBytes, nullptr, 0u);
+  }
+  std::vector<std::vector<aff::StaticPlacement::LoanRange>> loan_ranges(
+      R, std::vector<aff::StaticPlacement::LoanRange>(3));
+  for (size_t d = 0; d < R; ++d) {
+    loan_ranges[d][0] = {loan_bufs.ext_buf[d], kExtBufBytes};
+    loan_ranges[d][1] = {loan_bufs.loan_buf1[d], kLoanBuf1Bytes};
+    loan_ranges[d][2] = {loan_bufs.loan_buf2[d], rem_range_bytes};
+  }
+
+  ::setenv("AFF_LOAN_MULTI_CLASS", "0", 1);
+  for (size_t d = 0; d < R; ++d) {
+    assert(sp.set_vram_loan_ranges(d, &loan_ranges[d][2], 1u));
+    assert(sp.loan_slot_count(d) == 0u);
+    assert(sp.set_vram_loan_ranges(d, loan_ranges[d].data(), 3u));
+  }
+  const size_t uniform_slots = sp.loan_slot_count(0u);
+  assert(uniform_slots > 0u);
+
+  ::setenv("AFF_LOAN_MULTI_CLASS", "1", 1);
+  for (size_t d = 0; d < R; ++d) {
+    assert(sp.set_vram_loan_ranges(d, &loan_ranges[d][2], 1u));
+    assert(sp.loan_slot_count(d) == 1u);
+    assert(sp.set_vram_loan_ranges(d, loan_ranges[d].data(), 3u));
+  }
+  const size_t multi_slots = sp.loan_slot_count(0u);
+  assert(multi_slots > uniform_slots);
+  assert(multi_slots * 10u >= uniform_slots * 12u);
+
+  // Fill every carved loan slot across all 3 classes and verify 0 overlap + exact reclaim.
+  sp.mark_vram_loan_eligible(true);
+  std::vector<uint32_t> cls_pool_cursor(n_layer, 0u);
+  std::vector<std::pair<uint32_t, uint32_t>> admitted_loan;
+  for (uint32_t pass = 0; pass < n_expert && admitted_loan.size() < multi_slots; ++pass) {
+    for (uint32_t l = 0; l < n_layer && admitted_loan.size() < multi_slots; ++l) {
+      while (cls_pool_cursor[l] < n_expert && sp.resident(l, cls_pool_cursor[l])) {
+        ++cls_pool_cursor[l];
+      }
+      if (cls_pool_cursor[l] >= n_expert) continue;
+      const uint32_t e = cls_pool_cursor[l]++;
+      bool ok_all = true;
+      for (size_t d = 0; d < R; ++d) {
+        if (!sp.loan_admit_slot(d, l, e, nullptr)) { ok_all = false; break; }
+      }
+      if (ok_all) admitted_loan.emplace_back(l, e);
+    }
+  }
+  assert(admitted_loan.size() >= multi_slots - 2u);
+  for (size_t d = 0; d < R; ++d) {
+    assert(hipSetDevice(devs[d]) == hipSuccess);
+    assert(hipDeviceSynchronize() == hipSuccess);
+  }
+  dispatch_one(0u, res_c0);
+
+  for (size_t d = 0; d < R; ++d) {
+    const uintptr_t excl_lo = reinterpret_cast<uintptr_t>(loan_bufs.ext_buf[d]);
+    const uintptr_t excl_hi = excl_lo + (8u << 20);
+    const uintptr_t r2_lo = reinterpret_cast<uintptr_t>(loan_bufs.loan_buf2[d]);
+    const uintptr_t r2_hi = r2_lo + rem_range_bytes;
+    struct Span { uintptr_t a, b; uint32_t l, e; };
+    std::vector<Span> spans;
+    bool hit_r2 = false;
+    for (const auto& le : admitted_loan) {
+      const uint64_t pw = sp.plc_at(d, le.first, le.second);
+      assert((pw & 1ull) == 1ull);
+      const uintptr_t la = static_cast<uintptr_t>(pw & ~1ull);
+      const uint64_t lss = sp.pool_out_stride(le.first) / R;
+      const uintptr_t lb = la + lss;
+      assert(!(la < excl_hi && lb > excl_lo));
+      if (la >= r2_lo && lb <= r2_hi) hit_r2 = true;
+      for (const Span& spn : spans) assert(!(la < spn.b && lb > spn.a));
+      spans.push_back({la, lb, le.first, le.second});
+    }
+    assert(hit_r2);
+  }
+
+  // Selective reclaim of Range 0 only: Range 0 slots revert to pool, Range 1+2 stay active.
+  std::vector<aff::StaticPlacement::LoanRange> used0(R);
+  std::vector<const aff::StaticPlacement::LoanRange*> used_ptrs(R);
+  std::vector<size_t> used_cnts(R, 1u);
+  for (size_t d = 0; d < R; ++d) {
+    used0[d] = {loan_bufs.ext_buf[d], kExtBufBytes};
+    used_ptrs[d] = &used0[d];
+  }
+  sp.reclaim_vram_loan_used(R, used_ptrs.data(), used_cnts.data());
+  assert(sp.loan_active_count(0u) > 0u);
+  uint32_t c0_r1_e = UINT32_MAX;
+  uint64_t c0_r1_addr = 0ull;
+  for (const auto& le : admitted_loan) {
+    const uintptr_t r0_lo = reinterpret_cast<uintptr_t>(loan_bufs.ext_buf[0]);
+    const uintptr_t r0_hi = r0_lo + kExtBufBytes;
+    const uintptr_t r1_lo = reinterpret_cast<uintptr_t>(loan_bufs.loan_buf1[0]);
+    const uintptr_t r1_hi = r1_lo + kLoanBuf1Bytes;
+    const uint64_t pw = sp.plc_at(0u, le.first, le.second);
+    const uintptr_t a = static_cast<uintptr_t>(pw & ~1ull);
+    if ((pw & 1ull) == 1ull) {
+      assert(!(a >= r0_lo && a < r0_hi));
+      if (le.first == 0u && c0_r1_e == UINT32_MAX && a >= r1_lo && a + s0 + 4096ull <= r1_hi) {
+        c0_r1_e = le.second;
+        c0_r1_addr = a;
+      }
+    }
+  }
+  // Verify ls.bytes (not max_slot_stride_) is used by reclaim_vram_loan_used: touching
+  // [c0_r1_addr + s0, c0_r1_addr + s0 + 4096) must NOT reclaim the Class 0 slot at c0_r1_addr.
+  if (c0_r1_e != UINT32_MAX) {
+    std::vector<aff::StaticPlacement::LoanRange> used_after_c0(R);
+    for (size_t d = 0; d < R; ++d) {
+      const uint64_t pw_d = sp.plc_at(d, 0u, c0_r1_e);
+      const uintptr_t ad = static_cast<uintptr_t>(pw_d & ~1ull);
+      used_after_c0[d] = {reinterpret_cast<void*>(ad + s0), 4096u};
+      used_ptrs[d] = &used_after_c0[d];
+    }
+    sp.reclaim_vram_loan_used(R, used_ptrs.data(), used_cnts.data());
+    for (size_t d = 0; d < R; ++d) {
+      assert((sp.plc_at(d, 0u, c0_r1_e) & 1ull) == 1ull);
+    }
+  }
+
+  // (b) Hits on vram_loan-resident experts must NOT trigger duplicate primary-slab demand
+  // promotions under AFF_MOVER_SKIP_LOANED=1, while genuine misses promote and =0 toggles legacy.
+  sp.reclaim_vram_loan();
+  assert(sp.loan_active_count(0u) == 0u);
+  sp.mark_vram_loan_eligible(true);
+
+  uint32_t loan_e = UINT32_MAX, loan_e2 = UINT32_MAX, miss_e = UINT32_MAX;
+  for (uint32_t e = 0; e < n_expert; ++e) {
+    if (sp.resident(1u, e)) continue;
+    if (loan_e == UINT32_MAX) loan_e = e;
+    else if (loan_e2 == UINT32_MAX) loan_e2 = e;
+    else if (miss_e == UINT32_MAX) { miss_e = e; break; }
+  }
+  assert(loan_e != UINT32_MAX && loan_e2 != UINT32_MAX && miss_e != UINT32_MAX);
+
+  std::fill(seed.begin(), seed.end(), 0.0f);
+  seed[(size_t)1u * n_expert + loan_e] = 50.0f;
+  seed[(size_t)1u * n_expert + loan_e2] = 50.0f;
+  sp.seed_heat(seed.data(), n_total);
+  for (size_t d = 0; d < R; ++d) {
+    assert(sp.loan_admit_slot(d, 1u, loan_e, nullptr));
+    assert(sp.loan_admit_slot(d, 1u, loan_e2, nullptr));
+    assert(hipSetDevice(devs[d]) == hipSuccess);
+    assert(hipDeviceSynchronize() == hipSuccess);
+  }
+  dispatch_one(0u, res_c0);
+  for (size_t d = 0; d < R; ++d) {
+    assert((sp.plc_at(d, 1u, loan_e) & 1ull) == 1ull);
+    assert((sp.plc_at(d, 1u, loan_e2) & 1ull) == 1ull);
+  }
+  assert(!sp.resident(1u, loan_e));
+  assert(!sp.resident(1u, loan_e2));
+
+  const uint64_t prom_before_loan = sp.engine_stats().promotions;
+  const uint64_t h2d_before_loan = sp.engine_stats().h2d_bytes;
+  for (int rep = 0; rep < 4; ++rep) dispatch_one(1u, loan_e);
+  assert(sp.engine_stats().promotions == prom_before_loan);
+  assert(sp.engine_stats().h2d_bytes == h2d_before_loan);
+  assert(!sp.resident(1u, loan_e));
+  assert((sp.plc_at(0u, 1u, loan_e) & 1ull) == 1ull);
+
+  // Genuine unloaned miss still promotes cleanly.
+  assert(!sp.resident(1u, miss_e) && (sp.plc_at(0u, 1u, miss_e) & 1ull) == 0ull);
+  seed[(size_t)1u * n_expert + miss_e] = 50.0f;
+  sp.seed_heat(seed.data(), n_total);
+  dispatch_one(1u, miss_e);
+  dispatch_one(1u, miss_e);
+  assert(sp.engine_stats().promotions > prom_before_loan);
+  assert(sp.resident(1u, miss_e));
+
+  // Toggling AFF_MOVER_SKIP_LOANED=0 restores legacy primary promotion of loaned experts.
+  ::setenv("AFF_MOVER_SKIP_LOANED", "0", 1);
+  const uint64_t prom_skip0 = sp.engine_stats().promotions;
+  assert(!sp.resident(1u, loan_e2) && (sp.plc_at(0u, 1u, loan_e2) & 1ull) == 1ull);
+  dispatch_one(1u, loan_e2);
+  dispatch_one(1u, loan_e2);
+  assert(sp.engine_stats().promotions > prom_skip0);
+  assert(sp.resident(1u, loan_e2));
 
   for (size_t d = 0; d < R; ++d) {
     (void)hipSetDevice(devs[d]);
@@ -764,8 +1017,162 @@ int check_heterogeneous_mxfp4_demand_and_elastic() {
     (void)hipFree(d_block[d]);
   }
   rd.close();
-  std::printf("PASS: check_heterogeneous_mxfp4_demand_and_elastic (R=%zu n_cls=3 Demand guard + elastic)\n",
-              R);
+
+  // (d) Asymmetric 8-layer {5, 1, 2} check: proportional cls_shadow_, byte-scaled min_gain,
+  // and default multi-class cooldown_steps=8.
+  {
+    TempFileGuard tmp_asym;
+    tmp_asym.path = "/tmp/aff_v513_hetero_asym_" + std::to_string((long)::getpid()) + ".aff";
+    const uint32_t asym_nl = 8u, asym_ne = 64u;
+    const std::vector<aff::ExpertGeometry> asym_geoms = {
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4},
+        {hidden, inter, aff::AFF_Q2P875_Q4, aff::AFF_Q2P875_Q4, aff::AFF_MXFP4},
+        {hidden, inter, aff::AFF_MXFP4, aff::AFF_MXFP4, aff::AFF_MXFP4},
+        {hidden, inter, aff::AFF_MXFP4, aff::AFF_MXFP4, aff::AFF_MXFP4},
+    };
+    std::vector<float> asym_prof;
+    write_elastic_test_aff_geoms(tmp_asym.path, asym_geoms, asym_ne, &asym_prof,
+                                 /*interleave_profile=*/true);
+
+    aff::AffReader rd_a;
+    std::string rerr_a;
+    assert(rd_a.open(tmp_asym.path, &rerr_a));
+    aff::StaticPlacement sp_a;
+    sp_a.set_rank_plan(devs.data(), R);
+    sp_a.reserve_shadow_slots(16u);
+    sp_a.set_driver_headroom_mib(64.0);
+    const double asym_budget = (R > 1u) ? 0.35 : 0.70;
+    assert(sp_a.init(&rd_a, cb, asym_budget, asym_nl, asym_ne, /*batch_tok=*/2, k, &err));
+
+    std::vector<hipStream_t> cs_a(R, nullptr);
+    std::vector<void*> cp_a(R, nullptr);
+    std::vector<float*> ax_a(R, nullptr), ab_a(R, nullptr);
+    std::vector<const float*> axr_a(R, nullptr);
+    for (size_t d = 0; d < R; ++d) {
+      assert(hipSetDevice(devs[d]) == hipSuccess);
+      assert(hipStreamCreateWithFlags(&cs_a[d], hipStreamNonBlocking) == hipSuccess);
+      cp_a[d] = (void*)cs_a[d];
+      assert(hipMalloc(&ax_a[d], hidden * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&ab_a[d], hidden * sizeof(float)) == hipSuccess);
+      assert(hipMemset(ax_a[d], 0, hidden * sizeof(float)) == hipSuccess);
+      axr_a[d] = ax_a[d];
+    }
+    sp_a.set_compute_streams(cp_a.data(), R);
+
+    std::vector<uint64_t> ls_a(asym_nl, 0ull);
+    for (uint32_t l = 0; l < asym_nl; ++l) ls_a[l] = sp_a.pool_out_stride(l);
+    aff::HostExpertPool pool_a;
+    assert(pool_a.init(&rd_a, (2560ull << 20),
+                       [](void*, uint32_t, uint32_t) { return true; }, nullptr, asym_nl, asym_ne,
+                       &err, &aff::StaticPlacement::pool_tf, &sp_a, sp_a.pool_out_stride(), 0u, 0u,
+                       ls_a.data()));
+    assert(sp_a.set_host_pool(&pool_a));
+
+    ::setenv("AFF_PLC_CLASS_GAIN_SCALE", "1", 1);
+    ::unsetenv("AFF_PLC_COOLDOWN_STEPS");
+    aff::PlacementEngineConfig cfg_a;
+    cfg_a.strategy = aff::PlacementEngineConfig::Strategy::Demand;
+    cfg_a.heat.hysteresis = 1.0f;
+    cfg_a.heat.min_gain = 2.0f;
+    cfg_a.moves_per_tick = 1u;
+    assert(sp_a.placement_engine_init(&pool_a, cfg_a, &err));
+
+    const uint32_t a_tot = asym_nl * asym_ne;
+    uint32_t res_a0 = UINT32_MAX, cand_c0 = UINT32_MAX, cand_c2 = UINT32_MAX;
+    for (uint32_t e = 0; e < asym_ne; ++e) {
+      if (res_a0 == UINT32_MAX && sp_a.resident(0u, e)) res_a0 = e;
+      if (cand_c0 == UINT32_MAX && !sp_a.resident(0u, e)) cand_c0 = e;
+      if (cand_c2 == UINT32_MAX && !sp_a.resident(7u, e)) cand_c2 = e;
+    }
+    assert(res_a0 != UINT32_MAX && cand_c0 != UINT32_MAX && cand_c2 != UINT32_MAX);
+    const double ratio = (double)sp_a.pool_out_stride(7u) / (double)sp_a.pool_out_stride(0u);
+    assert(ratio > 1.25);
+    const float scale_c2 = (float)std::sqrt(ratio);
+    const float mid_heat = 2.0f * (1.0f + 0.5f * (scale_c2 - 1.0f));
+    const float seed_mid = (mid_heat - 1.0f) / 0.98f;
+    std::vector<float> a_seed(a_tot, 0.0f);
+    a_seed[(size_t)0u * asym_ne + cand_c0] = seed_mid;
+    a_seed[(size_t)7u * asym_ne + cand_c2] = seed_mid;
+    sp_a.seed_heat(a_seed.data(), a_tot);
+
+    auto disp_a = [&](uint32_t layer, uint32_t e) {
+      const float w = 1.0f;
+      uint8_t hnd = 0u;
+      const uint32_t tk = sp_a.run_batch_device(layer, &e, &w, 1u, 1u, axr_a.data(), ab_a.data(),
+                                                1u, (uint32_t)hidden, (uint32_t)inter, 7.0f,
+                                                cp_a.data(), &hnd, nullptr);
+      assert(tk == (uint32_t)R && hnd == 1u);
+      for (size_t d = 0; d < R; ++d) {
+        assert(hipSetDevice(devs[d]) == hipSuccess);
+        assert(hipDeviceSynchronize() == hipSuccess);
+      }
+    };
+
+    // With AFF_PLC_CLASS_GAIN_SCALE=1: mid_heat passes Class 0 min_gain (2.0) but fails Class 2 (2.0*ratio).
+    const uint64_t prom_a0 = sp_a.engine_stats().promotions;
+    disp_a(7u, cand_c2);
+    disp_a(0u, res_a0);
+    assert(sp_a.engine_stats().promotions == prom_a0);
+    assert(!sp_a.resident(7u, cand_c2));
+
+    std::vector<uint8_t> was_res_c0((size_t)5u * asym_ne, 0u);
+    for (uint32_t l = 0; l < 5u; ++l)
+      for (uint32_t e = 0; e < asym_ne; ++e)
+        was_res_c0[(size_t)l * asym_ne + e] = sp_a.resident(l, e) ? 1u : 0u;
+
+    disp_a(0u, cand_c0);
+    disp_a(0u, res_a0);
+    assert(sp_a.engine_stats().promotions == prom_a0 + 1u);
+    assert(sp_a.resident(0u, cand_c0));
+
+    // Find the exact demoted Class 0 expert and verify default cooldown_steps=4 blocks immediate re-promote.
+    uint32_t dem_c0 = UINT32_MAX;
+    for (uint32_t l = 0; l < 5u && dem_c0 == UINT32_MAX; ++l) {
+      for (uint32_t e = 0; e < asym_ne; ++e) {
+        if (was_res_c0[(size_t)l * asym_ne + e] && !sp_a.resident(l, e)) {
+          dem_c0 = l * asym_ne + e;
+          break;
+        }
+      }
+    }
+    assert(dem_c0 != UINT32_MAX);
+    {
+      const uint64_t prom_cd = sp_a.engine_stats().promotions;
+      a_seed[dem_c0] = 100.0f;
+      sp_a.seed_heat(a_seed.data(), a_tot);
+      disp_a(dem_c0 / asym_ne, dem_c0 % asym_ne);
+      disp_a(0u, res_a0);
+      assert(sp_a.engine_stats().promotions == prom_cd);
+      assert(!sp_a.resident(dem_c0 / asym_ne, dem_c0 % asym_ne));
+    }
+
+    // With AFF_PLC_CLASS_GAIN_SCALE=0: same mid_heat now promotes cand_c2.
+    ::setenv("AFF_PLC_CLASS_GAIN_SCALE", "0", 1);
+    const uint64_t prom_s0 = sp_a.engine_stats().promotions;
+    std::fill(a_seed.begin(), a_seed.end(), 0.0f);
+    a_seed[(size_t)7u * asym_ne + cand_c2] = seed_mid;
+    sp_a.seed_heat(a_seed.data(), a_tot);
+    disp_a(7u, cand_c2);
+    disp_a(0u, res_a0);
+    assert(sp_a.engine_stats().promotions == prom_s0 + 1u);
+    assert(sp_a.resident(7u, cand_c2));
+
+    for (size_t d = 0; d < R; ++d) {
+      (void)hipSetDevice(devs[d]);
+      if (cs_a[d]) (void)hipStreamDestroy(cs_a[d]);
+      (void)hipFree(ax_a[d]);
+      (void)hipFree(ab_a[d]);
+    }
+    rd_a.close();
+  }
+
+  restore_envs();
+  std::printf("PASS: check_heterogeneous_mxfp4_demand_and_elastic (R=%zu n_cls=3 Demand guard + elastic + loan multi-cls=%zu vs %zu)\n",
+              R, multi_slots, uniform_slots);
   return 0;
 }
 

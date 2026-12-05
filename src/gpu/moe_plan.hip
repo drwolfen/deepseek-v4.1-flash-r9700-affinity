@@ -393,8 +393,10 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   const uint32_t max_pref_cap =
       split_phase_pref ? (a.pref_cap_dn > a.pref_cap ? a.pref_cap_dn : a.pref_cap) : a.pref_cap;
   const bool pref_on = (a.pref_slab && a.pref_src && max_pref_cap > 0u && n_uniq > n_res);
+  const uint32_t min_pref_hits =
+      (a.pref_min_tok > a.pref_min_hits) ? a.pref_min_tok : a.pref_min_hits;
   const bool rank_pref =
-      pref_on && (a.pref_min_tok > 0u || (n_uniq - n_res) > a.pref_cap ||
+      pref_on && (min_pref_hits > 0u || (n_uniq - n_res) > a.pref_cap ||
                   (split_phase_pref && (n_uniq - n_res) > a.pref_cap_dn));
   if (rank_pref) {
     // O(P) 2-level histogram ranking over `ce >> 6` (130 bins covering up to 8319 tokens) and
@@ -417,7 +419,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     if (me_valid) {
       e_me = L.uniq[j_me];
       ce_me = L.counts[e_me];
-      if (ce_me >= a.pref_min_tok) {
+      if (ce_me >= min_pref_hits) {
         elig_me = true;
         atomicAdd(&s_elig, 1u);
         bin_me = (ce_me >> 6) < kPrefHistBins ? (ce_me >> 6) : (kPrefHistBins - 1u);
@@ -574,7 +576,8 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
         T.tok = a.tok + (pl == 2u ? taken : 0u) + off;
         T.y = (pl == 0u ? a.bg : pl == 1u ? a.bu : a.bydn) + off;
         T.nt = nt;
-        const bool cp = cache_pooled_multi && (pbase == base);
+        const bool cp =
+            (c > 128u) && ((is_pooled && (pbase == base)) ? cache_pooled_multi : a.res_mall_multi);
         T.ld = taken | (cp ? kExpertTileCachePooledBit : 0u);
       }
     };
@@ -716,6 +719,22 @@ __device__ inline NarrowPlanLds narrow_plan_lds(char* raw, uint32_t n_expert, ui
   p += ((uintptr_t)p & 7u) ? 1u : 0u;
   L.gm = (unsigned long long*)p;
   return L;
+}
+
+inline bool res_mall_multi_enabled() {
+  return AFF_CACHED_ENV_BOOL(res_mall_multi, [] {
+    const char* s = std::getenv("AFF_RES_MALL_MULTI");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
+}
+
+inline int pref_by_min_hits_env() {
+  static const int v = []() -> int {
+    const char* s = std::getenv("AFF_PREF_BY_MIN_HITS");
+    if (!s || !*s) return -1;
+    return std::max(0, std::atoi(s));
+  }();
+  return v;
 }
 
 inline bool moe_plan_fast_enabled() {
@@ -937,6 +956,8 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
       (a.pref_cap_dn > 0u && a.shard.data_off[2] > 0u && a.shard.stride > a.shard.data_off[2]);
   const uint32_t max_pref_cap =
       split_phase_pref ? (a.pref_cap_dn > a.pref_cap ? a.pref_cap_dn : a.pref_cap) : a.pref_cap;
+  const uint32_t min_pref_hits =
+      (a.pref_min_tok > a.pref_min_hits) ? a.pref_min_tok : a.pref_min_hits;
   for (uint32_t j = tid; j < n_uniq; j += kNarrowThreads) {
     const uint32_t e = L.uniq[j], c = L.counts[e];
     const bool is_pooled = (j >= n_res);
@@ -947,7 +968,7 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
     uint8_t* base_gu = base;
     uint8_t* base_dn = base;
-    if (cls == 1u && a.pref_slab && a.pref_src && a.pref_min_tok == 0u &&
+    if (cls == 1u && a.pref_slab && a.pref_src && min_pref_hits <= 1u &&
         (j - n_res) < max_pref_cap) {
       const uint32_t pidx = j - n_res;
       a.pref_src[pidx] = base;
@@ -1102,7 +1123,7 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     }
     a.status->n_tiles = n_tiles;
     const uint32_t n_pool = (n_uniq > n_res) ? (n_uniq - n_res) : 0u;
-    a.status->n_pref = (a.pref_slab && a.pref_src && max_pref_cap > 0u && a.pref_min_tok == 0u)
+    a.status->n_pref = (a.pref_slab && a.pref_src && max_pref_cap > 0u && min_pref_hits <= 1u)
                            ? (n_pool < max_pref_cap ? n_pool : max_pref_cap)
                            : 0u;
     a.status->n_res_slots = n_res_slots;
@@ -1160,35 +1181,45 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
       if ((uint64_t)a.group_off[g] + a.group_cap[g] > a.plane_stride) return false;
     }
   }
+  MoePlanArgs args = a;
+  args.res_mall_multi = a.res_mall_multi && res_mall_multi_enabled();
+  const int env_min_hits = pref_by_min_hits_env();
+  if (env_min_hits >= 0) {
+    args.pref_min_hits = (uint32_t)env_min_hits;
+  } else if (args.pref_min_hits == 0u) {
+    args.pref_min_hits = (args.nb_tok >= 512u) ? 4u : (args.nb_tok >= 129u ? 2u : 0u);
+  }
   const bool narrow_on = AFF_CACHED_ENV_BOOL(moe_plan_narrow, [] {
     const char* s = std::getenv("AFF_MOE_PLAN_NARROW");
     return !s || !*s || std::strcmp(s, "0") != 0;
   }());
+  const uint32_t min_pref_hits =
+      (args.pref_min_tok > args.pref_min_hits) ? args.pref_min_tok : args.pref_min_hits;
   const bool pref_needs_rank =
-      (a.pref_slab && a.pref_src && a.pref_cap > 0u && a.pref_min_tok > 0u &&
-       a.pref_min_tok <= a.nb_tok);
-  if (narrow_on && !pref_needs_rank && a.nb_tok <= kMoePlanNarrowMaxTok &&
-      (uint64_t)a.nb_tok * a.k <= kMoePlanNarrowMaxSlots) {
-    const size_t dyn_lds = moe_plan_narrow_lds_bytes(a.n_expert, a.nb_tok);
+      (args.pref_slab && args.pref_src && (args.pref_cap > 0u || args.pref_cap_dn > 0u) &&
+       min_pref_hits > 1u && min_pref_hits <= args.nb_tok);
+  if (narrow_on && !pref_needs_rank && args.nb_tok <= kMoePlanNarrowMaxTok &&
+      (uint64_t)args.nb_tok * args.k <= kMoePlanNarrowMaxSlots) {
+    const size_t dyn_lds = moe_plan_narrow_lds_bytes(args.n_expert, args.nb_tok);
     constexpr size_t kNarrowStaticLds = kMoePlanNarrowMaxSlots * sizeof(uint32_t) + 256u;
     if (dyn_lds + kNarrowStaticLds <= device_lds_per_block()) {
-      const uint32_t last_res = moe_plan_last_group(a.nb_tok);
+      const uint32_t last_res = moe_plan_last_group(args.nb_tok);
       const bool fast_rel = actring_fast_rel_enabled();
-      if (a.nb_tok <= 16u) {
+      if (args.nb_tok <= 16u) {
         if (moe_plan_fast_enabled()) {
           hipLaunchKernelGGL((moe_plan_narrow_kernel<true, true>), dim3(1), dim3(kNarrowThreads),
-                             dyn_lds, (hipStream_t)stream, a, last_res, fast_rel);
+                             dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         } else {
           hipLaunchKernelGGL((moe_plan_narrow_kernel<true, false>), dim3(1), dim3(kNarrowThreads),
-                             dyn_lds, (hipStream_t)stream, a, last_res, fast_rel);
+                             dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         }
       } else {
         if (moe_plan_fast_enabled()) {
           hipLaunchKernelGGL((moe_plan_narrow_kernel<false, true>), dim3(1), dim3(kNarrowThreads),
-                             dyn_lds, (hipStream_t)stream, a, last_res, fast_rel);
+                             dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         } else {
           hipLaunchKernelGGL((moe_plan_narrow_kernel<false, false>), dim3(1), dim3(kNarrowThreads),
-                             dyn_lds, (hipStream_t)stream, a, last_res, fast_rel);
+                             dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         }
       }
       return hipGetLastError() == hipSuccess;   // amdnas-fixes: an unbuilt plan must not be dispatched
@@ -1196,16 +1227,16 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
   }
   // Against what the card will actually give a workgroup, not a literal. Queried once a device:
   // this is on the dispatch path and hipGetDeviceProperties is a driver call.
-  const size_t lds = moe_plan_lds_bytes(a.n_expert, a.nb_tok);
+  const size_t lds = moe_plan_lds_bytes(args.n_expert, args.nb_tok);
   if (lds > device_lds_per_block()) return false;
   const uint32_t last_res_only =
-      (a.res_tile128 && a.nb_tok > kExpertWmmaTok) ? 3u : moe_plan_last_group(a.nb_tok);
+      (args.res_tile128 && args.nb_tok > kExpertWmmaTok) ? 3u : moe_plan_last_group(args.nb_tok);
   const uint32_t last_hyb =
-      (a.hybrid_tile128 && a.nb_tok > kExpertWmmaTok) ? 3u : moe_plan_last_group(a.nb_tok);
+      (args.hybrid_tile128 && args.nb_tok > kExpertWmmaTok) ? 3u : moe_plan_last_group(args.nb_tok);
   const uint32_t last_res =
-      a.unified_stream ? (last_res_only > last_hyb ? last_res_only : last_hyb) : last_res_only;
+      args.unified_stream ? (last_res_only > last_hyb ? last_res_only : last_hyb) : last_res_only;
   const bool fast_rel = actring_fast_rel_enabled();
-  hipLaunchKernelGGL(moe_plan_kernel, dim3(1), dim3(kPlanThreads), lds, (hipStream_t)stream, a,
+  hipLaunchKernelGGL(moe_plan_kernel, dim3(1), dim3(kPlanThreads), lds, (hipStream_t)stream, args,
                      last_res, last_hyb, fast_rel);
   return hipGetLastError() == hipSuccess;   // amdnas-fixes: an unbuilt plan must not be dispatched
 }
@@ -1449,7 +1480,7 @@ __global__ __launch_bounds__(kSplitSQThreads) void moe_swiglu_quant_split_dpp_ke
 void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const float* wt,
                                 uint8_t* q8, float* qs, uint32_t inter,
                                 const MoePlanStatus* st_dev, uint32_t part, float limit,
-                                void* stream, uint32_t taken_hint) {
+                                void* stream, uint32_t taken_hint, bool allow_hadamard) {
   if (!inter || !st_dev) return;
   const uint32_t bands = inter >> 7;
   if (!bands) return;
@@ -1457,10 +1488,11 @@ void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const floa
       taken_hint > 0u ? ((taken_hint + kSplitSQTok - 1u) / kSplitSQTok) : 64u;
   const uint32_t gy =
       taken_hint > 0u ? std::min(bands, std::max(1u, 128u / std::max(1u, slot_blocks))) : bands;
-  const bool had = AFF_CACHED_ENV_BOOL(hadamard_rot, [] {
+  const bool had_env = AFF_CACHED_ENV_BOOL(hadamard_rot, [] {
     const char* had_s = std::getenv("AFF_HADAMARD_ROT");
     return had_s && *had_s && *had_s != '0';
   }());
+  const bool had = allow_hadamard && had_env;
   const bool had_dpp = AFF_CACHED_ENV_BOOL(expert_had32_dpp, [] {
     const char* dpp_s = std::getenv("AFF_EXPERT_HAD32_DPP");
     return !(dpp_s && dpp_s[0] == '0' && dpp_s[1] == '\0');

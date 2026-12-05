@@ -187,6 +187,183 @@ static int run_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bo
   return 0;
 }
 
+static int run_bf16_v_case(uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs, bool bf16) {
+  int dev_count = 0;
+  (void)hipGetDeviceCount(&dev_count);
+  bool p2p = false;
+  if (dev_count >= 2) {
+    int c01 = 0, c10 = 0;
+    if (hipDeviceCanAccessPeer(&c01, 0, 1) == hipSuccess && c01 &&
+        hipDeviceCanAccessPeer(&c10, 1, 0) == hipSuccess && c10) {
+      (void)hipSetDevice(0);
+      (void)hipDeviceEnablePeerAccess(1, 0);
+      (void)hipGetLastError();
+      (void)hipSetDevice(1);
+      (void)hipDeviceEnablePeerAccess(0, 0);
+      (void)hipGetLastError();
+      p2p = true;
+    }
+  }
+  const int dev0 = 0;
+  const int dev1 = p2p ? 1 : 0;
+
+  const uint32_t out_dim = (n_hc + 1u) * n_embd;
+  const uint32_t split = 2u * n_embd + n_embd / 2u;
+  const uint32_t vband = n_hc * n_embd;
+  const float eps = 1e-6f;
+  const size_t hc_elems = (size_t)n_hc * n_embd * hs;
+  const size_t hc_bytes = hc_elems * (bf16 ? 2u : 4u);
+  const size_t kv_elems = (size_t)out_dim * nb;
+  const size_t w_elems = (size_t)n_hc * n_embd;
+  const size_t part_elems = (size_t)3u * n_hc * nb;
+  const size_t v_elems = (size_t)n_embd * nb;
+
+  std::vector<float> hc0_f32(hc_elems);
+  std::vector<uint16_t> hc0_bf16(hc_elems);
+  std::vector<float> kv_full(kv_elems);
+  std::vector<float> w_host(w_elems);
+
+  uint32_t seed = 4242u + nb * 31u + (bf16 ? 1u : 0u);
+  auto nextf = [&]() -> float {
+    seed = seed * 1664525u + 1013904223u;
+    int32_t s = (int32_t)(seed >> 8) - (1 << 23);
+    return (float)s * 1e-7f;
+  };
+  for (size_t i = 0; i < hc_elems; ++i) {
+    float v = nextf();
+    hc0_bf16[i] = f32_to_bf16(v);
+    hc0_f32[i] = bf16 ? bf16_to_f32(hc0_bf16[i]) : v;
+  }
+  for (size_t i = 0; i < kv_elems; ++i) kv_full[i] = nextf();
+  for (size_t i = 0; i < w_elems; ++i) w_host[i] = 0.5f + 0.5f * nextf();
+  const void* hc_src = bf16 ? (const void*)hc0_bf16.data() : (const void*)hc0_f32.data();
+
+  (void)hipSetDevice(dev0);
+  void *d_hc_ref = nullptr, *d_hc_r0 = nullptr;
+  float *d_kv_ref = nullptr, *d_kv_r0 = nullptr, *d_w_r0 = nullptr;
+  float *d_part0_r0 = nullptr, *d_part1_r0 = nullptr;
+  uint16_t* d_v_bf16_r0 = nullptr;
+  (void)hipMalloc(&d_hc_ref, hc_bytes);
+  (void)hipMalloc(&d_hc_r0, hc_bytes);
+  (void)hipMalloc(&d_kv_ref, kv_elems * sizeof(float));
+  (void)hipMalloc(&d_kv_r0, kv_elems * sizeof(float));
+  (void)hipMalloc(&d_w_r0, w_elems * sizeof(float));
+  (void)hipMalloc(&d_part0_r0, part_elems * sizeof(float));
+  (void)hipMalloc(&d_part1_r0, part_elems * sizeof(float));
+  (void)hipMalloc(&d_v_bf16_r0, v_elems * sizeof(uint16_t));
+  (void)hipMemcpy(d_hc_ref, hc_src, hc_bytes, hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_hc_r0, hc_src, hc_bytes, hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_kv_ref, kv_full.data(), kv_elems * sizeof(float), hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_kv_r0, kv_full.data(), kv_elems * sizeof(float), hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_w_r0, w_host.data(), w_elems * sizeof(float), hipMemcpyHostToDevice);
+
+  (void)hipSetDevice(dev1);
+  void* d_hc_r1 = nullptr;
+  float *d_kv_r1 = nullptr, *d_w_r1 = nullptr, *d_part0_r1 = nullptr, *d_part1_r1 = nullptr;
+  uint16_t* d_v_bf16_r1 = nullptr;
+  (void)hipMalloc(&d_hc_r1, hc_bytes);
+  (void)hipMalloc(&d_kv_r1, kv_elems * sizeof(float));
+  (void)hipMalloc(&d_w_r1, w_elems * sizeof(float));
+  (void)hipMalloc(&d_part0_r1, part_elems * sizeof(float));
+  (void)hipMalloc(&d_part1_r1, part_elems * sizeof(float));
+  (void)hipMalloc(&d_v_bf16_r1, v_elems * sizeof(uint16_t));
+  (void)hipMemcpy(d_hc_r1, hc_src, hc_bytes, hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_kv_r1, kv_full.data(), kv_elems * sizeof(float), hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_w_r1, w_host.data(), w_elems * sizeof(float), hipMemcpyHostToDevice);
+
+  // Rank 0 partial + FP32 reference apply
+  (void)hipSetDevice(dev0);
+  aff::engram_gate_partial_hip(d_hc_r0, bf16, d_kv_r0, d_w_r0, d_part0_r0, n_embd, n_hc, nb, hs,
+                               0u, split, nullptr);
+  (void)hipDeviceSynchronize();
+
+  // Rank 1 partial + pack V -> BF16
+  (void)hipSetDevice(dev1);
+  aff::engram_gate_partial_hip(d_hc_r1, bf16, d_kv_r1, d_w_r1, d_part1_r1, n_embd, n_hc, nb, hs,
+                               split, out_dim, nullptr);
+  aff::engram_pack_f32_to_bf16_hip(d_kv_r1 + (size_t)vband * nb, d_v_bf16_r1, v_elems, nullptr);
+  (void)hipDeviceSynchronize();
+
+  // Exchange partials and BF16 V across ranks (P2P when 2+ GPUs)
+  (void)hipSetDevice(dev0);
+  if (p2p) {
+    (void)hipMemcpyPeerAsync(d_part1_r0, dev0, d_part1_r1, dev1, part_elems * sizeof(float),
+                             nullptr);
+    (void)hipMemcpyPeerAsync(d_v_bf16_r0, dev0, d_v_bf16_r1, dev1, v_elems * sizeof(uint16_t),
+                             nullptr);
+  } else {
+    (void)hipMemcpyAsync(d_part1_r0, d_part1_r1, part_elems * sizeof(float),
+                         hipMemcpyDeviceToDevice, nullptr);
+    (void)hipMemcpyAsync(d_v_bf16_r0, d_v_bf16_r1, v_elems * sizeof(uint16_t),
+                         hipMemcpyDeviceToDevice, nullptr);
+  }
+  aff::engram_gate_apply_hip(d_hc_ref, bf16, d_kv_ref, d_part0_r0, d_part1_r0, n_embd, n_hc, nb, hs,
+                             eps, nullptr);
+  aff::engram_gate_apply_hip(d_hc_r0, bf16, nullptr, d_part0_r0, d_part1_r0, n_embd, n_hc, nb, hs,
+                             eps, nullptr, d_v_bf16_r0);
+
+  (void)hipSetDevice(dev1);
+  if (p2p) {
+    (void)hipMemcpyPeerAsync(d_part0_r1, dev1, d_part0_r0, dev0, part_elems * sizeof(float),
+                             nullptr);
+  } else {
+    (void)hipMemcpyAsync(d_part0_r1, d_part0_r0, part_elems * sizeof(float),
+                         hipMemcpyDeviceToDevice, nullptr);
+  }
+  // Reverse (part_a, part_b) order on Rank 1 matching DenseGpu::engram_impl
+  aff::engram_gate_apply_hip(d_hc_r1, bf16, nullptr, d_part1_r1, d_part0_r1, n_embd, n_hc, nb, hs,
+                             eps, nullptr, d_v_bf16_r1);
+
+  (void)hipSetDevice(dev0);
+  (void)hipDeviceSynchronize();
+  (void)hipSetDevice(dev1);
+  (void)hipDeviceSynchronize();
+
+  std::vector<uint8_t> h_ref(hc_bytes), h_r0(hc_bytes), h_r1(hc_bytes);
+  (void)hipSetDevice(dev0);
+  (void)hipMemcpy(h_ref.data(), d_hc_ref, hc_bytes, hipMemcpyDeviceToHost);
+  (void)hipMemcpy(h_r0.data(), d_hc_r0, hc_bytes, hipMemcpyDeviceToHost);
+  (void)hipSetDevice(dev1);
+  (void)hipMemcpy(h_r1.data(), d_hc_r1, hc_bytes, hipMemcpyDeviceToHost);
+
+  const bool exact_tp = (std::memcmp(h_r0.data(), h_r1.data(), hc_bytes) == 0);
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < hc_elems; ++i) {
+    float a = 0.0f, b = 0.0f;
+    if (bf16) {
+      uint16_t ha = 0, hb = 0;
+      std::memcpy(&ha, h_ref.data() + i * 2u, 2u);
+      std::memcpy(&hb, h_r0.data() + i * 2u, 2u);
+      a = bf16_to_f32(ha);
+      b = bf16_to_f32(hb);
+    } else {
+      std::memcpy(&a, h_ref.data() + i * 4u, 4u);
+      std::memcpy(&b, h_r0.data() + i * 4u, 4u);
+    }
+    const float d = std::fabs(a - b);
+    if (d > max_diff) max_diff = d;
+  }
+
+  (void)hipSetDevice(dev0);
+  for (void* p : {d_hc_ref, d_hc_r0, (void*)d_kv_ref, (void*)d_kv_r0, (void*)d_w_r0,
+                  (void*)d_part0_r0, (void*)d_part1_r0, (void*)d_v_bf16_r0})
+    (void)hipFree(p);
+  (void)hipSetDevice(dev1);
+  for (void* p : {d_hc_r1, (void*)d_kv_r1, (void*)d_w_r1, (void*)d_part0_r1, (void*)d_part1_r1,
+                  (void*)d_v_bf16_r1})
+    (void)hipFree(p);
+  (void)hipSetDevice(0);
+
+  if (!exact_tp || max_diff >= 1.0e-2f) {
+    std::fprintf(stderr, "FAIL: bf16_v nb=%u bf16=%d exact_tp=%d max_diff=%.6g\n", nb, (int)bf16,
+                 (int)exact_tp, max_diff);
+    return 1;
+  }
+  std::printf("PASS: engram bf16_v P2P nb=%u hs=%u bf16=%d memcmp==0 max_diff=%.3e (p2p=%d)\n",
+              nb, hs, (int)bf16, max_diff, (int)p2p);
+  return 0;
+}
+
 int main() {
   int dev_count = 0;
   hipError_t err = hipGetDeviceCount(&dev_count);
@@ -213,6 +390,13 @@ int main() {
     if (run_case(512u, 4u, 128u, 256u, bf16)) return 1;
     if (run_case(512u, 4u, 512u, 512u, bf16)) return 1;
     if (run_case(512u, 4u, 1408u, 1408u, bf16)) return 1;
+  }
+  // BF16 V P2P zero-TP-divergence cases (nb >= 16)
+  for (bool bf16 : {false, true}) {
+    if (run_bf16_v_case(512u, 4u, 16u, 16u, bf16)) return 1;
+    if (run_bf16_v_case(512u, 4u, 64u, 64u, bf16)) return 1;
+    if (run_bf16_v_case(512u, 4u, 128u, 256u, bf16)) return 1;
+    if (run_bf16_v_case(512u, 4u, 512u, 512u, bf16)) return 1;
   }
   return 0;
 }

@@ -202,6 +202,8 @@ struct MoePlanArgs {
   bool            hybrid_tile128 = false;
   bool            res_tile128 = false;
   bool            unified_stream = false;
+  bool            res_mall_multi = true;
+  uint32_t        pref_min_hits = 0u;
 };
 
 // Bit 31 of ExpertTile::ld: marks pooled (host/non-resident) multi-tile experts (`ce > 128`)
@@ -228,7 +230,8 @@ void moe_prefetch_pack_hip(uint8_t* pref_slab, const uint8_t* const* pref_src,
 void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const float* wt,
                                 uint8_t* q8, float* qs, uint32_t inter,
                                 const MoePlanStatus* st_dev, uint32_t part, float limit,
-                                void* stream, uint32_t taken_hint = 0);
+                                void* stream, uint32_t taken_hint = 0,
+                                bool allow_hadamard = true);
 
 // The dynamic LDS the kernel needs, so the caller can refuse before launching rather than after.
 size_t moe_plan_lds_bytes(uint32_t n_expert, uint32_t nb_tok);

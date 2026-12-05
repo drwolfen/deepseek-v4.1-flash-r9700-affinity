@@ -79,9 +79,16 @@ fn update_cost_ema(
                     continue;
                 }
                 if cost_samples[qi] <= 2 {
-                    cost_ema[qi] *= ratio;
+                    // Only propagate upward increases (ratio > 1.0) to wider unvisited widths
+                    // (`qi > q_off`); scaling shorter unvisited widths upward by `ratio` locks
+                    // in a shallow marginal slope when wider widths pay extra PCIe misses.
+                    if ratio < 1.0 || qi > q_off {
+                        cost_ema[qi] *= ratio;
+                    }
                 } else if my_blocks >= cost_last_step[qi] + 8 {
-                    cost_ema[qi] *= 1.0 + 0.5 * (ratio - 1.0);
+                    if (ratio < 1.0 && qi < q_off) || (ratio > 1.0 && qi > q_off) {
+                        cost_ema[qi] *= 1.0 + 0.5 * (ratio - 1.0);
+                    }
                 }
             }
             let mut qi = q_off;
@@ -99,6 +106,108 @@ fn update_cost_ema(
                 {
                     cost_ema[qi] = cost_ema[qi - 1] * 1.01;
                 }
+            }
+        }
+    }
+}
+
+fn select_probe_neighbor(
+    best_q: u32,
+    min_q: u32,
+    max_q: u32,
+    cost_samples: &[u32; K_MAX_Q],
+    probe_prefer_down: &mut bool,
+) -> Option<u32> {
+    let down_ok = best_q > min_q && best_q >= 2;
+    let up_ok = best_q < max_q;
+    let nbr = match (down_ok, up_ok) {
+        (true, false) => best_q - 1,
+        (false, true) => best_q + 1,
+        (true, true) => {
+            let ds = cost_samples[(best_q - 1) as usize];
+            let us = cost_samples[(best_q + 1) as usize];
+            if ds <= 2 && us > 2 {
+                best_q - 1
+            } else if us <= 2 && ds > 2 {
+                best_q + 1
+            } else {
+                let down = *probe_prefer_down;
+                *probe_prefer_down = !*probe_prefer_down;
+                if down {
+                    best_q - 1
+                } else {
+                    best_q + 1
+                }
+            }
+        }
+        (false, false) => return None,
+    };
+    if nbr != best_q && nbr >= min_q && nbr <= max_q {
+        Some(nbr)
+    } else {
+        None
+    }
+}
+
+fn apply_neighbor_probe_result(
+    cost_ema: &mut [f32; K_MAX_Q],
+    cost_samples: &mut [u32; K_MAX_Q],
+    cost_last_step: &mut [u32; K_MAX_Q],
+    anchor_q: usize,
+    target_q: usize,
+    med_anchor: f32,
+    med_target: f32,
+    my_blocks: u32,
+) {
+    if anchor_q == 0 || target_q == 0 || anchor_q >= K_MAX_Q || target_q >= K_MAX_Q {
+        return;
+    }
+    if med_anchor <= 0.0 || med_target <= 0.0 || cost_ema[anchor_q] <= 0.0 {
+        return;
+    }
+    let ratio = (med_target / med_anchor).clamp(0.65, 1.50);
+    let est_tq = cost_ema[anchor_q] * ratio;
+    let w_new = if cost_samples[target_q] <= 4 {
+        0.80f32
+    } else {
+        0.50f32
+    };
+    cost_ema[target_q] = (1.0 - w_new) * cost_ema[target_q] + w_new * est_tq;
+    cost_samples[target_q] = cost_samples[target_q].max(4);
+    cost_last_step[target_q] = my_blocks;
+
+    if target_q != anchor_q {
+        let lo_q = target_q.min(anchor_q);
+        let hi_q = target_q.max(anchor_q);
+        let gap = (hi_q - lo_q) as f32;
+        let slope = ((cost_ema[hi_q] - cost_ema[lo_q]) / gap).clamp(4.0, 45.0);
+        for qi in 1..lo_q {
+            if cost_samples[qi] <= 2 {
+                let ext = (cost_ema[lo_q] - slope * ((lo_q - qi) as f32))
+                    .max(cost_ema[lo_q] * 0.45);
+                cost_ema[qi] = 0.5 * cost_ema[qi] + 0.5 * ext;
+            }
+        }
+        for qi in (hi_q + 1)..K_MAX_Q {
+            if cost_samples[qi] <= 2 {
+                let ext = cost_ema[hi_q] + slope * ((qi - hi_q) as f32);
+                cost_ema[qi] = 0.5 * cost_ema[qi] + 0.5 * ext;
+            }
+        }
+        let mut qi = lo_q;
+        while qi > 1 {
+            qi -= 1;
+            if (cost_samples[qi] <= 2 || my_blocks >= cost_last_step[qi] + 8)
+                && cost_ema[qi] > cost_ema[qi + 1] * 0.99
+            {
+                cost_ema[qi] = cost_ema[qi + 1] * 0.99;
+            }
+        }
+        for qi in (hi_q + 1)..K_MAX_Q {
+            if (cost_samples[qi] <= 2 || my_blocks >= cost_last_step[qi] + 8)
+                && cost_ema[qi] < cost_ema[qi - 1] * 1.01
+            {
+                cost_ema[qi] = cost_ema[qi - 1] * 1.01;
             }
         }
     }
@@ -257,6 +366,10 @@ pub fn new_spec_ema_buckets() -> SpecEmaBuckets {
 
 fn suffix_gate_v2_enabled() -> bool {
     env_bool_default_on("AFF_SUFFIX_GATE_V2")
+}
+
+fn probe_neighbor_enabled() -> bool {
+    env_bool_default_off("AFF_SPEC_PROBE_NEIGHBOR")
 }
 
 /// Launches async acquisition of a `SuffixLease` if suffix drafting or DRY is needed.
@@ -477,16 +590,16 @@ where
         }
     }
 
-    let probe_neighbor_on = env_bool_default_off("AFF_SPEC_PROBE_NEIGHBOR");
+    let probe_neighbor_on = probe_neighbor_enabled();
     let mut probe_in_flight = false;
     let mut probe_phase = 0u32;
     let mut probe_anchor_q = 0u32;
     let mut probe_target_q = 0u32;
+    let mut probe_prefer_down = true;
+    let mut has_probed_once = false;
     let mut steps_since_probe = 0u32;
     let mut probe_samples_anchor: Vec<f32> = Vec::new();
     let mut probe_samples_target: Vec<f32> = Vec::new();
-    let mut cost_row_exact_ema = [0.0f32; K_MAX_Q];
-    let mut cost_row_exact_samples = [0u32; K_MAX_Q];
     let mut last_clean_accept = false;
     let mut zero_run = 0u32;
     let mut depth_stop_skips = 0u32;
@@ -798,13 +911,27 @@ where
                         if probe_neighbor_on {
                             if !probe_in_flight {
                                 steps_since_probe += 1;
-                                if steps_since_probe >= 32 {
-                                    let nbr = if best_q < max_q {
-                                        best_q + 1
-                                    } else {
-                                        best_q - 1
-                                    };
-                                    if nbr >= min_q {
+                                let down_uncal = best_q > min_q
+                                    && cost_samples[(best_q - 1) as usize] <= 2;
+                                let up_uncal = best_q < max_q
+                                    && cost_samples[(best_q + 1) as usize] <= 2;
+                                let probe_interval = if !has_probed_once {
+                                    8u32
+                                } else if down_uncal || up_uncal {
+                                    16u32
+                                } else {
+                                    32u32
+                                };
+                                if (has_probed_once || cost_samples[best_q as usize] >= 4)
+                                    && steps_since_probe >= probe_interval
+                                {
+                                    if let Some(nbr) = select_probe_neighbor(
+                                        best_q,
+                                        min_q,
+                                        max_q,
+                                        &cost_samples,
+                                        &mut probe_prefer_down,
+                                    ) {
                                         probe_in_flight = true;
                                         probe_phase = 0;
                                         probe_anchor_q = best_q;
@@ -820,7 +947,13 @@ where
                                 } else {
                                     probe_target_q
                                 };
-                                nd = run_q - 1;
+                                if run_q >= min_q && run_q <= max_q {
+                                    nd = run_q - 1;
+                                } else {
+                                    probe_in_flight = false;
+                                    probe_phase = 0;
+                                    nd = best_q - 1;
+                                }
                             } else {
                                 nd = best_q - 1;
                             }
@@ -1066,47 +1199,49 @@ where
                     adaptive_cost_rescale_on,
                 );
             }
+            if probe_neighbor_on && probe_in_flight && !used_suffix && step_ms > 1.0 {
+                let expected_q = if probe_phase < 4 {
+                    probe_anchor_q
+                } else {
+                    probe_target_q
+                } as usize;
+                if q_off == expected_q {
+                    if probe_phase < 4 {
+                        probe_samples_anchor.push(step_ms as f32);
+                    } else {
+                        probe_samples_target.push(step_ms as f32);
+                    }
+                    probe_phase += 1;
+                    if probe_phase >= 8 {
+                        if probe_samples_anchor.len() >= 4 && probe_samples_target.len() >= 4 {
+                            probe_samples_anchor.sort_by(|a, b| a.total_cmp(b));
+                            probe_samples_target.sort_by(|a, b| a.total_cmp(b));
+                            let med_anchor =
+                                0.5 * (probe_samples_anchor[1] + probe_samples_anchor[2]);
+                            let med_target =
+                                0.5 * (probe_samples_target[1] + probe_samples_target[2]);
+                            apply_neighbor_probe_result(
+                                &mut cost_ema,
+                                &mut cost_samples,
+                                &mut cost_last_step,
+                                probe_anchor_q as usize,
+                                probe_target_q as usize,
+                                med_anchor,
+                                med_target,
+                                my_blocks,
+                            );
+                        }
+                        has_probed_once = true;
+                        probe_in_flight = false;
+                        steps_since_probe = 0;
+                    }
+                } else {
+                    probe_in_flight = false;
+                    probe_phase = 0;
+                }
+            }
             if nd > 0 && !used_suffix {
                 last_clean_accept = k == nd;
-                if probe_neighbor_on && step_ms > 1.0 {
-                    cost_row_exact_samples[q_off] += 1;
-                    if cost_row_exact_samples[q_off] > 2 {
-                        if cost_row_exact_ema[q_off] <= 0.0 {
-                            cost_row_exact_ema[q_off] = step_ms as f32;
-                        } else {
-                            let cl = (step_ms as f32).min(cost_row_exact_ema[q_off] * 1.30);
-                            cost_row_exact_ema[q_off] =
-                                0.85 * cost_row_exact_ema[q_off] + 0.15 * cl;
-                        }
-                    }
-                    if probe_in_flight {
-                        if probe_phase < 4 {
-                            probe_samples_anchor.push(step_ms as f32);
-                        } else {
-                            probe_samples_target.push(step_ms as f32);
-                        }
-                        probe_phase += 1;
-                        if probe_phase >= 8 {
-                            if probe_samples_anchor.len() >= 4 && probe_samples_target.len() >= 4 {
-                                probe_samples_anchor.sort_by(|a, b| a.total_cmp(b));
-                                probe_samples_target.sort_by(|a, b| a.total_cmp(b));
-                                let med_anchor =
-                                    0.5 * (probe_samples_anchor[1] + probe_samples_anchor[2]);
-                                let med_target =
-                                    0.5 * (probe_samples_target[1] + probe_samples_target[2]);
-                                if med_anchor > 0.0 && med_target > 0.0 {
-                                    let ratio = med_target / med_anchor;
-                                    let tq = probe_target_q as usize;
-                                    let aq = probe_anchor_q as usize;
-                                    cost_ema[tq] =
-                                        0.70 * cost_ema[tq] + 0.30 * (cost_ema[aq] * ratio);
-                                }
-                            }
-                            probe_in_flight = false;
-                            steps_since_probe = 0;
-                        }
-                    }
-                }
                 let conf = model.dspark_confidence_slice();
                 for d in 1..=(nd as usize).min(K_MAX_Q - 1) {
                     let survived = if (k as usize) >= d { 1.0 } else { 0.0 };
@@ -1363,5 +1498,63 @@ mod tests {
         try_seed(true, 0, 18, &mut seeded_next_pos, &mut seed_calls);
         try_seed(false, 4, 18, &mut seeded_next_pos, &mut seed_calls);
         assert_eq!(seed_calls.len(), 3);
+    }
+
+    #[test]
+    fn high_cost_at_wide_q_preserves_steeper_marginal_slope_and_neighbor_probe_calibrates() {
+        let (_, _, _, mut cost_ema) = init_spec_ema_priors();
+        let mut cost_samples = [0u32; K_MAX_Q];
+        let mut cost_last_step = [0u32; K_MAX_Q];
+        let init_c5 = cost_ema[5];
+
+        // On mxfp4mix, extra miss latency lifts q=6 from INIT_COST[6]=148 to ~172 ms.
+        // Updating unvisited q=6 must NOT drag unvisited q<6 upward proportionally.
+        for blk in 1..=8 {
+            update_cost_ema(
+                &mut cost_ema,
+                &mut cost_samples,
+                &mut cost_last_step,
+                6,
+                172.0,
+                blk,
+                true,
+            );
+        }
+        assert!(cost_ema[6] > 160.0);
+        assert!(
+            cost_ema[5] <= init_c5 + 1e-4,
+            "unvisited shorter width q=5 must not inflate upward with q=6: {}",
+            cost_ema[5]
+        );
+        assert!(cost_ema[6] - cost_ema[5] > 20.0);
+
+        // Paired neighbor probe: anchor q=6 (~168 ms), target q=5 (~144 ms, +24 ms marginal slope).
+        let mut prefer_down = true;
+        let nbr = select_probe_neighbor(5, 2, 6, &cost_samples, &mut prefer_down);
+        assert_eq!(nbr, Some(4)); // picks unvisited lower neighbor before already-sampled q=6
+        let nbr2 = select_probe_neighbor(6, 2, 6, &cost_samples, &mut prefer_down);
+        assert_eq!(nbr2, Some(5));
+
+        apply_neighbor_probe_result(
+            &mut cost_ema,
+            &mut cost_samples,
+            &mut cost_last_step,
+            6,
+            5,
+            168.0,
+            144.0,
+            12,
+        );
+        // Should snap close to ~0.857 * cost_ema[6] and steepen unvisited q=4 downward.
+        assert!(cost_ema[6] - cost_ema[5] > 18.0);
+        assert!(cost_ema[4] < 126.0);
+        assert!(cost_samples[5] >= 4);
+    }
+
+    #[test]
+    fn probe_neighbor_defaults_off_when_unset() {
+        if std::env::var_os("AFF_SPEC_PROBE_NEIGHBOR").is_none() {
+            assert!(!probe_neighbor_enabled());
+        }
     }
 }

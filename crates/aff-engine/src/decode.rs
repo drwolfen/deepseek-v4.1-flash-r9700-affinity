@@ -134,6 +134,27 @@ impl Model {
             None
         };
         let mut eng_wait = EngramWaitGuard::new();
+        let mut pin_layer_raw: [*mut u8; 8] = [ptr::null_mut(); 8];
+        let claim_dec_raw_slot = |slot_idx: usize,
+                                  eng_raw: &mut Vec<u8>,
+                                  pin_slots: &mut [*mut u8; 8]|
+         -> *mut u8 {
+            let claimed = if slot_idx < pin_slots.len() && !self.bops.ctx.is_null() {
+                self.bops
+                    .engram_stage_claim
+                    .map(|f| unsafe { f(self.bops.ctx, eng_raw_stride as usize, slot_idx) })
+                    .unwrap_or(ptr::null_mut())
+            } else {
+                ptr::null_mut()
+            };
+            if !claimed.is_null() {
+                pin_slots[slot_idx] = claimed;
+                claimed
+            } else {
+                eng_raw.resize((eng_n_layer as usize) * (eng_raw_stride as usize), 0);
+                unsafe { eng_raw.as_mut_ptr().add(slot_idx * (eng_raw_stride as usize)) }
+            }
+        };
 
         if let (Some(eng_c), Some(sc)) = (&self.eng_c, sc_eng_guard.as_deref_mut()) {
             if !s.eng_h.ready() {
@@ -141,9 +162,15 @@ impl Model {
             }
             let ids_len = (eng_n_layer as usize) * (eng_n_cols as usize);
             sc.eng_ids.resize(ids_len, 0);
+            let mut raw0_ptr = ptr::null_mut();
             if use_raw_eng {
-                sc.eng_raw
-                    .resize((eng_n_layer as usize) * (eng_raw_stride as usize), 0);
+                if async_eng {
+                    raw0_ptr = claim_dec_raw_slot(0, &mut sc.eng_raw, &mut pin_layer_raw);
+                } else {
+                    sc.eng_raw
+                        .resize((eng_n_layer as usize) * (eng_raw_stride as usize), 0);
+                    raw0_ptr = sc.eng_raw.as_mut_ptr();
+                }
             } else {
                 sc.eng_rows
                     .resize((eng_n_layer as usize) * (eng_in_dim as usize), 0.0);
@@ -153,7 +180,7 @@ impl Model {
             if async_eng {
                 let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
                 let raw_l0_ptr = if use_raw_eng {
-                    sc.eng_raw.as_mut_ptr()
+                    raw0_ptr
                 } else {
                     ptr::null_mut()
                 };
@@ -231,10 +258,16 @@ impl Model {
                     }
                 }
                 let eng_ok = if use_raw_eng {
-                    let ptr_raw = unsafe {
-                        sc.eng_raw
-                            .as_ptr()
-                            .add((i as usize) * (eng_raw_stride as usize))
+                    let ptr_raw = if (i as usize) < pin_layer_raw.len()
+                        && !pin_layer_raw[i as usize].is_null()
+                    {
+                        pin_layer_raw[i as usize] as *const u8
+                    } else {
+                        unsafe {
+                            sc.eng_raw
+                                .as_ptr()
+                                .add((i as usize) * (eng_raw_stride as usize))
+                        }
                     };
                     unsafe {
                         self.dops.engram_mxfp8.unwrap()(
@@ -277,7 +310,7 @@ impl Model {
                     let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
                     let next_si = (i + 1) as usize;
                     let raw_next_ptr = if use_raw_eng {
-                        unsafe { sc.eng_raw.as_mut_ptr().add(next_si * (eng_raw_stride as usize)) }
+                        claim_dec_raw_slot(next_si, &mut sc.eng_raw, &mut pin_layer_raw)
                     } else {
                         ptr::null_mut()
                     };

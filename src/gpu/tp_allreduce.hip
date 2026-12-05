@@ -804,8 +804,9 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     uint16_t* out_hc, float* __restrict__ block, const uint16_t* hc,
     const float* __restrict__ post, const float* __restrict__ comb, TpPush8<1> push,
     const unsigned char* my_base, unsigned int* my_flags, unsigned int* seq_ctrs,
-    unsigned int* timeout, uint32_t n_embd, uint32_t nb, aff::FastDivU32 nb4_fd, int n,
-    int slot_stride_bytes, int scale_off_bytes, int stages, int zb, uint32_t ar_flags) {
+    unsigned int* timeout, uint32_t n_embd, uint32_t nb, uint32_t live_nb,
+    aff::FastDivU32 live4_fd, int n, int slot_stride_bytes, int scale_off_bytes, int stages,
+    int zb, uint32_t ar_flags) {
   const int b = blockIdx.x, grid_nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   if ((ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) store_sys_relaxed(push.wake[0], 1u);
   __shared__ unsigned int s_seq, s_slot;
@@ -834,23 +835,19 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
   __shared__ uint32_t s_pk[CacheStage ? 2 : 1][CacheStage ? kStageCacheGroups : 1]
                           [CacheStage ? kWave : 1];
   __shared__ float s_sc[CacheStage ? 2 : 1][CacheStage ? kStageCacheGroups : 1];
-  const uint32_t nb4 = nb >> 2;
+  const uint32_t live4 = live_nb >> 2;
   const bool use_vec4 =
       ((ar_flags & kTpArFlagFp8Vec4) != 0u) && (((uintptr_t)pb0 & 15u) == 0u);
 
-  auto quant_group = [&](int g, float& mine_scale, uint32_t& pk, bool write_peer) {
+  auto quant_group = [&](int g, size_t blk_off, float& mine_scale, uint32_t& pk, bool write_peer) {
     const int lo = g * kTpFp8Group;
     const int base_idx = lo + lane * kPerLane;
     float v[kPerLane];
     if (base_idx + (kPerLane - 1) < n) {
-      const float4 bv = *(const float4*)(block + base_idx);
+      const float4 bv = *(const float4*)(block + blk_off);
       v[0] = bv.x; v[1] = bv.y; v[2] = bv.z; v[3] = bv.w;
     } else {
-#pragma unroll
-      for (int i = 0; i < kPerLane; ++i) {
-        const int idx = base_idx + i;
-        v[i] = (idx < n) ? block[idx] : 0.0f;
-      }
+      v[0] = 0.0f; v[1] = 0.0f; v[2] = 0.0f; v[3] = 0.0f;
     }
     const float amax = aff::wave_reduce_max_dpp(
         fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3]))));
@@ -888,21 +885,31 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     const int sg0 = g0 + (gw_blk * st) / stages;
     const int sg1 = g0 + (gw_blk * (st + 1)) / stages;
     const int bank = st & 1;
+    uint32_t d = 0u, b0_4 = 0u, step_d = 0u, step_rem = 0u;
+    if (sg0 + wave < sg1) {
+      const uint32_t idx4_init = (uint32_t)((sg0 + wave) * 32 + lane);
+      d = aff::fast_div_u32(idx4_init, live4_fd, &b0_4);
+      step_d = aff::fast_div_u32((uint32_t)(waves * 32), live4_fd, &step_rem);
+    }
     for (int g = sg0 + wave; g < sg1; g += waves) {
       const int lo = g * kTpFp8Group;
+      const size_t blk_off = (size_t)d * nb + ((size_t)b0_4 << 2);
       float sc_tmp;
       uint32_t pk_tmp;
-      quant_group(g, sc_tmp, pk_tmp, true);
+      quant_group(g, blk_off, sc_tmp, pk_tmp, true);
       if constexpr (CacheStage) {
         const int lg = g - sg0;
         if (lg < kStageCacheGroups) {
           s_pk[bank][lg][lane] = pk_tmp;
           if (lane == 0) s_sc[bank][lg] = sc_tmp;
         } else if (zb && lo + kTpFp8Group <= n) {
-          block[lo + lane] = __uint_as_float(pk_tmp);
-          if (lane == 0) block[lo + 32] = sc_tmp;
+          block[blk_off] = __uint_as_float(pk_tmp);
+          if (lane == 0) block[blk_off + 1u] = sc_tmp;
         }
       }
+      d += step_d;
+      b0_4 += step_rem;
+      if (b0_4 >= live4) { b0_4 -= live4; ++d; }
     }
   };
 
@@ -933,16 +940,15 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     const int sg1 = g0 + (gw_blk * (st + 1)) / stages;
     const int bank = st & 1;
     uint32_t d = 0u, b0_4 = 0u, step_d = 0u, step_rem = 0u;
-    if constexpr (HasControl) {
-      if (sg0 + wave < sg1) {
-        const uint32_t idx4_init = (uint32_t)((sg0 + wave) * 32 + lane);
-        d = aff::fast_div_u32(idx4_init, nb4_fd, &b0_4);
-        step_d = aff::fast_div_u32((uint32_t)(waves * 32), nb4_fd, &step_rem);
-      }
+    if (sg0 + wave < sg1) {
+      const uint32_t idx4_init = (uint32_t)((sg0 + wave) * 32 + lane);
+      d = aff::fast_div_u32(idx4_init, live4_fd, &b0_4);
+      step_d = aff::fast_div_u32((uint32_t)(waves * 32), live4_fd, &step_rem);
     }
     for (int g = sg0 + wave; g < sg1; g += waves) {
       const int lo = g * kTpFp8Group;
       const int base_idx = lo + lane * kPerLane;
+      const size_t blk_off = (size_t)d * nb + ((size_t)b0_4 << 2);
       if (base_idx < n) {
         const float peer_scale = m_scale0[g];
         float mine_scale;
@@ -953,13 +959,14 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
             pk = s_pk[bank][lg][lane];
             mine_scale = s_sc[bank][lg];
           } else if (zb && lo + kTpFp8Group <= n) {
-            pk = __float_as_uint(block[lo + lane]);
-            mine_scale = block[lo + 32];
+            pk = __float_as_uint(block[blk_off]);
+            const float sc0 = (lane == 0) ? block[blk_off + 1u] : 0.0f;
+            mine_scale = __uint_as_float((uint32_t)__shfl((int)__float_as_uint(sc0), 0, kWave));
           } else {
-            quant_group(g, mine_scale, pk, false);
+            quant_group(g, blk_off, mine_scale, pk, false);
           }
         } else {
-          quant_group(g, mine_scale, pk, false);
+          quant_group(g, blk_off, mine_scale, pk, false);
         }
         const uint32_t peer_pk = *(const uint32_t*)(mb0 + base_idx);
         const aff::aff_f32x2 m0 = aff::e4m3_decode_pk<false>(pk);
@@ -972,7 +979,7 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
             m1.x * mine_scale + p1.x * peer_scale,
             m1.y * mine_scale + p1.y * peer_scale,
         };
-        if (zb) *(float4*)(block + base_idx) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if (zb) *(float4*)(block + blk_off) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         if constexpr (HasControl) {
           const uint32_t b0 = b0_4 << 2;
           float v[NH][4];
@@ -1004,20 +1011,18 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
                 make_uint2((uint32_t)h0 | ((uint32_t)h1 << 16), (uint32_t)h2 | ((uint32_t)h3 << 16));
           }
         } else {
-          const uint2 h4 = *(const uint2*)(out_hc + base_idx);
+          const uint2 h4 = *(const uint2*)(out_hc + blk_off);
           const uint16_t h0 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.x & 0xFFFFu)) + bv[0]);
           const uint16_t h1 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.x >> 16)) + bv[1]);
           const uint16_t h2 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.y & 0xFFFFu)) + bv[2]);
           const uint16_t h3 = wmma::f32_to_bf16(wmma::bf16_to_f32((uint16_t)(h4.y >> 16)) + bv[3]);
-          *(uint2*)(out_hc + base_idx) =
+          *(uint2*)(out_hc + blk_off) =
               make_uint2((uint32_t)h0 | ((uint32_t)h1 << 16), (uint32_t)h2 | ((uint32_t)h3 << 16));
         }
       }
-      if constexpr (HasControl) {
-        d += step_d;
-        b0_4 += step_rem;
-        if (b0_4 >= nb4) { b0_4 -= nb4; ++d; }
-      }
+      d += step_d;
+      b0_4 += step_rem;
+      if (b0_4 >= live4) { b0_4 -= live4; ++d; }
     }
   };
 
@@ -1029,6 +1034,22 @@ __global__ __launch_bounds__(256) void tp_ar_fp8_hc_expand_kernel(
     publish_stage(st);
   }
   fold_stage(stages - 1);
+
+  if (live_nb < nb) {
+    for (uint32_t pd = (uint32_t)b; pd < n_embd; pd += (uint32_t)grid_nb) {
+      for (uint32_t c0 = live_nb + (uint32_t)tid * 4u; c0 < nb; c0 += (uint32_t)nt * 4u) {
+        if (zb) *(float4*)(block + (size_t)pd * nb + c0) = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        if constexpr (HasControl) {
+#pragma unroll
+          for (uint32_t dst = 0u; dst < NH; ++dst) {
+            *(uint2*)(out_hc + ((size_t)dst * n_embd + pd) * nb + c0) = make_uint2(0u, 0u);
+          }
+        } else {
+          *(uint2*)(out_hc + (size_t)pd * nb + c0) = make_uint2(0u, 0u);
+        }
+      }
+    }
+  }
 }
 
 // Lossless 12.125-bit exponent-delta BF16 codec (R2) for 64-element groups across 8 adjacent
@@ -3012,12 +3033,20 @@ inline bool prefill_fuse_ar_hc_enabled() {
   }());
 }
 
-bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
-                               float* const block[kTpMaxRanks],
-                               const uint16_t* const hc[kTpMaxRanks],
-                               const float* const post[kTpMaxRanks],
-                               const float* const comb[kTpMaxRanks], uint32_t n_embd,
-                               uint32_t n_hc, uint32_t nb, bool has_control, int zb) {
+inline bool prefill_ar_live_clamp_enabled() {
+  return AFF_CACHED_ENV_BOOL(prefill_ar_live_clamp, [] {
+    const char* v = std::getenv("AFF_PREFILL_AR_LIVE_CLAMP");
+    return !v || !*v || !(v[0] == '0' && v[1] == '\0');
+  }());
+}
+
+static bool tp_ar_fp8_batch_hc_expand_impl(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
+                                           float* const block[kTpMaxRanks],
+                                           const uint16_t* const hc[kTpMaxRanks],
+                                           const float* const post[kTpMaxRanks],
+                                           const float* const comb[kTpMaxRanks], uint32_t n_embd,
+                                           uint32_t n_hc, uint32_t nb, uint32_t n_live,
+                                           bool has_control, int zb) {
   if (!prefill_fuse_ar_hc_enabled()) return false;
   if (!ctx.ready || ctx.ranks != 2 || !n_embd || !nb || (nb & 3u) != 0u) return false;
   if (has_control && n_hc != 1u && n_hc != 2u && n_hc != 4u && n_hc != 8u) return false;
@@ -3026,7 +3055,13 @@ bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRank
   if (env_mode != 0u && env_mode != 2u) return false;
   if (env_mode == 0u && tp_ar_coded_enabled()) return false;
 
-  const size_t n_total = (size_t)n_embd * nb;
+  const uint32_t align_mask =
+      (nb >= (uint32_t)kTpFp8Group) ? ((uint32_t)kTpFp8Group - 1u) : 3u;
+  const uint32_t live_nb =
+      (prefill_ar_live_clamp_enabled() && n_live > 0u && n_live < nb)
+          ? std::min(nb, (n_live + align_mask) & ~align_mask)
+          : nb;
+  const size_t n_total = (size_t)n_embd * live_nb;
   if (n_total > (size_t)INT32_MAX || n_total * sizeof(float) < kTpFp8MinBytes) return false;
 
   if (!block || !block[0] || !block[1] || !out_hc || !out_hc[0] || !out_hc[1]) return false;
@@ -3056,7 +3091,7 @@ bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRank
   const int slot_bytes = (int)ctx.scratch_peer_bytes;
   const int scale_off = (int)scale_off_total;
   const uint32_t ar_flags = tp_ar_flags_cfg();
-  const aff::FastDivU32 nb4_fd = aff::make_fast_div_u32(nb >> 2);
+  const aff::FastDivU32 live4_fd = aff::make_fast_div_u32(live_nb >> 2);
 
   tp_sync_on_grid_change(ctx, grid_nb);
 
@@ -3075,8 +3110,8 @@ bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRank
   hipLaunchKernelGGL((tp_ar_fp8_hc_expand_kernel<NH_, CTL_, CS_>), dim3(grid_nb), dim3(256), 0,   \
                      st, out_hc[r], block[r], hc_r, post_r, comb_r, push,                          \
                      (const unsigned char*)ctx.scratch[r], ctx.flags[r], ctx.seq[r],               \
-                     ctx.timeout_dev, n_embd, nb, nb4_fd, n, slot_bytes, scale_off, stages, zb,    \
-                     ar_flags)
+                     ctx.timeout_dev, n_embd, nb, live_nb, live4_fd, n, slot_bytes,                \
+                     scale_off, stages, zb, ar_flags)
 #define AFF_TP_FP8_HC_CS(NH_, CTL_)                                                                \
   do {                                                                                             \
     if (cache_stage) AFF_TP_FP8_HC_LAUNCH(NH_, CTL_, true);                                        \
@@ -3098,6 +3133,27 @@ bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRank
     AFF_HIP_CHECK(hipGetLastError());
   }
   return true;
+}
+
+bool tp_ar_fp8_batch_hc_expand(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
+                               float* const block[kTpMaxRanks],
+                               const uint16_t* const hc[kTpMaxRanks],
+                               const float* const post[kTpMaxRanks],
+                               const float* const comb[kTpMaxRanks], uint32_t n_embd,
+                               uint32_t n_hc, uint32_t nb, bool has_control, int zb) {
+  return tp_ar_fp8_batch_hc_expand_impl(ctx, out_hc, block, hc, post, comb, n_embd, n_hc, nb, nb,
+                                        has_control, zb);
+}
+
+bool tp_ar_fp8_batch_hc_expand_live(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
+                                    float* const block[kTpMaxRanks],
+                                    const uint16_t* const hc[kTpMaxRanks],
+                                    const float* const post[kTpMaxRanks],
+                                    const float* const comb[kTpMaxRanks], uint32_t n_embd,
+                                    uint32_t n_hc, uint32_t nb, uint32_t n_live,
+                                    bool has_control, int zb) {
+  return tp_ar_fp8_batch_hc_expand_impl(ctx, out_hc, block, hc, post, comb, n_embd, n_hc, nb,
+                                        n_live, has_control, zb);
 }
 
 void tp_sync(TpContext& ctx) {

@@ -847,7 +847,7 @@ bool kv_norm_commit_batch_hip(KvDtype d, const float* latent, const float* nw, f
     const char* const coal_env = std::getenv("AFF_KV_COMMIT_COALESCED");
     return !(coal_env && *coal_env && std::strcmp(coal_env, "0") == 0);
   }());
-  if (use_coal && d == KvDtype::FP8R && width == 512u && n_rot == 64u && n >= 4u && nb > 1u) {
+  if (use_coal && d == KvDtype::FP8R && width == 512u && n_rot == 64u && n >= 1u && nb > 1u) {
     hipLaunchKernelGGL(kv_norm_commit_fp8r_coalesced_kernel, dim3((n + 15u) / 16u), dim3(256), 0,
                        st, latent, nb, b0, n, raw, rb, pos0, ring, nrm);
     AFF_HIP_CHECK(hipGetLastError());

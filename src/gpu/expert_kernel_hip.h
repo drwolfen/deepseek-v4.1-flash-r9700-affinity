@@ -51,6 +51,13 @@ bool expert_planes_are_colgroup_major();
 // kernel or upload: nothing re-reads a plane once it is on the card.
 void expert_set_plane_layout_colgroup(bool on);
 
+// Load-time WMMA-lane preshuffle for MXFP4 weight planes (`AFF_MXFP4_PRESHUFFLE=1`, default ON).
+bool expert_mxfp4_preshuffle_enabled();
+// Override at runtime for tests: -1 = follow env (`AFF_MXFP4_PRESHUFFLE`), 0 = off, 1 = on.
+void expert_set_mxfp4_preshuffle(int mode);
+bool expert_mxfp4_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant,
+                                    uint32_t row_parts = 1u);
+
 // Which decode the packed codes are, as an `expert_kernel.hip` kFmt* value:
 //
 //   0  kFmtPair16   5-bit codes over a 32-entry 2-D codebook, 4 variants x 16 integer block scales
@@ -81,7 +88,8 @@ void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fi
 
 // Permute one expert's three matrices in place. `buf` is the expert's `stride` bytes as they came
 // off disk; `scratch` is reused across calls.
-void expert_transpose_planes_host(uint8_t* buf, const AffLayerDesc& L, std::vector<uint8_t>& scratch);
+void expert_transpose_planes_host(uint8_t* buf, const AffLayerDesc& L, std::vector<uint8_t>& scratch,
+                                  uint32_t tp_parts = 1u);
 
 // ---- tensor-parallel expert sharding -----------------------------------------------------------
 //
@@ -223,7 +231,7 @@ uint32_t expert_recon_tiles();
 // applied before the amax is absorbed into it exactly.
 void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* w, uint8_t* out,
                              float* scales, uint32_t dim, uint32_t total, float limit,
-                             void* stream = nullptr);
+                             void* stream = nullptr, bool allow_hadamard = true);
 
 // Reduce a [dim][total] slot arena into the chunk's [dim][nb] accumulator.
 //

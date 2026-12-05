@@ -511,11 +511,11 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_partial_tok_kernel(
   }
 }
 
-template <bool BF16, uint32_t T_LANE>
+template <bool BF16, uint32_t T_LANE, bool V_BF16 = false>
 __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_dec_kernel(
-    void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ part_a,
-    const float* __restrict__ part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
-    float eps) {
+    void* __restrict__ hc, const float* __restrict__ kv, const uint16_t* __restrict__ v_bf16,
+    const float* __restrict__ part_a, const float* __restrict__ part_b, uint32_t n_embd,
+    uint32_t n_hc, uint32_t nb, uint32_t hs, float eps) {
   static_assert(T_LANE == 1u || T_LANE == 8u || T_LANE == 16u,
                 "T_LANE must be 1, 8, or 16");
   const uint32_t tid = threadIdx.x;
@@ -546,7 +546,8 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_dec_kernel(
   const size_t vband = (size_t)n_hc * n_embd;
   for (uint32_t i = d_lo + d_off; i < d_hi; i += d_stride) {
     if (tok_live) {
-      const float val = kv[(vband + i) * nb + t];
+      const float val = V_BF16 ? wmma::bf16_to_f32(v_bf16[(size_t)i * nb + t])
+                               : kv[(vband + i) * nb + t];
       for (uint32_t c = 0; c < n_hc; ++c) {
         const size_t off = ((size_t)c * n_embd + i) * hs + t;
         st_hc(hc, off, ld_hc(hc, off, BF16) + s_gate[c][t] * val, BF16);
@@ -555,11 +556,11 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_dec_kernel(
   }
 }
 
-template <bool BF16>
+template <bool BF16, bool V_BF16 = false>
 __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_tok_kernel(
-    void* __restrict__ hc, const float* __restrict__ kv, const float* __restrict__ part_a,
-    const float* __restrict__ part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb, uint32_t hs,
-    float eps) {
+    void* __restrict__ hc, const float* __restrict__ kv, const uint16_t* __restrict__ v_bf16,
+    const float* __restrict__ part_a, const float* __restrict__ part_b, uint32_t n_embd,
+    uint32_t n_hc, uint32_t nb, uint32_t hs, float eps) {
   const uint32_t block_t0 = blockIdx.x * 32u;
   const uint32_t tid = threadIdx.x;
   const uint32_t lane = tid & 31u;
@@ -585,12 +586,36 @@ __global__ __launch_bounds__(kEngThreads) void engram_gate_apply_tok_kernel(
   const size_t vband = (size_t)n_hc * n_embd;
   for (uint32_t i = d_lo + wave; i < d_hi; i += kEngWaves) {
     if (tok_live) {
-      const float val = kv[(vband + i) * nb + t];
+      const float val = V_BF16 ? wmma::bf16_to_f32(v_bf16[(size_t)i * nb + t])
+                               : kv[(vband + i) * nb + t];
       for (uint32_t c = 0; c < n_hc; ++c) {
         const size_t off = ((size_t)c * n_embd + i) * hs + t;
         st_hc(hc, off, ld_hc(hc, off, BF16) + s_gate[c][lane] * val, BF16);
       }
     }
+  }
+}
+
+__global__ __launch_bounds__(kEngThreads) void engram_pack_f32_to_bf16_kernel(
+    const float* __restrict__ src, uint16_t* __restrict__ dst, uint64_t n) {
+  const uint64_t stride = (uint64_t)gridDim.x * blockDim.x;
+  const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if ((((uintptr_t)src & 15u) == 0u) && (((uintptr_t)dst & 7u) == 0u) && ((n & 3ull) == 0ull)) {
+    const uint64_t n4 = n >> 2;
+    const float4* const s4 = reinterpret_cast<const float4*>(src);
+    uint2* const d2 = reinterpret_cast<uint2*>(dst);
+    for (uint64_t i = idx; i < n4; i += stride) {
+      const float4 v = s4[i];
+      const uint32_t lo =
+          (uint32_t)wmma::f32_to_bf16(v.x) | ((uint32_t)wmma::f32_to_bf16(v.y) << 16);
+      const uint32_t hi =
+          (uint32_t)wmma::f32_to_bf16(v.z) | ((uint32_t)wmma::f32_to_bf16(v.w) << 16);
+      d2[i] = make_uint2(lo, hi);
+    }
+    return;
+  }
+  for (uint64_t i = idx; i < n; i += stride) {
+    dst[i] = wmma::f32_to_bf16(src[i]);
   }
 }
 
@@ -629,44 +654,71 @@ void engram_gate_partial_hip(const void* hc, bool hc_bf16, const float* kv, cons
   AFF_HIP_CHECK(hipGetLastError());
 }
 
+void engram_pack_f32_to_bf16_hip(const float* src, uint16_t* dst, uint64_t n, void* stream) {
+  if (!src || !dst || !n) return;
+  const bool vec4 =
+      (((uintptr_t)src & 15u) == 0u) && (((uintptr_t)dst & 7u) == 0u) && ((n & 3ull) == 0ull);
+  const uint64_t work = vec4 ? (n >> 2) : n;
+  const uint64_t raw_blk = (work + kEngThreads - 1ull) / kEngThreads;
+  const uint32_t blocks = (raw_blk > 1024ull) ? 1024u : (uint32_t)raw_blk;
+  hipLaunchKernelGGL(engram_pack_f32_to_bf16_kernel, dim3(blocks), dim3(kEngThreads), 0,
+                     (hipStream_t)stream, src, dst, n);
+  AFF_HIP_CHECK(hipGetLastError());
+}
+
 void engram_gate_apply_hip(void* hc, bool hc_bf16, const float* kv, const float* part_a,
                            const float* part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb,
-                           uint32_t hc_stride, float eps, void* stream) {
-  if (!hc || !kv || !part_a || !part_b || !n_embd || !n_hc || !nb || hc_stride < nb ||
-      n_hc > kEngMaxHc)
+                           uint32_t hc_stride, float eps, void* stream, const uint16_t* v_bf16) {
+  if (!hc || (!kv && !v_bf16) || !part_a || !part_b || !n_embd || !n_hc || !nb ||
+      hc_stride < nb || n_hc > kEngMaxHc)
     return;
+  const bool use_v_bf16 = (v_bf16 != nullptr);
   if (nb <= 16u) {
     const uint32_t d_step = (nb == 1u) ? 256u : (nb <= 8u ? 32u : 16u);
     uint32_t d_tiles = (n_embd >= 2048u) ? 8u : 1u;
     const uint32_t max_tiles = (n_embd + d_step - 1u) / d_step;
     if (d_tiles > max_tiles) d_tiles = max_tiles;
     const dim3 g(d_tiles), b(kEngThreads);
-#define AFF_EG_APPLY_DEC(TL_)                                                                   \
+#define AFF_EG_APPLY_DEC(TL_, VB_)                                                              \
   do {                                                                                          \
     if (hc_bf16)                                                                                \
-      hipLaunchKernelGGL((engram_gate_apply_dec_kernel<true, TL_>), g, b, 0,                    \
-                         (hipStream_t)stream, hc, kv, part_a, part_b, n_embd, n_hc, nb,         \
+      hipLaunchKernelGGL((engram_gate_apply_dec_kernel<true, TL_, VB_>), g, b, 0,               \
+                         (hipStream_t)stream, hc, kv, v_bf16, part_a, part_b, n_embd, n_hc, nb, \
                          hc_stride, eps);                                                       \
     else                                                                                        \
-      hipLaunchKernelGGL((engram_gate_apply_dec_kernel<false, TL_>), g, b, 0,                   \
-                         (hipStream_t)stream, hc, kv, part_a, part_b, n_embd, n_hc, nb,         \
+      hipLaunchKernelGGL((engram_gate_apply_dec_kernel<false, TL_, VB_>), g, b, 0,              \
+                         (hipStream_t)stream, hc, kv, v_bf16, part_a, part_b, n_embd, n_hc, nb, \
                          hc_stride, eps);                                                       \
   } while (0)
-    if (nb == 1u)      AFF_EG_APPLY_DEC(1u);
-    else if (nb <= 8u) AFF_EG_APPLY_DEC(8u);
-    else               AFF_EG_APPLY_DEC(16u);
+    if (use_v_bf16) {
+      if (nb == 1u)      AFF_EG_APPLY_DEC(1u, true);
+      else if (nb <= 8u) AFF_EG_APPLY_DEC(8u, true);
+      else               AFF_EG_APPLY_DEC(16u, true);
+    } else {
+      if (nb == 1u)      AFF_EG_APPLY_DEC(1u, false);
+      else if (nb <= 8u) AFF_EG_APPLY_DEC(8u, false);
+      else               AFF_EG_APPLY_DEC(16u, false);
+    }
 #undef AFF_EG_APPLY_DEC
   } else {
     uint32_t d_tiles = (nb < 512u) ? 8u : 4u;
     const uint32_t max_tiles = (n_embd + kEngWaves - 1u) / kEngWaves;
     if (d_tiles > max_tiles) d_tiles = max_tiles;
     const dim3 g((nb + 31u) / 32u, d_tiles), b(kEngThreads);
-    if (hc_bf16)
-      hipLaunchKernelGGL(engram_gate_apply_tok_kernel<true>, g, b, 0, (hipStream_t)stream, hc, kv,
-                         part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
-    else
-      hipLaunchKernelGGL(engram_gate_apply_tok_kernel<false>, g, b, 0, (hipStream_t)stream, hc, kv,
-                         part_a, part_b, n_embd, n_hc, nb, hc_stride, eps);
+#define AFF_EG_APPLY_TOK(VB_)                                                                   \
+  do {                                                                                          \
+    if (hc_bf16)                                                                                \
+      hipLaunchKernelGGL((engram_gate_apply_tok_kernel<true, VB_>), g, b, 0,                    \
+                         (hipStream_t)stream, hc, kv, v_bf16, part_a, part_b, n_embd, n_hc, nb, \
+                         hc_stride, eps);                                                       \
+    else                                                                                        \
+      hipLaunchKernelGGL((engram_gate_apply_tok_kernel<false, VB_>), g, b, 0,                   \
+                         (hipStream_t)stream, hc, kv, v_bf16, part_a, part_b, n_embd, n_hc, nb, \
+                         hc_stride, eps);                                                       \
+  } while (0)
+    if (use_v_bf16) AFF_EG_APPLY_TOK(true);
+    else            AFF_EG_APPLY_TOK(false);
+#undef AFF_EG_APPLY_TOK
   }
   AFF_HIP_CHECK(hipGetLastError());
 }

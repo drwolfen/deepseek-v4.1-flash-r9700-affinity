@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.6.0.
+# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.7.0.
 # Set STORAGE_DIR (root holding both model directories) OR override MODELS_DIR /
 # ENGRAM_TABLES_DIR / PCACHE_DIR / TOKENIZER with host paths; this script mounts
 # those host directories into /data/{aff,fp8,pcache} inside Docker.
@@ -8,7 +8,7 @@ set -euo pipefail
 STORAGE_DIR=${STORAGE_DIR:-/models}
 MODELS_DIR=${MODELS_DIR:-${MODELS:-$STORAGE_DIR/DeepSeek-V4.1-Flash-1017-MoonMath-aff}}
 ENGRAM_TABLES_DIR=${ENGRAM_TABLES_DIR:-${ENGRAM_TABLES:-$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8}}
-IMAGE=${IMAGE:-deepseek-affinity:v6.6.0}
+IMAGE=${IMAGE:-deepseek-affinity:v6.7.0}
 NAME=${NAME:-deepseek-affinity}
 CPUSET_CPUS=${CPUSET_CPUS:-}
 
