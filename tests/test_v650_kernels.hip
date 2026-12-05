@@ -2,15 +2,28 @@
 #include "format/aff_format.h"
 #include "format/aff_reader.h"
 #include "format/aff_writer.h"
+#include "gpu/attention_gpu.h"
 #include "gpu/attn_flash.h"
 #include "gpu/batch_kernels.h"
 #include "gpu/dense_gpu.h"
+#include "gpu/engram_gpu.h"
 #include "gpu/expert_kernel_hip.h"
 #include "gpu/hip_common.h"
+#include "gpu/indexer_gpu.h"
 #include "gpu/moe_plan.h"
 #include "gpu/sampler_gpu.h"
 #include "gpu/static_placement.h"
 #include "gpu/tp_allreduce.h"
+
+namespace aff {
+bool tp_ar_fp8_batch_hc_expand_live(TpContext& ctx, uint16_t* const out_hc[kTpMaxRanks],
+                                    float* const block[kTpMaxRanks],
+                                    const uint16_t* const hc[kTpMaxRanks],
+                                    const float* const post[kTpMaxRanks],
+                                    const float* const comb[kTpMaxRanks], uint32_t n_embd,
+                                    uint32_t n_hc, uint32_t nb, uint32_t n_live,
+                                    bool has_control, int zb);
+}  // namespace aff
 
 #include <hip/hip_runtime.h>
 #include <sys/wait.h>
@@ -1090,6 +1103,880 @@ int check_draft_attend_split_parity() {
   return 0;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Child workers & Tests 6-9: small-M BF16 GEMM, TP AR live clamp, Flash masked tile skip, shexp q8
+// ------------------------------------------------------------------------------------------------
+int child_run_small_m_bf16_gemm(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  struct Shape { uint32_t rows, cols, nb; bool x_bf16; };
+  const Shape shapes[] = {
+      {24u, 20480u, 6u, true},
+      {24u, 20480u, 16u, true},
+      {25u, 384u, 5u, true},
+      {192u, 5120u, 6u, true},
+      {384u, 5120u, 16u, true},
+      {16u, 300u, 1u, true},
+  };
+  const char* sm_env = std::getenv("AFF_SMALL_M_BF16_GEMM");
+  const bool sm_on = !sm_env || std::strcmp(sm_env, "0") != 0;
+
+  std::vector<float> out_all;
+  for (const Shape& s : shapes) {
+    std::vector<uint16_t> h_w((size_t)s.rows * s.cols);
+    std::vector<uint16_t> h_xb((size_t)s.cols * s.nb);
+    std::vector<float> h_xf((size_t)s.cols * s.nb);
+    for (size_t i = 0; i < h_w.size(); ++i) {
+      h_w[i] = f32_to_bf16_cpu(0.15f * std::sin((float)((i * 7u + s.rows) % 389u) * 0.023f));
+    }
+    for (size_t i = 0; i < h_xf.size(); ++i) {
+      const float v = 0.25f * std::cos((float)((i * 11u + s.nb) % 353u) * 0.019f);
+      h_xb[i] = f32_to_bf16_cpu(v);
+      h_xf[i] = s.x_bf16 ? bf16_to_f32_cpu(h_xb[i]) : v;
+    }
+
+    uint16_t *d_w = nullptr, *d_xb = nullptr;
+    float *d_xf = nullptr, *d_y = nullptr;
+    assert(hipMalloc(&d_w, h_w.size() * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_xb, h_xb.size() * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_xf, h_xf.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_y, (size_t)s.rows * s.nb * sizeof(float)) == hipSuccess);
+    assert(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(uint16_t), hipMemcpyHostToDevice) ==
+           hipSuccess);
+    assert(hipMemcpy(d_xb, h_xb.data(), h_xb.size() * sizeof(uint16_t), hipMemcpyHostToDevice) ==
+           hipSuccess);
+    assert(hipMemcpy(d_xf, h_xf.data(), h_xf.size() * sizeof(float), hipMemcpyHostToDevice) ==
+           hipSuccess);
+    assert(hipMemset(d_y, 0, (size_t)s.rows * s.nb * sizeof(float)) == hipSuccess);
+
+    if (s.x_bf16) {
+      assert(aff::batch_gemm_bf16x_hip(aff::AFF_BF16, d_w, nullptr, d_xb, d_y, s.rows, s.cols,
+                                       s.nb, nullptr));
+    } else {
+      aff::batch_gemm_hip(aff::AFF_BF16, d_w, nullptr, d_xf, d_y, s.rows, s.cols, s.nb, nullptr);
+    }
+    assert(hipDeviceSynchronize() == hipSuccess);
+    assert(hipGetLastError() == hipSuccess);
+
+    std::vector<float> got((size_t)s.rows * s.nb);
+    assert(hipMemcpy(got.data(), d_y, got.size() * sizeof(float), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+
+    if (sm_on) {
+      for (uint32_t r = 0; r < s.rows; ++r) {
+        for (uint32_t t = 0; t < s.nb; ++t) {
+          double acc = 0.0;
+          for (uint32_t c = 0; c < s.cols; ++c) {
+            const float wv = bf16_to_f32_cpu(h_w[(size_t)r * s.cols + c]);
+            const float xv = s.x_bf16 ? bf16_to_f32_cpu(h_xb[(size_t)c * s.nb + t])
+                                      : h_xf[(size_t)c * s.nb + t];
+            acc += (double)wv * (double)xv;
+          }
+          const float g = got[(size_t)r * s.nb + t];
+          assert(std::isfinite(g));
+          assert(std::fabs(g - (float)acc) < 2e-3f);
+        }
+      }
+    }
+    out_all.insert(out_all.end(), got.begin(), got.end());
+    for (void* p : {(void*)d_w, (void*)d_xb, (void*)d_xf, (void*)d_y}) (void)hipFree(p);
+  }
+  write_bytes_file(out_path, out_all.data(), out_all.size() * sizeof(float));
+  return 0;
+}
+
+int check_small_m_bf16_gemm_parity() {
+  const std::vector<uint8_t> on_bytes =
+      run_child_capture("small_m_bf16_gemm", {{"AFF_SMALL_M_BF16_GEMM", "1"}});
+  const std::vector<uint8_t> off_bytes =
+      run_child_capture("small_m_bf16_gemm", {{"AFF_SMALL_M_BF16_GEMM", "0"}});
+  assert(!on_bytes.empty() && on_bytes.size() == off_bytes.size());
+  const size_t n = on_bytes.size() / sizeof(float);
+  const float* a = reinterpret_cast<const float*>(on_bytes.data());
+  const float* b = reinterpret_cast<const float*>(off_bytes.data());
+  float max_diff = 0.0f;
+  for (size_t i = 0; i < n; ++i) max_diff = std::max(max_diff, std::fabs(a[i] - b[i]));
+  assert(max_diff < 5e-2f);
+  std::printf("PASS: check_small_m_bf16_gemm_parity (hc 24x20480 + router 192/384x5120 + odd tails, cpu<=2e-3 wmma_diff=%.3e)\n",
+              max_diff);
+  return 0;
+}
+
+int child_run_tp_ar_fp8_live_clamp(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  if (devs.size() < 2u) {
+    write_bytes_file(out_path, "SKIP", 4u);
+    return 0;
+  }
+  int can01 = 0, can10 = 0;
+  if (hipDeviceCanAccessPeer(&can01, devs[0], devs[1]) != hipSuccess || !can01 ||
+      hipDeviceCanAccessPeer(&can10, devs[1], devs[0]) != hipSuccess || !can10) {
+    write_bytes_file(out_path, "SKIP", 4u);
+    return 0;
+  }
+
+  constexpr uint32_t E = 512u, NH = 4u, nb = 512u, n_live = 130u;
+  constexpr uint32_t live_nb = (n_live + 127u) & ~127u;
+  const size_t blk_elems = (size_t)E * nb;
+  const size_t hc_elems = (size_t)NH * E * nb;
+  aff::TpContext ctx{};
+  std::string err;
+  int devs2[2] = {devs[0], devs[1]};
+  assert(aff::tp_init(&ctx, blk_elems, &err, nullptr, 2u, devs2));
+  const char* cl_env = std::getenv("AFF_PREFILL_AR_LIVE_CLAMP");
+  const bool clamp_on = !cl_env || std::strcmp(cl_env, "0") != 0;
+
+  std::vector<uint8_t> out_all;
+  for (bool has_ctrl : {true, false}) {
+    std::vector<uint16_t> h_hc(hc_elems);
+    std::vector<float> h_b0(blk_elems), h_b1(blk_elems), h_post((size_t)NH * nb),
+        h_comb((size_t)NH * NH * nb);
+    for (size_t i = 0; i < hc_elems; ++i)
+      h_hc[i] = f32_to_bf16_cpu(0.05f * std::sin((float)(i % 251u) * 0.03f));
+    for (size_t i = 0; i < blk_elems; ++i) {
+      h_b0[i] = 0.25f * std::sin((float)(i % 383u) * 0.017f);
+      h_b1[i] = 0.25f * std::cos((float)(i % 379u) * 0.021f);
+    }
+    for (size_t i = 0; i < h_post.size(); ++i) h_post[i] = 0.5f + 0.03f * (float)(i % 7u);
+    for (size_t i = 0; i < h_comb.size(); ++i) h_comb[i] = 0.02f * (float)((int)(i % 9u) - 4);
+
+    uint16_t *d_hcin[2]{}, *d_hcout[2]{};
+    float *d_blk[2]{}, *d_post[2]{}, *d_comb[2]{};
+    for (int r = 0; r < 2; ++r) {
+      assert(hipSetDevice(ctx.dev[r]) == hipSuccess);
+      assert(hipMalloc(&d_hcin[r], hc_elems * sizeof(uint16_t)) == hipSuccess);
+      assert(hipMalloc(&d_hcout[r], hc_elems * sizeof(uint16_t)) == hipSuccess);
+      assert(hipMalloc(&d_blk[r], blk_elems * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_post[r], h_post.size() * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_comb[r], h_comb.size() * sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_hcin[r], h_hc.data(), hc_elems * sizeof(uint16_t), hipMemcpyHostToDevice) ==
+             hipSuccess);
+      assert(hipMemcpy(d_hcout[r], h_hc.data(), hc_elems * sizeof(uint16_t), hipMemcpyHostToDevice) ==
+             hipSuccess);
+      assert(hipMemcpy(d_blk[r], (r == 0 ? h_b0 : h_b1).data(), blk_elems * sizeof(float),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_post[r], h_post.data(), h_post.size() * sizeof(float),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_comb[r], h_comb.data(), h_comb.size() * sizeof(float),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipDeviceSynchronize() == hipSuccess);
+    }
+
+    uint16_t* const out_p[aff::kTpMaxRanks] = {d_hcout[0], d_hcout[1]};
+    float* const blk_p[aff::kTpMaxRanks] = {d_blk[0], d_blk[1]};
+    const uint16_t* const hc_p[aff::kTpMaxRanks] = {d_hcin[0], d_hcin[1]};
+    const float* const post_p[aff::kTpMaxRanks] = {d_post[0], d_post[1]};
+    const float* const comb_p[aff::kTpMaxRanks] = {d_comb[0], d_comb[1]};
+    assert(aff::tp_ar_fp8_batch_hc_expand_live(ctx, out_p, blk_p, hc_p, post_p, comb_p, E, NH,
+                                                nb, n_live, has_ctrl, /*zb=*/1));
+    aff::tp_sync(ctx);
+    aff::tp_check(ctx);
+
+    std::vector<uint16_t> got0(hc_elems), got1(hc_elems);
+    std::vector<float> blk0(blk_elems);
+    assert(hipSetDevice(ctx.dev[0]) == hipSuccess);
+    assert(hipMemcpy(got0.data(), d_hcout[0], hc_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(hipMemcpy(blk0.data(), d_blk[0], blk_elems * sizeof(float), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(hipSetDevice(ctx.dev[1]) == hipSuccess);
+    assert(hipMemcpy(got1.data(), d_hcout[1], hc_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(std::memcmp(got0.data(), got1.data(), hc_elems * sizeof(uint16_t)) == 0);
+
+    const uint32_t lanes = has_ctrl ? NH : 1u;
+    for (uint32_t h = 0; h < lanes; ++h) {
+      for (uint32_t d = 0; d < E; ++d) {
+        for (uint32_t b = 0; b < n_live; ++b) {
+          const uint16_t v = got0[((size_t)h * E + d) * nb + b];
+          out_all.push_back((uint8_t)(v & 0xFFu));
+          out_all.push_back((uint8_t)(v >> 8));
+        }
+        if (clamp_on) {
+          for (uint32_t b = live_nb; b < nb; ++b) {
+            assert(got0[((size_t)h * E + d) * nb + b] == 0u);
+          }
+        }
+      }
+    }
+    if (clamp_on) {
+      for (size_t i = 0; i < blk_elems; ++i) assert(blk0[i] == 0.0f);
+    }
+
+    for (int r = 0; r < 2; ++r) {
+      assert(hipSetDevice(ctx.dev[r]) == hipSuccess);
+      for (void* p : {(void*)d_hcin[r], (void*)d_hcout[r], (void*)d_blk[r], (void*)d_post[r],
+                      (void*)d_comb[r]})
+        (void)hipFree(p);
+    }
+  }
+  aff::tp_free(&ctx);
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_tp_ar_fp8_live_clamp_parity() {
+  const auto on_b = run_child_capture(
+      "tp_ar_live_clamp", {{"AFF_PREFILL_AR_LIVE_CLAMP", "1"}, {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                           {"AFF_TP_AR_MODE", "fp8"}});
+  const auto off_b = run_child_capture(
+      "tp_ar_live_clamp", {{"AFF_PREFILL_AR_LIVE_CLAMP", "0"}, {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                           {"AFF_TP_AR_MODE", "fp8"}});
+  if (on_b.size() == 4u && std::memcmp(on_b.data(), "SKIP", 4u) == 0) {
+    std::printf("SKIP: check_tp_ar_fp8_live_clamp_parity (need 2+ P2P GPUs)\n");
+    return 0;
+  }
+  assert(!on_b.empty() && on_b.size() == off_b.size());
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  std::printf("PASS: check_tp_ar_fp8_live_clamp_parity (nb=256 n_live=130 memcmp==0 + zeroed tail)\n");
+  return 0;
+}
+
+int child_run_flash_skip_masked(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  constexpr uint32_t n = 4u, n_head = 32u, width = aff::kFlashWidth, max_comp = 192u;
+  const float scale = 1.0f / std::sqrt((float)width);
+  std::vector<float> h_comp_f((size_t)max_comp * width);
+  std::vector<uint8_t> h_comp((size_t)max_comp * aff::kFlashRowBytes);
+  for (uint32_t r = 0; r < max_comp; ++r) {
+    for (uint32_t d = 0; d < width; ++d)
+      h_comp_f[(size_t)r * width + d] = 0.3f * std::sin((float)((r * 13u + d * 5u) % 311u) * 0.04f);
+    aff::kv_encode_fp8r_row(&h_comp_f[(size_t)r * width], &h_comp[(size_t)r * aff::kFlashRowBytes]);
+  }
+  std::vector<uint16_t> h_qb((size_t)n * n_head * width);
+  for (size_t i = 0; i < h_qb.size(); ++i)
+    h_qb[i] = f32_to_bf16_cpu(0.2f * std::cos((float)(i % 257u) * 0.03f));
+  std::vector<float> h_sinks(n_head, -2.5f);
+  std::vector<uint8_t> h_allow((size_t)n * max_comp, 0u);
+  // tk=0: tiles [0..64) & [64..128) all masked, [128..192) live
+  for (uint32_t j = 135u; j < 192u; ++j) h_allow[(size_t)0u * max_comp + j] = 1u;
+  // tk=1: ALL tiles [0..192) masked
+  // tk=2: all unmasked
+  std::memset(h_allow.data() + (size_t)2u * max_comp, 1, max_comp);
+  // tk=3: middle tile [64..128) live, prefix/suffix masked
+  for (uint32_t j = 72u; j < 110u; ++j) h_allow[(size_t)3u * max_comp + j] = 1u;
+  uint32_t h_nc[n] = {max_comp, max_comp, max_comp, max_comp};
+
+  uint8_t *d_raw = nullptr, *d_comp = nullptr, *d_allow = nullptr;
+  uint16_t* d_qb = nullptr;
+  uint32_t* d_nc = nullptr;
+  float *d_sinks = nullptr, *d_out = nullptr;
+  assert(hipMalloc(&d_raw, (size_t)64u * aff::kFlashRowBytes) == hipSuccess);
+  assert(hipMemset(d_raw, 0, (size_t)64u * aff::kFlashRowBytes) == hipSuccess);
+  assert(hipMalloc(&d_comp, h_comp.size()) == hipSuccess);
+  assert(hipMalloc(&d_allow, h_allow.size()) == hipSuccess);
+  assert(hipMalloc(&d_qb, h_qb.size() * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_nc, sizeof(h_nc)) == hipSuccess);
+  assert(hipMalloc(&d_sinks, h_sinks.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_out, (size_t)n * n_head * width * sizeof(float)) == hipSuccess);
+  assert(hipMemcpy(d_comp, h_comp.data(), h_comp.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_allow, h_allow.data(), h_allow.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_qb, h_qb.data(), h_qb.size() * sizeof(uint16_t), hipMemcpyHostToDevice) ==
+         hipSuccess);
+  assert(hipMemcpy(d_nc, h_nc, sizeof(h_nc), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float), hipMemcpyHostToDevice) ==
+         hipSuccess);
+
+  std::vector<float> all_out;
+  for (uint32_t nh_run : {16u, 32u}) {
+    assert(hipMemset(d_out, 0, (size_t)n * n_head * width * sizeof(float)) == hipSuccess);
+    aff::mqa_attend_flash_hip(d_qb, d_raw, d_comp, d_allow, d_nc, max_comp, d_sinks, d_out, 0u, n,
+                              n, /*pos0=*/0u, /*sliding=*/0u, /*ring=*/64u, max_comp, nh_run, scale,
+                              nullptr, /*q_bf16=*/true, nullptr, max_comp, nullptr, 0u, 1000u);
+    assert(hipDeviceSynchronize() == hipSuccess);
+    assert(hipGetLastError() == hipSuccess);
+    std::vector<float> got((size_t)n * nh_run * width);
+    assert(hipMemcpy(got.data(), d_out, got.size() * sizeof(float), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    all_out.insert(all_out.end(), got.begin(), got.end());
+  }
+  for (void* p : {(void*)d_raw, (void*)d_comp, (void*)d_allow, (void*)d_qb, (void*)d_nc,
+                  (void*)d_sinks, (void*)d_out})
+    (void)hipFree(p);
+  write_bytes_file(out_path, all_out.data(), all_out.size() * sizeof(float));
+  return 0;
+}
+
+int check_flash_skip_masked_parity() {
+  for (const char* kl : {"0", "1"}) {
+    const auto on_b = run_child_capture("flash_skip_masked",
+                                        {{"AFF_FLASH_SKIP_MASKED", "1"}, {"AFF_FLASH_KLATE", kl}});
+    const auto off_b = run_child_capture("flash_skip_masked",
+                                         {{"AFF_FLASH_SKIP_MASKED", "0"}, {"AFF_FLASH_KLATE", kl}});
+    assert(!on_b.empty() && on_b.size() == off_b.size());
+    assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  }
+  std::printf("PASS: check_flash_skip_masked_parity (klate=0/1 nt=1/2 bit-identical memcmp==0)\n");
+  return 0;
+}
+
+int child_run_shexp_preserve_q8(const char* out_path) {
+  const uint32_t nb_emb = 256u, n_embd = 512u, n_hc = 4u, n_head = 16u, width = 128u,
+                 inter = 256u, vocab = 256u, idx_topk = 32u;
+  std::vector<uint8_t> wg((size_t)inter * n_embd, 0x38u), wu((size_t)inter * n_embd, 0x34u),
+      wd((size_t)n_embd * inter, 0x38u);
+  std::vector<uint8_t> sg((size_t)(inter / 128u) * (n_embd / 128u), 0x7fu),
+      su((size_t)(inter / 128u) * (n_embd / 128u), 0x7fu),
+      sd((size_t)(n_embd / 128u) * (inter / 128u), 0x7fu);
+  std::vector<float> emb((size_t)nb_emb * n_embd);
+  for (size_t i = 0; i < emb.size(); ++i) emb[i] = 0.25f * std::sin((float)(i % 199u) * 0.031f);
+
+  aff::DenseGpu dg;
+  std::string err;
+  assert(dg.init(n_embd * n_hc, n_embd * n_hc, &err, 1u));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  assert(dg.batch_init(nb_emb, n_embd, n_hc, n_head, width, 1024u, vocab, idx_topk, &err));
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  const int32_t hg = dops.reg(dops.ctx, "blk.0.shexp_gate", wg.data(), sg.data(),
+                              aff::AFF_FP8_E4M3, inter, n_embd);
+  const int32_t hu = dops.reg(dops.ctx, "blk.0.shexp_up", wu.data(), su.data(),
+                              aff::AFF_FP8_E4M3, inter, n_embd);
+  const int32_t hd = dops.reg(dops.ctx, "blk.0.shexp_down", wd.data(), sd.data(),
+                              aff::AFF_FP8_E4M3, n_embd, inter);
+  assert(hg >= 0 && hu >= 0 && hd >= 0);
+
+  std::vector<float> out_all;
+  for (uint32_t live : {6u, nb_emb}) {
+    assert(bops.begin(bops.ctx, live, 0u, emb.data(), n_embd, n_hc));
+    assert(bops.hc_pre(bops.ctx, -1, -1, -1, -1, n_embd, n_hc, 1u, 1e-6f, 1e-6f, nullptr));
+    assert(bops.shexp(bops.ctx, hg, hu, hd, n_embd, inter, 7.0f));
+    assert(bops.block_reduce(bops.ctx, n_embd));
+    assert(bops.hc_post(bops.ctx, false, n_embd, n_hc));
+    std::vector<float> out((size_t)n_embd * n_hc);
+    assert(bops.hc_read(bops.ctx, 0u, out.data(), n_embd, n_hc));
+    out_all.insert(out_all.end(), out.begin(), out.end());
+  }
+  write_bytes_file(out_path, out_all.data(), out_all.size() * sizeof(float));
+  return 0;
+}
+
+int check_shexp_preserve_q8_parity() {
+  const auto on_b = run_child_capture("shexp_preserve_q8",
+                                      {{"AFF_OVERLAP_SHEXP", "0"}, {"AFF_SHEXP_PRESERVE_Q8", "1"}});
+  const auto off_b = run_child_capture("shexp_preserve_q8",
+                                       {{"AFF_OVERLAP_SHEXP", "0"}, {"AFF_SHEXP_PRESERVE_Q8", "0"}});
+  assert(!on_b.empty() && on_b.size() == off_b.size());
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  std::printf("PASS: check_shexp_preserve_q8_parity (nb=6,256 bit-identical memcmp==0)\n");
+  return 0;
+}
+
+float e8m0_act_to_f32_cpu(uint8_t sx) {
+  if (sx == 0xFFu) return 0.0f;
+  const uint32_t u = (sx == 0u) ? 0x00400000u : ((uint32_t)sx << 23);
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+float e8m0_wt_to_f32_cpu(uint8_t ew) {
+  const uint32_t u = (uint32_t)ew << 23;
+  float f = 0.0f;
+  std::memcpy(&f, &u, sizeof(f));
+  return f;
+}
+
+uint8_t finite_e4m3_code(size_t idx) {
+  static constexpr uint8_t kTable[16] = {0x30u, 0x38u, 0x3Cu, 0x40u, 0x44u, 0xB0u, 0xB8u, 0xBCu,
+                                         0xC0u, 0x28u, 0x34u, 0x42u, 0xA8u, 0xB4u, 0xC2u, 0x32u};
+  return kTable[idx & 15u];
+}
+
+// ------------------------------------------------------------------------------------------------
+// Test 10: batch_gemm_fp8_b32_hip (E8M0_MXFP8, 0xFF/0x00 guards, strided raw_stride=6336) & E2E
+// ------------------------------------------------------------------------------------------------
+int check_engram_b32_gemm_direct() {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  constexpr uint32_t total_rows = 256u;
+  constexpr uint32_t cols = 6144u;
+  constexpr uint32_t sx_cols = cols >> 5;
+  constexpr uint32_t raw_stride = cols + sx_cols;  // 6336 (both 16B & 8B aligned)
+  constexpr uint32_t sc_cols = cols / 128u;        // 48
+
+  std::vector<uint8_t> h_w((size_t)total_rows * cols);
+  std::vector<uint8_t> h_s((size_t)(total_rows / 128u) * sc_cols);
+  for (uint32_t r = 0; r < total_rows; ++r) {
+    for (uint32_t c = 0; c < cols; ++c) {
+      // Sub-block k=128..255 uses constant 4.0f (0x48) on row-tile 1 to make 0x00 subnormal test crisp.
+      h_w[(size_t)r * cols + c] =
+          ((r >= 128u) && (c >= 128u && c < 256u)) ? 0x48u : finite_e4m3_code((size_t)r * 17u + c * 5u);
+    }
+  }
+  for (uint32_t sr = 0; sr < total_rows / 128u; ++sr) {
+    for (uint32_t sc = 0; sc < sc_cols; ++sc) {
+      // Pair 0xF0 (2^113) with sx=0x00 (2^-126) on sr=1, sc=1 -> 2^-13 product (vs 0.0 if broken).
+      h_s[(size_t)sr * sc_cols + sc] =
+          (sr == 1u && sc == 1u) ? 0xF0u : (uint8_t)(0x7Du + ((sr * 3u + sc) & 3u));
+    }
+  }
+
+  uint8_t *d_w_rm = nullptr, *d_w_ps = nullptr, *d_s = nullptr;
+  assert(hipMalloc(&d_w_rm, h_w.size()) == hipSuccess);
+  assert(hipMalloc(&d_w_ps, h_w.size()) == hipSuccess);
+  assert(hipMalloc(&d_s, h_s.size()) == hipSuccess);
+  assert(hipMemcpy(d_w_rm, h_w.data(), h_w.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_s, h_s.data(), h_s.size(), hipMemcpyHostToDevice) == hipSuccess);
+  aff::preshuffle_fp8_hip(d_w_rm, d_w_ps, total_rows, cols, nullptr);
+  assert(hipDeviceSynchronize() == hipSuccess);
+
+  const uint32_t nbs[] = {1u, 6u, 16u, 128u, 300u};
+  for (uint32_t nb : nbs) {
+    std::vector<uint8_t> h_raw((size_t)nb * raw_stride, 0u);
+    for (uint32_t t = 0; t < nb; ++t) {
+      uint8_t* x_t = h_raw.data() + (size_t)t * raw_stride;
+      uint8_t* sx_t = x_t + cols;
+      if (t == 0u) {
+        // Token 0: BOS / dead token with 0x00 payload + 0xFF E8M0 scale -> exact 0.0f.
+        std::memset(x_t, 0x00, cols);
+        std::memset(sx_t, 0xFF, sx_cols);
+      } else if (nb > 1u && t == nb - 1u) {
+        // Last token: nonzero E4M3 payload + 0xFF E8M0 sentinel -> must still yield exact 0.0f.
+        std::memset(x_t, 0x38, cols);
+        std::memset(sx_t, 0xFF, sx_cols);
+      } else {
+        for (uint32_t c = 0; c < cols; ++c) {
+          x_t[c] = (c >= 128u && c < 256u) ? 0x48u : finite_e4m3_code((size_t)t * 13u + c * 7u);
+        }
+        for (uint32_t kb = 0; kb < sx_cols; ++kb) {
+          if (kb >= 4u && kb < 8u) {
+            sx_t[kb] = 0x00u;  // Tests E8M0_MXFP8 subnormal 2^-126 (0x00400000) vs 0.0f.
+          } else {
+            sx_t[kb] = (uint8_t)(0x7Cu + ((t + kb * 5u) & 3u));
+          }
+        }
+      }
+    }
+
+    uint8_t* d_raw = nullptr;
+    float* d_y = nullptr;
+    assert(hipMalloc(&d_raw, h_raw.size()) == hipSuccess);
+    assert(hipMalloc(&d_y, (size_t)total_rows * nb * sizeof(float)) == hipSuccess);
+    assert(hipMemcpy(d_raw, h_raw.data(), h_raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+
+    struct Cfg { bool ps; uint32_t rows; uint32_t w_row_off; };
+    const Cfg cfgs[] = {
+        {false, total_rows, 0u},
+        {true, total_rows, 0u},
+        {true, 128u, 128u},
+    };
+    for (const Cfg& cfg : cfgs) {
+      assert(hipMemset(d_y, 0xA5, (size_t)cfg.rows * nb * sizeof(float)) == hipSuccess);
+      aff::batch_gemm_fp8_b32_hip(cfg.ps ? d_w_ps : d_w_rm, d_s, d_raw, d_raw + cols, d_y,
+                                  cfg.rows, cols, nb, cfg.w_row_off, raw_stride, raw_stride,
+                                  nullptr, cfg.ps);
+      assert(hipDeviceSynchronize() == hipSuccess);
+      assert(hipGetLastError() == hipSuccess);
+
+      std::vector<float> got((size_t)cfg.rows * nb);
+      assert(hipMemcpy(got.data(), d_y, got.size() * sizeof(float), hipMemcpyDeviceToHost) ==
+             hipSuccess);
+
+      for (uint32_t lr = 0; lr < cfg.rows; ++lr) {
+        const uint32_t r = cfg.w_row_off + lr;
+        const uint32_t sr = r >> 7;
+        for (uint32_t t = 0; t < nb; ++t) {
+          const float g = got[(size_t)lr * nb + t];
+          assert(std::isfinite(g));
+          const uint8_t* x_t = h_raw.data() + (size_t)t * raw_stride;
+          const uint8_t* sx_t = x_t + cols;
+          if (t == 0u || (nb > 1u && t == nb - 1u)) {
+            assert(g == 0.0f);
+            continue;
+          }
+          double ref = 0.0;
+          for (uint32_t kb = 0; kb < sx_cols; ++kb) {
+            const uint32_t sc = kb >> 2;
+            const float ws = e8m0_wt_to_f32_cpu(h_s[(size_t)sr * sc_cols + sc]);
+            const float sx = e8m0_act_to_f32_cpu(sx_t[kb]);
+            float blk_acc = 0.0f;
+            for (uint32_t k = 0; k < 32u; ++k) {
+              const uint32_t c = kb * 32u + k;
+              blk_acc += e4m3_to_f32_cpu(h_w[(size_t)r * cols + c]) * e4m3_to_f32_cpu(x_t[c]);
+            }
+            ref += (double)(ws * sx) * (double)blk_acc;
+          }
+          const double tol = 2e-3 * (1.0 + std::fabs(ref));
+          assert(std::fabs((double)g - ref) <= tol);
+        }
+      }
+    }
+    (void)hipFree(d_raw);
+    (void)hipFree(d_y);
+  }
+
+  for (void* p : {(void*)d_w_rm, (void*)d_w_ps, (void*)d_s}) (void)hipFree(p);
+  std::printf("PASS: check_engram_b32_gemm_direct (nb=1,6,16,128,300 0xFF->0 0x00->2^-126 ps=0/1 w_row_off=0/128)\n");
+  return 0;
+}
+
+int child_run_engram_native_b32(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  const uint32_t cap = 2048u, n_pre = 1408u, n_dec = 5u, n_embd = 2048u, n_hc = 4u, n_head = 32u,
+                 width = 512u, max_mid = 4096u, vocab = 256u, idx_topk = 32u, in_dim = 6144u;
+  const uint32_t out_dim = (n_hc + 1u) * n_embd;  // 10240 -> b_q=128MiB, e_out+2*e_stg=72MiB (>64MiB)
+
+  aff::DenseGpu dg;
+  std::string err;
+  assert(dg.init(n_embd * n_hc, n_embd * n_hc, &err, 1u));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  uint32_t comp_rows[2] = {64u, 64u};
+  assert(dg.attn_init(2u, n_head, width, 64u, 512u, comp_rows, aff::KvDtype::FP8R,
+                      8192u, 8192u, &err));
+  assert(dg.batch_init(cap, n_embd, n_hc, n_head, width, max_mid, vocab, idx_topk, &err));
+  const uint32_t ratios[2] = {1u, 1u};
+  const uint8_t key_layers[2] = {1u, 0u};
+  assert(dg.reserve_runtime(2u, ratios, width, aff::kIdxDim, n_head, &err, key_layers));
+
+  std::vector<aff::DenseGpu::VramLoanRange> loan_ranges;
+  dg.vram_loan_ranges(0u, &loan_ranges);
+  assert(!loan_ranges.empty());
+
+  struct RangeCbState {
+    int calls = 0;
+    int post_calls = 0;
+    size_t last_bytes = 0;
+  } rcbs{};
+  dg.set_prefill_reclaim_cb(nullptr,
+      [](void* ctx) { ++static_cast<RangeCbState*>(ctx)->post_calls; }, &rcbs);
+  dg.set_prefill_reclaim_range_cb(
+      [](void* ctx, size_t n_ranks, const aff::DenseGpu::VramLoanRange* const* ptrs,
+         const size_t* counts) {
+        RangeCbState* st = static_cast<RangeCbState*>(ctx);
+        ++st->calls;
+        st->last_bytes = 0u;
+        for (size_t r = 0; r < n_ranks; ++r) {
+          for (size_t i = 0; i < counts[r]; ++i) st->last_bytes = std::max(st->last_bytes, ptrs[r][i].bytes);
+        }
+      },
+      &rcbs);
+
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  std::vector<uint8_t> w_fp8((size_t)out_dim * in_dim);
+  std::vector<uint8_t> w_sc((size_t)(out_dim / 128u) * (in_dim / 128u));
+  for (size_t i = 0; i < w_fp8.size(); ++i) w_fp8[i] = finite_e4m3_code(i * 11u + 3u);
+  for (size_t i = 0; i < w_sc.size(); ++i) w_sc[i] = (uint8_t)(0x7Du + (i & 3u));
+  std::vector<float> qk_vec((size_t)n_hc * n_embd);
+  for (size_t i = 0; i < qk_vec.size(); ++i) qk_vec[i] = 0.25f + 0.05f * std::sin((float)i * 0.07f);
+
+  const int32_t h_wkv =
+      dops.reg(dops.ctx, "blk.1.engram_wkv", w_fp8.data(), w_sc.data(), aff::AFF_FP8_E4M3,
+               out_dim, in_dim);
+  const int32_t h_qk = dops.reg_vec(dops.ctx, qk_vec.data(), qk_vec.size());
+  assert(h_wkv >= 0 && h_qk >= 0);
+
+  const size_t raw_stride = (size_t)in_dim + (size_t)(in_dim >> 5);
+  std::vector<uint8_t> raw_pre((size_t)n_pre * raw_stride);
+  for (uint32_t t = 0; t < n_pre; ++t) {
+    uint8_t* x_t = raw_pre.data() + (size_t)t * raw_stride;
+    uint8_t* sx_t = x_t + in_dim;
+    if (t == 0u) {
+      std::memset(x_t, 0x00, in_dim);
+      std::memset(sx_t, 0xFF, in_dim >> 5);
+    } else {
+      for (uint32_t c = 0; c < in_dim; ++c) x_t[c] = finite_e4m3_code((size_t)t * 17u + c);
+      for (uint32_t kb = 0; kb < (in_dim >> 5); ++kb) {
+        sx_t[kb] = (uint8_t)(0x7Cu + ((t + (kb >> 2)) & 3u));
+      }
+    }
+  }
+  std::vector<float> emb_pre((size_t)n_pre * n_embd);
+  for (size_t i = 0; i < emb_pre.size(); ++i) emb_pre[i] = 0.2f * std::sin((float)(i % 257u) * 0.02f);
+
+  std::vector<float> out_all;
+  // 1. Batched prefill chunk n_pre=1408 (native_b32 keeps D.e_in == nullptr when env=1).
+  assert(bops.begin(bops.ctx, n_pre, 0u, emb_pre.data(), n_embd, n_hc));
+  assert(rcbs.calls >= 1);
+  assert(bops.engram_mxfp8(bops.ctx, h_wkv, h_qk, raw_pre.data(), n_pre, in_dim, n_embd, n_hc, 1e-6f));
+  for (uint32_t tok : {0u, 1u, 511u, n_pre - 1u}) {
+    std::vector<float> hc_tok((size_t)n_embd * n_hc);
+    assert(bops.hc_read(bops.ctx, tok, hc_tok.data(), n_embd, n_hc));
+    out_all.insert(out_all.end(), hc_tok.begin(), hc_tok.begin() + 256u);
+  }
+
+  // 2. Narrow batched decode n_dec=5 and unbatched single-token decode (releases loan, exercises n=1/5).
+  assert(bops.begin(bops.ctx, n_dec, n_pre, emb_pre.data(), n_embd, n_hc));
+  assert(rcbs.post_calls == 1);
+  assert(bops.engram_mxfp8(bops.ctx, h_wkv, h_qk, raw_pre.data(), n_dec, in_dim, n_embd, n_hc, 1e-6f));
+  std::vector<float> hc_dec((size_t)n_embd * n_hc);
+  assert(bops.hc_read(bops.ctx, 1u, hc_dec.data(), n_embd, n_hc));
+  out_all.insert(out_all.end(), hc_dec.begin(), hc_dec.begin() + 256u);
+  dops.hc_seed(dops.ctx, emb_pre.data() + n_embd, n_embd, n_hc);
+  assert(dops.engram_mxfp8(dops.ctx, h_wkv, h_qk, raw_pre.data() + raw_stride, in_dim, n_embd, n_hc,
+                           1e-6f));
+  dops.hc_read(dops.ctx, hc_dec.data(), n_embd, n_hc);
+  out_all.insert(out_all.end(), hc_dec.begin(), hc_dec.begin() + 256u);
+
+  // 3. Direct wide engram_mxfp8 after decode must fire reclaim_range_cb even when D.e_in == nullptr!
+  const int calls_before = rcbs.calls;
+  rcbs.last_bytes = 0u;
+  assert(bops.engram_mxfp8(bops.ctx, h_wkv, h_qk, raw_pre.data(), n_pre, in_dim, n_embd, n_hc, 1e-6f));
+  assert(rcbs.calls == calls_before + 1);
+  assert(rcbs.last_bytes >= (size_t)72u << 20);
+  dg.sync_devices();
+
+  write_bytes_file(out_path, out_all.data(), out_all.size() * sizeof(float));
+  return 0;
+}
+
+int check_engram_b32_gemm_and_native_e2e() {
+  if (check_engram_b32_gemm_direct() != 0) return 1;
+  const auto on_b = run_child_capture(
+      "engram_native_b32",
+      {{"AFF_ENGRAM_NATIVE_B32", "1"}, {"AFF_VRAM_LOAN", "1"}, {"AFF_DENSE_ARENA_ALIAS", "1"},
+       {"AFF_ENGRAM_FP8", "1"}, {"AFF_ENGRAM_RAW_H2D", "1"}, {"AFF_ENGRAM_TILE_MAX", "2048"}});
+  const auto off_b = run_child_capture(
+      "engram_native_b32",
+      {{"AFF_ENGRAM_NATIVE_B32", "0"}, {"AFF_VRAM_LOAN", "1"}, {"AFF_DENSE_ARENA_ALIAS", "1"},
+       {"AFF_ENGRAM_FP8", "1"}, {"AFF_ENGRAM_RAW_H2D", "1"}, {"AFF_ENGRAM_TILE_MAX", "2048"}});
+  assert(!on_b.empty() && on_b.size() == off_b.size());
+  const size_t n = on_b.size() / sizeof(float);
+  const float* a = reinterpret_cast<const float*>(on_b.data());
+  const float* b = reinterpret_cast<const float*>(off_b.data());
+  float max_rel = 0.0f;
+  for (size_t i = 0; i < n; ++i) {
+    assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+    max_rel = std::max(max_rel, std::fabs(a[i] - b[i]) / (1.0f + std::fabs(b[i])));
+  }
+  assert(max_rel < 5e-2f);
+  std::printf("PASS: check_engram_b32_gemm_and_native_e2e (n=1408/5 vram_loan range reclaim ok, max_rel=%.3e)\n",
+              max_rel);
+  return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Test 11: AFF_ENGRAM_BF16_P2P=1 vs 0 end-to-end TP=2 DenseGpu parity
+// ------------------------------------------------------------------------------------------------
+int child_run_engram_bf16_p2p(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  if (devs.size() < 2u) {
+    write_bytes_file(out_path, "SKIP", 4u);
+    return 0;
+  }
+  int can01 = 0, can10 = 0;
+  if (hipDeviceCanAccessPeer(&can01, devs[0], devs[1]) != hipSuccess || !can01 ||
+      hipDeviceCanAccessPeer(&can10, devs[1], devs[0]) != hipSuccess || !can10) {
+    write_bytes_file(out_path, "SKIP", 4u);
+    return 0;
+  }
+
+  const uint32_t cap = 320u, n_embd = 512u, n_hc = 4u, n_head = 16u, width = 512u, max_mid = 1024u,
+                 vocab = 256u, idx_topk = 32u, in_dim = 6144u;
+  const uint32_t out_dim = (n_hc + 1u) * n_embd;  // 2560 -> split r0=[0,1280], vband=2048
+
+  aff::DenseGpu dg;
+  std::string err;
+  assert(dg.init(n_embd * n_hc, n_embd * n_hc, &err, 2u));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  uint32_t comp_rows[2] = {64u, 64u};
+  assert(dg.attn_init(2u, n_head, width, 64u, 512u, comp_rows, aff::KvDtype::FP8R,
+                      2048u, 2048u, &err));
+  assert(dg.batch_init(cap, n_embd, n_hc, n_head, width, max_mid, vocab, idx_topk, &err));
+
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  std::vector<uint8_t> w_fp8((size_t)out_dim * in_dim);
+  std::vector<uint8_t> w_sc((size_t)(out_dim / 128u) * (in_dim / 128u));
+  for (size_t i = 0; i < w_fp8.size(); ++i) w_fp8[i] = finite_e4m3_code(i * 7u + 1u);
+  for (size_t i = 0; i < w_sc.size(); ++i) w_sc[i] = (uint8_t)(0x7Eu + (i & 3u));
+  std::vector<float> qk_vec((size_t)n_hc * n_embd);
+  for (size_t i = 0; i < qk_vec.size(); ++i) qk_vec[i] = 0.3f + 0.1f * std::cos((float)i * 0.05f);
+
+  const int32_t h_wkv =
+      dops.reg(dops.ctx, "blk.1.engram_wkv", w_fp8.data(), w_sc.data(), aff::AFF_FP8_E4M3,
+               out_dim, in_dim);
+  const int32_t h_qk = dops.reg_vec(dops.ctx, qk_vec.data(), qk_vec.size());
+  assert(h_wkv >= 0 && h_qk >= 0);
+
+  const size_t raw_stride = (size_t)in_dim + (size_t)(in_dim >> 5);
+  std::vector<float> out_all;
+  for (uint32_t nt : {16u, 64u, 300u}) {
+    std::vector<float> emb((size_t)nt * n_embd);
+    for (size_t i = 0; i < emb.size(); ++i) emb[i] = 0.2f * std::sin((float)(i % 311u) * 0.03f);
+    std::vector<uint8_t> raw((size_t)nt * raw_stride);
+    for (uint32_t t = 0; t < nt; ++t) {
+      uint8_t* x_t = raw.data() + (size_t)t * raw_stride;
+      uint8_t* sx_t = x_t + in_dim;
+      if (t == 0u) {
+        std::memset(x_t, 0x00, in_dim);
+        std::memset(sx_t, 0xFF, in_dim >> 5);
+      } else {
+        for (uint32_t c = 0; c < in_dim; ++c) x_t[c] = finite_e4m3_code((size_t)t * 23u + c);
+        for (uint32_t kb = 0; kb < (in_dim >> 5); ++kb) sx_t[kb] = (uint8_t)(0x7Du + ((t + kb) & 3u));
+      }
+    }
+    assert(bops.begin(bops.ctx, nt, 0u, emb.data(), n_embd, n_hc));
+    assert(bops.engram_mxfp8(bops.ctx, h_wkv, h_qk, raw.data(), nt, in_dim, n_embd, n_hc, 1e-6f));
+    for (uint32_t tok = 0u; tok < nt; ++tok) {
+      std::vector<float> hc_tok((size_t)n_embd * n_hc);
+      assert(bops.hc_read(bops.ctx, tok, hc_tok.data(), n_embd, n_hc));
+      out_all.insert(out_all.end(), hc_tok.begin(), hc_tok.end());
+    }
+  }
+  dg.sync_devices();
+  write_bytes_file(out_path, out_all.data(), out_all.size() * sizeof(float));
+  return 0;
+}
+
+int check_engram_bf16_p2p_parity() {
+  const auto on_b = run_child_capture(
+      "engram_bf16_p2p",
+      {{"AFF_ENGRAM_BF16_P2P", "1"}, {"AFF_ENGRAM_SPLIT_GATE", "1"}, {"AFF_ENGRAM_TP_SHARD", "1"},
+       {"AFF_ENGRAM_FP8", "1"}, {"AFF_ENGRAM_RAW_H2D", "1"}});
+  const auto off_b = run_child_capture(
+      "engram_bf16_p2p",
+      {{"AFF_ENGRAM_BF16_P2P", "0"}, {"AFF_ENGRAM_SPLIT_GATE", "1"}, {"AFF_ENGRAM_TP_SHARD", "1"},
+       {"AFF_ENGRAM_FP8", "1"}, {"AFF_ENGRAM_RAW_H2D", "1"}});
+  if (on_b.size() == 4u && std::memcmp(on_b.data(), "SKIP", 4u) == 0) {
+    std::printf("SKIP: check_engram_bf16_p2p_parity (need 2+ P2P GPUs)\n");
+    return 0;
+  }
+  assert(!on_b.empty() && on_b.size() == off_b.size());
+  const size_t n = on_b.size() / sizeof(float);
+  const float* a = reinterpret_cast<const float*>(on_b.data());
+  const float* b = reinterpret_cast<const float*>(off_b.data());
+  float max_rel = 0.0f;
+  for (size_t i = 0; i < n; ++i) {
+    assert(std::isfinite(a[i]) && std::isfinite(b[i]));
+    max_rel = std::max(max_rel, std::fabs(a[i] - b[i]) / (1.0f + std::fabs(b[i])));
+  }
+  assert(max_rel < 1.5e-2f);
+  std::printf("PASS: check_engram_bf16_p2p_parity (TP=2 split_gate nt=16,64,300 max_rel=%.3e)\n",
+              max_rel);
+  return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Test 12: kv_norm_commit_fp8r_coalesced_kernel for n=1,2,3 (nb=16) bit-exact parity
+// ------------------------------------------------------------------------------------------------
+int child_run_kv_norm_commit_narrow(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  constexpr uint32_t nb = 16u, b0 = 2u, ring = 64u, width = 512u, n_rot = 64u;
+  const uint64_t rb = aff::kv_row_bytes(aff::KvDtype::FP8R, width, n_rot);
+  std::vector<float> h_lat((size_t)width * nb), h_nw(width);
+  for (size_t i = 0; i < h_lat.size(); ++i) h_lat[i] = 0.35f * std::sin((float)(i % 331u) * 0.037f);
+  for (uint32_t d = 0; d < width; ++d) h_nw[d] = 0.75f + 0.01f * (float)(d % 31u);
+
+  float *d_lat = nullptr, *d_nw = nullptr;
+  uint8_t* d_raw = nullptr;
+  assert(hipMalloc(&d_lat, h_lat.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_nw, h_nw.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_raw, (size_t)ring * rb) == hipSuccess);
+  assert(hipMemcpy(d_lat, h_lat.data(), h_lat.size() * sizeof(float), hipMemcpyHostToDevice) ==
+         hipSuccess);
+  assert(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(float), hipMemcpyHostToDevice) ==
+         hipSuccess);
+
+  std::vector<uint8_t> all_raw;
+  for (uint32_t n : {1u, 2u, 3u}) {
+    assert(hipMemset(d_raw, 0, (size_t)ring * rb) == hipSuccess);
+    assert(aff::kv_norm_commit_batch_hip(aff::KvDtype::FP8R, d_lat, d_nw, 1e-6f, nb, b0, n, d_raw,
+                                         /*pos0=*/61u, ring, width, n_rot, 1.0f, 10000.0f, 0.0f,
+                                         0.0f, 1.0f, nullptr));
+    assert(hipDeviceSynchronize() == hipSuccess);
+    assert(hipGetLastError() == hipSuccess);
+    std::vector<uint8_t> got((size_t)ring * rb);
+    assert(hipMemcpy(got.data(), d_raw, got.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    all_raw.insert(all_raw.end(), got.begin(), got.end());
+  }
+
+  for (void* p : {(void*)d_lat, (void*)d_nw, (void*)d_raw}) (void)hipFree(p);
+  write_bytes_file(out_path, all_raw.data(), all_raw.size());
+  return 0;
+}
+
+int check_kv_norm_commit_coalesced_narrow_parity() {
+  const auto on_b =
+      run_child_capture("kv_norm_commit_narrow", {{"AFF_KV_COMMIT_COALESCED", "1"}});
+  const auto off_b =
+      run_child_capture("kv_norm_commit_narrow", {{"AFF_KV_COMMIT_COALESCED", "0"}});
+  assert(!on_b.empty() && on_b.size() == off_b.size());
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  std::printf("PASS: check_kv_norm_commit_coalesced_narrow_parity (FP8R nb=16 n=1,2,3 memcmp==0)\n");
+  return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Test 13: AFF_MARKOV_W1_UVA=1 + AFF_MARKOV_W1_STAGE=1 vs 0 draft_head parity
+// ------------------------------------------------------------------------------------------------
+int child_run_markov_w1_stage(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  const size_t tp = (devs.size() >= 2u) ? 2u : 1u;
+  constexpr uint32_t n_embd = 512u, n_hc = 4u, n_head = 16u, width = 128u, vocab = 512u,
+                     rank = 256u, n = 5u;
+
+  aff::DenseGpu dg;
+  std::string err;
+  assert(dg.init(n_embd * n_hc, n_embd * n_hc, &err, tp));
+  assert(dg.hc_init(n_embd, n_hc, &err));
+  assert(dg.batch_init(16u, n_embd, n_hc, n_head, width, 512u, vocab, 16u, &err));
+  assert(dg.draft_init(n_embd, n_embd, vocab, rank, &err));
+
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  std::vector<uint16_t> h_head((size_t)vocab * n_embd), h_w1((size_t)vocab * rank),
+      h_w2((size_t)vocab * rank);
+  for (size_t i = 0; i < h_head.size(); ++i)
+    h_head[i] = f32_to_bf16_cpu(0.2f * std::sin((float)(i % 389u) * 0.041f));
+  for (size_t i = 0; i < h_w1.size(); ++i)
+    h_w1[i] = f32_to_bf16_cpu(0.25f * std::sin((float)(i % 293u) * 0.07f));
+  for (size_t i = 0; i < h_w2.size(); ++i)
+    h_w2[i] = f32_to_bf16_cpu(0.25f * std::cos((float)(i % 307u) * 0.09f));
+
+  const int32_t hh = dops.reg(dops.ctx, "blk.0.mtp_head", h_head.data(), nullptr, aff::AFF_BF16,
+                              vocab, n_embd);
+  const int32_t hw1 = dops.reg(dops.ctx, "blk.0.mtp_markov_w1", h_w1.data(), nullptr, aff::AFF_BF16,
+                               vocab, rank);
+  const int32_t hw2 = dops.reg(dops.ctx, "blk.0.mtp_markov_w2", h_w2.data(), nullptr, aff::AFF_BF16,
+                               vocab, rank);
+  assert(hh >= 0 && hw1 >= 0 && hw2 >= 0);
+
+  std::vector<float> h_x((size_t)n * n_embd);
+  for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.3f * std::cos((float)(i % 199u) * 0.031f);
+
+  std::vector<uint32_t> ids_all;
+  for (uint32_t first_id : {0u, 42u, 255u}) {
+    std::vector<uint32_t> ids(n, 0u);
+    assert(bops.draft_head(bops.ctx, hh, vocab, n_embd, n, h_x.data(), hw1, hw2, rank, first_id,
+                           ids.data()));
+    ids_all.insert(ids_all.end(), ids.begin(), ids.end());
+  }
+  dg.sync_devices();
+  write_bytes_file(out_path, ids_all.data(), ids_all.size() * sizeof(uint32_t));
+  return 0;
+}
+
+int check_markov_w1_stage_parity() {
+  for (const char* prune : {"1", "0"}) {
+    const auto on_b = run_child_capture(
+        "markov_w1_stage",
+        {{"AFF_MARKOV_W1_UVA", "1"}, {"AFF_MARKOV_W1_STAGE", "1"}, {"AFF_MARKOV_EXACT_PRUNE", prune}});
+    const auto off_b = run_child_capture(
+        "markov_w1_stage",
+        {{"AFF_MARKOV_W1_UVA", "1"}, {"AFF_MARKOV_W1_STAGE", "0"}, {"AFF_MARKOV_EXACT_PRUNE", prune}});
+    assert(!on_b.empty() && on_b.size() == off_b.size());
+    assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  }
+  std::printf("PASS: check_markov_w1_stage_parity (UVA w1 stage=1 vs 0, prune=1/0 memcmp==0)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1102,6 +1989,14 @@ int main(int argc, char** argv) {
     if (std::strcmp(mode, "tp_ar_narrow_reg") == 0) return child_run_tp_ar_narrow_regform(out_path);
     if (std::strcmp(mode, "head_sample_fp8") == 0) return child_run_head_sample_fp8(out_path);
     if (std::strcmp(mode, "draft_attend") == 0) return child_run_draft_attend(out_path);
+    if (std::strcmp(mode, "small_m_bf16_gemm") == 0) return child_run_small_m_bf16_gemm(out_path);
+    if (std::strcmp(mode, "tp_ar_live_clamp") == 0) return child_run_tp_ar_fp8_live_clamp(out_path);
+    if (std::strcmp(mode, "flash_skip_masked") == 0) return child_run_flash_skip_masked(out_path);
+    if (std::strcmp(mode, "shexp_preserve_q8") == 0) return child_run_shexp_preserve_q8(out_path);
+    if (std::strcmp(mode, "engram_native_b32") == 0) return child_run_engram_native_b32(out_path);
+    if (std::strcmp(mode, "engram_bf16_p2p") == 0) return child_run_engram_bf16_p2p(out_path);
+    if (std::strcmp(mode, "kv_norm_commit_narrow") == 0) return child_run_kv_norm_commit_narrow(out_path);
+    if (std::strcmp(mode, "markov_w1_stage") == 0) return child_run_markov_w1_stage(out_path);
     std::fprintf(stderr, "Unknown child mode: %s\n", mode);
     return 2;
   }
@@ -1116,6 +2011,14 @@ int main(int argc, char** argv) {
   if (check_head_sample_fp8_peer_bf16_parity() != 0) return 1;
   if (check_markov_step_chain_parity() != 0) return 1;
   if (check_draft_attend_split_parity() != 0) return 1;
+  if (check_small_m_bf16_gemm_parity() != 0) return 1;
+  if (check_tp_ar_fp8_live_clamp_parity() != 0) return 1;
+  if (check_flash_skip_masked_parity() != 0) return 1;
+  if (check_shexp_preserve_q8_parity() != 0) return 1;
+  if (check_engram_b32_gemm_and_native_e2e() != 0) return 1;
+  if (check_engram_bf16_p2p_parity() != 0) return 1;
+  if (check_kv_norm_commit_coalesced_narrow_parity() != 0) return 1;
+  if (check_markov_w1_stage_parity() != 0) return 1;
   std::printf("PASS: test_v650_kernels\n");
   return 0;
 }

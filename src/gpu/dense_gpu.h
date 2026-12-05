@@ -729,7 +729,7 @@ private:
                        uint32_t n, uint32_t in_dim, uint32_t n_embd, uint32_t n_hc, float eps,
                        bool batched);
   bool     engram_grow(void* devp, uint32_t tile, uint32_t in_dim, uint32_t out_dim,
-                       bool raw_mxfp8 = false);
+                       bool raw_mxfp8 = false, bool allow_native_b32 = true);
   bool     indexer_one(const Model::IndexArgs& a);
   // Tells attn_q to keep qr_norm in VRAM for indexer_one instead of copying it to the host.
   //
@@ -900,14 +900,8 @@ private:
     }
   }
   void reclaim_vram_loan_for_prefill_n(uint32_t nb);
-  void release_vram_loan_for_decode() {
-    if (prefill_reclaim_post_cb_) {
-      vram_loan_reclaimed_ = false;
-      vram_loan_by_reclaimed_ = false;
-      reset_vram_loan_reclaimed_hw();
-      prefill_reclaim_post_cb_(prefill_reclaim_ctx_);
-    }
-  }
+  void shrink_comp_scratch_for_decode();
+  void release_vram_loan_for_decode();
   bool loan_range_clear(size_t lo, size_t hi, size_t reclaimed_hi = 0u,
                         size_t need_bytes = SIZE_MAX) const {
     if (hi <= lo || vram_loan_reclaimed_) return true;

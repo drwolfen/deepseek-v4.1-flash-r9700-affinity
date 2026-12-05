@@ -109,6 +109,17 @@ inline bool sp_pref_by_split_phase_enabled() {
     return s && *s && std::strcmp(s, "0") != 0;
   }());
 }
+inline bool sp_pref_by_split_unified_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_pref_by_split_unified, env_default_on("AFF_BY_SPLIT_UNIFIED"));
+}
+inline uint32_t sp_pref_by_split_min_tok() {
+  return AFF_CACHED_ENV_U32(sp_pref_by_split_min_tok, []() -> uint32_t {
+    const char* s = std::getenv("AFF_BY_SPLIT_MIN_TOK");
+    if (!s || !*s) return 2048u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 0u : (uint32_t)v;
+  }());
+}
 inline bool sp_moe_unified_stream_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_moe_unified_stream, env_default_on("AFF_MOE_UNIFIED_STREAM"));
 }
@@ -184,8 +195,41 @@ bool bonus_d2d_enabled() {
   }());
 }
 
-static inline bool sp_vram_loan_enabled() {
+inline bool sp_vram_loan_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_vram_loan, env_default_on("AFF_VRAM_LOAN"));
+}
+
+inline bool sp_mover_skip_loaned_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_mover_skip_loaned, env_default_on("AFF_MOVER_SKIP_LOANED"));
+}
+
+inline bool sp_loan_multi_class_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_loan_multi_class, env_default_on("AFF_LOAN_MULTI_CLASS"));
+}
+
+inline bool sp_plc_class_gain_scale_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_plc_class_gain_scale, [] {
+    const char* s = std::getenv("AFF_PLC_CLASS_GAIN_SCALE");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+}
+
+inline uint32_t sp_plc_cooldown_steps() {
+  return AFF_CACHED_ENV_U32(sp_plc_cooldown_steps, []() -> uint32_t {
+    const char* s = std::getenv("AFF_PLC_COOLDOWN_STEPS");
+    if (!s || !*s) return 4u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 0u : (uint32_t)v;
+  }());
+}
+
+inline uint32_t sp_plc_multiclass_tick_cap() {
+  return AFF_CACHED_ENV_U32(sp_plc_multiclass_tick_cap, []() -> uint32_t {
+    const char* s = std::getenv("AFF_PLC_MULTICLASS_TICK_CAP");
+    if (!s || !*s) return 0u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 0u : (uint32_t)v;
+  }());
 }
 
 static inline bool sp_prefill_stager_enabled() {
@@ -362,6 +406,8 @@ struct StaticPlacement::Impl {
   // W4: Decode-only VRAM loan slots carved in idle DenseGpu prefill tails.
   struct LoanSlot {
     uint8_t* ptr = nullptr;
+    uint64_t bytes = 0;
+    uint32_t cls = 0;
     uint32_t owner = UINT32_MAX;
     bool copying = false;
     bool published = false;
@@ -546,7 +592,7 @@ void StaticPlacement::pool_tf(void* ctx, uint32_t layer, const uint8_t* src, uin
   const AffLayerDesc& L = self->layers_[layer];
   static thread_local std::vector<uint8_t> whole, scratch;
   whole.assign(src, src + L.stride);
-  expert_transpose_planes_host(whole.data(), L, scratch);
+  expert_transpose_planes_host(whole.data(), L, scratch, self->tp_parts_);
   if (self->tp_parts_ > 1) {
     const ExpertShardLayout& S = self->layer_shards_[layer];
     for (uint32_t p = 0; p < self->tp_parts_; ++p)
@@ -913,7 +959,7 @@ uint32_t StaticPlacement::act_drain() {
       missing.clear();
       for (uint32_t e : distinct) {
         const uint32_t idx = (uint32_t)((size_t)layer * n_expert_ + e);
-        if (device_of_[idx] < 0) {
+        if (!is_decode_vram_resident_all_cards(idx)) {
           missing.push_back(e);
           if (impl_ && n_cls_ > 1u && idx < impl_->mv_demand_seen.size() &&
               !impl_->mv_demand_seen[idx]) {
@@ -1410,6 +1456,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   layer_cls_.assign(n_layer, 0u);
   cls_stride_.clear();
   cls_shadow_.clear();
+  min_slot_stride_ = 0;
   max_slot_stride_ = 0;
   max_disk_stride_ = 0;
   uint32_t max_inter_shard = inter;
@@ -1437,15 +1484,72 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
     }
     layer_cls_[l] = cls;
   }
+  min_slot_stride_ =
+      cls_stride_.empty() ? 0ull : *std::min_element(cls_stride_.begin(), cls_stride_.end());
   n_cls_ = std::max<uint32_t>(1u, (uint32_t)cls_stride_.size());
   if (n_cls_ == 1u) {
     cls_shadow_.assign(1u, shadow_slots_);
+  } else if (shadow_slots_ == 0u) {
+    cls_shadow_.assign(n_cls_, 0u);
   } else {
-    const uint32_t per_cls_sh =
-        shadow_slots_ > 0u
-            ? std::min<uint32_t>(shadow_slots_, std::max<uint32_t>(4u, (shadow_slots_ + n_cls_ - 1u) / n_cls_))
-            : 0u;
-    cls_shadow_.assign(n_cls_, per_cls_sh);
+    std::vector<uint32_t> layer_cnt(n_cls_, 0u);
+    for (uint32_t l = 0; l < n_layer; ++l) ++layer_cnt[layer_cls_[l]];
+    uint32_t active_cls = 0u;
+    for (uint32_t c = 0; c < n_cls_; ++c) {
+      if (layer_cnt[c] > 0u) ++active_cls;
+    }
+    if (active_cls == 0u) {
+      cls_shadow_.assign(n_cls_, 0u);
+    } else {
+      const uint32_t min_per_cls = std::min<uint32_t>(
+          std::max<uint32_t>(ecfg_.moves_per_tick + 2u, 10u), shadow_slots_ / active_cls);
+      cls_shadow_.assign(n_cls_, 0u);
+      std::vector<uint8_t> fixed(n_cls_, 0u);
+      uint32_t rem = shadow_slots_;
+      uint32_t active_layers = n_layer;
+      for (uint32_t c = 0; c < n_cls_; ++c) {
+        if (layer_cnt[c] == 0u) fixed[c] = 1u;
+      }
+      // Water-filling: pin classes whose proportional share falls below min_per_cls, then
+      // distribute remaining shadow slots proportionally to layer count via largest-remainder.
+      for (;;) {
+        bool any_clamped = false;
+        for (uint32_t c = 0; c < n_cls_; ++c) {
+          if (fixed[c]) continue;
+          if (active_layers == 0u ||
+              (uint64_t)rem * layer_cnt[c] < (uint64_t)min_per_cls * active_layers) {
+            cls_shadow_[c] = min_per_cls;
+            rem -= min_per_cls;
+            active_layers -= layer_cnt[c];
+            fixed[c] = 1u;
+            any_clamped = true;
+          }
+        }
+        if (!any_clamped) break;
+      }
+      struct Rem { uint32_t c; uint64_t num; };
+      std::vector<Rem> rems;
+      uint32_t sum_unfixed = 0u;
+      for (uint32_t c = 0; c < n_cls_; ++c) {
+        if (fixed[c]) continue;
+        if (active_layers > 0u) {
+          const uint64_t prod = (uint64_t)rem * layer_cnt[c];
+          const uint32_t q = (uint32_t)(prod / active_layers);
+          cls_shadow_[c] = q;
+          sum_unfixed += q;
+          rems.push_back({c, prod % active_layers});
+        }
+      }
+      uint32_t left = (rem > sum_unfixed) ? (rem - sum_unfixed) : 0u;
+      std::sort(rems.begin(), rems.end(), [&](const Rem& a, const Rem& b) {
+        if (a.num != b.num) return a.num > b.num;
+        if (layer_cnt[a.c] != layer_cnt[b.c]) return layer_cnt[a.c] > layer_cnt[b.c];
+        return a.c < b.c;
+      });
+      for (size_t i = 0; i < rems.size() && left > 0u; ++i, --left) {
+        ++cls_shadow_[rems[i].c];
+      }
+    }
   }
 
   // ---- the batched routed arena comes FIRST, and it is allocated rather than estimated ---------
@@ -1660,18 +1764,22 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   std::vector<std::vector<uint64_t>> cls_res_slots(devs_.size(), std::vector<uint64_t>(n_cls_, 0));
   std::vector<std::pair<uint32_t, std::pair<size_t, uint64_t>>> jobs;   // idx -> (dev, class-local slot)
   jobs.reserve(order.size());
+  std::vector<uint8_t> shared_taken(order.size(), 0u);
+  const uint64_t min_cls_stride = min_slot_stride_;
   uint64_t shared_used_bytes = 0;
 
   if (tp_parts_ > 1) {
     for (uint64_t k = 0; k < order.size(); ++k) {
+      if (shared_used_bytes + min_cls_stride > shared_cap_bytes) break;
       const uint32_t idx = order[k];
       const uint32_t c = layer_cls_[idx / n_expert];
       const uint64_t ss = cls_stride_[c];
-      if (shared_used_bytes + ss > shared_cap_bytes) break;
+      if (shared_used_bytes + ss > shared_cap_bytes) continue;
       shared_used_bytes += ss;
       const uint64_t slot_base_c = vram_elastic_ ? (uint64_t)cls_shadow_[c] : 0ull;
       const uint64_t slot = slot_base_c + cls_res_slots[0][c];
       for (size_t d = 0; d < devs_.size(); ++d) cls_res_slots[d][c]++;
+      shared_taken[idx] = 1u;
       jobs.push_back({idx, {0, slot}});
     }
     for (size_t d = 0; d < devs_.size(); ++d) {
@@ -1682,6 +1790,11 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
     std::vector<uint64_t> rem_bytes = cap_bytes;
     size_t rr = 0;
     for (uint64_t k = 0; k < order.size(); ++k) {
+      bool any_min = false;
+      for (uint64_t rb : rem_bytes) {
+        if (rb >= min_cls_stride) { any_min = true; break; }
+      }
+      if (!any_min) break;
       const uint32_t idx = order[k];
       const uint32_t c = layer_cls_[idx / n_expert];
       const uint64_t ss = cls_stride_[c];
@@ -1690,10 +1803,11 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
         rr = (rr + 1) % devs_.size();
         ++tries;
       }
-      if (tries == devs_.size()) break;
+      if (tries == devs_.size()) continue;
       rem_bytes[rr] -= ss;
       const uint64_t slot_base_c = vram_elastic_ ? (uint64_t)cls_shadow_[c] : 0ull;
       const uint64_t slot = slot_base_c + cls_res_slots[rr][c]++;
+      shared_taken[idx] = 1u;
       jobs.push_back({idx, {rr, slot}});
       rr = (rr + 1) % devs_.size();
     }
@@ -1795,11 +1909,13 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
       const uint64_t bonus_budget = cap_bytes[i] - shared_used_bytes;
       std::vector<uint64_t> b_cls_cnt(n_cls_, 0ull);
       uint64_t b_used = 0;
-      for (uint64_t k = n_resident; k < order.size(); ++k) {
+      for (uint64_t k = 0; k < order.size(); ++k) {
+        if (b_used + min_cls_stride > bonus_budget) break;
         const uint32_t idx = order[k];
+        if (shared_taken[idx]) continue;
         const uint32_t c = layer_cls_[idx / n_expert];
         const uint64_t ss = cls_stride_[c];
-        if (b_used + ss > bonus_budget) break;
+        if (b_used + ss > bonus_budget) continue;
         b_used += ss;
         b_cls_cnt[c]++;
         bonus_items[i].push_back(idx);
@@ -1947,7 +2063,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
           std::vector<uint8_t> raw;
           if (tp2_check && tp2_seen.fetch_add(1) < tp2_check)
             raw.assign((const uint8_t*)pin[d], (const uint8_t*)pin[d] + L.stride);
-          if (tr) aff::expert_transpose_planes_host((uint8_t*)pin[d], L, scratch);
+          if (tr) aff::expert_transpose_planes_host((uint8_t*)pin[d], L, scratch, tp_parts_);
           if (tp_parts_ > 1) {
             const ExpertShardLayout& S = layer_shards_[layer];
             for (size_t p = 0; p < devs_.size(); ++p) {
@@ -2015,7 +2131,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
             if (r <= 0) break;
             got += (uint64_t)r;
           }
-          if (tr) aff::expert_transpose_planes_host((uint8_t*)pin[0], L, scratch);
+          if (tr) aff::expert_transpose_planes_host((uint8_t*)pin[0], L, scratch, tp_parts_);
           aff::expert_shard_host((const uint8_t*)pin[0], L, S, tp_parts_,
                                  (uint32_t)d, (uint8_t*)pin_sh[d]);
           note(hipSetDevice(devs_[d]), "hipSetDevice(bonus)", d, bslot);
@@ -2340,15 +2456,16 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
         if (bydn_ext_[dv]) barena_bytes_[dv] = need_arena;
       }
 
-      if (narrow_ext && impl_ && dv < impl_->loan_slots.size() && max_slot_stride_ > 0u) {
+      if (narrow_ext && impl_ && dv < impl_->loan_slots.size()) {
         auto check_no_loan_overlap = [&](const char* tag, void* ptr, size_t len) {
           if (!ptr || !len) return;
           const uintptr_t pa = reinterpret_cast<uintptr_t>(ptr);
           const uintptr_t pb = pa + len;
           for (const Impl::LoanSlot& ls : impl_->loan_slots[dv]) {
-            if (!ls.ptr) continue;
+            const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
+            if (!ls.ptr || !lbytes) continue;
             const uintptr_t la = reinterpret_cast<uintptr_t>(ls.ptr);
-            const uintptr_t lb = la + max_slot_stride_;
+            const uintptr_t lb = la + lbytes;
             if (pa < lb && pb > la) {
               aff::ui::fatal("fatal: decode ext arena %s [0x%llx, 0x%llx) overlaps vram_loan slot "
                              "[0x%llx, 0x%llx) on dev %zu\n",
@@ -2913,9 +3030,11 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                 ? I.pooled_layer_cnt[dv * n_layer_ + layer]
                 : n_expert_;
         const uint32_t n_cand_bound = std::min<uint32_t>(layer_pooled, (uint32_t)total);
-        const bool want_split = !unified_stream && sp_pref_by_split_phase_enabled() &&
-                                nb_tok >= 4096u && n_cand_bound > single_cap &&
-                                Lshard.data_off[2] > 0u && Lshard.stride > Lshard.data_off[2];
+        const bool want_split =
+            (unified_stream ? sp_pref_by_split_unified_enabled()
+                            : sp_pref_by_split_phase_enabled()) &&
+            nb_tok >= sp_pref_by_split_min_tok() && n_cand_bound > single_cap &&
+            Lshard.data_off[2] > 0u && Lshard.stride > Lshard.data_off[2];
         if (want_split) {
           const uint32_t gu_stride = Lshard.data_off[2];
           const uint32_t dn_stride = Lshard.stride - Lshard.data_off[2];
@@ -3216,6 +3335,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     const uint32_t taken = Rst.taken;
     const Groups& GRP = Rst.GRP;
     const uint32_t q_down = layer < layers_.size() ? (uint32_t)layers_[layer].down.quant : 0u;
+    const bool dn_allow_had = (q_down != (uint32_t)AFF_MXFP4);
     const ExpertShardLayout& Lshard =
         (tp_parts_ > 1 && layer < layer_shards_.size()) ? layer_shards_[layer] : shard_;
 
@@ -3223,7 +3343,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       { AFF_XTRACE((int)dv, 4, hyb);
       moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
                                   (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
-                                  inter, plan_st_[dv], 1u, limit, hyb, taken); }
+                                  inter, plan_st_[dv], 1u, limit, hyb, taken, dn_allow_had); }
       { AFF_XTRACE((int)dv, 9, hyb);
       if (Rst.has_pooled && nb_tok >= Rst.pref_min_tok && Rst.by_pref_split &&
           Rst.by_pref_cap_dn > 0u && Rst.by_pref_slab && d_pref_src_[dv]) {
@@ -3242,7 +3362,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       { AFF_XTRACE((int)dv, 4, st);
       moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
                                   (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
-                                  inter, plan_st_[dv], 0u, limit, st, taken); }
+                                  inter, plan_st_[dv], 0u, limit, st, taken, dn_allow_had); }
       { AFF_XTRACE((int)dv, 5, st);
       for (uint32_t b = 0; b < 4; ++b) {
         if (!GRP.n[b]) continue;
@@ -3259,7 +3379,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       { AFF_XTRACE((int)dv, 4, st);
       expert_swiglu_quant_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
                               (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv], inter,
-                              taken, limit, st); }
+                              taken, limit, st, dn_allow_had); }
       if (imat_on_ && route_tag_ == 'D' && plan_on && dv < 8 && d_imat_w2_[dv]) {
         hipLaunchKernelGGL(imatrix_accum_swiglu_kernel, dim3(nb_tok * k), dim3(256), 0, st,
                            route[dv].sel, plan_col_[dv], (const uint16_t*)bg_[dv],
@@ -3533,6 +3653,9 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
   pool_view_ = pool;
   pool_mut_ready_ = pool_ok;
   ecfg_ = cfg;
+  if (n_cls_ > 1u && ecfg_.heat.cooldown_steps == 0u) {
+    ecfg_.heat.cooldown_steps = sp_plc_cooldown_steps();
+  }
   estats_ = {};
   Impl& I = *impl_;
   const size_t R = devs_.size();
@@ -3540,7 +3663,7 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
   // The strategy's tier map starts as a mirror of what load produced, and `Ssd` is the default in
   // init() rather than an afterthought: an expert that is in neither table is on disk, and the
   // strategy has to know not to pick it.
-  heat_.init(n_layer_, n_expert_, cfg.heat);
+  heat_.init(n_layer_, n_expert_, ecfg_.heat);
   resident_now_ = 0;
   uint64_t pooled = 0, ssd = 0;
   bool all_in_pool = true;
@@ -3669,20 +3792,24 @@ bool StaticPlacement::pick_same_class(uint32_t* promote, uint32_t* demote) const
   if (!impl_ || !heat_.ready() || !heat_.warm() || !n_cls_ || !promote || !demote) return false;
   const Impl& I = *impl_;
   const uint64_t cur_ticks = heat_.ticks();
+  const bool filter_free_slab = (n_cls_ > 1u || pool_full_ || I.free_pool.empty());
+  const bool scale_gain = (n_cls_ > 1u && sp_plc_class_gain_scale_enabled() && min_slot_stride_ > 0ull);
   static thread_local std::vector<uint32_t> res_cnt;
   heat_.resident_per_layer(&res_cnt);
 
-  static thread_local std::vector<uint32_t> best_up, best_dn, dn_res;
+  static thread_local std::vector<uint32_t> best_up, best_dn, up_res, dn_res;
   static thread_local std::vector<float> up_h, dn_h;
   best_up.assign(n_cls_, UINT32_MAX);
   best_dn.assign(n_cls_, UINT32_MAX);
   up_h.assign(n_cls_, -1.0f);
   dn_h.assign(n_cls_, 0.0f);
+  up_res.assign(n_cls_, 0u);
   dn_res.assign(n_cls_, 0u);
 
   for (uint32_t l = 0; l < n_layer_; ++l) {
     const uint32_t c = layer_class(l);
     if (c >= n_cls_) continue;
+    if (filter_free_slab && (c >= I.free_slab_cls.size() || I.free_slab_cls[c].empty())) continue;
     const uint32_t lr = (l < res_cnt.size()) ? res_cnt[l] : 0u;
     const size_t base = (size_t)l * n_expert_;
     for (uint32_t e = 0; e < n_expert_; ++e) {
@@ -3692,7 +3819,10 @@ bool StaticPlacement::pick_same_class(uint32_t* promote, uint32_t* demote) const
       const ExpertTier t = heat_.tier(i);
       const float h = heat_.heat(i);
       if (t == ExpertTier::Pool) {
-        if (best_up[c] == UINT32_MAX || h > up_h[c]) { best_up[c] = i; up_h[c] = h; }
+        if (is_decode_vram_resident_all_cards(i)) continue;
+        if (best_up[c] == UINT32_MAX || h > up_h[c] || (h == up_h[c] && lr < up_res[c])) {
+          best_up[c] = i; up_h[c] = h; up_res[c] = lr;
+        }
       } else if (t == ExpertTier::Vram && !heat_.is_protected(i)) {
         if (best_dn[c] == UINT32_MAX || h < dn_h[c] || (h == dn_h[c] && lr > dn_res[c])) {
           best_dn[c] = i; dn_h[c] = h; dn_res[c] = lr;
@@ -3705,8 +3835,13 @@ bool StaticPlacement::pick_same_class(uint32_t* promote, uint32_t* demote) const
   float best_gain_h = -1.0f;
   uint32_t win_up = 0, win_dn = 0;
   for (uint32_t c = 0; c < n_cls_; ++c) {
+    if (filter_free_slab && (c >= I.free_slab_cls.size() || I.free_slab_cls[c].empty())) continue;
+    float min_gain_c = ecfg_.heat.min_gain;
+    if (scale_gain && c < cls_stride_.size()) {
+      min_gain_c *= std::sqrt((float)cls_stride_[c] / (float)min_slot_stride_);
+    }
     if (best_up[c] != UINT32_MAX && best_dn[c] != UINT32_MAX &&
-        up_h[c] >= dn_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
+        up_h[c] >= dn_h[c] * ecfg_.heat.hysteresis + min_gain_c) {
       if (!found || up_h[c] > best_gain_h) {
         found = true;
         best_gain_h = up_h[c];
@@ -3727,6 +3862,8 @@ bool StaticPlacement::pick_demand_same_class(uint32_t* promote, uint32_t* demote
   if (I.mv_demand.empty()) return false;
   const uint32_t n_total = n_layer_ * n_expert_;
   const uint64_t cur_ticks = heat_.ticks();
+  const bool filter_free_slab = (n_cls_ > 1u || pool_full_ || I.free_pool.empty());
+  const bool scale_gain = (n_cls_ > 1u && sp_plc_class_gain_scale_enabled() && min_slot_stride_ > 0ull);
   static thread_local std::vector<uint32_t> res_cnt;
   heat_.resident_per_layer(&res_cnt);
 
@@ -3739,6 +3876,7 @@ bool StaticPlacement::pick_demand_same_class(uint32_t* promote, uint32_t* demote
   for (uint32_t l = 0; l < n_layer_; ++l) {
     const uint32_t c = layer_class(l);
     if (c >= n_cls_) continue;
+    if (filter_free_slab && (c >= I.free_slab_cls.size() || I.free_slab_cls[c].empty())) continue;
     const uint32_t lr = (l < res_cnt.size()) ? res_cnt[l] : 0u;
     const size_t base = (size_t)l * n_expert_;
     for (uint32_t e = 0; e < n_expert_; ++e) {
@@ -3755,26 +3893,49 @@ bool StaticPlacement::pick_demand_same_class(uint32_t* promote, uint32_t* demote
     }
   }
 
-  size_t consumed = 0;
   bool found = false;
-  while (consumed < I.mv_demand.size()) {
-    const uint32_t up = I.mv_demand[consumed++];
-    if (up < I.mv_demand_seen.size()) I.mv_demand_seen[up] = 0u;
-    if (up >= n_total || heat_.tier(up) != ExpertTier::Pool) continue;
-    if (up < I.mv_busy.size() && I.mv_busy[up]) continue;
-    if (up < I.mv_cooldown_until.size() && cur_ticks < I.mv_cooldown_until[up]) continue;
+  size_t write_pos = 0;
+  size_t i = 0;
+  for (; i < I.mv_demand.size(); ++i) {
+    const uint32_t up = I.mv_demand[i];
+    if (up >= n_total || heat_.tier(up) != ExpertTier::Pool ||
+        is_decode_vram_resident_all_cards(up) ||
+        (up < I.mv_busy.size() && I.mv_busy[up]) ||
+        (up < I.mv_cooldown_until.size() && cur_ticks < I.mv_cooldown_until[up])) {
+      if (up < I.mv_demand_seen.size()) I.mv_demand_seen[up] = 0u;
+      continue;
+    }
     const uint32_t c = layer_class(up / n_expert_);
-    if (c >= n_cls_ || cold[c] == UINT32_MAX) continue;
+    if (c >= n_cls_) {
+      if (up < I.mv_demand_seen.size()) I.mv_demand_seen[up] = 0u;
+      continue;
+    }
+    if (filter_free_slab && (c >= I.free_slab_cls.size() || I.free_slab_cls[c].empty())) {
+      // Preserve demand candidate for class c while its shadow slab list is temporarily empty.
+      I.mv_demand[write_pos++] = up;
+      continue;
+    }
+    float min_gain_c = ecfg_.heat.min_gain;
+    if (scale_gain && c < cls_stride_.size()) {
+      min_gain_c *= std::sqrt((float)cls_stride_[c] / (float)min_slot_stride_);
+    }
     // Match ExpertHeat::pick_demand(): unguarded 1-hit admission thrashes PCIe and starves loans.
-    if (heat_.heat(up) < cold_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) continue;
+    if (cold[c] == UINT32_MAX ||
+        heat_.heat(up) < cold_h[c] * ecfg_.heat.hysteresis + min_gain_c) {
+      if (up < I.mv_demand_seen.size()) I.mv_demand_seen[up] = 0u;
+      continue;
+    }
     *promote = up;
     *demote = cold[c];
+    if (up < I.mv_demand_seen.size()) I.mv_demand_seen[up] = 0u;
     found = true;
+    ++i;
     break;
   }
-  if (consumed > 0) {
-    I.mv_demand.erase(I.mv_demand.begin(), I.mv_demand.begin() + (std::ptrdiff_t)consumed);
+  for (; i < I.mv_demand.size(); ++i) {
+    I.mv_demand[write_pos++] = I.mv_demand[i];
   }
+  I.mv_demand.resize(write_pos);
   return found;
 }
 
@@ -3878,7 +4039,7 @@ void StaticPlacement::engine_tick(uint32_t layer, const uint32_t* sel, size_t to
     }
     for (uint32_t e : distinct) {
       const uint32_t idx = (uint32_t)((size_t)layer * n_expert_ + e);
-      if (device_of_[idx] < 0) {
+      if (!is_decode_vram_resident_all_cards(idx)) {
         missing.push_back(e);
         if (n_cls_ > 1u && idx < I.mv_demand_seen.size() && !I.mv_demand_seen[idx]) {
           I.mv_demand_seen[idx] = 1u;
@@ -3892,54 +4053,77 @@ void StaticPlacement::engine_tick(uint32_t layer, const uint32_t* sel, size_t to
 
   estats_.rounds_total += rounds;
   if (!rounds) ++estats_.dry;
-  for (uint32_t r = 0; r < rounds; ++r)
-  for (uint32_t m = 0; m < ecfg_.moves_per_tick; ++m) {
-    bool any_slab_free = false;
-    for (const auto& fs : I.free_slab_cls) {
-      if (!fs.empty()) { any_slab_free = true; break; }
-    }
-    if (!pool_full_ && !any_slab_free && I.free_pool.empty()) {
-      ++estats_.no_supply; break;
-    }
-    uint32_t up = 0, down = 0;
-    bool got = false;
-    if (n_cls_ <= 1u) {
-      got = ecfg_.strategy == PlacementEngineConfig::Strategy::Demand
-                ? heat_.pick_demand(&up, &down)
-                : heat_.pick(&up, &down);
-    } else {
-      got = ecfg_.strategy == PlacementEngineConfig::Strategy::Demand
-                ? pick_demand_same_class(&up, &down)
-                : pick_same_class(&up, &down);
-    }
-    if (!got) { ++estats_.refused; break; }
-    const uint32_t uc = layer_class(up / n_expert_);
-    bool moved = false;
-    if (pool_full_) {
-      if (uc >= I.free_slab_cls.size() || I.free_slab_cls[uc].empty()) {
-        ++estats_.starved_slab;
+  const uint32_t mc_cap = (n_cls_ > 1u) ? sp_plc_multiclass_tick_cap() : 0u;
+  uint32_t tick_moved = 0u;
+  for (uint32_t r = 0; r < rounds; ++r) {
+    if (mc_cap > 0u && tick_moved >= mc_cap) break;
+    for (uint32_t m = 0; m < ecfg_.moves_per_tick; ++m) {
+      if (mc_cap > 0u && tick_moved >= mc_cap) break;
+      bool any_slab_free = false;
+      for (const auto& fs : I.free_slab_cls) {
+        if (!fs.empty()) { any_slab_free = true; break; }
+      }
+      if (!pool_full_ && !any_slab_free && I.free_pool.empty()) {
+        ++estats_.no_supply; break;
+      }
+      if ((pool_full_ || n_cls_ > 1u) && !any_slab_free) {
+        ++estats_.starved_slab; break;
+      }
+      uint32_t up = 0, down = 0;
+      bool got = false;
+      if (n_cls_ <= 1u) {
+        if (ecfg_.strategy == PlacementEngineConfig::Strategy::Demand) {
+          while (heat_.pick_demand(&up, &down)) {
+            if (!is_decode_vram_resident_all_cards(up)) { got = true; break; }
+          }
+        } else if (sp_mover_skip_loaned_enabled() && (loan_any_active_ || bonus_shards_ > 0)) {
+          got = pick_same_class(&up, &down);
+        } else {
+          got = heat_.pick(&up, &down);
+        }
+      } else {
+        got = ecfg_.strategy == PlacementEngineConfig::Strategy::Demand
+                  ? pick_demand_same_class(&up, &down)
+                  : pick_same_class(&up, &down);
+      }
+      if (!got) {
+        if (n_cls_ > 1u && ecfg_.strategy == PlacementEngineConfig::Strategy::Demand &&
+            !I.mv_demand.empty()) {
+          ++estats_.starved_slab;
+        } else {
+          ++estats_.refused;
+        }
         break;
       }
-      uint32_t free_mv = 0;
-      for (const Impl::Move& M : I.moves) {
-        if (M.state == Impl::Move::State::Free && ++free_mv >= 2u) break;
+      const uint32_t uc = layer_class(up / n_expert_);
+      bool moved = false;
+      if (pool_full_) {
+        if (uc >= I.free_slab_cls.size() || I.free_slab_cls[uc].empty()) {
+          ++estats_.starved_slab;
+          break;
+        }
+        uint32_t free_mv = 0;
+        for (const Impl::Move& M : I.moves) {
+          if (M.state == Impl::Move::State::Free && ++free_mv >= 2u) break;
+        }
+        if (free_mv < 2u) {
+          ++estats_.no_slot;
+          break;
+        }
+        if (engine_issue(up, /*promote=*/true, streams)) {
+          moved = true;
+          (void)engine_issue(down, /*promote=*/false, streams);
+        }
+      } else {
+        if (uc < I.free_slab_cls.size() && !I.free_slab_cls[uc].empty())
+          moved |= engine_issue(up, /*promote=*/true, streams);
+        else ++estats_.starved_slab;
+        if (!I.free_pool.empty()) moved |= engine_issue(down, /*promote=*/false, streams);
+        else ++estats_.starved_pool;
       }
-      if (free_mv < 2u) {
-        ++estats_.no_slot;
-        break;
-      }
-      if (engine_issue(up, /*promote=*/true, streams)) {
-        moved = true;
-        (void)engine_issue(down, /*promote=*/false, streams);
-      }
-    } else {
-      if (uc < I.free_slab_cls.size() && !I.free_slab_cls[uc].empty())
-        moved |= engine_issue(up, /*promote=*/true, streams);
-      else ++estats_.starved_slab;
-      if (!I.free_pool.empty()) moved |= engine_issue(down, /*promote=*/false, streams);
-      else ++estats_.starved_pool;
+      if (!moved) break;
+      ++tick_moved;
     }
-    if (!moved) break;
   }
 }
 
@@ -4956,44 +5140,184 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
     add_excl(bas_[dv], 1u << 20);
   }
   std::sort(excl.begin(), excl.end(), [](const Band& a, const Band& b) { return a.lo < b.lo; });
+  {
+    std::vector<Band> merged;
+    merged.reserve(excl.size());
+    for (const Band& b : excl) {
+      if (b.lo >= b.hi) continue;
+      if (!merged.empty() && b.lo <= merged.back().hi)
+        merged.back().hi = std::max(merged.back().hi, b.hi);
+      else
+        merged.push_back(b);
+    }
+    excl.swap(merged);
+  }
 
-  const uint64_t ss = (max_slot_stride_ + 255ull) & ~255ull;
-  for (size_t i = 0; i < n; ++i) {
-    if (!ranges[i].ptr || ranges[i].bytes < ss) continue;
+  const bool multi_cls = (n_cls_ > 1u && sp_loan_multi_class_enabled());
+  std::vector<uint64_t> cls_ss(n_cls_, 0ull);
+  uint64_t min_ss = UINT64_MAX;
+  uint64_t max_ss = 0ull;
+  for (uint32_t c = 0; c < n_cls_; ++c) {
+    const uint64_t a = (cls_stride_[c] + 255ull) & ~255ull;
+    cls_ss[c] = a;
+    if (a > 0ull) {
+      min_ss = std::min(min_ss, a);
+      max_ss = std::max(max_ss, a);
+    }
+  }
+  if (min_ss == UINT64_MAX || max_ss == 0ull) {
+    if (have_prev) (void)hipSetDevice(prev);
+    return true;
+  }
+
+  std::vector<uint64_t> cls_w(n_cls_, 0ull);
+  uint64_t w_sum = 0ull;
+  if (multi_cls) {
+    if (pool_enabled()) {
+      const size_t n_total = (size_t)n_layer_ * n_expert_;
+      std::unique_lock<std::mutex> bonus_lk;
+      const bool chk_bonus = !I.bonus_slab.empty() && dv < I.bonus_slab.size() &&
+                             I.bonus_slab[dv] != nullptr &&
+                             bonus_off_.size() >= (dv + 1u) * n_total;
+      if (chk_bonus) bonus_lk = std::unique_lock<std::mutex>(I.bonus_mu);
+      for (uint32_t l = 0; l < n_layer_; ++l) {
+        const uint32_t c = layer_class(l);
+        for (uint32_t e = 0; e < n_expert_; ++e) {
+          const uint32_t idx = l * n_expert_ + e;
+          if (is_resident_on_card(dv, idx)) continue;
+          if (chk_bonus && bonus_off_[dv * n_total + idx] != UINT64_MAX) continue;
+          if (!pool_resident(l, e)) continue;
+          ++cls_w[c];
+          ++w_sum;
+        }
+      }
+    }
+    if (w_sum == 0ull) {
+      for (uint32_t l = 0; l < n_layer_; ++l) {
+        ++cls_w[layer_class(l)];
+        ++w_sum;
+      }
+    }
+  } else {
+    cls_w[0] = 1ull;
+    w_sum = 1ull;
+  }
+
+  std::vector<int64_t> deficit(n_cls_, 0ll);
+  const uint64_t step_min = multi_cls ? min_ss : max_ss;
+  bool event_oom = false;
+  for (size_t i = 0; i < n && !event_oom; ++i) {
+    if (!ranges[i].ptr || ranges[i].bytes < step_min) continue;
     uintptr_t cur = (reinterpret_cast<uintptr_t>(ranges[i].ptr) + 255u) & ~uintptr_t(255u);
     const uintptr_t end =
         (reinterpret_cast<uintptr_t>(ranges[i].ptr) + ranges[i].bytes) & ~uintptr_t(255u);
-    while (cur + ss <= end) {
-      bool skipped = false;
-      for (const Band& ex : excl) {
-        if (cur < ex.hi && cur + ss > ex.lo) {
-          cur = (ex.hi + 255u) & ~uintptr_t(255u);
-          skipped = true;
-          break;
-        }
+    size_t ex_i = 0u;
+    while (cur + step_min <= end) {
+      while (ex_i < excl.size() && excl[ex_i].hi <= cur) ++ex_i;
+      if (ex_i < excl.size() && excl[ex_i].lo <= cur) {
+        cur = (excl[ex_i].hi + 255u) & ~uintptr_t(255u);
+        continue;
       }
-      if (skipped) continue;
+      const uintptr_t seg_end = (ex_i < excl.size()) ? std::min(end, excl[ex_i].lo) : end;
+      const uint64_t avail = (seg_end > cur) ? (uint64_t)(seg_end - cur) : 0ull;
+      if (avail < step_min) {
+        if (ex_i < excl.size() && seg_end == excl[ex_i].lo) {
+          cur = (excl[ex_i].hi + 255u) & ~uintptr_t(255u);
+          continue;
+        }
+        break;
+      }
+
+      uint32_t chosen = UINT32_MAX;
+      uint64_t slot_bytes = 0ull;
+      if (!multi_cls) {
+        chosen = (n_cls_ == 1u) ? 0u : UINT32_MAX;
+        slot_bytes = max_ss;
+      } else {
+        bool any_weighted_fits = false;
+        for (uint32_t c = 0; c < n_cls_; ++c) {
+          if (cls_w[c] > 0ull && cls_ss[c] > 0ull && cls_ss[c] <= avail) {
+            any_weighted_fits = true;
+            break;
+          }
+        }
+        if (any_weighted_fits) {
+          uint32_t target = UINT32_MAX;
+          for (uint32_t c = 0; c < n_cls_; ++c) {
+            if (cls_w[c] == 0ull) continue;
+            deficit[c] += (int64_t)cls_w[c];
+            if (target == UINT32_MAX || deficit[c] > deficit[target] ||
+                (deficit[c] == deficit[target] && cls_ss[c] > cls_ss[target])) {
+              target = c;
+            }
+          }
+          if (target != UINT32_MAX && cls_ss[target] > 0ull && cls_ss[target] <= avail) {
+            chosen = target;
+          } else {
+            // Largest smaller weighted class that fits in the gap/tail before ex_lo or end.
+            for (uint32_t c = 0; c < n_cls_; ++c) {
+              if (cls_w[c] == 0ull || cls_ss[c] == 0ull || cls_ss[c] > avail) continue;
+              if (chosen == UINT32_MAX || cls_ss[c] > cls_ss[chosen] ||
+                  (cls_ss[c] == cls_ss[chosen] && deficit[c] > deficit[chosen])) {
+                chosen = c;
+              }
+            }
+          }
+          if (chosen != UINT32_MAX) deficit[chosen] -= (int64_t)w_sum;
+        }
+        if (chosen == UINT32_MAX) {
+          for (uint32_t c = 0; c < n_cls_; ++c) {
+            if (cls_ss[c] == 0ull || cls_ss[c] > avail) continue;
+            if (chosen == UINT32_MAX || cls_ss[c] > cls_ss[chosen]) chosen = c;
+          }
+        }
+        if (chosen == UINT32_MAX) break;
+        slot_bytes = cls_ss[chosen];
+      }
+
       Impl::LoanSlot ls;
       ls.ptr = reinterpret_cast<uint8_t*>(cur);
+      ls.bytes = slot_bytes;
+      ls.cls = chosen;
       if (hipEventCreateWithFlags(&ls.ev_copy, hipEventDisableTiming) != hipSuccess ||
           hipEventCreateWithFlags(&ls.ev_use, hipEventDisableTiming) != hipSuccess) {
         if (ls.ev_copy) (void)hipEventDestroy(ls.ev_copy);
         if (ls.ev_use) (void)hipEventDestroy(ls.ev_use);
+        event_oom = true;
         break;
       }
       I.loan_slots[dv].push_back(ls);
-      cur += ss;
+      cur += slot_bytes;
     }
   }
   ensure_loan_streams_and_stager();
   if (dv + 1 == R) {
     size_t tot_slots = 0;
-    for (const auto& v : I.loan_slots) tot_slots += v.size();
+    uint64_t tot_bytes = 0ull;
+    std::vector<size_t> tot_cls(n_cls_, 0u);
+    for (const auto& v : I.loan_slots) {
+      tot_slots += v.size();
+      for (const auto& ls : v) {
+        tot_bytes += ls.bytes ? ls.bytes : max_ss;
+        if (ls.cls < n_cls_) ++tot_cls[ls.cls];
+      }
+    }
     if (tot_slots > 0) {
-      aff::ui::err("vram loan: %zu slot(s) across %zu card(s) (%.1f MiB/card, %llu KiB/slot)\n",
-                   tot_slots, R,
-                   (double)I.loan_slots[0].size() * (double)ss / 1048576.0,
-                   (unsigned long long)(ss >> 10));
+      const double mib_per_card = (double)tot_bytes / (double)R / 1048576.0;
+      if (multi_cls) {
+        std::string cls_desc;
+        for (uint32_t c = 0; c < n_cls_; ++c) {
+          char buf[64];
+          std::snprintf(buf, sizeof(buf), "%sc%u=%zu@%lluKiB", c ? " " : "", c, tot_cls[c],
+                        (unsigned long long)(cls_ss[c] >> 10));
+          cls_desc += buf;
+        }
+        aff::ui::err("vram loan: %zu slot(s) across %zu card(s) (%.1f MiB/card, %s)\n",
+                     tot_slots, R, mib_per_card, cls_desc.c_str());
+      } else {
+        aff::ui::err("vram loan: %zu slot(s) across %zu card(s) (%.1f MiB/card, %llu KiB/slot)\n",
+                     tot_slots, R, mib_per_card, (unsigned long long)(max_ss >> 10));
+      }
     }
   }
   if (have_prev) (void)hipSetDevice(prev);
@@ -5053,12 +5377,29 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
   for (auto& ls : I.loan_slots[dv]) {
     if (ls.copying && ls.owner == idx) return true;
   }
+  const uint32_t want_cls = layer_class(layer);
+  const uint64_t ss = slot_stride(layer);
   Impl::LoanSlot* slot = nullptr;
   for (auto& ls : I.loan_slots[dv]) {
-    if (!ls.copying && !ls.published && !ls.pending_use_record) { slot = &ls; break; }
+    if (ls.copying || ls.published || ls.pending_use_record) continue;
+    const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
+    if (ls.cls == want_cls && lbytes >= ss) {
+      slot = &ls;
+      break;
+    }
+  }
+  if (!slot) {
+    uint64_t best_bytes = UINT64_MAX;
+    for (auto& ls : I.loan_slots[dv]) {
+      if (ls.copying || ls.published || ls.pending_use_record) continue;
+      const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
+      if (lbytes >= ss && lbytes < best_bytes) {
+        best_bytes = lbytes;
+        slot = &ls;
+      }
+    }
   }
   if (!slot) return false;
-  const uint64_t ss = slot_stride(layer);
   const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
   int prev = 0;
   const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
@@ -5122,6 +5463,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
       patch_dv.n = 0;
     };
     size_t n_free = 0;
+    uint64_t max_free_bytes = 0ull;
     for (auto& ls : I.loan_slots[dv]) {
       if (ls.copying) {
         if (ls.ev_copy && hipEventQuery(ls.ev_copy) == hipSuccess) {
@@ -5137,7 +5479,11 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
           }
         }
       }
-      if (!ls.copying && !ls.published) ++n_free;
+      if (!ls.copying && !ls.published && !ls.pending_use_record) {
+        ++n_free;
+        const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
+        if (lbytes > max_free_bytes) max_free_bytes = lbytes;
+      }
     }
     flush_dv();
 
@@ -5153,14 +5499,12 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
     const size_t min_free_slab = std::max<size_t>(2u, shadow_slots_ / 2u);
     if (free_slab_total < min_free_slab) continue;
     const bool yield_primary = sp_loan_yield_primary_enabled();
-    if (primary_copying && (yield_primary || n_free == 0u)) continue;
-
-    if (n_free > 0u) {
-      const uint32_t refill_stride = sp_loan_refill_stride();
-      if (refill_stride > 1u && (tick % refill_stride) != 0u) continue;
-    } else if ((tick & 31u) != 0u) {
-      continue;
-    }
+    const uint32_t refill_stride = sp_loan_refill_stride();
+    const bool do_admit = (n_free > 0u) && !(primary_copying && yield_primary) &&
+                          (refill_stride <= 1u || (tick % refill_stride) == 0u);
+    const bool evict_tick = !primary_copying && ((tick & 31u) == 0u);
+    const uint64_t prev_max_free_bytes = max_free_bytes;
+    if (!do_admit && !(evict_tick && prev_max_free_bytes < max_slot_stride_)) continue;
     if (!heat_.ready()) continue;
     const size_t burst_admit = sp_loan_burst_admit();
     const size_t kMaxAdmitPerTick =
@@ -5215,7 +5559,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
       refresh_loan_cand_cache();
       refreshed_this_tick = true;
     }
-    if (n_free > 0u) {
+    if (do_admit) {
       struct Cand { uint32_t idx; float h; };
       static thread_local std::vector<Cand> top_cands;
       auto gather_from_cache = [&] {
@@ -5227,70 +5571,114 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
           if (h > 0.0f) top_cands.push_back({idx, h});
         }
       };
+      auto admit_pass = [&] {
+        std::sort(top_cands.begin(), top_cands.end(),
+                  [](const Cand& a, const Cand& b) {
+                    if (a.h != b.h) return a.h > b.h;
+                    return a.idx < b.idx;
+                  });
+        for (size_t ci = 0; ci < top_cands.size() && issued < kMaxAdmitPerTick; ++ci) {
+          const uint32_t idx = top_cands[ci].idx;
+          const uint32_t l = idx / n_expert_, e = idx % n_expert_;
+          if (slot_stride(l) > max_free_bytes) continue;
+          if (loan_admit_slot(dv, l, e, mst)) ++issued;
+        }
+      };
       gather_from_cache();
-      if (top_cands.empty() && !need_refresh && !refreshed_this_tick &&
+      admit_pass();
+      if (issued == 0u && !need_refresh && !refreshed_this_tick &&
           (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
         refresh_loan_cand_cache();
         refreshed_this_tick = true;
         gather_from_cache();
+        admit_pass();
       }
-      const size_t want = std::min(std::min(n_free, kMaxAdmitPerTick), top_cands.size());
-      if (want > 0u) {
-        std::partial_sort(top_cands.begin(), top_cands.begin() + want, top_cands.end(),
-                          [](const Cand& a, const Cand& b) {
-                            if (a.h != b.h) return a.h > b.h;
-                            return a.idx < b.idx;
-                          });
-        for (size_t ci = 0; ci < want; ++ci) {
-          const uint32_t idx = top_cands[ci].idx;
-          const uint32_t l = idx / n_expert_, e = idx % n_expert_;
-          if (loan_admit_slot(dv, l, e, mst)) ++issued;
-        }
-      }
-    } else {
-      // Check if top un-loaned pooled expert beats coldest published loan slot by hysteresis.
-      Impl::LoanSlot* cold_slot = nullptr;
-      float cold_h = 1e30f;
+    }
+    if (evict_tick && prev_max_free_bytes < max_slot_stride_) {
+      // Per-class coldest published loan slot whose capacity fits a class-c candidate.
+      static thread_local std::vector<Impl::LoanSlot*> cold_exact, cold_compat;
+      static thread_local std::vector<float> cold_exact_h, cold_compat_h;
+      cold_exact.assign(n_cls_, nullptr);
+      cold_compat.assign(n_cls_, nullptr);
+      cold_exact_h.assign(n_cls_, 1e30f);
+      cold_compat_h.assign(n_cls_, 1e30f);
       for (auto& ls : I.loan_slots[dv]) {
         if (!ls.published || ls.owner >= n_total) continue;
         const float h = heat_.heat(ls.owner);
-        if (h < cold_h) { cold_h = h; cold_slot = &ls; }
+        const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
+        for (uint32_t c = 0; c < n_cls_; ++c) {
+          if (c >= cls_stride_.size() || lbytes < cls_stride_[c]) continue;
+          if (ls.cls == c) {
+            if (!cold_exact[c] || h < cold_exact_h[c]) {
+              cold_exact[c] = &ls;
+              cold_exact_h[c] = h;
+            }
+          }
+          const uint64_t cur_b =
+              cold_compat[c] ? (cold_compat[c]->bytes ? cold_compat[c]->bytes : max_slot_stride_)
+                             : UINT64_MAX;
+          const bool better =
+              !cold_compat[c] || h < cold_compat_h[c] ||
+              (h == cold_compat_h[c] &&
+               ((ls.cls == c) > (cold_compat[c]->cls == c) ||
+                ((ls.cls == c) == (cold_compat[c]->cls == c) && lbytes < cur_b)));
+          if (better) {
+            cold_compat[c] = &ls;
+            cold_compat_h[c] = h;
+          }
+        }
       }
-      if (cold_slot) {
-        uint32_t hot_idx = UINT32_MAX;
-        float hot_h = cold_h * ecfg_.heat.hysteresis + ecfg_.heat.min_gain;
-        auto scan_evict = [&] {
-          std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
-          for (uint32_t idx : I.loan_cand_cache[dv]) {
-            if (idx >= n_total || !is_loan_cand_unlocked(idx)) continue;
-            const float h = heat_.heat(idx);
-            if (h > 0.0f && h > hot_h) { hot_h = h; hot_idx = idx; }
+      uint32_t hot_idx = UINT32_MAX;
+      Impl::LoanSlot* cold_slot = nullptr;
+      float hot_h = 0.0f;
+      auto scan_evict = [&] {
+        std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
+        for (uint32_t idx : I.loan_cand_cache[dv]) {
+          if (idx >= n_total || !is_loan_cand_unlocked(idx)) continue;
+          const uint32_t l = idx / n_expert_;
+          if (slot_stride(l) <= prev_max_free_bytes) continue;
+          const uint32_t c = layer_class(l);
+          if (c >= n_cls_) continue;
+          const float h = heat_.heat(idx);
+          if (h <= 0.0f) continue;
+          Impl::LoanSlot* victim = nullptr;
+          if (cold_exact[c] &&
+              h > cold_exact_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
+            victim = cold_exact[c];
+          } else if (cold_compat[c] &&
+                     h > cold_compat_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
+            victim = cold_compat[c];
           }
-        };
+          if (victim && (hot_idx == UINT32_MAX || h > hot_h)) {
+            hot_h = h;
+            hot_idx = idx;
+            cold_slot = victim;
+          }
+        }
+      };
+      scan_evict();
+      if (hot_idx == UINT32_MAX && !need_refresh && !refreshed_this_tick &&
+          (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
+        refresh_loan_cand_cache();
+        refreshed_this_tick = true;
         scan_evict();
-        if (hot_idx == UINT32_MAX && !need_refresh && !refreshed_this_tick &&
-            (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
-          refresh_loan_cand_cache();
-          refreshed_this_tick = true;
-          scan_evict();
+      }
+      if (hot_idx != UINT32_MAX && cold_slot) {
+        const uint32_t old_idx = cold_slot->owner;
+        loan_addr_[dv * n_total + old_idx] = 0ull;
+        cold_slot->published = false;
+        cold_slot->owner = UINT32_MAX;
+        PlcPatch ep_dv;
+        publish_base_card(dv, old_idx, &ep_dv);
+        if (ep_dv.n && dv < plc_.size() && plc_[dv]) {
+          if (!plc_publish_hip(plc_[dv], ep_dv, cst)) std::abort();
         }
-        if (hot_idx != UINT32_MAX) {
-          const uint32_t old_idx = cold_slot->owner;
-          loan_addr_[dv * n_total + old_idx] = 0ull;
-          cold_slot->published = false;
-          cold_slot->owner = UINT32_MAX;
-          PlcPatch ep_dv;
-          publish_base_card(dv, old_idx, &ep_dv);
-          if (ep_dv.n && dv < plc_.size() && plc_[dv]) {
-            if (!plc_publish_hip(plc_[dv], ep_dv, cst)) std::abort();
-          }
-          if (cold_slot->ev_use) {
-            AFF_HIP_CHECK(hipEventRecord(cold_slot->ev_use, cst));
-            cold_slot->use_pending = true;
-          }
-          ++estats_.loan_evicts;
-          (void)loan_admit_slot(dv, hot_idx / n_expert_, hot_idx % n_expert_, mst);
+        if (cold_slot->ev_use) {
+          AFF_HIP_CHECK(hipEventRecord(cold_slot->ev_use, cst));
+          cold_slot->use_pending = true;
         }
+        ++estats_.loan_evicts;
+        (void)loan_admit_slot(dv, hot_idx / n_expert_, hot_idx % n_expert_, mst);
       }
     }
     for (const auto& ls : I.loan_slots[dv]) {
@@ -5382,8 +5770,8 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
   else std::fill(I.loan_need_barrier.begin(), I.loan_need_barrier.end(), 1u);
   if (!loan_any_active_) return;
   const size_t n_total = (size_t)n_layer_ * n_expert_;
-  const uint64_t ss = (max_slot_stride_ + 255ull) & ~255ull;
-  if (!ss) {
+  const uint64_t fallback_ss = (max_slot_stride_ + 255ull) & ~255ull;
+  if (!fallback_ss) {
     reclaim_vram_loan();
     return;
   }
@@ -5397,10 +5785,11 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
     const LoanRange* used = (dv < n_ranks && used_per_rank) ? used_per_rank[dv] : nullptr;
     const size_t cnt = (dv < n_ranks && counts_per_rank && used) ? counts_per_rank[dv] : 0u;
     if (!cnt) continue;
-    auto overlaps_used = [&](const uint8_t* ptr) -> bool {
-      if (!ptr) return false;
-      const uintptr_t la = reinterpret_cast<uintptr_t>(ptr);
-      const uintptr_t lb = la + ss;
+    auto overlaps_used = [&](const Impl::LoanSlot& ls) -> bool {
+      if (!ls.ptr) return false;
+      const uint64_t lbytes = ls.bytes ? ls.bytes : fallback_ss;
+      const uintptr_t la = reinterpret_cast<uintptr_t>(ls.ptr);
+      const uintptr_t lb = la + lbytes;
       for (size_t ui = 0; ui < cnt; ++ui) {
         if (!used[ui].ptr || !used[ui].bytes) continue;
         const uintptr_t ua = reinterpret_cast<uintptr_t>(used[ui].ptr);
@@ -5434,7 +5823,7 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
     };
     bool any_pub = false, any_state = false, any_copy = false;
     for (auto& ls : I.loan_slots[dv]) {
-      if (!overlaps_used(ls.ptr)) continue;
+      if (!overlaps_used(ls)) continue;
       const bool had_state =
           (ls.published || ls.copying || ls.use_pending || ls.pending_use_record ||
            ls.owner != UINT32_MAX);
@@ -5513,6 +5902,30 @@ bool StaticPlacement::is_resident_on_card(size_t dv, uint32_t idx) const {
   const uint64_t slot = (offset_of_[idx] - cls_base_[dv][c]) / ss;
   return slot < cls_active_slots_[dv][c] && slot < cls_slot_owner_[dv][c].size() &&
          cls_slot_owner_[dv][c][slot] == idx;
+}
+
+bool StaticPlacement::is_decode_vram_resident_all_cards(uint32_t idx) const {
+  if (idx >= device_of_.size()) return false;
+  if (device_of_[idx] >= 0) return true;
+  if (!sp_mover_skip_loaned_enabled()) return false;
+  const size_t R = devs_.size();
+  if (!R) return false;
+  const size_t n_total = (size_t)n_layer_ * n_expert_;
+  if (idx >= n_total) return false;
+  const bool check_bonus =
+      impl_ && !impl_->bonus_slab.empty() && bonus_off_.size() >= R * n_total;
+  std::unique_lock<std::mutex> lk;
+  if (check_bonus) lk = std::unique_lock<std::mutex>(impl_->bonus_mu);
+  for (size_t dv = 0; dv < R; ++dv) {
+    if (is_resident_on_card(dv, idx)) continue;
+    if (dv * n_total + idx < loan_addr_.size() && loan_addr_[dv * n_total + idx] != 0ull)
+      continue;
+    if (check_bonus && impl_->bonus_slab[dv] != nullptr &&
+        bonus_off_[dv * n_total + idx] != UINT64_MAX)
+      continue;
+    return false;
+  }
+  return true;
 }
 
 bool StaticPlacement::elastic_quiesce_mover(std::string* err) {

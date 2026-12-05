@@ -573,6 +573,7 @@ private:
   uint32_t n_cls_ = 0;
   std::vector<uint64_t> cls_stride_;
   std::vector<uint32_t> cls_shadow_;
+  uint64_t min_slot_stride_ = 0;
   uint64_t max_slot_stride_ = 0;
   uint64_t max_disk_stride_ = 0;
   // The intermediate width one card sees. Every caller passes the model's `moe_inter`; the split
@@ -723,6 +724,7 @@ private:
   mutable std::mutex elastic_mu_;
 
   bool is_resident_on_card(size_t dv, uint32_t idx) const;
+  bool is_decode_vram_resident_all_cards(uint32_t idx) const;
   bool elastic_quiesce_mover(std::string* err);
   bool elastic_publish_cards(const std::vector<std::pair<size_t, uint32_t>>& edits,
                              std::string* err);

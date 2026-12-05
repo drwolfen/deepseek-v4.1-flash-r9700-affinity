@@ -459,6 +459,80 @@ void test_set_tier_no_cooldown() {
   std::printf("PASS: test_set_tier_no_cooldown\n");
 }
 
+void test_demand_skip_loan_and_scaled_guard_cooldown() {
+  // 1. Default multi-class cooldown_steps=8 prevents immediate re-admission thrash.
+  {
+    ExpertHeat eh;
+    HeatParams p;
+    p.decay = 1.0f;
+    p.hysteresis = 1.25f;
+    p.min_gain = 1.5f;
+    p.cooldown_steps = 8u;
+    const uint32_t n_layer = 2u, n_expert = 4u;
+    eh.init(n_layer, n_expert, p);
+
+    eh.set_tier(0, ExpertTier::Vram);
+    eh.set_tier(1, ExpertTier::Vram);
+    eh.set_tier(2, ExpertTier::Pool);
+    eh.set_tier(3, ExpertTier::Pool);
+    eh.set_tier(4, ExpertTier::Vram);
+    eh.set_tier(5, ExpertTier::Vram);
+    eh.set_tier(6, ExpertTier::Pool);
+    eh.set_tier(7, ExpertTier::Pool);
+
+    const uint32_t e2 = 2u, c4 = 4u;
+    eh.observe(0, &e2, 1, &c4);
+    eh.note_missing(0, &e2, 1);
+    uint32_t prom = 0, dem = 0;
+    CHECK(eh.pick_demand(&prom, &dem));
+    CHECK(prom == 2u && dem < 4u);
+    eh.set_tier(prom, ExpertTier::Vram);
+    eh.set_tier(dem, ExpertTier::Pool);
+
+    const uint32_t orig_dem = dem;
+    const uint32_t dem_e = orig_dem % n_expert;
+    const uint32_t c10 = 10u;
+    for (uint32_t t = 0; t < p.cooldown_steps * n_layer - 1u; ++t) {
+      eh.observe(0, &dem_e, 1, &c10);
+      eh.note_missing(0, &dem_e, 1);
+      CHECK(!eh.pick_demand(&prom, &dem));
+    }
+    eh.observe(0, &dem_e, 1, &c10);
+    eh.note_missing(0, &dem_e, 1);
+    CHECK(eh.pick_demand(&prom, &dem));
+    CHECK(prom == orig_dem && dem != orig_dem);
+  }
+
+  // 2. Byte-scaled min_gain (1.48x for largest class) and skipping non-missing/VRAM hits.
+  {
+    ExpertHeat eh;
+    HeatParams p;
+    p.decay = 1.0f;
+    p.hysteresis = 1.25f;
+    p.min_gain = 1.5f * 1.48f;  // 2.22f
+    eh.init(/*n_layer=*/1u, /*n_expert=*/4u, p);
+
+    eh.set_tier(0, ExpertTier::Vram);
+    eh.set_tier(1, ExpertTier::Vram);  // e.g. VRAM/loan-resident
+    eh.set_tier(2, ExpertTier::Pool);
+    eh.set_tier(3, ExpertTier::Pool);
+
+    const uint32_t es[] = {1u, 2u, 3u};
+    const uint32_t cs[] = {10u, 2u, 3u};
+    eh.observe(0, es, 3u, cs);
+
+    // Even if VRAM-resident idx 1 is passed alongside pooled misses, pick_demand ignores it,
+    // refuses idx 2 (heat 2.0 < scaled min_gain 2.22), and promotes idx 3 (heat 3.0 >= 2.22).
+    eh.note_missing(0, es, 3u);
+    uint32_t prom = 0, dem = 0;
+    CHECK(eh.pick_demand(&prom, &dem));
+    CHECK(prom == 3u && dem == 0u);
+    CHECK(!eh.pick_demand(&prom, &dem));
+  }
+
+  std::printf("PASS: test_demand_skip_loan_and_scaled_guard_cooldown\n");
+}
+
 #ifdef AFF_WITH_RUST
 struct RustHeatParams {
   float decay;
@@ -648,6 +722,7 @@ int main() {
   test_pin_numa0_behavior();
   test_demand_append_dedup_and_clear();
   test_set_tier_no_cooldown();
+  test_demand_skip_loan_and_scaled_guard_cooldown();
 #ifdef AFF_WITH_RUST
   test_rust_expert_heat_differential_parity();
 #endif

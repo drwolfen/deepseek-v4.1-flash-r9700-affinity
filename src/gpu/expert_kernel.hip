@@ -981,6 +981,48 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
     }
 }
 
+// 8-byte XOR LDS swizzle for MXFP4 (`kEMxPitch = 64u`): 8 qwords/row gives two row-parity
+// phases (`row * 8 mod 16` in {0, 8}), so XORing `qcol` by `(row >> 1) & 7u` maps each 16-row
+// tile across all 32 banks with zero bank conflicts for both half-waves (`lanes 0..15`, `16..31`)
+// and saves 1-2.5 KiB LDS/CTA vs `kEPitch = 72`.
+constexpr uint32_t kEMxPitch = 64u;
+
+__device__ __forceinline__ uint32_t mxfp4_lds_off(uint32_t row, uint32_t k) {
+  return row * kEMxPitch + (((k >> 3) ^ ((row >> 1) & 7u)) << 3);
+}
+
+// Keep `lds` without `__restrict__` so under `kSingleA` the compiler preserves WAR ordering on `s_a`.
+__device__ __forceinline__ wmma::i2v load_efrag_mx(const uint8_t* lds, uint32_t row0,
+                                                   uint32_t k0, uint32_t lane) {
+  const uint32_t row = row0 + wmma::frag_c(lane);
+  const uint32_t k = k0 + wmma::frag_k0(lane);
+  const uint2 v = *(const uint2*)(lds + mxfp4_lds_off(row, k));
+  wmma::i2v f;
+  f[0] = (int)v.x;
+  f[1] = (int)v.y;
+  return f;
+}
+
+template <uint32_t NT, uint32_t MT>
+constexpr int expert_gemm_mxfp4_min_waves() {
+  if constexpr (kSingleAWanted) {
+    if constexpr (NT == 2u && MT == 2u) return 10;
+    if constexpr (NT == 4u && MT == 2u) return 7;
+    if constexpr (NT == 8u && MT == 1u) return 6;
+  }
+  return 1;
+}
+
+template <uint32_t NT, uint32_t MT>
+constexpr int expert_gemm_mxfp4_max_waves() {
+  if constexpr (kSingleAWanted) {
+    if constexpr (NT == 2u && MT == 2u) return 10;
+    if constexpr (NT == 4u && MT == 2u) return 7;
+    if constexpr (NT == 8u && MT == 1u) return 6;
+  }
+  return 16;
+}
+
 __device__ __forceinline__ float e8m0_to_f32(uint32_t e) {
   return __uint_as_float(e == 0u ? 0x00400000u : (e << 23));
 }
@@ -1012,6 +1054,10 @@ __device__ __forceinline__ void mxfp4_unpack_8(uint32_t w, uint32_t& q0, uint32_
 }
 
 template <uint32_t NT, uint32_t MT, bool TR = true, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_min_waves<NT, MT>()),
+                                   (expert_gemm_mxfp4_max_waves<NT, MT>()))))
+#endif
 __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
@@ -1033,7 +1079,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
   const uint32_t clean_ld = raw_ld & 0x7fffffffu;
   const uint32_t yld = clean_ld ? clean_ld : nt;
 
-  constexpr uint32_t kASz = kEM * kEPitch, kBSz = NT * 16 * kEPitch;
+  constexpr uint32_t kASz = kEM * kEMxPitch, kBSz = NT * 16 * kEMxPitch;
   constexpr uint32_t kLdsRest = 2u * kBSz + NT * 16u * 4u;
   constexpr bool kSingleA = kSingleAWanted &&
       kWgpLds / (kLdsRest + kASz + kEM * 2u) > kWgpLds / (kLdsRest + 2u * (kASz + kEM * 2u));
@@ -1062,7 +1108,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
   const uint32_t tok0 = wmma::frag_c(lane);
 
   constexpr bool kCacheXRow = (NT <= 4u);
-  constexpr bool kCompactLoop = (NT >= 8u && !TR);
+  constexpr bool kCompactLoop = (NT >= 8u);
   uint32_t xrow_off[kCacheXRow ? NT : 1u];
   if constexpr (kCacheXRow) {
 #pragma unroll
@@ -1076,9 +1122,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
   const aff::gfx12_rsrc_t rsrc_d = aff::make_gfx12_rsrc(data);
   const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
   constexpr bool kWide = (kETPR == 1u);
-  // Only keep A prefetch registers live across WMMA for narrow NT<=2 tiles; wider NT>=4 tiles
-  // already saturate out[][] VGPRs and spill if 9 PrefMxfp4A registers stay live across mma_half.
-  constexpr bool kPrefA = kSingleA && (NT <= 2u);
+  constexpr bool kPrefA = kSingleA && ((NT <= 2u) || (NT == 4u && TR));
   struct PrefMxfp4A {
     uint32_t w0, w1, w2, w3, w4, w5, w6, w7, sc16;
   };
@@ -1145,33 +1189,33 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     if (row < rows) {
       uint32_t q0, q1;
       mxfp4_unpack_8(p.w0, q0, q1);
-      *(uint2*)(s_a + sm * kEPitch + kbase + 0u) = make_uint2(q0, q1);
+      *(uint2*)(s_a + mxfp4_lds_off(sm, kbase + 0u)) = make_uint2(q0, q1);
       mxfp4_unpack_8(p.w1, q0, q1);
-      *(uint2*)(s_a + sm * kEPitch + kbase + 8u) = make_uint2(q0, q1);
+      *(uint2*)(s_a + mxfp4_lds_off(sm, kbase + 8u)) = make_uint2(q0, q1);
       mxfp4_unpack_8(p.w2, q0, q1);
-      *(uint2*)(s_a + sm * kEPitch + kbase + 16u) = make_uint2(q0, q1);
+      *(uint2*)(s_a + mxfp4_lds_off(sm, kbase + 16u)) = make_uint2(q0, q1);
       mxfp4_unpack_8(p.w3, q0, q1);
-      *(uint2*)(s_a + sm * kEPitch + kbase + 24u) = make_uint2(q0, q1);
+      *(uint2*)(s_a + mxfp4_lds_off(sm, kbase + 24u)) = make_uint2(q0, q1);
       if constexpr (kWide) {
         mxfp4_unpack_8(p.w4, q0, q1);
-        *(uint2*)(s_a + sm * kEPitch + 32u) = make_uint2(q0, q1);
+        *(uint2*)(s_a + mxfp4_lds_off(sm, 32u)) = make_uint2(q0, q1);
         mxfp4_unpack_8(p.w5, q0, q1);
-        *(uint2*)(s_a + sm * kEPitch + 40u) = make_uint2(q0, q1);
+        *(uint2*)(s_a + mxfp4_lds_off(sm, 40u)) = make_uint2(q0, q1);
         mxfp4_unpack_8(p.w6, q0, q1);
-        *(uint2*)(s_a + sm * kEPitch + 48u) = make_uint2(q0, q1);
+        *(uint2*)(s_a + mxfp4_lds_off(sm, 48u)) = make_uint2(q0, q1);
         mxfp4_unpack_8(p.w7, q0, q1);
-        *(uint2*)(s_a + sm * kEPitch + 56u) = make_uint2(q0, q1);
+        *(uint2*)(s_a + mxfp4_lds_off(sm, 56u)) = make_uint2(q0, q1);
       }
       if (half_idx == 0u) s_sc[sm] = (uint16_t)p.sc16;
     } else {
       const uint2 z2 = make_uint2(0u, 0u);
 #pragma unroll
       for (uint32_t g = 0; g < 4u; ++g)
-        *(uint2*)(s_a + sm * kEPitch + kbase + g * 8u) = z2;
+        *(uint2*)(s_a + mxfp4_lds_off(sm, kbase + g * 8u)) = z2;
       if constexpr (kWide) {
 #pragma unroll
         for (uint32_t g = 0; g < 4u; ++g)
-          *(uint2*)(s_a + sm * kEPitch + 32u + g * 8u) = z2;
+          *(uint2*)(s_a + mxfp4_lds_off(sm, 32u + g * 8u)) = z2;
       }
       if (half_idx == 0u) s_sc[sm] = 0u;
     }
@@ -1197,7 +1241,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
 #pragma unroll
       for (uint32_t g = 0; g < 4; ++g) {
         const uint32_t k = sk + g * 8;
-        *(uint2*)(s_b + sn * kEPitch + k) = gr[g];
+        *(uint2*)(s_b + mxfp4_lds_off(sn, k)) = gr[g];
       }
     };
     if constexpr (kCompactLoop) {
@@ -1208,12 +1252,29 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     }
   };
 
+  auto prefetch_a_cg = [&](uint32_t col) {
+    if constexpr (TR) {
+      if (col < cols) {
+        const uint32_t w_row = m0 + wave_uniform(wave) * (kEM / 4u);
+        if (w_row < rows) {
+          const size_t gn = (size_t)(col / kEK) * rows + w_row;
+          constexpr uint32_t kWavePrefBytes = (kEM / 4u) * 32u;
+          constexpr int cl = (int)((kWavePrefBytes + 63u) >> 6);
+          s_prefetch_data_u(data + gn * 32u, cl > 31 ? 31 : (cl > 0 ? cl : 1));
+        }
+      }
+    }
+  };
+
   aff::lds_barrier();
   stage_a(0, 0);
+  prefetch_a_cg(kEK);
   stage_b(0, 0);
 
   const wmma::f8v zero8 = wmma::acc_zero();
-  constexpr uint32_t kJG = (NT == 2u) ? 2u : 1u;
+  constexpr uint32_t kJG = (NT == 2u || NT == 8u) ? 2u : 1u;
+  constexpr bool kHoistSc = (NT > kJG);
+  constexpr bool kHoistAf = (NT >= 4u);
   auto mma_half = [&](uint32_t buf, uint32_t kb, const float (&xs_cur)[kCacheXRow ? NT : 1u]) {
     const uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
     const uint16_t* const s_sc = s_sc_all + (size_t)(kSingleA ? 0u : buf) * kEM;
@@ -1227,73 +1288,89 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
         }
       }
     };
-    auto mma_slice = [&](uint32_t j0, uint32_t h32, const float (&xs_loc)[kJG]) {
-      wmma::f8v acc[MT][kJG];
+    auto mma_h32 = [&](uint32_t h32) {
+      float w_sc[kHoistSc ? MT : 1u][kHoistSc ? 8u : 1u];
+      if constexpr (kHoistSc) {
 #pragma unroll
-      for (uint32_t kk = 0; kk < 2u; ++kk) {
-        const uint32_t ks = h32 * 32u + kk * 16u;
-        wmma::i2v af[MT];
+        for (uint32_t i = 0; i < MT; ++i) {
+          const uint32_t sc_base = (wave * MT + i) * 16u + (lane >> 4) * 8u;
 #pragma unroll
-        for (uint32_t i = 0; i < MT; ++i)
-          af[i] = load_efrag(s_a, (wave * MT + i) * 16u, ks, lane);
-#pragma unroll
-        for (uint32_t jj = 0; jj < kJG; ++jj) {
-          const wmma::i2v bf = load_efrag(s_b, (j0 + jj) * 16u, ks, lane);
-#pragma unroll
-          for (uint32_t i = 0; i < MT; ++i)
-            acc[i][jj] = wmma::mma_fp8(af[i], bf, kk == 0u ? zero8 : acc[i][jj]);
+          for (uint32_t q = 0; q < 8u; ++q) {
+            const uint32_t sc16 = s_sc[sc_base + q];
+            const uint32_t e = h32 == 0u ? (sc16 & 0xFFu) : (sc16 >> 8);
+            w_sc[i][q] = e8m0_to_f32(e);
+          }
         }
       }
+      wmma::i2v af_h[kHoistAf ? MT : 1u][kHoistAf ? 2u : 1u];
+      if constexpr (kHoistAf) {
 #pragma unroll
-      for (uint32_t i = 0; i < MT; ++i) {
-        const uint32_t sc_base = (wave * MT + i) * 16u + (lane >> 4) * 8u;
+        for (uint32_t kk = 0; kk < 2u; ++kk) {
+          const uint32_t ks = h32 * 32u + kk * 16u;
 #pragma unroll
-        for (uint32_t q = 0; q < 8u; ++q) {
-          const uint32_t sc16 = s_sc[sc_base + q];
-          const uint32_t e = h32 == 0u ? (sc16 & 0xFFu) : (sc16 >> 8);
-          const float w_sc = e8m0_to_f32(e);
+          for (uint32_t i = 0; i < MT; ++i)
+            af_h[i][kk] = load_efrag_mx(s_a, (wave * MT + i) * 16u, ks, lane);
+        }
+      }
+      // Always unroll `j0` so `out[MT][NT]` stays register-resident with zero scratch.
+#pragma unroll
+      for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
+        float xs_loc[kJG];
+        load_xs(j0, xs_loc);
+        wmma::f8v acc[MT][kJG];
+#pragma unroll
+        for (uint32_t kk = 0; kk < 2u; ++kk) {
+          const uint32_t ks = h32 * 32u + kk * 16u;
+          wmma::i2v af_loc[MT];
+          if constexpr (!kHoistAf) {
+#pragma unroll
+            for (uint32_t i = 0; i < MT; ++i)
+              af_loc[i] = load_efrag_mx(s_a, (wave * MT + i) * 16u, ks, lane);
+          }
 #pragma unroll
           for (uint32_t jj = 0; jj < kJG; ++jj) {
-            const float xsv = kCacheXRow ? xs_cur[j0 + jj] : xs_loc[jj];
-            const float s = w_sc * xsv;
-            out[i][j0 + jj][q] = __builtin_fmaf(acc[i][jj][q], s, out[i][j0 + jj][q]);
+            const wmma::i2v bf = load_efrag_mx(s_b, (j0 + jj) * 16u, ks, lane);
+#pragma unroll
+            for (uint32_t i = 0; i < MT; ++i) {
+              const wmma::i2v af_cur = kHoistAf ? af_h[i][kk] : af_loc[i];
+              acc[i][jj] = wmma::mma_fp8(af_cur, bf, kk == 0u ? zero8 : acc[i][jj]);
+            }
+          }
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < MT; ++i) {
+          const uint32_t sc_base = (wave * MT + i) * 16u + (lane >> 4) * 8u;
+#pragma unroll
+          for (uint32_t q = 0; q < 8u; ++q) {
+            float ws;
+            if constexpr (kHoistSc) {
+              ws = w_sc[i][q];
+            } else {
+              const uint32_t sc16 = s_sc[sc_base + q];
+              const uint32_t e = h32 == 0u ? (sc16 & 0xFFu) : (sc16 >> 8);
+              ws = e8m0_to_f32(e);
+            }
+#pragma unroll
+            for (uint32_t jj = 0; jj < kJG; ++jj) {
+              const float xsv = kCacheXRow ? xs_cur[j0 + jj] : xs_loc[jj];
+              const float s = ws * xsv;
+              out[i][j0 + jj][q] = __builtin_fmaf(acc[i][jj][q], s, out[i][j0 + jj][q]);
+            }
           }
         }
       }
     };
     if constexpr (kCompactLoop) {
 #pragma unroll 1
-      for (uint32_t h32 = 0; h32 < 2u; ++h32) {
-#pragma unroll
-        for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
-          float xs_loc[kJG];
-          load_xs(j0, xs_loc);
-          mma_slice(j0, h32, xs_loc);
-        }
-      }
+      for (uint32_t h32 = 0; h32 < 2u; ++h32) mma_h32(h32);
     } else {
 #pragma unroll
-      for (uint32_t j0 = 0; j0 < NT; j0 += kJG) {
-        float xs_loc[kJG];
-        load_xs(j0, xs_loc);
-#pragma unroll
-        for (uint32_t h32 = 0; h32 < 2u; ++h32) mma_slice(j0, h32, xs_loc);
-      }
+      for (uint32_t h32 = 0; h32 < 2u; ++h32) mma_h32(h32);
     }
   };
 
   for (uint32_t c0 = 0; c0 < cols; c0 += 128) {
-    if constexpr (TR) {
-      if (c0 + 128 < cols) {
-        const uint32_t w_row = m0 + wave_uniform(wave) * (kEM / 4u);
-        if (w_row < rows) {
-          const size_t gn = (size_t)((c0 + 128u) / kEK) * rows + w_row;
-          constexpr uint32_t kWavePrefBytes = (kEM / 4u) * 32u;
-          constexpr int cl = (int)((kWavePrefBytes + 63u) >> 6);
-          s_prefetch_data_u(data + gn * 32u, cl > 31 ? 31 : (cl > 0 ? cl : 1));
-        }
-      }
-    }
+    prefetch_a_cg(c0 + 128u);
     aff::lds_barrier();
     const uint32_t kb = c0 >> 7;
     float xs_cur[kCacheXRow ? NT : 1u];
@@ -1312,6 +1389,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
     if (c0 + kEK < cols) {
       if constexpr (kPrefA) decode_store_a(1, p1);
       else if constexpr (kSingleA) stage_a(1, c0 + kEK);
+      prefetch_a_cg(c0 + 128u + kEK);
       aff::lds_barrier();
       PrefMxfp4A p0{};
       if (c0 + 128 < cols) {
@@ -1338,6 +1416,262 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_wmma_kernel(
 #pragma unroll
       for (uint32_t j = 0; j < NT; ++j) {
         const uint32_t t = tok0 + j * 16;
+        if (t >= nt) continue;
+        const float v = out[i][j][q] * wscale;
+        if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
+        else        ((AFF_GLOBAL float*)y)[(size_t)row * yld + t] = v;
+      }
+    }
+}
+
+// Bank-conflict-free 32B-pitch LDS swizzle for register-direct preshuffled MXFP4 B staging.
+__device__ __forceinline__ uint32_t mxfp4_sb_lds_off(uint32_t row, uint32_t k32) {
+  return row * 32u + (((k32 >> 3) ^ ((row >> 2) & 3u)) << 3);
+}
+
+// Keep `lds` without `__restrict__` so the compiler preserves WAR ordering across s_b double-buffering.
+__device__ __forceinline__ wmma::i2v load_efrag_mx_sb(const uint8_t* lds, uint32_t row0,
+                                                      uint32_t k0, uint32_t lane) {
+  const uint32_t row = row0 + wmma::frag_c(lane);
+  const uint32_t k32 = k0 + wmma::frag_k0(lane);
+  const uint2 v = *(const uint2*)(lds + mxfp4_sb_lds_off(row, k32));
+  wmma::i2v f;
+  f[0] = (int)v.x;
+  f[1] = (int)v.y;
+  return f;
+}
+
+template <uint32_t NT, uint32_t MT>
+constexpr int expert_gemm_mxfp4_ps_min_waves() {
+  if constexpr (NT == 2u && MT == 2u) return 10;
+  if constexpr (NT == 4u && MT == 2u) return 8;
+  if constexpr (NT == 8u && MT == 1u) return 8;
+  return 1;
+}
+
+template <uint32_t NT, uint32_t MT>
+constexpr int expert_gemm_mxfp4_ps_max_waves() {
+  if constexpr (NT == 2u && MT == 2u) return 12;
+  if constexpr (NT == 4u && MT == 2u) return 12;
+  if constexpr (NT == 8u && MT == 1u) return 12;
+  return 16;
+}
+
+template <uint32_t NT, uint32_t MT, bool BUF_V2 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<NT, MT>()),
+                                   (expert_gemm_mxfp4_ps_max_waves<NT, MT>()))))
+#endif
+__global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
+    const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u) {
+  constexpr uint32_t kEM = kEWaves * MT * 16u;
+  const ExpertTile tile = (tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y];
+  if (!tile.nt || !rows || !cols) return;
+  const uint8_t* __restrict__ data = tile.data;
+  const uint8_t* __restrict__ fields = tile.fields;
+  const uint32_t* __restrict__ tok = tile.tok;
+  void* __restrict__ y = tile.y;
+  const uint32_t nt = tile.nt;
+  const uint32_t raw_ld = tile.ld;
+  const bool cache_pooled =
+      (allow_cache_pooled != 0u) && ((raw_ld & 0x80000000u) != 0u);
+  const uint32_t clean_ld = raw_ld & 0x7fffffffu;
+  const uint32_t yld = clean_ld ? clean_ld : nt;
+
+  // Zero s_a, zero s_sc LDS: only double-buffered 32B-pitch s_b and s_tok.
+  constexpr uint32_t kBSz = NT * 16u * 32u;
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[NT * 16u];
+
+  const uint32_t tid = threadIdx.x, lane = tid & (kWave - 1u), wave = tid / kWave;
+  const uint32_t m0 = blockIdx.x * kEM;
+  const uint32_t rt_cnt = rows >> 4;
+  const uint32_t wave_rt0 = wave_uniform((m0 >> 4) + wave * MT);
+  const uint32_t sc_cols = (cols + 127u) >> 7;
+  const uint32_t tok0 = wmma::frag_c(lane);
+
+  for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
+    s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+  }
+
+  wmma::f8v out[MT][NT];
+#pragma unroll
+  for (uint32_t i = 0; i < MT; ++i)
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) out[i][j] = wmma::acc_zero();
+
+  constexpr bool kCacheXRow = (NT <= 4u);
+  constexpr bool kCompactLoop = (NT >= 8u);
+  uint32_t xrow_off[kCacheXRow ? NT : 1u];
+  if constexpr (kCacheXRow) {
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+      const uint32_t t = tok0 + j * 16u;
+      xrow_off[j] = (t < nt) ? (tok ? as_global(tok)[t] : t) * sc_cols : 0u;
+    }
+  }
+
+  const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
+  const aff::gfx12_rsrc_t rsrc_d = aff::make_gfx12_rsrc(data);
+  const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
+
+  struct PrefPsA {
+    uint2 d;
+    uint2 sc;
+  };
+
+  auto load_a_regs_mode = [&](uint32_t c32, PrefPsA (&pa)[MT], auto cache_tag) {
+    constexpr bool kCachePooled = decltype(cache_tag)::value;
+    constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+    constexpr int kThFields = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNtHt;
+    const uint32_t g = c32 >> 6;
+    const uint32_t h32 = (c32 >> 5) & 1u;
+#pragma unroll
+    for (uint32_t i = 0; i < MT; ++i) {
+      const uint32_t rt = wave_rt0 + i;
+      if (rt < rt_cnt) {
+        const size_t blk = ((size_t)g * rt_cnt + rt) * 2u + h32;
+        if constexpr (BUF_V2) {
+          const uint32_t doff = (uint32_t)(blk * 256u + (size_t)lane * 8u);
+          const uint32_t foff = (uint32_t)(blk * 16u + (size_t)(lane >> 4) * 8u);
+          pa[i].d = aff::buf_load_u32x2<kThData>(rsrc_d, doff);
+          pa[i].sc = aff::buf_load_u32x2<kThFields>(rsrc_f, foff);
+        } else {
+          const size_t doff = blk * 256u + (size_t)lane * 8u;
+          const size_t foff = blk * 16u + (size_t)(lane >> 4) * 8u;
+          pa[i].d = aff::load_uint2_nt<!kCachePooled>(as_global(data + doff));
+          pa[i].sc = aff::load_uint2_nt<!kCachePooled>(as_global(fields + foff));
+        }
+      } else {
+        pa[i].d = make_uint2(0u, 0u);
+        pa[i].sc = make_uint2(0u, 0u);
+      }
+    }
+  };
+
+  auto load_a_regs = [&](uint32_t c32, PrefPsA (&pa)[MT]) {
+    if (cp_u) load_a_regs_mode(c32, pa, std::true_type{});
+    else      load_a_regs_mode(c32, pa, std::false_type{});
+  };
+
+  auto stage_b = [&](uint32_t buf, uint32_t c32) {
+    uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    auto copy_b16 = [&](uint32_t idx) {
+      const uint32_t sn = idx >> 1, sk = (idx & 1u) * 16u;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (sn < nt) {
+        const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c32 + sk);
+        v = *(const AFF_GLOBAL uint4*)p;
+      }
+      *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 0u)) = make_uint2(v.x, v.y);
+      *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 8u)) = make_uint2(v.z, v.w);
+    };
+    if constexpr (kCompactLoop) {
+#pragma unroll 1
+      for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
+    } else {
+      for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
+    }
+  };
+
+  const wmma::f8v zero8 = wmma::acc_zero();
+  auto mma_step = [&](uint32_t buf, uint32_t kb, const PrefPsA (&pa)[MT],
+                      const float (&xs_cur)[kCacheXRow ? NT : 1u]) {
+    const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    wmma::i2v af[MT][2];
+#pragma unroll
+    for (uint32_t i = 0; i < MT; ++i) {
+      uint32_t q0, q1;
+      mxfp4_unpack_8(pa[i].d.x, q0, q1);
+      af[i][0][0] = (int)q0;
+      af[i][0][1] = (int)q1;
+      mxfp4_unpack_8(pa[i].d.y, q0, q1);
+      af[i][1][0] = (int)q0;
+      af[i][1][1] = (int)q1;
+    }
+    // Always unroll j (kJG = 1) so out[MT][NT] stays register-resident with zero scratch.
+    // Chain each j iteration through an empty SGPR+memory fence so LLVM finishes the FMA fold
+    // (freeing acc[MT] and bf) before starting the next j's LDS/WMMA chain.
+    [[maybe_unused]] uint32_t seq_sgpr = 0u;
+#pragma unroll
+    for (uint32_t j = 0; j < NT; ++j) {
+      float xsv;
+      if constexpr (kCacheXRow) {
+        xsv = xs_cur[j];
+      } else {
+        const uint32_t t = tok0 + j * 16u;
+        xsv = (t < nt) ? as_global(xs)[(size_t)s_tok[t] * sc_cols + kb] : 0.0f;
+      }
+      wmma::f8v acc[MT];
+#pragma unroll
+      for (uint32_t kk = 0; kk < 2u; ++kk) {
+        const wmma::i2v bf = load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
+#pragma unroll
+        for (uint32_t i = 0; i < MT; ++i) {
+          acc[i] = wmma::mma_fp8(af[i][kk], bf, kk == 0u ? zero8 : acc[i]);
+        }
+      }
+#pragma unroll
+      for (uint32_t i = 0; i < MT; ++i) {
+        const uint2 sc2 = pa[i].sc;
+#pragma unroll
+        for (uint32_t q = 0; q < 8u; ++q) {
+          const uint32_t w4 = (q < 4u) ? sc2.x : sc2.y;
+          const uint32_t e = (w4 >> ((q & 3u) * 8u)) & 0xFFu;
+          const float ws = e8m0_to_f32(e);
+          const float s = ws * xsv;
+          out[i][j][q] = __builtin_fmaf(acc[i][q], s, out[i][j][q]);
+        }
+      }
+      if constexpr (NT >= 2u) {
+        if constexpr (MT == 1u) {
+          asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]) : "memory");
+        } else {
+          asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]), "v"(out[1][j]) : "memory");
+        }
+      }
+    }
+  };
+
+  aff::lds_barrier();
+  PrefPsA pa[MT];
+  load_a_regs(0u, pa);
+  stage_b(0u, 0u);
+
+  float xs_cur[kCacheXRow ? NT : 1u];
+#pragma unroll 1
+  for (uint32_t c64 = 0u; c64 < cols; c64 += 64u) {
+    const uint32_t kb = c64 >> 7;
+    if constexpr (kCacheXRow) {
+      if ((c64 & 64u) == 0u) {
+#pragma unroll
+        for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+      }
+    }
+    aff::lds_barrier();
+    PrefPsA pa1[MT];
+    load_a_regs(c64 + 32u, pa1);
+    stage_b(1u, c64 + 32u);
+    mma_step(0u, kb, pa, xs_cur);
+    aff::lds_barrier();
+    if (c64 + 64u < cols) {
+      load_a_regs(c64 + 64u, pa);
+      stage_b(0u, c64 + 64u);
+    }
+    mma_step(1u, kb, pa1, xs_cur);
+  }
+
+#pragma unroll
+  for (uint32_t i = 0; i < MT; ++i)
+#pragma unroll
+    for (uint32_t q = 0; q < 8u; ++q) {
+      const uint32_t row = m0 + (wave * MT + i) * 16u + wmma::acc_row(lane, q);
+      if (row >= rows) continue;
+#pragma unroll
+      for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t t = tok0 + j * 16u;
         if (t >= nt) continue;
         const float v = out[i][j][q] * wscale;
         if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
@@ -3611,17 +3945,18 @@ void expert_gemv_hip(const DeviceMatrix& m, const float* cb, const float* x, flo
 
 void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* w, uint8_t* out,
                              float* scales, uint32_t dim, uint32_t total, float limit,
-                             void* stream) {
+                             void* stream, bool allow_hadamard) {
   if (!dim || !total) return;
   // Enough bands to keep every CU busy when the slot axis alone cannot: ~64 blocks, capped at the
   // band count. A prefill chunk already has more than that along the slot axis and takes gy = 1.
   const uint32_t slot_blocks = (total + kSQTok - 1) / kSQTok;
   const uint32_t bands = dim >> 7;
   const uint32_t gy = bands ? std::min(bands, std::max(1u, 64u / std::max(1u, slot_blocks))) : 1u;
-  const bool had = AFF_CACHED_ENV_BOOL(hadamard_rot, [] {
+  const bool had_env = AFF_CACHED_ENV_BOOL(hadamard_rot, [] {
     const char* had_s = std::getenv("AFF_HADAMARD_ROT");
     return had_s && *had_s && *had_s != '0';
   }());
+  const bool had = allow_hadamard && had_env;
   const bool had_dpp = AFF_CACHED_ENV_BOOL(expert_had32_dpp, [] {
     const char* dpp_s = std::getenv("AFF_EXPERT_HAD32_DPP");
     return !(dpp_s && dpp_s[0] == '0' && dpp_s[1] == '\0');
@@ -3704,6 +4039,29 @@ bool expert_planes_are_colgroup_major() { return g_colgroup_major != 0; }
 
 void expert_set_plane_layout_colgroup(bool on) { g_colgroup_major = on ? 1 : 0; }
 
+static int g_mxfp4_preshuffle_mode = -1;
+
+bool expert_mxfp4_preshuffle_enabled() {
+  if (g_mxfp4_preshuffle_mode >= 0) return g_mxfp4_preshuffle_mode != 0;
+  return AFF_CACHED_ENV_BOOL(mxfp4_preshuffle, [] {
+    const char* s = std::getenv("AFF_MXFP4_PRESHUFFLE");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+void expert_set_mxfp4_preshuffle(int mode) {
+  if (mode < 0) g_mxfp4_preshuffle_mode = -1;
+  else g_mxfp4_preshuffle_mode = (mode != 0) ? 1 : 0;
+}
+
+bool expert_mxfp4_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant,
+                                    uint32_t row_parts) {
+  if (!row_parts) row_parts = 1u;
+  return expert_mxfp4_preshuffle_enabled() &&
+         quant == (uint32_t)AFF_MXFP4 && (cols % 64ull == 0ull) &&
+         (rows % (16ull * (uint64_t)row_parts) == 0ull);
+}
+
 // ---- the wire format -------------------------------------------------------------------------
 //
 // Which of the five decode paths the packed codes are. Unlike the plane layout this is NOT a
@@ -3775,9 +4133,10 @@ inline size_t plane_fields(uint64_t rows, uint64_t cols, uint32_t quant) {
 inline uint32_t align256(size_t v) { return (uint32_t)((v + 255) & ~(size_t)255); }
 } // namespace
 
-void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fields,
-                                 uint8_t* dst_codes, uint8_t* dst_fields,
-                                 uint32_t rows, uint32_t cols, uint32_t quant) {
+namespace {
+void colgroup_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fields,
+                                  uint8_t* dst_codes, uint8_t* dst_fields,
+                                  uint32_t rows, uint32_t cols, uint32_t quant) {
   // A column group is kEK=64 columns: 20 code + 3 field bytes for Q2, 32 data + 2 scale bytes for MXFP4.
   const ExpertPlaneGeom pg = expert_plane_geom(cols, quant);
   const uint32_t ng = cols / kEK;
@@ -3790,6 +4149,47 @@ void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fi
       std::memcpy(dst_fields + ((size_t)g * rows + r) * pg.fg,
                   src_fields + (size_t)r * pg.fbr + (size_t)g * pg.fg, pg.fg);
     }
+}
+
+void mxfp4_preshuffle_plane_host(const uint8_t* src_data, const uint8_t* src_scales,
+                                 uint8_t* dst_data, uint8_t* dst_scales,
+                                 uint32_t rows, uint32_t cols) {
+  const uint32_t ng = cols / kEK;
+  const uint32_t rt_cnt = rows / 16u;
+  const size_t cbr = cols / 2u;
+  const size_t fbr = cols / 32u;
+  for (uint32_t g = 0; g < ng; ++g) {
+    for (uint32_t rt = 0; rt < rt_cnt; ++rt) {
+      for (uint32_t h32 = 0; h32 < 2u; ++h32) {
+        const size_t blk = ((size_t)g * rt_cnt + rt) * 2u + h32;
+        uint8_t* const out_d = dst_data + blk * 256u;
+        uint8_t* const out_s = dst_scales + blk * 16u;
+        for (uint32_t lane = 0; lane < 32u; ++lane) {
+          const uint32_t m_lane = lane & 15u;
+          const uint32_t h = lane >> 4;
+          const uint32_t r = rt * 16u + m_lane;
+          const uint8_t* const sp =
+              src_data + (size_t)r * cbr + (size_t)g * 32u + (size_t)h32 * 16u;
+          std::memcpy(out_d + (size_t)lane * 8u, sp + (size_t)h * 4u, 4u);
+          std::memcpy(out_d + (size_t)lane * 8u + 4u, sp + 8u + (size_t)h * 4u, 4u);
+          if (h == 0u) {
+            out_s[m_lane] = src_scales[(size_t)r * fbr + (size_t)g * 2u + h32];
+          }
+        }
+      }
+    }
+  }
+}
+} // namespace
+
+void expert_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_fields,
+                                 uint8_t* dst_codes, uint8_t* dst_fields,
+                                 uint32_t rows, uint32_t cols, uint32_t quant) {
+  if (expert_mxfp4_plane_preshuffled(rows, cols, quant, 1u)) {
+    mxfp4_preshuffle_plane_host(src_codes, src_fields, dst_codes, dst_fields, rows, cols);
+    return;
+  }
+  colgroup_transpose_plane_host(src_codes, src_fields, dst_codes, dst_fields, rows, cols, quant);
 }
 
 bool expert_shard_layout(const AffLayerDesc& L, uint32_t parts, ExpertShardLayout* out) {
@@ -3883,15 +4283,43 @@ size_t expert_shard_check_host(const uint8_t* raw, const AffLayerDesc& L,
     // Where this shard's (group, row) sits in the ORIGINAL logical matrix.
     const uint32_t row0 = (i == 2) ? 0 : part * rs;
     const uint32_t grp0 = (i == 2) ? part * ngs : 0;
-    for (uint32_t g = 0; g < ngs; ++g)
-      for (uint32_t r = 0; r < rs; ++r) {
-        const uint8_t* ec = raw + ms[i]->data_off + (size_t)(row0 + r) * pg.cbr + (size_t)(grp0 + g) * pg.cg;
-        const uint8_t* ef = raw + ms[i]->scale_off + (size_t)(row0 + r) * pg.fbr + (size_t)(grp0 + g) * pg.fg;
-        const uint8_t* ac = shard + S.data_off[i] + ((size_t)g * rs + r) * pg.cg;
-        const uint8_t* af = shard + S.scale_off[i] + ((size_t)g * rs + r) * pg.fg;
-        if (std::memcmp(ec, ac, pg.cg)) ++bad;
-        if (std::memcmp(ef, af, pg.fg)) ++bad;
+    if (expert_mxfp4_plane_preshuffled(rs, S.cols[i], ms[i]->quant, 1u)) {
+      const uint32_t rt_cnt = rs / 16u;
+      for (uint32_t g = 0; g < ngs; ++g) {
+        const uint32_t g_orig = grp0 + g;
+        for (uint32_t rt = 0; rt < rt_cnt; ++rt) {
+          for (uint32_t h32 = 0; h32 < 2u; ++h32) {
+            const size_t blk = ((size_t)g * rt_cnt + rt) * 2u + h32;
+            const uint8_t* const ac_blk = shard + S.data_off[i] + blk * 256u;
+            const uint8_t* const af_blk = shard + S.scale_off[i] + blk * 16u;
+            for (uint32_t lane = 0; lane < 32u; ++lane) {
+              const uint32_t m_lane = lane & 15u;
+              const uint32_t h = lane >> 4;
+              const uint32_t r_orig = row0 + rt * 16u + m_lane;
+              const uint8_t* const ec = raw + ms[i]->data_off + (size_t)r_orig * pg.cbr +
+                                        (size_t)g_orig * 32u + (size_t)h32 * 16u;
+              if (std::memcmp(ec + (size_t)h * 4u, ac_blk + (size_t)lane * 8u, 4u)) ++bad;
+              if (std::memcmp(ec + 8u + (size_t)h * 4u, ac_blk + (size_t)lane * 8u + 4u, 4u)) ++bad;
+              if (h == 0u) {
+                const uint8_t* const ef = raw + ms[i]->scale_off + (size_t)r_orig * pg.fbr +
+                                          (size_t)g_orig * 2u + h32;
+                if (*ef != af_blk[m_lane]) ++bad;
+              }
+            }
+          }
+        }
       }
+    } else {
+      for (uint32_t g = 0; g < ngs; ++g)
+        for (uint32_t r = 0; r < rs; ++r) {
+          const uint8_t* ec = raw + ms[i]->data_off + (size_t)(row0 + r) * pg.cbr + (size_t)(grp0 + g) * pg.cg;
+          const uint8_t* ef = raw + ms[i]->scale_off + (size_t)(row0 + r) * pg.fbr + (size_t)(grp0 + g) * pg.fg;
+          const uint8_t* ac = shard + S.data_off[i] + ((size_t)g * rs + r) * pg.cg;
+          const uint8_t* af = shard + S.scale_off[i] + ((size_t)g * rs + r) * pg.fg;
+          if (std::memcmp(ec, ac, pg.cg)) ++bad;
+          if (std::memcmp(ef, af, pg.fg)) ++bad;
+        }
+    }
     if (pg.rscale_row_bytes &&
         std::memcmp(raw + ms[i]->rscale_off + (size_t)row0 * pg.rscale_row_bytes,
                     shard + S.rscale_off[i], (size_t)rs * pg.rscale_row_bytes))
@@ -3901,15 +4329,23 @@ size_t expert_shard_check_host(const uint8_t* raw, const AffLayerDesc& L,
 }
 
 void expert_transpose_planes_host(uint8_t* buf, const AffLayerDesc& L,
-                                  std::vector<uint8_t>& scratch) {
+                                  std::vector<uint8_t>& scratch, uint32_t tp_parts) {
+  if (!tp_parts) tp_parts = 1u;
   const AffMatrixDesc* ms[3] = {&L.gate, &L.up, &L.down};
-  for (const AffMatrixDesc* d : ms) {
+  for (int i = 0; i < 3; ++i) {
+    const AffMatrixDesc* d = ms[i];
     const uint32_t rows = (uint32_t)d->rows, cols = (uint32_t)d->cols;
+    const uint32_t row_parts = (i < 2) ? tp_parts : 1u;
     const size_t cbytes = plane_codes(rows, cols, d->quant);
     const size_t fbytes = plane_fields(rows, cols, d->quant);
     scratch.resize(cbytes + fbytes);
-    expert_transpose_plane_host(buf + d->data_off, buf + d->scale_off, scratch.data(),
-                                scratch.data() + cbytes, rows, cols, d->quant);
+    if (expert_mxfp4_plane_preshuffled(rows, cols, d->quant, row_parts)) {
+      mxfp4_preshuffle_plane_host(buf + d->data_off, buf + d->scale_off, scratch.data(),
+                                  scratch.data() + cbytes, rows, cols);
+    } else {
+      colgroup_transpose_plane_host(buf + d->data_off, buf + d->scale_off, scratch.data(),
+                                    scratch.data() + cbytes, rows, cols, d->quant);
+    }
     std::memcpy(buf + d->data_off, scratch.data(), cbytes);
     std::memcpy(buf + d->scale_off, scratch.data() + cbytes, fbytes);
   }
@@ -3953,6 +4389,7 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
   const uint32_t rcap = (allow_recon || recon_devplan) ? expert_recon_tiles() : 0u;
   const uint32_t step = (ntiles > 1u && rcap > 0u && rcap < n_tiles) ? rcap : n_tiles;
   const bool tr = expert_planes_are_colgroup_major();
+  const bool ps = tr && expert_mxfp4_plane_preshuffled(rows, cols, (uint32_t)AFF_MXFP4, 1u);
   const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
                       ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
@@ -3960,6 +4397,29 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
     const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
     const ExpertTile* cur_tiles = tiles + t0;
     const ExpertTile* cur_tiles2 = tiles2 ? (tiles2 + t0) : nullptr;
+    if (ps) {
+#define AFF_MXPS1(NTV, MTV, V2V)                                                                   \
+  do {                                                                                             \
+    hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V>),                          \
+                       dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), chunk_tiles,   \
+                            cur_tiles2 ? 2u : 1u),                                                 \
+                       dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale, rows,   \
+                       cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled);                      \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_MXPS(NTV, MTV)                                                                         \
+  do {                                                                                             \
+    if (buf_v2) AFF_MXPS1(NTV, MTV, true);                                                         \
+    else        AFF_MXPS1(NTV, MTV, false);                                                        \
+  } while (0)
+      if (ntiles <= 1) AFF_MXPS(1, 1);
+      else if (ntiles <= 2) AFF_MXPS(2, 2);
+      else if (ntiles <= 4) AFF_MXPS(4, 2);
+      else AFF_MXPS(8, 1);
+#undef AFF_MXPS
+#undef AFF_MXPS1
+      continue;
+    }
 #define AFF_MX1(NTV, MTV, TRV, V2V)                                                               \
   do {                                                                                             \
     hipLaunchKernelGGL((expert_gemm_mxfp4_wmma_kernel<NTV, MTV, TRV, V2V>),                        \

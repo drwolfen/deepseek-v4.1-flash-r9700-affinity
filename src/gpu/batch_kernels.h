@@ -198,6 +198,14 @@ bool batch_gemm_fp8_grouped_b32_q8_hip(const uint8_t* W, const uint8_t* Ws, cons
                                        const uint8_t* Sx, uint8_t* Q8, float* Qs, uint32_t ng,
                                        uint32_t rank, uint32_t group_dim, uint32_t nb,
                                        void* stream, bool preshuffled = true);
+// Single-matrix W8A8 FP8 WMMA with per-32 UE8M0 activation scales (`Sx`: [nb][sx_ld]) folded
+// every 2 K=16 WMMA steps (`b32`) and 128x128 UE8M0 weight scales (`S`). Supports strided raw
+// MXFP8 token buffers (`x_ld`, `sx_ld`), `w_row_off`, and MXFP8 0xFF->0.0f / 0x00->subnormal
+// scale decode.
+void batch_gemm_fp8_b32_hip(const uint8_t* W, const uint8_t* S, const uint8_t* X, const uint8_t* Sx,
+                            float* Y, uint32_t rows, uint32_t cols, uint32_t nb,
+                            uint32_t w_row_off, uint32_t x_ld, uint32_t sx_ld, void* stream,
+                            bool preshuffled = true);
 
 // Pre-allocates the per-device Split-K scratch buffer (plus its 4 KiB arrival counter header) on
 // the current device for `stream`, eliminating mid-run hipMalloc + hipDeviceSynchronize pauses.
@@ -456,6 +464,10 @@ void markov_step_pruned_fp8_g128_hip(const uint16_t* w1, const uint8_t* w2_fp8,
                                      uint64_t* best, uint32_t rows, uint32_t row0, uint32_t rank,
                                      uint32_t nb, uint32_t col, void* stream,
                                      int logits_token_major = 0, bool reset_best = true);
+// Stage one BF16 row of `w1` (`w1[token * rank .. +rank]`) into `out_row` via 1 wave32 WG.
+void markov_stage_w1_row_hip(const uint16_t* w1, const uint32_t* ids, uint16_t* out_row,
+                             uint32_t rank, uint32_t col, uint32_t first_id, int use_first_id,
+                             void* stream);
 
 // The cross-card half of one step: `own` is this card's packed key and `peers` the other cards',
 // staged contiguously; the largest wins, which is the same "higher value, then lower id" the host

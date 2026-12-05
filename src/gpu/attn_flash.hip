@@ -174,7 +174,8 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
     uint32_t sliding, uint32_t ring, uint32_t max_comp, uint32_t n_head, float scale,
     int q_bf16, float* __restrict__ part_o, float* __restrict__ part_ml, uint32_t part_tok,
     const uint32_t* __restrict__ adm, uint32_t adm_stride, uint32_t raw_floor,
-    const float* __restrict__ q_scales, uint32_t flat_win = 0u, uint32_t flat_raw0 = 0u) {
+    const float* __restrict__ q_scales, uint32_t flat_win = 0u, uint32_t flat_raw0 = 0u,
+    int skip_masked = 0) {
 
   constexpr uint32_t NH = NT * 16u;                   // query heads a block
   constexpr bool kLate = KLATE && RESOLVE_4W;
@@ -307,12 +308,15 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
           uint32_t sl = raw0 + k;
           if (sl >= ring) sl -= ring;
           p = raw + (size_t)sl * kRowB;
+          r = aff::load_nt<NT_KV>((const AFF_GLOBAL float*)(p + kW));
         } else {
-          const uint32_t cr = adm ? adm[(size_t)tk * adm_stride + (k - n_raw)] : (k - n_raw);
-          p = comp + (size_t)cr * kRowB;
+          const bool allow_k = !HAS_MASK || allowed[(size_t)tk * max_comp + (k - n_raw)] != 0u;
+          if (allow_k) {
+            const uint32_t cr = adm ? adm[(size_t)tk * adm_stride + (k - n_raw)] : (k - n_raw);
+            p = comp + (size_t)cr * kRowB;
+            r = aff::load_nt<NT_KV>((const AFF_GLOBAL float*)(p + kW));
+          }
         }
-        r = aff::load_nt<NT_KV>((const AFF_GLOBAL float*)(p + kW));
-        if (HAS_MASK && k >= n_raw && !allowed[(size_t)tk * max_comp + (k - n_raw)]) r = 0.0f;
       }
     }
     p_out = p;
@@ -335,17 +339,30 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
   for (uint32_t kt0 = kt_lo; kt0 < kt_hi; kt0 += kKT) {
     const uint8_t* kp = nullptr;
     if constexpr (kLate) {
-      if (lane < 16u) {
-        const uint32_t i = wave * 16u + lane;
-        s_ptr[i] = late_p;
-        s_rs[i] = late_r;
-      }
       float wmx = (lane < 16u) ? late_r : 0.0f;
       wmx = fmaxf(wmx, dpp_xor_lane<8u>(wmx));
       wmx = fmaxf(wmx, dpp_xor_lane<4u>(wmx));
       wmx = fmaxf(wmx, dpp_xor_lane<2u>(wmx));
       wmx = fmaxf(wmx, dpp_xor_lane<1u>(wmx));
       if (lane == 0u) s_wmx[wave] = wmx;
+      if constexpr (HAS_MASK) {
+        if (skip_masked) {
+          lds_barrier();
+          const float tile_mx = fmaxf(fmaxf(s_wmx[0], s_wmx[1]), fmaxf(s_wmx[2], s_wmx[3]));
+          if (tile_mx <= 0.0f) {
+            const uint32_t kt_next = kt0 + kKT;
+            float unused_wmx = 0.0f;
+            if (kt_next < kt_hi) resolve_4w_regs(kt_next, late_p, late_r, unused_wmx);
+            lds_barrier();
+            continue;
+          }
+        }
+      }
+      if (lane < 16u) {
+        const uint32_t i = wave * 16u + lane;
+        s_ptr[i] = late_p;
+        s_rs[i] = late_r;
+      }
       const uint64_t pu = (uint64_t)(uintptr_t)late_p;
       const uint32_t plo = dpp_xor_lane<16u>((uint32_t)pu);
       const uint32_t phi = dpp_xor_lane<16u>((uint32_t)(pu >> 32));
@@ -377,12 +394,15 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
               uint32_t sl = raw0 + k;
               if (sl >= ring) sl -= ring;
               p = raw + (size_t)sl * kRowB;
+              r = aff::load_nt<NT_KV>((const AFF_GLOBAL float*)(p + kW));
             } else {
-              const uint32_t cr = adm ? adm[(size_t)tk * adm_stride + (k - n_raw)] : (k - n_raw);
-              p = comp + (size_t)cr * kRowB;
+              const bool allow_k = !HAS_MASK || allowed[(size_t)tk * max_comp + (k - n_raw)] != 0u;
+              if (allow_k) {
+                const uint32_t cr = adm ? adm[(size_t)tk * adm_stride + (k - n_raw)] : (k - n_raw);
+                p = comp + (size_t)cr * kRowB;
+                r = aff::load_nt<NT_KV>((const AFF_GLOBAL float*)(p + kW));
+              }
             }
-            r = aff::load_nt<NT_KV>((const AFF_GLOBAL float*)(p + kW));
-            if (HAS_MASK && k >= n_raw && !allowed[(size_t)tk * max_comp + (k - n_raw)]) r = 0.0f;
           }
           s_ptr[i] = p;
           s_rs[i] = r;
@@ -392,9 +412,23 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
 #pragma unroll
         for (uint32_t u = 1; u < kKT / 32u; ++u) mx = fmaxf(mx, rs[u]);
         mx = wave_reduce_max_dpp(mx);
-        if (lane == 0) s_scur = (mx > 0.0f) ? mx : s_sprev;
+        if (lane == 0) {
+          s_wmx[0] = mx;
+          s_scur = (mx > 0.0f) ? mx : s_sprev;
+        }
       }
       lds_barrier();
+      if constexpr (HAS_MASK) {
+        if (skip_masked) {
+          const float tile_mx = RESOLVE_4W
+              ? fmaxf(fmaxf(s_wmx[0], s_wmx[1]), fmaxf(s_wmx[2], s_wmx[3]))
+              : s_wmx[0];
+          if (tile_mx <= 0.0f) {
+            lds_barrier();
+            continue;
+          }
+        }
+      }
       if constexpr (RESOLVE_4W) {
         if (tid == 0u) {
           const float tile_mx = fmaxf(fmaxf(s_wmx[0], s_wmx[1]), fmaxf(s_wmx[2], s_wmx[3]));
@@ -775,6 +809,13 @@ static inline bool draft_attn_split_enabled() {
   }());
 }
 
+static inline bool flash_skip_masked_enabled() {
+  return AFF_CACHED_ENV_BOOL(flash_skip_masked, []() {
+    const char* s = std::getenv("AFF_FLASH_SKIP_MASKED");
+    return !(s && s[0] == '0' && s[1] == '\0');
+  }());
+}
+
 void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
                           const uint8_t* allowed, const uint32_t* n_comp_v, uint32_t n_comp1,
                           const float* sinks,
@@ -809,6 +850,7 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   }());
   const bool exp2 = flash_exp2_enabled();
   const bool klate = flash_klate_enabled();
+  const int skip_masked = (allowed && flash_skip_masked_enabled()) ? 1 : 0;
   const bool nt_kv = (n <= 16u) && flash_longctx_nt_enabled() &&
                      ((uint64_t)nkeys * kRowB > (flash_nt_threshold_mib() << 20));
   const dim3 g(n, ntiles, nsp), b(kThreads);
@@ -816,7 +858,7 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   hipLaunchKernelGGL((flash_kernel<T, S, M, R4, NK, E2, KL>), g, b, 0, st, q, r8, c8, allowed,     \
                      n_comp_v, n_comp1, sinks, out, b0, pos0, sliding, ring, max_comp, n_head,     \
                      scale, q_bf16 ? 1 : 0, po, pm, ptok, adm, adm_stride, raw_floor, q_scales,    \
-                     flat_win, flat_raw0)
+                     flat_win, flat_raw0, skip_masked)
 #define AFF_PICK_OPT(T, S, M, R4, NK)                                                              \
   do {                                                                                             \
     if (exp2 && klate && (R4))   AFF_LAUNCH(T, S, M, R4, NK, true, true);                          \

@@ -42,9 +42,14 @@ void engram_gate_partial_hip(const void* hc, bool hc_bf16, const float* kv, cons
                              float* part_out, uint32_t n_embd, uint32_t n_hc, uint32_t nb,
                              uint32_t hc_stride, uint32_t row_lo, uint32_t row_hi, void* stream);
 
+// Packs `n` FP32 value elements into BF16 using `wmma::f32_to_bf16` (round-to-nearest-even) so
+// both TP ranks read identical BF16 V values after P2P transfer.
+void engram_pack_f32_to_bf16_hip(const float* src, uint16_t* dst, uint64_t n, void* stream);
+
 void engram_gate_apply_hip(void* hc, bool hc_bf16, const float* kv, const float* part_a,
                            const float* part_b, uint32_t n_embd, uint32_t n_hc, uint32_t nb,
-                           uint32_t hc_stride, float eps, void* stream);
+                           uint32_t hc_stride, float eps, void* stream,
+                           const uint16_t* v_bf16 = nullptr);
 
 // Requantizes host-gathered raw MXFP8 tokens (`[nt][in_dim B E4M3 | (in_dim/32) B E8M0]`,
 // stride `in_dim + in_dim / 32`) into token-major per-128-K-block FP8 E4M3 (`out_q8`:

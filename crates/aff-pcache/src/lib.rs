@@ -639,6 +639,20 @@ fn writer_count() -> usize {
         .unwrap_or(K_DEFAULT_WRITERS)
 }
 
+/// Saved device-to-host snapshot of rolling KV buffers (`self.roll`) captured before decode mutates them.
+pub struct DeferredRollSnapshot {
+    data: Vec<u8>,
+    roll_payload: u64,
+    fp: u64,
+}
+
+impl DeferredRollSnapshot {
+    #[inline]
+    pub fn bytes(&self) -> u64 {
+        self.roll_payload
+    }
+}
+
 pub struct PrefixCache {
     opt: PrefixCacheOptions,
     io: KvIo,
@@ -2128,7 +2142,98 @@ impl PrefixCache {
         }
     }
 
+    /// Captures only `self.roll` (`Raw`, `Hist`, `IdxHist`) before decode mutates position `n_pre`.
+    pub fn snapshot_roll(&self) -> Result<Option<DeferredRollSnapshot>, PcacheError> {
+        if !self.ready {
+            return Ok(None);
+        }
+        let use_async_save = self.imp.as_ref().is_some_and(|imp| imp.use_async_save);
+        let mut data = vec![0u8; self.roll_payload as usize];
+        let mut off = 0usize;
+        let mut queued = false;
+        for r in &self.roll {
+            let bytes = (r.rows * r.row_bytes) as usize;
+            for rk in 0..K_SAVED_RANKS {
+                let dst_ptr = unsafe { data.as_mut_ptr().add(off + (rk as usize) * bytes) };
+                let ok = unsafe {
+                    if use_async_save {
+                        self.io.save_async.unwrap()(
+                            self.io.ctx,
+                            r.part,
+                            r.layer,
+                            rk,
+                            0,
+                            r.rows,
+                            dst_ptr as *mut c_void,
+                        )
+                    } else {
+                        self.io.save.unwrap()(
+                            self.io.ctx,
+                            r.part,
+                            r.layer,
+                            rk,
+                            0,
+                            r.rows,
+                            dst_ptr as *mut c_void,
+                        )
+                    }
+                };
+                if !ok {
+                    if queued {
+                        let _ = unsafe { self.io.sync_all.unwrap()(self.io.ctx) };
+                    }
+                    return Err(PcacheError::Msg(
+                        "prefix cache: the engine refused to hand over a ring".into(),
+                    ));
+                }
+                if use_async_save {
+                    queued = true;
+                }
+            }
+            off += (K_SAVED_RANKS as usize) * bytes;
+        }
+        if queued && !unsafe { self.io.sync_all.unwrap()(self.io.ctx) } {
+            return Err(PcacheError::Msg(
+                "prefix cache: async roll snapshot sync failed".into(),
+            ));
+        }
+        Ok(Some(DeferredRollSnapshot {
+            data,
+            roll_payload: self.roll_payload,
+            fp: self.fp,
+        }))
+    }
+
+    /// Commits a deferred `ids[..n_pre]` publish using a pre-decode `DeferredRollSnapshot` for `self.roll`
+    /// and reading only any uncached `self.app` blocks/tail from device.
+    pub fn commit_deferred(
+        &mut self,
+        snap: DeferredRollSnapshot,
+        ids: &[u32],
+    ) -> Result<(), PcacheError> {
+        if !self.ready || ids.is_empty() {
+            return Ok(());
+        }
+        if snap.fp != self.fp
+            || snap.roll_payload != self.roll_payload
+            || snap.data.len() as u64 != self.roll_payload
+        {
+            return Err(PcacheError::Msg(
+                "prefix cache: deferred roll snapshot does not match active cache layout".into(),
+            ));
+        }
+        self.publish_impl(ids, Some(&snap))
+    }
+
     pub fn publish(&mut self, ids: &[u32]) -> Result<(), PcacheError> {
+        self.publish_impl(ids, None)
+    }
+
+    fn publish_impl(
+        &mut self,
+        ids: &[u32],
+        roll_snap: Option<&DeferredRollSnapshot>,
+    ) -> Result<(), PcacheError> {
         if !self.ready || ids.is_empty() {
             return Ok(());
         }
@@ -2373,19 +2478,30 @@ impl PrefixCache {
         };
 
         let mut off = hdr as u64;
-        for r in &self.roll {
-            for rk in 0..K_SAVED_RANKS {
-                save_ckpt(
-                    &mut ck_async_queued,
-                    r,
-                    rk,
-                    0,
-                    r.rows,
-                    unsafe { buf_ptr.add((off + (rk as u64) * r.rows * r.row_bytes) as usize) },
-                    "prefix cache: the engine refused to hand over a ring",
-                )?;
+        if let Some(snap) = roll_snap {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    snap.data.as_ptr(),
+                    buf_ptr.add(off as usize),
+                    snap.data.len(),
+                );
             }
-            off += (K_SAVED_RANKS as u64) * r.rows * r.row_bytes;
+            off += snap.roll_payload;
+        } else {
+            for r in &self.roll {
+                for rk in 0..K_SAVED_RANKS {
+                    save_ckpt(
+                        &mut ck_async_queued,
+                        r,
+                        rk,
+                        0,
+                        r.rows,
+                        unsafe { buf_ptr.add((off + (rk as u64) * r.rows * r.row_bytes) as usize) },
+                        "prefix cache: the engine refused to hand over a ring",
+                    )?;
+                }
+                off += (K_SAVED_RANKS as u64) * r.rows * r.row_bytes;
+            }
         }
         if !is_delta && tail > 0 {
             let t0 = (nfull * b) as u32;
@@ -3153,5 +3269,273 @@ mod tests {
 
         cache.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn deferred_roll_snapshot_matches_sync_publish_byte_for_byte() {
+        struct AsyncSimCtx {
+            ring: Vec<u8>,
+            app: Vec<u8>,
+            ring_row_bytes: u64,
+            app_row_bytes: u64,
+            pending_saves: Vec<(usize, *mut u8, usize)>,
+            app_save_calls: usize,
+            roll_save_calls: usize,
+        }
+
+        unsafe extern "C" fn sim_save_async(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            dst: *mut c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut AsyncSimCtx);
+            if part == 0 {
+                if row0 + nrows > 1 {
+                    return false;
+                }
+                let len = (nrows * c.ring_row_bytes) as usize;
+                c.roll_save_calls += 1;
+                c.pending_saves.push((usize::MAX, dst as *mut u8, len));
+            } else {
+                let end = ((row0 + nrows) * c.app_row_bytes) as usize;
+                if end > c.app.len() {
+                    return false;
+                }
+                let off = (row0 * c.app_row_bytes) as usize;
+                let len = (nrows * c.app_row_bytes) as usize;
+                c.app_save_calls += 1;
+                c.pending_saves.push((off, dst as *mut u8, len));
+            }
+            true
+        }
+
+        unsafe extern "C" fn sim_load(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            src: *const c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut AsyncSimCtx);
+            if part == 0 {
+                if row0 + nrows > 1 {
+                    return false;
+                }
+                let len = (nrows * c.ring_row_bytes) as usize;
+                std::ptr::copy_nonoverlapping(src as *const u8, c.ring.as_mut_ptr(), len);
+            } else {
+                let end = ((row0 + nrows) * c.app_row_bytes) as usize;
+                if end > c.app.len() {
+                    return false;
+                }
+                let off = (row0 * c.app_row_bytes) as usize;
+                let len = (nrows * c.app_row_bytes) as usize;
+                std::ptr::copy_nonoverlapping(src as *const u8, c.app.as_mut_ptr().add(off), len);
+            }
+            true
+        }
+
+        unsafe extern "C" fn sim_sync_all(ctx: *mut c_void) -> bool {
+            let c = &mut *(ctx as *mut AsyncSimCtx);
+            for (off, dst, len) in c.pending_saves.drain(..) {
+                if off == usize::MAX {
+                    std::ptr::copy_nonoverlapping(c.ring.as_ptr(), dst, len);
+                } else {
+                    std::ptr::copy_nonoverlapping(c.app.as_ptr().add(off), dst, len);
+                }
+            }
+            true
+        }
+
+        let regions = [
+            KvRegion {
+                part: 0,
+                layer: 0,
+                row_bytes: 4096,
+                rows: 1,
+                ratio: 0,
+            },
+            KvRegion {
+                part: 1,
+                layer: 0,
+                row_bytes: 256,
+                rows: 512,
+                ratio: 1,
+            },
+        ];
+        let fp = 0x51a0_0001_9988_7766u64;
+        let ids: Vec<u32> = (0..256).map(|i| 4000 + i).collect();
+        let pre_ring: Vec<u8> = (0..4096).map(|i| ((i * 13 + 9) & 0xFF) as u8).collect();
+        let pre_app: Vec<u8> = (0..512 * 256).map(|i| ((i * 29 + 5) & 0xFF) as u8).collect();
+
+        // 1. Byte-for-byte parity between sync publish(&ids[..n_pre]) and two-stage snapshot_roll +
+        //    commit_deferred after decode mutates roll and appends [n_pre..upto) to app.
+        for &(n_pre, upto) in &[(128usize, 150usize), (100usize, 118usize)] {
+            let dir_sync = std::env::temp_dir()
+                .join(format!("aff_pcache_def_sync_{}_{}", n_pre, std::process::id()));
+            let dir_def = std::env::temp_dir()
+                .join(format!("aff_pcache_def_two_{}_{}", n_pre, std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir_sync);
+            let _ = std::fs::remove_dir_all(&dir_def);
+
+            let mut sim_sync = Box::new(SimCtx {
+                ring: pre_ring.clone(),
+                app: pre_app.clone(),
+                ring_row_bytes: 4096,
+                app_row_bytes: 256,
+            });
+            let mut sim_def = Box::new(AsyncSimCtx {
+                ring: pre_ring.clone(),
+                app: pre_app.clone(),
+                ring_row_bytes: 4096,
+                app_row_bytes: 256,
+                pending_saves: Vec::new(),
+                app_save_calls: 0,
+                roll_save_calls: 0,
+            });
+
+            let mut opt_sync = PrefixCacheOptions {
+                dir: dir_sync.to_string_lossy().into_owned(),
+                budget_bytes: 64 << 20,
+                block_tokens: 64,
+                persistent: true,
+                queue_depth: 4,
+                ckpt_percent: 25,
+                ranks: 1,
+                delta: true,
+            };
+            let io_sync = KvIo {
+                save: Some(sim_save),
+                load: Some(sim_load),
+                ctx: &mut *sim_sync as *mut SimCtx as *mut c_void,
+                ..KvIo::default()
+            };
+            let mut cache_sync = PrefixCache::new();
+            cache_sync.open(opt_sync.clone(), &regions, io_sync, fp).unwrap();
+            cache_sync.publish(&ids[..n_pre]).unwrap();
+            cache_sync.drain();
+            cache_sync.close();
+
+            opt_sync.dir = dir_def.to_string_lossy().into_owned();
+            let io_def = KvIo {
+                save: Some(sim_save),
+                load: Some(sim_load),
+                save_async: Some(sim_save_async),
+                load_async: Some(sim_load),
+                sync_all: Some(sim_sync_all),
+                ctx: &mut *sim_def as *mut AsyncSimCtx as *mut c_void,
+                ..KvIo::default()
+            };
+            let mut cache_def = PrefixCache::new();
+            cache_def.open(opt_sync, &regions, io_def, fp).unwrap();
+            let snap = cache_def.snapshot_roll().unwrap().unwrap();
+            assert_eq!(sim_def.app_save_calls, 0);
+            assert_eq!(sim_def.roll_save_calls, 1);
+
+            // Simulate decode mutating rolling buffers and appending [n_pre..upto) to append-only app.
+            sim_def.ring.fill(0xEE);
+            for b in &mut sim_def.app[n_pre * 256..upto * 256] {
+                *b ^= 0xA5;
+            }
+
+            cache_def.commit_deferred(snap, &ids[..n_pre]).unwrap();
+            cache_def.drain();
+            assert_eq!(sim_def.roll_save_calls, 1);
+            cache_def.close();
+
+            assert_eq!(
+                std::fs::read(dir_sync.join("blocks.bin")).unwrap(),
+                std::fs::read(dir_def.join("blocks.bin")).unwrap()
+            );
+            assert_eq!(
+                std::fs::read(dir_sync.join("ckpts.bin")).unwrap(),
+                std::fs::read(dir_def.join("ckpts.bin")).unwrap()
+            );
+            let _ = std::fs::remove_dir_all(&dir_sync);
+            let _ = std::fs::remove_dir_all(&dir_def);
+        }
+
+        // 2. Verify combined post-SSE flow: publish(&ids[..upto]) followed by commit_deferred(snap,
+        //    &ids[..n_pre]) avoids duplicating full blocks [0..floor(n_pre/b)*b) and converts the
+        //    unaligned n_pre tail into a delta checkpoint when upto crosses the block boundary.
+        let dir_post = std::env::temp_dir().join(format!("aff_pcache_def_post_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_post);
+        let mut sim_post = Box::new(AsyncSimCtx {
+            ring: pre_ring.clone(),
+            app: pre_app.clone(),
+            ring_row_bytes: 4096,
+            app_row_bytes: 256,
+            pending_saves: Vec::new(),
+            app_save_calls: 0,
+            roll_save_calls: 0,
+        });
+        let post_ring: Vec<u8> = (0..4096).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+        let opt_post = PrefixCacheOptions {
+            dir: dir_post.to_string_lossy().into_owned(),
+            budget_bytes: 64 << 20,
+            block_tokens: 64,
+            persistent: true,
+            queue_depth: 4,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let io_post = KvIo {
+            save: Some(sim_save),
+            load: Some(sim_load),
+            save_async: Some(sim_save_async),
+            load_async: Some(sim_load),
+            sync_all: Some(sim_sync_all),
+            ctx: &mut *sim_post as *mut AsyncSimCtx as *mut c_void,
+            ..KvIo::default()
+        };
+        let mut cache_post = PrefixCache::new();
+        cache_post.open(opt_post, &regions, io_post, fp).unwrap();
+
+        let n_pre = 100usize;
+        let upto = 192usize; // 3 full blocks; block 1 covers n_pre's [64..128) tail.
+        let snap = cache_post.snapshot_roll().unwrap().unwrap();
+        assert_eq!(sim_post.app_save_calls, 0);
+        sim_post.ring.copy_from_slice(&post_ring);
+        for b in &mut sim_post.app[n_pre * 256..upto * 256] {
+            *b ^= 0x55;
+        }
+        let expected_app_upto = sim_post.app.clone();
+
+        cache_post.publish(&ids[..upto]).unwrap();
+        let saves_after_upto = sim_post.app_save_calls;
+        assert_eq!(saves_after_upto, 3);
+        cache_post.commit_deferred(snap, &ids[..n_pre]).unwrap();
+        // Full block 0 skipped + n_pre tail is delta against block 1 -> zero extra app D2H saves!
+        assert_eq!(sim_post.app_save_calls, saves_after_upto);
+        assert_eq!(cache_post.stats().delta_ckpts_written, 1);
+        cache_post.drain();
+
+        // Turn 2 diverging at n_pre restores exact pre-decode roll & app[..n_pre].
+        let mut div_ids = ids[..150].to_vec();
+        div_ids[120] ^= 0xFF;
+        assert_eq!(cache_post.lookup(&div_ids, None), n_pre as u32);
+        sim_post.ring.fill(0);
+        sim_post.app.fill(0);
+        cache_post.restore(&div_ids, n_pre as u32).unwrap();
+        assert_eq!(sim_post.ring, pre_ring);
+        assert_eq!(sim_post.app[..n_pre * 256], pre_app[..n_pre * 256]);
+
+        // Turn 2 extending upto restores exact post-decode roll & app[..upto].
+        assert_eq!(cache_post.lookup(&ids[..upto], None), upto as u32);
+        sim_post.ring.fill(0);
+        sim_post.app.fill(0);
+        cache_post.restore(&ids[..upto], upto as u32).unwrap();
+        assert_eq!(sim_post.ring, post_ring);
+        assert_eq!(sim_post.app[..upto * 256], expected_app_upto[..upto * 256]);
+
+        cache_post.close();
+        let _ = std::fs::remove_dir_all(&dir_post);
     }
 }

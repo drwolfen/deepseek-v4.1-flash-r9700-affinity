@@ -57,6 +57,51 @@ fn env_bool_default_on(k: &str) -> bool {
     }
 }
 
+struct DeferredPrefillCkpt {
+    rt: Arc<EngineRuntime>,
+    slot: u32,
+    ids: Vec<u32>,
+    snap: aff_pcache::DeferredRollSnapshot,
+}
+
+fn commit_deferred_ckpt(pc: &mut aff_pcache::PrefixCache, def: DeferredPrefillCkpt) {
+    let n_pre = def.ids.len();
+    if let Err(e) = pc.commit_deferred(def.snap, &def.ids) {
+        aff_ui::log::err(&format!("prefix cache: {e}\n"));
+    } else {
+        aff_ui::log::err(&format!(
+            "prefix cache: prefill checkpoint at {n_pre} tokens\n"
+        ));
+    }
+}
+
+#[derive(Default)]
+struct DeferredPrefillCkptGuard {
+    inner: Option<DeferredPrefillCkpt>,
+}
+
+impl DeferredPrefillCkptGuard {
+    fn commit_with_locked(&mut self, pc: &mut aff_pcache::PrefixCache) {
+        if let Some(def) = self.inner.take() {
+            commit_deferred_ckpt(pc, def);
+        }
+    }
+}
+
+impl Drop for DeferredPrefillCkptGuard {
+    fn drop(&mut self) {
+        if let Some(def) = self.inner.take() {
+            let rt = Arc::clone(&def.rt);
+            let _step = rt.engine_mu.lock();
+            unsafe {
+                rt.dense_mut().set_slot(def.slot);
+            }
+            let mut pc = rt.prefix_cache.lock();
+            commit_deferred_ckpt(&mut pc, def);
+        }
+    }
+}
+
 fn random_seed_u64() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     let mut buf = [0u8; 8];
@@ -880,6 +925,8 @@ fn handle_request(
         from = target;
     }
 
+    let defer_ckpt_on = env_bool_default_on("AFF_PCACHE_DEFER_CKPT");
+    let mut deferred_pre_ckpt = DeferredPrefillCkptGuard::default();
     if prefill_ckpt_pos == n_pre
         && pcache_ready
         && pv_count == 0
@@ -909,7 +956,29 @@ fn handle_request(
             }
         }
         let mut pc = rt.prefix_cache.lock();
-        if let Err(e) = pc.publish(&ids[..n_pre as usize]) {
+        if defer_ckpt_on {
+            let t_snap0 = Instant::now();
+            match pc.snapshot_roll() {
+                Ok(Some(snap)) => {
+                    let snap_mib = (snap.bytes() as f64) / 1_048_576.0;
+                    let snap_ms = t_snap0.elapsed().as_secs_f64() * 1000.0;
+                    last_ckpt_pos = n_pre;
+                    deferred_pre_ckpt.inner = Some(DeferredPrefillCkpt {
+                        rt: Arc::clone(rt),
+                        slot,
+                        ids: ids[..n_pre as usize].to_vec(),
+                        snap,
+                    });
+                    aff_ui::log::err(&format!(
+                        "prefix cache: deferred roll snapshot at {n_pre} tokens ({snap_mib:.1} MiB in {snap_ms:.1} ms)\n"
+                    ));
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                }
+            }
+        } else if let Err(e) = pc.publish(&ids[..n_pre as usize]) {
             aff_ui::log::err(&format!("prefix cache: {e}\n"));
         } else {
             last_ckpt_pos = n_pre;
@@ -1409,14 +1478,25 @@ fn handle_request(
                 rt.dense_mut().set_slot(slot);
             }
             if st.pos > upto {
+                if upto < n_pre && deferred_pre_ckpt.inner.is_some() {
+                    let mut pc = rt.prefix_cache.lock();
+                    deferred_pre_ckpt.commit_with_locked(&mut pc);
+                }
                 rt.model.rollback(&mut st, upto);
             }
-            if !post_sse && upto != 0 {
+            if !post_sse && (upto != 0 || deferred_pre_ckpt.inner.is_some()) {
                 let t_pub0 = Instant::now();
                 let mut pc = rt.prefix_cache.lock();
-                if let Err(e) = pc.publish(&hist[..upto as usize]) {
-                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                let def_matches_upto = deferred_pre_ckpt
+                    .inner
+                    .as_ref()
+                    .is_some_and(|d| d.ids.len() == upto as usize);
+                if upto != 0 && !def_matches_upto {
+                    if let Err(e) = pc.publish(&hist[..upto as usize]) {
+                        aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                    }
                 }
+                deferred_pre_ckpt.commit_with_locked(&mut pc);
                 let pub_ms = t_pub0.elapsed().as_secs_f64() * 1000.0;
                 if pub_ms > 10.0 {
                     aff_ui::log::err(&format!(
@@ -1425,18 +1505,28 @@ fn handle_request(
                 }
             }
         }
-        if post_sse && upto != 0 {
+        if post_sse && (upto != 0 || deferred_pre_ckpt.inner.is_some()) {
             let rt_pub = Arc::clone(rt);
             let pub_ids = hist;
+            let mut def_guard = deferred_pre_ckpt;
             res.post_send = Some(Box::new(move || {
                 let _step = rt_pub.engine_mu.lock();
                 unsafe {
                     rt_pub.dense_mut().set_slot(slot);
                 }
                 let t_pub0 = Instant::now();
+                let def_opt = def_guard.inner.take();
+                let def_matches_upto = def_opt
+                    .as_ref()
+                    .is_some_and(|d| d.ids.len() == upto as usize);
                 let mut pc = rt_pub.prefix_cache.lock();
-                if let Err(e) = pc.publish(&pub_ids[..upto as usize]) {
-                    aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                if upto != 0 && !def_matches_upto {
+                    if let Err(e) = pc.publish(&pub_ids[..upto as usize]) {
+                        aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                    }
+                }
+                if let Some(def) = def_opt {
+                    commit_deferred_ckpt(&mut pc, def);
                 }
                 let pub_ms = t_pub0.elapsed().as_secs_f64() * 1000.0;
                 if pub_ms > 10.0 {
@@ -1581,10 +1671,17 @@ mod tests {
     fn aff_pcache_prefill_ckpt_gating_and_turn2_restore_hit() {
         let _lk = ENV_MU.lock().unwrap();
         let prev = std::env::var("AFF_PCACHE_PREFILL_CKPT").ok();
+        let prev_def = std::env::var("AFF_PCACHE_DEFER_CKPT").ok();
         std::env::set_var("AFF_PCACHE_PREFILL_CKPT", "0");
         assert!(!env_bool_default_on("AFF_PCACHE_PREFILL_CKPT"));
         std::env::set_var("AFF_PCACHE_PREFILL_CKPT", "1");
         assert!(env_bool_default_on("AFF_PCACHE_PREFILL_CKPT"));
+        std::env::remove_var("AFF_PCACHE_DEFER_CKPT");
+        assert!(env_bool_default_on("AFF_PCACHE_DEFER_CKPT"));
+        std::env::set_var("AFF_PCACHE_DEFER_CKPT", "0");
+        assert!(!env_bool_default_on("AFF_PCACHE_DEFER_CKPT"));
+        std::env::set_var("AFF_PCACHE_DEFER_CKPT", "1");
+        assert!(env_bool_default_on("AFF_PCACHE_DEFER_CKPT"));
 
         struct Ctx {
             ring: Vec<u8>,
@@ -1706,6 +1803,10 @@ mod tests {
         match prev {
             Some(v) => std::env::set_var("AFF_PCACHE_PREFILL_CKPT", v),
             None => std::env::remove_var("AFF_PCACHE_PREFILL_CKPT"),
+        }
+        match prev_def {
+            Some(v) => std::env::set_var("AFF_PCACHE_DEFER_CKPT", v),
+            None => std::env::remove_var("AFF_PCACHE_DEFER_CKPT"),
         }
     }
 }
