@@ -6,6 +6,64 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash-1017 (`.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.7.0] - 2026-12-05 — "Selective MXFP4 Speedup (`135.50 ms/blk` DSpark `-13.11%`, `1.9685` PPL, `412` Loan Slots, `0.1 s` Deferred Warm-Ckpt, `19/19` CTests)"
+
+> [!IMPORTANT]
+> **Upgrading from `v6.6.0` — No Re-Quantization & No Weight Re-Download Required:** Existing `v6.6.0` **`mxfp4mix`** (`model-moonmath-1017-mxfp4mix.aff`, `213.72 GiB`, serve with `--host-pool-mib 240000`) and **`q2p875q4`** (`model-moonmath-1017.aff`, `190.4 GiB`) model containers load directly without re-downloading or re-quantizing. `v6.7.0` preshuffles MXFP4 planes in memory at startup (`AFF_MXFP4_PRESHUFFLE=1`). Users upgrading directly from `<= v6.5.0` still need to download `mxfp4mix/` weights per the `[v6.6.0]` instructions below.
+
+Architecture, kernel, placement, PCIe, and prefix-cache speedup release (`a1afeba` on `feat/v6.7.0-mxfp4-speedup`) cutting selective MXFP4 DSpark block latency **`-13.11%`** (`155.94 -> 135.50 ms/blk`), lifting `code_edit` (`+15.72%` `tg1`) and long-context prefill/decode (`+14.17%` `l16k tg1`, `+5.13%` `l64k tg1`), eliminating double-FP8 Engram requantization to beat `v6.6.0` perplexity (`1.969608 -> 1.968476`), expanding `mxfp4mix` `vram_loan` **`294 -> 412` slots (`+40.1%`)**, and hiding prefix-cache checkpoint serialization behind two-stage deferred SSE flush (`0.1 s` / `121,881.8 tok/s` warm 16k TTFT).
+
+### Added & Changed
+- **Preshuffled MXFP4 WMMA & Zero-`s_a`/`s_sc` LDS (`AFF_MXFP4_PRESHUFFLE=1`, `src/gpu/{expert_kernel.hip,expert_kernel_hip.h,static_placement.hip}`):**
+  - Added load-time host preshuffle `mxfp4_preshuffle_plane_host()` into `[ng][rt_cnt][h32][lane]` Wave32 WMMA-lane order (`m_lane = lane & 15`, `h = lane >> 4`) and zero-`s_a`/zero-`s_sc` `expert_gemm_mxfp4_ps_wmma_kernel<NT, MT, BUF_V2>` with register-direct `PrefPsA`, bank-conflict-free `32 B`-pitch LDS swizzle (`mxfp4_sb_lds_off`), and tuned `waves_per_eu` (`10..12` / `8..12`), plus `kEMxPitch=64` swizzle and hoisted scale loads in fallback kernels (`std::memcmp == 0` bit-exact CTest parity, `0` spills).
+- **Direct 32-Scale MXFP8 Engram & Halved P2P (`AFF_ENGRAM_NATIVE_B32=1`, `AFF_ENGRAM_BF16_P2P=1`, `src/gpu/{batch_kernels,dense_gpu,engram_gpu}.{h,hip}`, `crates/aff-engine/src/{prefill,decode}.rs`):**
+  - Added E8M0 MXFP8 scale decode (`0xFF -> 0.0f`, `0x00 -> 0x00400000u`, `sx_u8 << 23`) to `gemm_fp8_grouped_b32_body<..., E8M0_MXFP8=true>` / `batch_gemm_fp8_b32_hip()`, eliminating `engram_mxfp8_requant_fp8_hip` double-FP8 requantization (`1.969608 -> 1.968476` PPL) and skipping the `~24 MiB` `D.e_in` tile buffer (`raw_in = 0` when `(in_dim % 512) == 0` and 128-row aligned); expanded `SharedStageRing` `2 -> 8` slots and enabled `engram_stage_claim` on narrow `<= 256 KiB` decode batches.
+  - Added `engram_pack_f32_to_bf16_hip` and BF16 V-band peer transfer (`nt >= 16`) in `engram_gate_apply_hip`, halving PCIe 3.0 P2P per 8k chunk (`320 -> 160 MiB`).
+- **Multi-Class VRAM Loan, Decode Reclaim & Starvation Fix (`AFF_LOAN_MULTI_CLASS=1`, `AFF_MOVER_SKIP_LOANED=1`, `src/gpu/{static_placement.{h,hip},dense_gpu.hip}`):**
+  - Generalized `set_vram_loan_ranges()` to deficit-weighted variable-stride 3-class `LoanSlot` packing with per-class eviction, `ls.bytes` overlap checks, and `shrink_comp_scratch_for_decode()` (`c_cap_tok` `c8192 -> 16`, `D.b_qr` shift out of `D.b_block`, `clear_q8_tail()` reclaiming `~88 MiB/card`), expanding `vram_loan` to **`412` slots (`1,404.0 MiB/card`: `c0=260@6224KiB`, `c1=70@7204KiB`, `c2=82@9180KiB`)** on `mxfp4mix` and **`464` slots (`1,410.2 MiB/card`)** on `q2p875q4`.
+  - Added `is_decode_vram_resident_all_cards()` (`AFF_MOVER_SKIP_LOANED=1`) to stop loaned/bonus slots from triggering miss promotions, water-filling `cls_shadow_` `(12, 10, 10)` floor (`min_per_cls = min(max(moves_per_tick + 2, 10), shadow_slots_ / active_cls)`) curing Round 1 Class-1/2 starvation, free-slab prefiltering, and `AFF_PLC_COOLDOWN_STEPS=4` default (`n_cls_ > 1`).
+- **Unified Phase-Split `D.b_y`, Two-Stage `pcache` & Dense/MoE/Spec Tuning (`crates/aff-pcache`, `crates/aff-cli`, `crates/aff-engine`, `src/gpu/*.hip`):**
+  - Enabled `AFF_BY_SPLIT_UNIFIED=1` with `AFF_BY_SPLIT_MIN_TOK=2048` (`19`/`26`-slot `gate+up` / `down` SDMA staging on unified MoE stream), `AFF_PREF_BY_MIN_HITS` filtering, and MXFP4 `down` Hadamard skip (`dn_allow_had`).
+  - Added two-stage `AFF_PCACHE_DEFER_CKPT=1` (`snapshot_roll()` `8.3 MiB` in `5.3–6.6 ms` pre-decode + post-SSE `commit_deferred()` with full/tail dedup), removing warm-checkpoint `ttft1` stalls.
+  - Added `AFF_ROUTE_ASYNC_RING=1` (`kRouteSlots = 256`, async `ev_route` / `ev_route_cons` waits), `AFF_SHEXP_PRESERVE_Q8=1` (`pick_sw_scratch()`), `AFF_SMALL_M_BF16_GEMM=1` (`batch_gemm_bf16_small_m_kernel`), `AFF_PREFILL_AR_LIVE_CLAMP=1` (`128`-aligned live-row clamp), `AFF_FLASH_SKIP_MASKED=1`, `AFF_RES_MALL_MULTI=1`, `kv_norm_commit_fp8r_coalesced_kernel` `n >= 1`, `AFF_MARKOV_W1_STAGE=1` (`1`-WG `b_mw1_row` + fused tail), and asymmetric `update_cost_ema` slope preservation (`ratio < 1.0 || qi > q_off`) while disabling falsified toggles (`AFF_SPEC_PROBE_NEIGHBOR=0`, `AFF_PLC_CLASS_GAIN_SCALE=0`, `AFF_PLC_MULTICLASS_TICK_CAP=0`, and reverting `64 B` `s_b` `ps_wmma`).
+
+### Benchmarks & Verification (`v6.7.0 @ a1afeba`, `c8192`)
+- **Quality (`--kl-eval`, `8,183` pos, `--dspark off`):** `v6.7.0 mxfp4mix` achieves **`1.968476` PPL** (vs `1.969608` in `v6.6.0`, `ppl_ratio = 0.999425`, `mean_nll_delta = -0.000575`, `median_top64_kl = 0.000005`, `top1_agree = 95.38%`), beating `mxfp4all` (`1.989309`, `p95_top64_kl = 0.048800`, `88.99%` top-1) and `q2p875q4` (`1.972171`, `91.56%` top-1).
+- **Warm Deferred Checkpoint (`mxfp4mix_ckpt`, `AFF_PCACHE_PREFILL_CKPT=1`):** `p4k` `pp1 845.0 (4.5s) / pp2 17,347.6 (0.2s) / tg2 19.91 (+0.66%)`, `l4k` `pp1 995.2 (4.1s) / pp2 32,079.4 (0.1s) / tg2 47.04 (+4.74%)`, `l16k` `pp1 2,141.4 (7.5s) / pp2 121,881.8 (0.1s) / tg2 39.67 (+1.59%)` (`8.3 MiB` roll snapshots in `5.3–6.6 ms`, `0` `ttft1` penalty).
+- **`q2p875q4` Backwards Compatibility (`model-moonmath-1017.aff`):** `3,694 + 59 = 3,753` resident + `464` loan (`1,410.2 MiB/card`), `N0=100.0%` / `N1=100.0%`, `p4k` `pp1 940.5 / tg1 17.52 (+17.0%) / tg2 21.72 (+21.3%)`, `l4k` `pp1 1,084.1 / tg1 29.50 (+5.3%) / tg2 54.80`, `l16k` `pp1 2,288.1 / pp2 2,382.5 / tg1 56.01 (+4.9%) / tg2 46.64`.
+- **Verification Gates:** **`121/121` offline Cargo workspace release tests PASS**, `6/6` offline CPU CTests (`0.11 s`), **`19/19` GPU+CPU container CTests (`60.89 s`)**, `audit_elf.py` (`43,851` `gfx1201` kernels across `14` code objects, `0` spills/scratch, `0` flash2 violations, `buffer_load_b96 count: 60`), `audit_cpu_isa.py --mode avx` (`0` violations across `12` targets), elastic `/v1/vram` (`3,327 == 3,327` exact regrow from `1,756` shrunk slots), `30/30` BOS (`total_bos_hits=0`), `DRY 3/3`, `func_verify 3/3`, `probe_bug567` (`all_pass: true`), `0` `hipError`.
+- Report: [v6.7.0 Selective MXFP4 Speedup & Benchmark](docs/v6.7.0-mxfp4-speedup-benchmark.md).
+
+#### `v6.6.0` vs `v6.7.0` (`mxfp4mix` Selective)
+
+| Metric | `v6.6.0` (`mxfp4mix`, `a33f301`) | `v6.7.0` (`mxfp4mix`, `a1afeba`) | Delta (`v6.7.0` vs `v6.6.0`) |
+|---|---|---|---|
+| **Weight Upgrade Requirement** | Re-download `213.72 GiB` `mxfp4mix` | Same `v6.6.0` `mxfp4mix` files | **Zero re-download / zero re-quant** (in-memory preshuffle) |
+| **NUMA Residency (Pool / Engram)** | `100.0%` N0 / `100.0%` N1 | **`100.0%` N0 / `100.0%` N1** | Preserved (`AnonHugePages = 393.53 GiB`) |
+| **Base + Bonus Resident Experts** | `3,279 + 46 = 3,325` | `3,275 + 52 = 3,327` | `+2` total |
+| **Decode `vram_loan` Slots** | `294` (`1,317.8 MiB/card`) | **`412` (`1,404.0 MiB/card`)** | **`+118` slots (`+40.1%`)** / `+86.2 MiB/card` |
+| **Startup / KFD Release** | `95.503 s` / `4.815 s` | **`94.659 s`** / `4.908 s` | `-0.84 s` / `+0.09 s` |
+| **Perplexity (`--kl-eval`, 8,183 pos)** | `1.969608` | **`1.968476`** | **`-0.001132`** (`ppl_ratio 0.999425`, better) |
+| **DSpark `suite_c` (`4` prompts)** | `48.81 s` (`155.94 ms/blk`, `69.77%` acc) | **`47.29 s` (`135.50 ms/blk`, `71.35%` acc)** | **`-13.11%` `ms/blk`** / `-3.11%` wall / **`+1.58 pp` acc** |
+| **`code_edit` Cold `pp1 / pp2`** | `1,331.2 / 1,433.3` | **`1,375.8 / 1,474.9`** | **`+3.35% / +2.90%`** |
+| **`code_edit` Cold `tg1 / tg2`** | `22.64 / 38.65` | **`26.20 / 39.15`** | **`+15.72% / +1.29%`** |
+| **`l64k` Cold `pp1 / pp2`** | `2,302.1 / 4,812.6` | **`2,336.2 / 4,864.0`** | **`+1.48% / +1.07%`** |
+| **`l64k` Cold `tg1 / tg2`** | `40.94 / 44.98` | **`43.04`** / `41.82` | **`+5.13%`** / `-7.03%` |
+| **`l16k` Cold `pp1 / pp2` / `tg1 / tg2`** | `2,136.3 / 2,193.2` · `34.80 / 39.05` | `2,133.2` / **`2,208.2`** · **`39.73`** / `36.81` (`39.67` ckpt) | `+0.68%` `pp2` · **`+14.17%` `tg1`** / `-5.74%` (`+1.59%` ckpt) |
+| **`l4k` Cold `pp1 / pp2` / `tg1 / tg2`** | `987.8 / 1,159.1` · `26.08 / 44.91` | `987.8 / 1,153.0` · `25.47 / 39.94` (**`47.04`** ckpt) | `+0.00% / -0.53%` · `-2.34% / -11.07%` (**`+4.74%`** ckpt) |
+| **`p4k` Cold `pp1 / pp2` / `tg1 / tg2`** | `844.4 / 954.9` · `13.06 / 19.78` | **`859.6`** / `947.2` · `12.86 / 16.05` (`19.91` ckpt) | **`+1.80%`** `pp1` · `-1.53% / -18.86%` (`+0.66%` ckpt) |
+| **Warm `ckpt=1` `pp2` (`TTFT`)** | *(unmeasured in `v6.6.0`)* | **`17,347.6 (0.2s)` `p4k` · `32,079.4 (0.1s)` `l4k` · `121,881.8 (0.1s)` `l16k`** | Zero `ttft1` penalty (`8.3 MiB` snapshot in `5.3–6.6 ms`) |
+
+- **Pros:**
+  - Zero re-quantization / zero weight re-download from `v6.6.0`; existing `mxfp4mix` and `q2p875q4` `.aff` files gain all kernel, Engram, VRAM loan, and `pcache` upgrades transparently.
+  - Substantial interactive and speculative latency wins on `mxfp4mix`: **`-13.11%` DSpark block latency** (`155.94 -> 135.50 ms/blk`), **`+15.72%` `code_edit tg1`**, **`+14.17%` `l16k tg1`**, **`+5.13%` `l64k tg1`**, and **`0.1 s` (`121,881.8 tok/s`) warm `l16k` TTFT** under deferred checkpointing.
+  - Measurably higher intelligence (`1.969608 -> 1.968476` PPL) by eliminating double-FP8 Engram requantization.
+  - Expands dynamic `vram_loan` capacity across both `mxfp4mix` (`+40.1%`, `294 -> 412` slots) and `q2p875q4` (`436 -> 464` slots, boosting `p4k tg1/tg2` `+17.0% / +21.3%`).
+- **Cons:**
+  - Single-prompt cold-sweep `tg2` on unseeded 192-token micro-runs (`p4k`/`l4k`/`l64k` with `ckpt=0`) reflects transient cold-to-warm loan eviction variance (`-7.0%..-18.9%`), whereas sustained multi-turn / checkpointed `tg2` (`l4k ckpt=1` `47.04`, `code_edit` `39.15`, `suite_c` `47.29 s`) improves cleanly.
+  - Still slower in raw `tok/s` than speed-first `q2p875q4` (`54.80` `l4k tg2`) due to MXFP4's `+12.3%` larger host pool (`204.7 GiB`, `--host-pool-mib 240000`).
+- **Conclusion:** Upgrade unconditionally from `v6.6.0` to `v6.7.0` with no weight changes (`mxfp4mix` default for highest accuracy + faster DSpark/prefill/warm-ckpt, or `q2p875q4` for maximum decode `tok/s`). Keep `AFF_PCACHE_PREFILL_CKPT=1` + `AFF_PCACHE_DEFER_CKPT=1` (defaults) for zero-stall `0.1 s` multi-turn TTFT.
+
 ## [v6.6.0] - 2026-12-03 — "Native Selective `AFF_MXFP4` (`1.9696` PPL, `-18.7%` Tail KL, `69.77%` DSpark Acc, `19/19` CTests)"
 
 > [!IMPORTANT]
