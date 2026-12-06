@@ -2994,6 +2994,487 @@ int check_fp8_direct_b_parity() {
   return 0;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Test 18: Track 69B WHT6 fused HC expand + live clamp (`AFF_TP_AR_WHT6=1`, `AFF_TP_AR_MODE=wht6`)
+// ------------------------------------------------------------------------------------------------
+int child_run_tp_ar_wht6_hc(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  if (devs.size() < 2u) {
+    write_bytes_file(out_path, "SKIP", 4u);
+    return 0;
+  }
+  int can01 = 0, can10 = 0;
+  if (hipDeviceCanAccessPeer(&can01, devs[0], devs[1]) != hipSuccess || !can01 ||
+      hipDeviceCanAccessPeer(&can10, devs[1], devs[0]) != hipSuccess || !can10) {
+    write_bytes_file(out_path, "SKIP", 4u);
+    return 0;
+  }
+
+  struct Case {
+    uint32_t E, NH, nb, n_live, live_nb;
+  };
+  const Case cases[] = {
+      {1024u, 4u, 512u, 130u, 256u},  // 1 MiB staged=4 + live_nb < nb zeroed tail
+      {512u, 8u, 256u, 128u, 128u},   // 256 KiB floor + NH=8 two-pass loop
+  };
+  aff::TpContext ctx{};
+  std::string err;
+  int devs2[2] = {devs[0], devs[1]};
+  assert(aff::tp_init(&ctx, (size_t)1024u * 512u, &err, nullptr, 2u, devs2));
+
+  std::vector<uint8_t> out_all;
+  uint32_t rng = 42429u;
+  for (const Case& cs : cases) {
+    const size_t blk_elems = (size_t)cs.E * cs.nb;
+    const size_t hc_elems = (size_t)cs.NH * cs.E * cs.nb;
+    for (bool has_ctrl : {true, false}) {
+      std::vector<uint16_t> h_hc(hc_elems);
+      std::vector<float> h_b0(blk_elems), h_b1(blk_elems), h_post((size_t)cs.NH * cs.nb),
+          h_comb((size_t)cs.NH * cs.NH * cs.nb);
+      for (size_t i = 0; i < hc_elems; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        h_hc[i] = f32_to_bf16_cpu(((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 0.25f);
+      }
+      for (size_t i = 0; i < blk_elems; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        h_b0[i] = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 1.2f;
+        rng = rng * 1664525u + 1013904223u;
+        h_b1[i] = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 1.0f;
+      }
+      for (size_t i = 0; i < h_post.size(); ++i) h_post[i] = 0.6f + 0.05f * (float)(i % 5u);
+      for (size_t i = 0; i < h_comb.size(); ++i) h_comb[i] = 0.03f * (float)((int)(i % 7u) - 3);
+
+      uint16_t *d_hcin[2]{}, *d_hcout[2]{};
+      float *d_blk[2]{}, *d_post[2]{}, *d_comb[2]{};
+      for (int r = 0; r < 2; ++r) {
+        assert(hipSetDevice(ctx.dev[r]) == hipSuccess);
+        assert(hipMalloc(&d_hcin[r], hc_elems * sizeof(uint16_t)) == hipSuccess);
+        assert(hipMalloc(&d_hcout[r], hc_elems * sizeof(uint16_t)) == hipSuccess);
+        assert(hipMalloc(&d_blk[r], blk_elems * sizeof(float)) == hipSuccess);
+        assert(hipMalloc(&d_post[r], h_post.size() * sizeof(float)) == hipSuccess);
+        assert(hipMalloc(&d_comb[r], h_comb.size() * sizeof(float)) == hipSuccess);
+        assert(hipMemcpy(d_hcin[r], h_hc.data(), hc_elems * sizeof(uint16_t), hipMemcpyHostToDevice) ==
+               hipSuccess);
+        assert(hipMemcpy(d_hcout[r], h_hc.data(), hc_elems * sizeof(uint16_t), hipMemcpyHostToDevice) ==
+               hipSuccess);
+        assert(hipMemcpy(d_blk[r], (r == 0 ? h_b0 : h_b1).data(), blk_elems * sizeof(float),
+                         hipMemcpyHostToDevice) == hipSuccess);
+        assert(hipMemcpy(d_post[r], h_post.data(), h_post.size() * sizeof(float),
+                         hipMemcpyHostToDevice) == hipSuccess);
+        assert(hipMemcpy(d_comb[r], h_comb.data(), h_comb.size() * sizeof(float),
+                         hipMemcpyHostToDevice) == hipSuccess);
+        assert(hipDeviceSynchronize() == hipSuccess);
+      }
+
+      uint16_t* const out_p[aff::kTpMaxRanks] = {d_hcout[0], d_hcout[1]};
+      float* const blk_p[aff::kTpMaxRanks] = {d_blk[0], d_blk[1]};
+      const uint16_t* const hc_p[aff::kTpMaxRanks] = {d_hcin[0], d_hcin[1]};
+      const float* const post_p[aff::kTpMaxRanks] = {d_post[0], d_post[1]};
+      const float* const comb_p[aff::kTpMaxRanks] = {d_comb[0], d_comb[1]};
+      assert(aff::tp_ar_fp8_batch_hc_expand_live(ctx, out_p, blk_p, hc_p, post_p, comb_p, cs.E,
+                                                  cs.NH, cs.nb, cs.n_live, has_ctrl, /*zb=*/1));
+      aff::tp_sync(ctx);
+      aff::tp_check(ctx);
+
+      std::vector<uint16_t> got0(hc_elems), got1(hc_elems);
+      std::vector<float> blk0(blk_elems);
+      assert(hipSetDevice(ctx.dev[0]) == hipSuccess);
+      assert(hipMemcpy(got0.data(), d_hcout[0], hc_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) ==
+             hipSuccess);
+      assert(hipMemcpy(blk0.data(), d_blk[0], blk_elems * sizeof(float), hipMemcpyDeviceToHost) ==
+             hipSuccess);
+      assert(hipSetDevice(ctx.dev[1]) == hipSuccess);
+      assert(hipMemcpy(got1.data(), d_hcout[1], hc_elems * sizeof(uint16_t), hipMemcpyDeviceToHost) ==
+             hipSuccess);
+      assert(std::memcmp(got0.data(), got1.data(), hc_elems * sizeof(uint16_t)) == 0);
+      for (size_t i = 0; i < blk_elems; ++i) assert(blk0[i] == 0.0f);
+
+      const uint32_t lanes = has_ctrl ? cs.NH : 1u;
+      double dot = 0.0, nr = 0.0, ng = 0.0, err2 = 0.0;
+      for (uint32_t h = 0; h < lanes; ++h) {
+        for (uint32_t d = 0; d < cs.E; ++d) {
+          for (uint32_t b = 0; b < cs.n_live; ++b) {
+            const size_t h_idx = ((size_t)h * cs.E + d) * cs.nb + b;
+            const size_t b_idx = (size_t)d * cs.nb + b;
+            const float reduced = h_b0[b_idx] + h_b1[b_idx];
+            float ref_v = 0.0f;
+            if (has_ctrl) {
+              ref_v = reduced * h_post[(size_t)h * cs.nb + b];
+              for (uint32_t j = 0; j < cs.NH; ++j) {
+                ref_v += h_comb[((size_t)j * cs.NH + h) * cs.nb + b] *
+                         bf16_to_f32_cpu(h_hc[((size_t)j * cs.E + d) * cs.nb + b]);
+              }
+            } else {
+              ref_v = bf16_to_f32_cpu(h_hc[b_idx]) + reduced;
+            }
+            const float g_v = bf16_to_f32_cpu(got0[h_idx]);
+            assert(std::isfinite(g_v));
+            dot += (double)ref_v * g_v;
+            nr += (double)ref_v * ref_v;
+            ng += (double)g_v * g_v;
+            err2 += (double)(g_v - ref_v) * (g_v - ref_v);
+            out_all.push_back((uint8_t)(got0[h_idx] & 0xFFu));
+            out_all.push_back((uint8_t)(got0[h_idx] >> 8));
+          }
+          for (uint32_t b = cs.live_nb; b < cs.nb; ++b) {
+            assert(got0[((size_t)h * cs.E + d) * cs.nb + b] == 0u);
+          }
+        }
+      }
+      const double cos_sim = dot / std::sqrt(nr * ng + 1e-30);
+      const double l2_rel = std::sqrt(err2 / (nr + 1e-30));
+      assert(cos_sim >= 0.99 && l2_rel <= 0.10);
+
+      for (int r = 0; r < 2; ++r) {
+        assert(hipSetDevice(ctx.dev[r]) == hipSuccess);
+        for (void* p : {(void*)d_hcin[r], (void*)d_hcout[r], (void*)d_blk[r], (void*)d_post[r],
+                        (void*)d_comb[r]})
+          (void)hipFree(p);
+      }
+    }
+  }
+  aff::tp_free(&ctx);
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_tp_ar_wht6_hc_parity() {
+  const auto opt_s1_c1 = run_child_capture("tp_ar_wht6_hc", {{"AFF_TP_AR_MODE", ""},
+                                                             {"AFF_TP_AR_WHT6", "1"},
+                                                             {"AFF_TP_AR_WHT6_STAGES", ""},
+                                                             {"AFF_TP_AR_STAGED_CACHE", "1"},
+                                                             {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                                                             {"AFF_TP_AR_CODED", "0"}});
+  const auto opt_s1_c0 = run_child_capture("tp_ar_wht6_hc", {{"AFF_TP_AR_MODE", ""},
+                                                             {"AFF_TP_AR_WHT6", "1"},
+                                                             {"AFF_TP_AR_WHT6_STAGES", ""},
+                                                             {"AFF_TP_AR_STAGED_CACHE", "0"},
+                                                             {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                                                             {"AFF_TP_AR_CODED", "0"}});
+  const auto c1 = run_child_capture("tp_ar_wht6_hc", {{"AFF_TP_AR_MODE", "wht6"},
+                                                      {"AFF_TP_AR_WHT6", "1"},
+                                                      {"AFF_TP_AR_WHT6_STAGES", "4"},
+                                                      {"AFF_TP_AR_STAGED_CACHE", "1"},
+                                                      {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                                                      {"AFF_TP_AR_CODED", "0"}});
+  const auto c0 = run_child_capture("tp_ar_wht6_hc", {{"AFF_TP_AR_MODE", "wht6"},
+                                                      {"AFF_TP_AR_WHT6", "1"},
+                                                      {"AFF_TP_AR_WHT6_STAGES", "4"},
+                                                      {"AFF_TP_AR_STAGED_CACHE", "0"},
+                                                      {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                                                      {"AFF_TP_AR_CODED", "0"}});
+  const auto def_b = run_child_capture("tp_ar_wht6_hc", {{"AFF_TP_AR_MODE", ""},
+                                                         {"AFF_TP_AR_WHT6", ""},
+                                                         {"AFF_TP_AR_WHT6_STAGES", ""},
+                                                         {"AFF_TP_AR_STAGED_CACHE", ""},
+                                                         {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                                                         {"AFF_TP_AR_CODED", "0"}});
+  const auto fp8_b = run_child_capture("tp_ar_wht6_hc", {{"AFF_TP_AR_MODE", "fp8"},
+                                                         {"AFF_TP_AR_WHT6", ""},
+                                                         {"AFF_TP_AR_STAGED_CACHE", ""},
+                                                         {"AFF_PREFILL_FUSE_AR_HC", "1"},
+                                                         {"AFF_TP_AR_CODED", "0"}});
+  if (c1.size() == 4u && std::memcmp(c1.data(), "SKIP", 4u) == 0) {
+    std::printf("SKIP: check_tp_ar_wht6_hc_parity (need 2+ P2P GPUs)\n");
+    return 0;
+  }
+  assert(!c1.empty() && c1.size() == c0.size() && opt_s1_c1.size() == c1.size() &&
+         opt_s1_c0.size() == c1.size() && def_b.size() == c1.size() && fp8_b.size() == c1.size());
+  assert(std::memcmp(opt_s1_c1.data(), opt_s1_c0.data(), c1.size()) == 0);
+  assert(std::memcmp(c1.data(), c0.data(), c1.size()) == 0);
+  assert(std::memcmp(def_b.data(), fp8_b.data(), c1.size()) == 0);
+  assert(std::memcmp(def_b.data(), opt_s1_c1.data(), c1.size()) != 0);
+  std::printf("PASS: check_tp_ar_wht6_hc_parity (default=OFF FP8; opt-in STAGES=1/4 STAGED_CACHE=0/1 memcmp==0 + tail zeroing)\n");
+  return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Test 19: Track 69B #678 AFF_FLASH_PREFILL_WAVES=1 vs 0 bit-identical parity (prefill + decode + split)
+// ------------------------------------------------------------------------------------------------
+int child_run_flash_prefill_waves(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  constexpr uint32_t max_n = 32u, max_head = 32u, width = aff::kFlashWidth, sliding = 64u,
+                     ring = 128u, max_comp = 512u, pos0 = 80u;
+  const float scale = 1.0f / std::sqrt((float)width);
+  std::vector<float> tmp_kv(width);
+  std::vector<uint8_t> h_raw((size_t)ring * aff::kFlashRowBytes);
+  std::vector<uint8_t> h_comp((size_t)max_comp * aff::kFlashRowBytes);
+  uint32_t rng = 61823u;
+  for (uint32_t r = 0; r < ring; ++r) {
+    for (uint32_t d = 0; d < width; ++d) {
+      rng = rng * 1664525u + 1013904223u;
+      tmp_kv[d] = 0.25f * (((float)(int32_t)(rng >> 16) / 32768.0f) - 1.0f);
+    }
+    aff::kv_encode_fp8r_row(tmp_kv.data(), &h_raw[(size_t)r * aff::kFlashRowBytes]);
+  }
+  for (uint32_t r = 0; r < max_comp; ++r) {
+    for (uint32_t d = 0; d < width; ++d) {
+      rng = rng * 1664525u + 1013904223u;
+      tmp_kv[d] = 0.25f * (((float)(int32_t)(rng >> 16) / 32768.0f) - 1.0f);
+    }
+    aff::kv_encode_fp8r_row(tmp_kv.data(), &h_comp[(size_t)r * aff::kFlashRowBytes]);
+  }
+  std::vector<uint16_t> h_qb((size_t)max_n * max_head * width);
+  for (size_t i = 0; i < h_qb.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    h_qb[i] = f32_to_bf16_cpu(0.25f * (((float)(int32_t)(rng >> 16) / 32768.0f) - 1.0f));
+  }
+  std::vector<float> h_sinks(max_head);
+  for (uint32_t h = 0; h < max_head; ++h) h_sinks[h] = -0.35f + 0.02f * (float)h;
+  std::vector<uint8_t> h_allow((size_t)max_n * max_comp, 1u);
+  for (uint32_t t = 0; t < max_n; ++t) {
+    for (uint32_t c = 0; c < max_comp; ++c) h_allow[(size_t)t * max_comp + c] = ((t + c) % 5u != 0u);
+  }
+  std::vector<uint32_t> h_nc(max_n, max_comp);
+
+  uint8_t *d_raw = nullptr, *d_comp = nullptr, *d_allow = nullptr;
+  uint16_t* d_qb = nullptr;
+  uint32_t* d_nc = nullptr;
+  float *d_sinks = nullptr, *d_out = nullptr;
+  assert(hipMalloc(&d_raw, h_raw.size()) == hipSuccess);
+  assert(hipMalloc(&d_comp, h_comp.size()) == hipSuccess);
+  assert(hipMalloc(&d_allow, h_allow.size()) == hipSuccess);
+  assert(hipMalloc(&d_qb, h_qb.size() * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_nc, h_nc.size() * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_sinks, h_sinks.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_out, (size_t)max_n * max_head * width * sizeof(float)) == hipSuccess);
+  assert(hipMemcpy(d_raw, h_raw.data(), h_raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_comp, h_comp.data(), h_comp.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_allow, h_allow.data(), h_allow.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_qb, h_qb.data(), h_qb.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_nc, h_nc.data(), h_nc.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+
+  aff::FlashSplit fsp{};
+  uint64_t ml_bytes = 0;
+  const uint64_t o_bytes = aff::flash_split_bytes(8u, max_head, 8u, &ml_bytes);
+  fsp.tok_cap = 8u;
+  fsp.slots = 8u;
+  assert(hipMalloc(&fsp.o, o_bytes) == hipSuccess);
+  assert(hipMalloc(&fsp.ml, ml_bytes) == hipSuccess);
+
+  struct FlashCase {
+    uint32_t n, nh, flat_win;
+    bool use_split, use_mask;
+  };
+  const FlashCase cases[] = {
+      {32u, 16u, 0u, false, true},   // prefill NT=1 -> (8, 16)
+      {32u, 32u, 0u, false, true},   // prefill NT=2 -> (6, 16)
+      {32u, 32u, 0u, false, false},  // prefill NT=2 unmasked -> (6, 16)
+      {4u, 16u, 0u, true, true},     // decode NT=1 -> (4, 6) + split combine(8)
+      {4u, 32u, 0u, true, false},    // decode NT=2 -> (1, 16) + split combine(8)
+      {4u, 32u, 64u, true, false},   // draft_split NT=1 -> (4, 6) + split combine(8)
+  };
+  std::vector<float> all_out;
+  for (const FlashCase& cs : cases) {
+    const size_t n_floats = (size_t)cs.n * cs.nh * width;
+    assert(hipMemset(d_out, 0, n_floats * sizeof(float)) == hipSuccess);
+    aff::mqa_attend_flash_hip(d_qb, d_raw, d_comp, cs.use_mask ? d_allow : nullptr,
+                              cs.flat_win ? nullptr : d_nc, max_comp,
+                              cs.use_mask ? d_sinks : nullptr, d_out, 0u, cs.n, cs.n, pos0,
+                              sliding, ring, max_comp, cs.nh, scale, nullptr, /*q_bf16=*/true,
+                              cs.use_split ? &fsp : nullptr, max_comp, nullptr, 0u, 0u, nullptr,
+                              cs.flat_win, 0u);
+    assert(hipDeviceSynchronize() == hipSuccess);
+    assert(hipGetLastError() == hipSuccess);
+    std::vector<float> got(n_floats);
+    assert(hipMemcpy(got.data(), d_out, n_floats * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    for (float v : got) assert(std::isfinite(v));
+    all_out.insert(all_out.end(), got.begin(), got.end());
+  }
+
+  for (void* p : {(void*)d_raw, (void*)d_comp, (void*)d_allow, (void*)d_qb, (void*)d_nc,
+                  (void*)d_sinks, (void*)d_out, (void*)fsp.o, (void*)fsp.ml})
+    (void)hipFree(p);
+  write_bytes_file(out_path, all_out.data(), all_out.size() * sizeof(float));
+  return 0;
+}
+
+int check_flash_prefill_waves_parity() {
+  const auto def_b = run_child_capture("flash_prefill_waves",
+                                       {{"AFF_FLASH_PREFILL_WAVES", ""}, {"AFF_FLASH_DECODE_WAVES", ""}});
+  const auto split_b = run_child_capture("flash_prefill_waves",
+                                         {{"AFF_FLASH_PREFILL_WAVES", "0"}, {"AFF_FLASH_DECODE_WAVES", "1"}});
+  const auto on_b = run_child_capture("flash_prefill_waves",
+                                      {{"AFF_FLASH_PREFILL_WAVES", "1"}, {"AFF_FLASH_DECODE_WAVES", "1"}});
+  const auto off_b = run_child_capture("flash_prefill_waves",
+                                       {{"AFF_FLASH_PREFILL_WAVES", "0"}, {"AFF_FLASH_DECODE_WAVES", "0"}});
+  assert(!def_b.empty() && def_b.size() == split_b.size() && split_b.size() == on_b.size() &&
+         on_b.size() == off_b.size());
+  assert(std::memcmp(def_b.data(), split_b.data(), def_b.size()) == 0);
+  assert(std::memcmp(def_b.data(), on_b.data(), on_b.size()) == 0);
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  std::printf("PASS: check_flash_prefill_waves_parity (default PREFILL=0/DECODE=1 + all arms memcmp==0)\n");
+  return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// Test 20: Track R2-B AFF_HCN_V41_SINGLE_LAUNCH=1 vs 0 parity + 10x HIP Graph replay
+// ------------------------------------------------------------------------------------------------
+int child_run_hcn_v41_single_launch(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  hipStream_t st = nullptr;
+  assert(hipStreamCreate(&st) == hipSuccess);
+
+  constexpr uint32_t nb = 16u, max_embd = 7168u, max_nh = 4u, iters = 20u;
+  constexpr float hc_eps = 1e-6f, rms_eps = 1e-6f;
+  assert(aff::batch_splitk_reserve_hip(1024u, st));
+
+  std::vector<uint16_t> h_hc((size_t)max_nh * max_embd * nb);
+  std::vector<float> h_mix((size_t)(2u * max_nh + max_nh * max_nh) * nb);
+  std::vector<float> h_sc(3u, 0.25f), h_bs(2u * max_nh + max_nh * max_nh), h_nw(max_embd);
+  std::vector<float> h_pre_in((size_t)max_nh * nb);
+  uint32_t rng = 91827u;
+  for (size_t i = 0; i < h_hc.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    h_hc[i] = f32_to_bf16_cpu(((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 1.1f);
+  }
+  for (size_t i = 0; i < h_mix.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    h_mix[i] = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 0.8f;
+  }
+  for (size_t i = 0; i < h_bs.size(); ++i) h_bs[i] = -0.15f + 0.03f * (float)(i % 9u);
+  for (size_t i = 0; i < h_nw.size(); ++i) h_nw[i] = 0.75f + 0.05f * (float)(i % 7u);
+  for (size_t i = 0; i < h_pre_in.size(); ++i) h_pre_in[i] = 0.35f + 0.05f * (float)(i % 5u);
+
+  uint16_t* d_hc = nullptr;
+  uint8_t* d_q8 = nullptr;
+  float *d_mix = nullptr, *d_sc = nullptr, *d_bs = nullptr, *d_nw = nullptr, *d_pin = nullptr,
+        *d_pre = nullptr, *d_post = nullptr, *d_comb = nullptr, *d_cur = nullptr,
+        *d_norm = nullptr, *d_part = nullptr, *d_qs = nullptr;
+  assert(hipMalloc(&d_hc, h_hc.size() * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_mix, h_mix.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_sc, h_sc.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_bs, h_bs.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_nw, h_nw.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_pin, h_pre_in.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_pre, (size_t)max_nh * nb * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_post, (size_t)max_nh * nb * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_comb, (size_t)max_nh * max_nh * nb * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_cur, (size_t)max_embd * nb * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_norm, (size_t)max_embd * nb * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_part, (size_t)2u * aff::kHcnChunks * nb * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_q8, (size_t)nb * max_embd) == hipSuccess);
+  assert(hipMalloc(&d_qs, (size_t)nb * (max_embd / 128u) * sizeof(float)) == hipSuccess);
+
+  assert(hipMemcpy(d_hc, h_hc.data(), h_hc.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_mix, h_mix.data(), h_mix.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_bs, h_bs.data(), h_bs.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_pin, h_pre_in.data(), h_pre_in.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+
+  std::vector<uint8_t> out_all;
+  auto append_bytes = [&](const void* p, size_t bytes) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(p);
+    out_all.insert(out_all.end(), b, b + bytes);
+  };
+
+  for (uint32_t n_embd : {5120u, 7168u}) {
+    for (uint32_t n_hc : {1u, 2u, 4u}) {
+      for (uint32_t live : {6u, 16u}) {
+        const float* nw_arg = (live == 6u) ? d_nw : nullptr;
+        assert(hipMemsetAsync(d_cur, 0x3C, (size_t)n_embd * nb * sizeof(float), st) == hipSuccess);
+        assert(hipMemsetAsync(d_norm, 0x5A, (size_t)n_embd * nb * sizeof(float), st) == hipSuccess);
+        assert(hipMemsetAsync(d_q8, 0x7E, (size_t)nb * n_embd, st) == hipSuccess);
+        assert(hipMemsetAsync(d_qs, 0x2B, (size_t)nb * (n_embd / 128u) * sizeof(float), st) == hipSuccess);
+        assert(hipMemsetAsync(d_pre, 0, (size_t)n_hc * nb * sizeof(float), st) == hipSuccess);
+        assert(hipMemsetAsync(d_post, 0, (size_t)n_hc * nb * sizeof(float), st) == hipSuccess);
+        assert(hipMemsetAsync(d_comb, 0, (size_t)n_hc * n_hc * nb * sizeof(float), st) == hipSuccess);
+        aff::batch_hc_fused_narrow_hip(d_hc, d_mix, d_sc, d_bs, nw_arg, d_pre, d_post, d_comb,
+                                       d_cur, d_norm, d_part, d_q8, d_qs, n_embd, n_hc, nb, iters,
+                                       hc_eps, rms_eps, 1, st, d_pin, live);
+        assert(hipStreamSynchronize(st) == hipSuccess);
+
+        std::vector<uint8_t> buf_cur((size_t)n_embd * nb * sizeof(float));
+        std::vector<uint8_t> buf_norm((size_t)n_embd * nb * sizeof(float));
+        std::vector<uint8_t> buf_q8((size_t)live * n_embd);
+        std::vector<uint8_t> buf_qs((size_t)live * (n_embd / 128u) * sizeof(float));
+        std::vector<uint8_t> buf_pre((size_t)n_hc * nb * sizeof(float));
+        std::vector<uint8_t> buf_post((size_t)n_hc * nb * sizeof(float));
+        std::vector<uint8_t> buf_comb((size_t)n_hc * n_hc * nb * sizeof(float));
+        assert(hipMemcpy(buf_cur.data(), d_cur, buf_cur.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(buf_norm.data(), d_norm, buf_norm.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(buf_q8.data(), d_q8, buf_q8.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(buf_qs.data(), d_qs, buf_qs.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(buf_pre.data(), d_pre, buf_pre.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(buf_post.data(), d_post, buf_post.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        assert(hipMemcpy(buf_comb.data(), d_comb, buf_comb.size(), hipMemcpyDeviceToHost) == hipSuccess);
+        append_bytes(buf_cur.data(), buf_cur.size());
+        append_bytes(buf_norm.data(), buf_norm.size());
+        append_bytes(buf_q8.data(), buf_q8.size());
+        append_bytes(buf_qs.data(), buf_qs.size());
+        append_bytes(buf_pre.data(), buf_pre.size());
+        append_bytes(buf_post.data(), buf_post.size());
+        append_bytes(buf_comb.data(), buf_comb.size());
+      }
+    }
+  }
+
+  // Capture memset poison + batch_hc_fused_narrow_hip and replay 10x back-to-back inside hipGraphExec_t.
+  {
+    constexpr uint32_t g_embd = 5120u, g_nh = 4u, g_live = 6u;
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    assert(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) == hipSuccess);
+    assert(hipMemsetAsync(d_norm, 0x5A, (size_t)g_embd * nb * sizeof(float), st) == hipSuccess);
+    assert(hipMemsetAsync(d_cur, 0x3C, (size_t)g_embd * nb * sizeof(float), st) == hipSuccess);
+    aff::batch_hc_fused_narrow_hip(d_hc, d_mix, d_sc, d_bs, d_nw, d_pre, d_post, d_comb, d_cur,
+                                   d_norm, d_part, d_q8, d_qs, g_embd, g_nh, nb, iters, hc_eps,
+                                   rms_eps, 1, st, d_pin, g_live);
+    assert(hipStreamEndCapture(st, &graph) == hipSuccess);
+    assert(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
+    assert(hipGraphDestroy(graph) == hipSuccess);
+    for (int rep = 0; rep < 10; ++rep) assert(hipGraphLaunch(exec, st) == hipSuccess);
+    assert(hipStreamSynchronize(st) == hipSuccess);
+    assert(hipGraphExecDestroy(exec) == hipSuccess);
+
+    std::vector<uint8_t> g_cur((size_t)g_embd * nb * sizeof(float));
+    std::vector<uint8_t> g_norm((size_t)g_embd * nb * sizeof(float));
+    std::vector<uint8_t> g_q8((size_t)g_live * g_embd);
+    std::vector<uint8_t> g_comb((size_t)g_nh * g_nh * nb * sizeof(float));
+    assert(hipMemcpy(g_cur.data(), d_cur, g_cur.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(g_norm.data(), d_norm, g_norm.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(g_q8.data(), d_q8, g_q8.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(g_comb.data(), d_comb, g_comb.size(), hipMemcpyDeviceToHost) == hipSuccess);
+    append_bytes(g_cur.data(), g_cur.size());
+    append_bytes(g_norm.data(), g_norm.size());
+    append_bytes(g_q8.data(), g_q8.size());
+    append_bytes(g_comb.data(), g_comb.size());
+  }
+
+  for (void* p : {(void*)d_hc, (void*)d_mix, (void*)d_sc, (void*)d_bs, (void*)d_nw, (void*)d_pin,
+                  (void*)d_pre, (void*)d_post, (void*)d_comb, (void*)d_cur, (void*)d_norm,
+                  (void*)d_part, (void*)d_q8, (void*)d_qs})
+    (void)hipFree(p);
+  (void)hipStreamDestroy(st);
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_hcn_v41_single_launch_parity() {
+  const auto def_b = run_child_capture("hcn_v41_single", {{"AFF_HCN_V41_SINGLE_LAUNCH", ""},
+                                                          {"AFF_MHC_MIX_FAST", "1"},
+                                                          {"AFF_V41_HC_FUSED", "1"}});
+  const auto on_b = run_child_capture("hcn_v41_single", {{"AFF_HCN_V41_SINGLE_LAUNCH", "1"},
+                                                         {"AFF_MHC_MIX_FAST", "1"},
+                                                         {"AFF_V41_HC_FUSED", "1"}});
+  const auto off_b = run_child_capture("hcn_v41_single", {{"AFF_HCN_V41_SINGLE_LAUNCH", "0"},
+                                                          {"AFF_MHC_MIX_FAST", "1"},
+                                                          {"AFF_V41_HC_FUSED", "1"}});
+  assert(!def_b.empty() && def_b.size() == on_b.size() && on_b.size() == off_b.size());
+  assert(std::memcmp(def_b.data(), on_b.data(), on_b.size()) == 0);
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  std::printf("PASS: check_hcn_v41_single_launch_parity (NH=1,2,4 n_embd=5120,7168 + 10x hipGraph memcmp==0)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3018,6 +3499,9 @@ int main(int argc, char** argv) {
     if (std::strcmp(mode, "flash_tok_cap16") == 0) return child_run_flash_tok_cap16(out_path);
     if (std::strcmp(mode, "small_m_live_gemm") == 0) return child_run_small_m_live_gemm(out_path);
     if (std::strcmp(mode, "fp8_direct_b") == 0) return child_run_fp8_direct_b(out_path);
+    if (std::strcmp(mode, "tp_ar_wht6_hc") == 0) return child_run_tp_ar_wht6_hc(out_path);
+    if (std::strcmp(mode, "flash_prefill_waves") == 0) return child_run_flash_prefill_waves(out_path);
+    if (std::strcmp(mode, "hcn_v41_single") == 0) return child_run_hcn_v41_single_launch(out_path);
     std::fprintf(stderr, "Unknown child mode: %s\n", mode);
     return 2;
   }
@@ -3044,6 +3528,9 @@ int main(int argc, char** argv) {
   if (check_flash_tok_cap16_parity() != 0) return 1;
   if (check_small_m_live_gemm_parity() != 0) return 1;
   if (check_fp8_direct_b_parity() != 0) return 1;
+  if (check_tp_ar_wht6_hc_parity() != 0) return 1;
+  if (check_flash_prefill_waves_parity() != 0) return 1;
+  if (check_hcn_v41_single_launch_parity() != 0) return 1;
   std::printf("PASS: test_v650_kernels\n");
   return 0;
 }

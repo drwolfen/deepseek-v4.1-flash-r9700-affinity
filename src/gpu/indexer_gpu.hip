@@ -1231,8 +1231,8 @@ constexpr uint32_t kTopkHist = 2048;
 // Blocks the spread select launches: one a workgroup processor, cached per device.
 uint32_t topk_blocks() {
   static uint32_t cached[kMaxGpuDevices] = {};
-  int d = 0;
-  if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= kMaxGpuDevices) return 32u;
+  const int d = aff_get_device_cached();
+  if (d < 0 || d >= kMaxGpuDevices) return 32u;
   if (!cached[d]) cached[d] = device_cus(d) / 2u;
   return cached[d] ? cached[d] : 32u;
 }
@@ -1736,7 +1736,13 @@ __device__ __forceinline__ uint32_t cand_row_len(const uint32_t* __restrict__ ca
 }
 
 __global__ __launch_bounds__(kTopkThr) void idx_clear_mask_kernel(
-    uint8_t* __restrict__ mask, uint32_t mstride, uint32_t mlen) {
+    uint8_t* __restrict__ mask, uint32_t mstride, uint32_t mlen,
+    uint32_t* __restrict__ admn, uint32_t* __restrict__ cand_n_out) {
+  if (threadIdx.x == 0u) {
+    if (admn) admn[blockIdx.x] = 0u;
+    if (cand_n_out) cand_n_out[blockIdx.x] = 0u;
+  }
+  if (!mask) return;
   uint8_t* row = mask + (size_t)blockIdx.x * mstride;
   clear_mask_row(row, 0u, mlen, threadIdx.x);
 }
@@ -2059,14 +2065,20 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
   if (!mask && !adm && !cand_ids_out) return;
   hipStream_t st = (hipStream_t)stream;
   if (k == 0u) {
-    if (mask) {
-      const uint32_t clr = mlen > max_keys ? mlen : max_keys;
-      hipLaunchKernelGGL(idx_clear_mask_kernel, dim3(nb), dim3(kTopkThr), 0, st, mask, mstride,
-                         clr);
-      AFF_HIP_CHECK(hipGetLastError());
+    const uint32_t clr = mlen > max_keys ? mlen : max_keys;
+    if (aff_fast_memset_p2p_enabled()) {
+      hipLaunchKernelGGL(idx_clear_mask_kernel, dim3(nb), dim3(mask ? kTopkThr : 32u), 0, st, mask,
+                         mstride, mask ? clr : 0u, admn, cand_n_out);
+      AFF_HIP_LAUNCH_CHECK();
+    } else {
+      if (mask) {
+        hipLaunchKernelGGL(idx_clear_mask_kernel, dim3(nb), dim3(kTopkThr), 0, st, mask, mstride,
+                           clr, nullptr, nullptr);
+        AFF_HIP_LAUNCH_CHECK();
+      }
+      if (admn) AFF_HIP_CHECK(hipMemsetAsync(admn, 0, (size_t)nb * sizeof(uint32_t), st));
+      if (cand_n_out) AFF_HIP_CHECK(hipMemsetAsync(cand_n_out, 0, (size_t)nb * sizeof(uint32_t), st));
     }
-    if (admn) AFF_HIP_CHECK(hipMemsetAsync(admn, 0, (size_t)nb * sizeof(uint32_t), st));
-    if (cand_n_out) AFF_HIP_CHECK(hipMemsetAsync(cand_n_out, 0, (size_t)nb * sizeof(uint32_t), st));
     return;
   }
   // One block a workgroup processor, which is what `multiProcessorCount` reports on RDNA and what
@@ -2087,23 +2099,23 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
       for (int p = 0; p < 3; ++p) {
         hipLaunchKernelGGL(idx_topk_hist_kernel, g, b, 0, st, scores, nkeys, stride, max_keys, k,
                            sh[p], nbins[p], pmask[p], sp->hist, sp->state);
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
       }
     } else {
       for (int sh = 24; sh >= 0; sh -= 8) {
         const uint32_t pm = (sh == 24) ? 0u : (0xFFFFFFFFu << (sh + 8));
         hipLaunchKernelGGL(idx_topk_hist_kernel, g, b, 0, st, scores, nkeys, stride, max_keys, k,
                            sh, 256u, pm, sp->hist, sp->state);
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
       }
     }
     hipLaunchKernelGGL(idx_topk_mark_kernel, g, b, 0, st, scores, mask, nkeys, stride, max_keys,
                        mstride, mlen, k, sp->state, sp->tie);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
     hipLaunchKernelGGL(idx_topk_tie_kernel, dim3(nb), dim3(kTopkThr), 0, st, scores, mask, nkeys,
                        stride, max_keys, mstride, k, sp->state, sp->tie, adm, admn, adm_stride,
                        cand_ids_out, cand_n_out, cand_stride);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
     return;
   }
   if (topk_v2) {
@@ -2115,7 +2127,7 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
                        nkeys, stride, max_keys, mstride, mlen, k, adm, admn, adm_stride,
                        cand_ids_out, cand_n_out, cand_stride);
   }
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
 }
 
 }  // namespace
@@ -2179,7 +2191,7 @@ void indexer_scores_hip(const uint8_t* q8, const float* qs, const uint8_t* k8, c
         else               launch_dec.template operator()<false, kIdxDecHeads, false>();
       }
     }
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
     return;
   }
   const dim3 g((nb + kIdxTokTile - 1) / kIdxTokTile, (n_keys + kIdxKeys - 1) / kIdxKeys);
@@ -2190,7 +2202,7 @@ void indexer_scores_hip(const uint8_t* q8, const float* qs, const uint8_t* k8, c
     hipLaunchKernelGGL((indexer_kernel<false>), g, dim3(kThreads), 0, (hipStream_t)stream, q8, qs,
                        k8, ks, hw, out, nb, n_keys, n_head, n_comp);
   }
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
 }
 
 void idx_rope_qat_hip(float* q, uint32_t n, uint32_t n_head, uint32_t n_rot, uint32_t pos0,
@@ -2205,7 +2217,7 @@ void idx_rope_qat_hip(float* q, uint32_t n, uint32_t n_head, uint32_t n_rot, uin
     hipLaunchKernelGGL(idx_rope_qat_kernel<false>, dim3(n * n_head), dim3(kIdxDim), 0,
                        (hipStream_t)stream, q, n_head, n_rot, pos0, freq_scale, theta_scale,
                        ext_factor, lo, hi);
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
 }
 
 bool idx_rope_qat_quant_hip(const float* q, uint8_t* q8, float* qs, uint32_t n, uint32_t n_head,
@@ -2222,7 +2234,7 @@ bool idx_rope_qat_quant_hip(const float* q, uint8_t* q8, float* qs, uint32_t n, 
                        (hipStream_t)stream, q, q8, qs, n_head, n_rot, pos0, freq_scale,
                        theta_scale, ext_factor, lo, hi);
   }
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
   return true;
 }
 
@@ -2237,7 +2249,7 @@ void idx_quant_rows_hip(const float* src, uint8_t* dst, float* scale, uint32_t n
     hipLaunchKernelGGL(idx_quant_kernel, dim3(n), dim3(256), 0, (hipStream_t)stream, src, dst,
                        scale, dim);
   }
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
 }
 
 uint64_t idx_topk_scratch_bytes(uint32_t tok, uint64_t* state_bytes, uint64_t* tie_bytes) {
@@ -2313,7 +2325,7 @@ void indexer_scores_cand_hip(const uint8_t* q8, const float* qs, const uint8_t* 
                            out + (size_t)t_off * out_stride, n_keys, n_head, cand_stride,
                            cand_block, eff_blocks, out_stride);
       }
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
   };
   if (exact_head_order) {
@@ -2344,12 +2356,18 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
   if (!mask && !adm) return;
   hipStream_t st = (hipStream_t)stream;
   if (k == 0u) {
-    if (mask) {
-      hipLaunchKernelGGL(idx_clear_mask_kernel, dim3(nb), dim3(kTopkThr), 0, st, mask, mstride,
-                         mlen);
-      AFF_HIP_CHECK(hipGetLastError());
+    if (aff_fast_memset_p2p_enabled()) {
+      hipLaunchKernelGGL(idx_clear_mask_kernel, dim3(nb), dim3(mask ? kTopkThr : 32u), 0, st, mask,
+                         mstride, mask ? mlen : 0u, admn, nullptr);
+      AFF_HIP_LAUNCH_CHECK();
+    } else {
+      if (mask) {
+        hipLaunchKernelGGL(idx_clear_mask_kernel, dim3(nb), dim3(kTopkThr), 0, st, mask, mstride,
+                           mlen, nullptr, nullptr);
+        AFF_HIP_LAUNCH_CHECK();
+      }
+      if (admn) AFF_HIP_CHECK(hipMemsetAsync(admn, 0, (size_t)nb * sizeof(uint32_t), st));
     }
-    if (admn) AFF_HIP_CHECK(hipMemsetAsync(admn, 0, (size_t)nb * sizeof(uint32_t), st));
     return;
   }
   const uint32_t eff_blocks = cand_max_blocks < cand_stride ? cand_max_blocks : cand_stride;
@@ -2372,7 +2390,7 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
           hipLaunchKernelGGL(idx_topk_cand_hist_kernel, g, b, 0, st, cand_scores, cand_n, sstride,
                              cand_stride, cand_block, eff_blocks, k, sh[p], nbins[p], pmask[p],
                              sp->hist, sp->state);
-          AFF_HIP_CHECK(hipGetLastError());
+          AFF_HIP_LAUNCH_CHECK();
         }
       } else {
         for (int sh = 24; sh >= 0; sh -= 8) {
@@ -2380,22 +2398,22 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
           hipLaunchKernelGGL(idx_topk_cand_hist_kernel, g, b, 0, st, cand_scores, cand_n, sstride,
                              cand_stride, cand_block, eff_blocks, k, sh, 256u, pm, sp->hist,
                              sp->state);
-          AFF_HIP_CHECK(hipGetLastError());
+          AFF_HIP_LAUNCH_CHECK();
         }
       }
       if (mask) {
         hipLaunchKernelGGL(idx_clear_mask_kernel, dim3(nb), dim3(kTopkThr), 0, st, mask, mstride,
-                           mlen);
-        AFF_HIP_CHECK(hipGetLastError());
+                           mlen, nullptr, nullptr);
+        AFF_HIP_LAUNCH_CHECK();
       }
       hipLaunchKernelGGL((idx_topk_cand_mark_kernel<FixedBlk>), g, b, 0, st, cand_scores, mask,
                          cand_ids, cand_n, sstride, cand_stride, cand_block, eff_blocks, mstride,
                          mlen, k, sp->state, sp->tie);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
       hipLaunchKernelGGL((idx_topk_cand_tie_kernel<FixedBlk>), dim3(nb), dim3(kTopkThr), 0, st,
                          cand_scores, mask, cand_ids, cand_n, sstride, cand_stride, cand_block,
                          eff_blocks, mstride, mlen, k, sp->state, sp->tie, adm, admn, adm_stride);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
       return;
     }
     if (topk_v2) {
@@ -2407,7 +2425,7 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
                          st, cand_scores, mask, cand_ids, cand_n, sstride, cand_stride, cand_block,
                          eff_blocks, mstride, mlen, k, adm, admn, adm_stride);
     }
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
   };
 
   if (cand_block == 16u) run.template operator()<16u>();
@@ -2470,7 +2488,7 @@ void idx_block_max_hip(const float* scores, float* bsc, const uint32_t* nkeys, u
                          nkeys ? nkeys + t_off : nullptr, sstride, bstride, nb_blocks, block,
                          keys_all);
     }
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
   }
 }
 
@@ -2487,7 +2505,7 @@ void idx_apply_cand_hip(float* scores, const uint8_t* cand, const uint32_t* nkey
                        cand + (size_t)t_off * cstride,
                        nkeys ? nkeys + t_off : nullptr,
                        sstride, cstride, block, keys_all);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
   }
 }
 

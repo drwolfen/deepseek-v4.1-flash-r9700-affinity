@@ -166,7 +166,10 @@ __device__ __forceinline__ uint32_t pack4(float a, float b, float c, float d) {
 // accumulators, so the operand-load count per mma falls from 1.0 to 0.75 (QK) and 1.125 to 0.625
 // (PV) as a side effect.
 template <uint32_t NT, bool HAS_SINK, bool HAS_MASK, bool RESOLVE_4W = true, bool NT_KV = false,
-          bool EXP2 = false, bool KLATE = false>
+          bool EXP2 = false, bool KLATE = false, int MIN_W = 1, int MAX_W = 16>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(MIN_W, MAX_W)))
+#endif
 __global__ __launch_bounds__(kThreads) void flash_kernel(
     const void* __restrict__ qp, const uint8_t* __restrict__ raw, const uint8_t* __restrict__ comp,
     const uint8_t* __restrict__ allowed, const uint32_t* __restrict__ n_comp_v, uint32_t n_comp1,
@@ -628,7 +631,10 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
 constexpr uint32_t kCT = 128;                        // threads a combine block; kW / 4 exactly
 constexpr uint32_t kMaxSlices = 64;
 
-template <bool EXP2 = false>
+template <bool EXP2 = false, int MIN_W = 1>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(MIN_W, 16)))
+#endif
 __global__ __launch_bounds__(kCT) void flash_combine_kernel(
     const float* __restrict__ part_o, const float* __restrict__ part_ml, float* __restrict__ out,
     uint32_t nsp, uint32_t part_tok, uint32_t n_head, uint32_t b0) {
@@ -821,6 +827,20 @@ static inline bool flash_skip_masked_enabled() {
   }());
 }
 
+static inline bool flash_prefill_waves_enabled() {
+  return AFF_CACHED_ENV_BOOL(flash_prefill_waves, []() {
+    const char* s = std::getenv("AFF_FLASH_PREFILL_WAVES");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+}
+
+static inline bool flash_decode_waves_enabled() {
+  return AFF_CACHED_ENV_BOOL(flash_decode_waves, []() {
+    const char* s = std::getenv("AFF_FLASH_DECODE_WAVES");
+    return !(s && s[0] == '0' && s[1] == '\0');
+  }());
+}
+
 void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
                           const uint8_t* allowed, const uint32_t* n_comp_v, uint32_t n_comp1,
                           const float* sinks,
@@ -858,53 +878,89 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   const int skip_masked = (allowed && flash_skip_masked_enabled()) ? 1 : 0;
   const bool nt_kv = (n <= 16u) && flash_longctx_nt_enabled() &&
                      ((uint64_t)nkeys * kRowB > (flash_nt_threshold_mib() << 20));
+  const bool prefill_waves = flash_prefill_waves_enabled() && !nt_kv && (n > 16u);
+  const bool decode_waves_on = flash_decode_waves_enabled();
+  const bool decode_waves = decode_waves_on && (n <= 16u);
   const dim3 g(n, ntiles, nsp), b(kThreads);
-#define AFF_LAUNCH(T, S, M, R4, NK, E2, KL)                                                        \
-  hipLaunchKernelGGL((flash_kernel<T, S, M, R4, NK, E2, KL>), g, b, 0, st, q, r8, c8, allowed,     \
-                     n_comp_v, n_comp1, sinks, out, b0, pos0, sliding, ring, max_comp, n_head,     \
-                     scale, q_bf16 ? 1 : 0, po, pm, ptok, adm, adm_stride, raw_floor, q_scales,    \
-                     flat_win, flat_raw0, skip_masked)
-#define AFF_PICK_OPT(T, S, M, R4, NK)                                                              \
+#define AFF_LAUNCH(T, S, M, R4, NK, E2, KL, MW, XW)                                                \
+  hipLaunchKernelGGL((flash_kernel<T, S, M, R4, NK, E2, KL, MW, XW>), g, b, 0, st, q, r8, c8,      \
+                     allowed, n_comp_v, n_comp1, sinks, out, b0, pos0, sliding, ring, max_comp,    \
+                     n_head, scale, q_bf16 ? 1 : 0, po, pm, ptok, adm, adm_stride, raw_floor,      \
+                     q_scales, flat_win, flat_raw0, skip_masked)
+#define AFF_PICK_OPT(T, S, M, R4, NK, MW, XW)                                                      \
   do {                                                                                             \
-    if (exp2 && klate && (R4))   AFF_LAUNCH(T, S, M, R4, NK, true, true);                          \
-    else if (exp2)               AFF_LAUNCH(T, S, M, R4, NK, true, false);                         \
-    else if (klate && (R4))      AFF_LAUNCH(T, S, M, R4, NK, false, true);                         \
-    else                         AFF_LAUNCH(T, S, M, R4, NK, false, false);                        \
+    if (exp2 && klate && (R4))   AFF_LAUNCH(T, S, M, R4, NK, true, true, MW, XW);                  \
+    else if (exp2)               AFF_LAUNCH(T, S, M, R4, NK, true, false, MW, XW);                 \
+    else if (klate && (R4))      AFF_LAUNCH(T, S, M, R4, NK, false, true, MW, XW);                 \
+    else                         AFF_LAUNCH(T, S, M, R4, NK, false, false, MW, XW);                \
   } while (0)
-#define AFF_PICK(T, R4, NK)                                                                        \
+#define AFF_PICK(T, R4, NK, MW, XW)                                                                \
   do {                                                                                             \
-    if (sinks && allowed)  AFF_PICK_OPT(T, true, true, R4, NK);                                    \
-    else if (sinks)        AFF_PICK_OPT(T, true, false, R4, NK);                                   \
-    else if (allowed)      AFF_PICK_OPT(T, false, true, R4, NK);                                   \
-    else                   AFF_PICK_OPT(T, false, false, R4, NK);                                  \
+    if (sinks && allowed)  AFF_PICK_OPT(T, true, true, R4, NK, MW, XW);                            \
+    else if (sinks)        AFF_PICK_OPT(T, true, false, R4, NK, MW, XW);                           \
+    else if (allowed)      AFF_PICK_OPT(T, false, true, R4, NK, MW, XW);                           \
+    else                   AFF_PICK_OPT(T, false, false, R4, NK, MW, XW);                          \
+  } while (0)
+#define AFF_PICK_W(T, R4, NK)                                                                      \
+  do {                                                                                             \
+    if constexpr (!(NK)) {                                                                         \
+      if (prefill_waves) {                                                                         \
+        AFF_PICK(T, R4, NK, ((T) == 1u ? 8 : 6), 16);                                              \
+      } else {                                                                                     \
+        if constexpr ((T) == 1u) {                                                                 \
+          if (decode_waves) AFF_PICK(T, R4, NK, 4, 6);                                             \
+          else              AFF_PICK(T, R4, NK, 1, 16);                                            \
+        } else {                                                                                   \
+          AFF_PICK(T, R4, NK, 1, 16);                                                              \
+        }                                                                                          \
+      }                                                                                            \
+    } else {                                                                                       \
+      if constexpr ((T) == 1u) {                                                                   \
+        if (decode_waves) AFF_PICK(T, R4, NK, 4, 6);                                               \
+        else              AFF_PICK(T, R4, NK, 1, 16);                                              \
+      } else {                                                                                     \
+        AFF_PICK(T, R4, NK, 1, 16);                                                                \
+      }                                                                                            \
+    }                                                                                              \
   } while (0)
   if (nt_kv) {
     if (resolve_4w) {
-      if (nt == 2u) AFF_PICK(2u, true, true);
-      else          AFF_PICK(1u, true, true);
+      if (nt == 2u) AFF_PICK_W(2u, true, true);
+      else          AFF_PICK_W(1u, true, true);
     } else {
-      if (nt == 2u) AFF_PICK(2u, false, true);
-      else          AFF_PICK(1u, false, true);
+      if (nt == 2u) AFF_PICK_W(2u, false, true);
+      else          AFF_PICK_W(1u, false, true);
     }
   } else {
     if (resolve_4w) {
-      if (nt == 2u) AFF_PICK(2u, true, false);
-      else          AFF_PICK(1u, true, false);
+      if (nt == 2u) AFF_PICK_W(2u, true, false);
+      else          AFF_PICK_W(1u, true, false);
     } else {
-      if (nt == 2u) AFF_PICK(2u, false, false);
-      else          AFF_PICK(1u, false, false);
+      if (nt == 2u) AFF_PICK_W(2u, false, false);
+      else          AFF_PICK_W(1u, false, false);
     }
   }
+#undef AFF_PICK_W
 #undef AFF_PICK
 #undef AFF_PICK_OPT
 #undef AFF_LAUNCH
   if (nsp > 1u) {
-    if (exp2) {
-      hipLaunchKernelGGL((flash_combine_kernel<true>), dim3(n, n_head), dim3(kCT), 0, st, po, pm,
-                         out, nsp, ptok, n_head, b0);
+    if (decode_waves_on) {
+      if (exp2) {
+        hipLaunchKernelGGL((flash_combine_kernel<true, 8>), dim3(n, n_head), dim3(kCT), 0, st, po,
+                           pm, out, nsp, ptok, n_head, b0);
+      } else {
+        hipLaunchKernelGGL((flash_combine_kernel<false, 8>), dim3(n, n_head), dim3(kCT), 0, st, po,
+                           pm, out, nsp, ptok, n_head, b0);
+      }
     } else {
-      hipLaunchKernelGGL((flash_combine_kernel<false>), dim3(n, n_head), dim3(kCT), 0, st, po, pm,
-                         out, nsp, ptok, n_head, b0);
+      if (exp2) {
+        hipLaunchKernelGGL((flash_combine_kernel<true, 1>), dim3(n, n_head), dim3(kCT), 0, st, po,
+                           pm, out, nsp, ptok, n_head, b0);
+      } else {
+        hipLaunchKernelGGL((flash_combine_kernel<false, 1>), dim3(n, n_head), dim3(kCT), 0, st, po,
+                           pm, out, nsp, ptok, n_head, b0);
+      }
     }
   }
   AFF_HIP_CHECK(hipGetLastError());

@@ -45,7 +45,7 @@ struct GpuKeepalive::Impl {
 
 void keepalive_notify_active(int dev) {
   if (!g_keepalive_active.load(std::memory_order_relaxed)) return;
-  if (dev < 0 && hipGetDevice(&dev) != hipSuccess) return;
+  if (dev < 0) dev = aff_get_device_cached();
   if (dev < 0 || dev >= (int)kMaxGpuDevices) return;
   const int64_t now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
   g_last_active_ns[dev].store(now_ns, std::memory_order_relaxed);
@@ -65,7 +65,7 @@ bool keepalive_ping_device(int dev) {
   static PingState slots[kMaxGpuDevices];
   PingState& s = slots[dev];
   std::lock_guard<std::mutex> lk(s.mu);
-  if (hipSetDevice(dev) != hipSuccess) return false;
+  if (aff_set_device_force(dev) != hipSuccess) return false;
   if (!s.stream) {
     int lo = 0, hi = 0;
     (void)hipDeviceGetStreamPriorityRange(&lo, &hi);
@@ -93,7 +93,7 @@ bool GpuKeepalive::start(const std::vector<int>& devices, double interval_us) {
   const int64_t interval_ns = interval_us > 0.0 ? (int64_t)(interval_us * 1000.0) : 0;
   for (int dev : devices) {
     impl_->th.emplace_back([this, dev, interval_us, interval_ns] {
-      if (hipSetDevice(dev) != hipSuccess) return;
+      if (aff_set_device_force(dev) != hipSuccess) return;
       // Lowest priority the driver offers, so the heartbeat can never take a turn ahead of real
       // work. It exists to fill idle time, not to compete for the device.
       int lo = 0, hi = 0;

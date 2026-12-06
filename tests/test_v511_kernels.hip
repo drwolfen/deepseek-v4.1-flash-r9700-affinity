@@ -11,6 +11,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -402,6 +404,156 @@ int check_lmhead_wmma_parity() {
   return 0;
 }
 
+int check_lmhead_staged_and_bf16_wmma_parity() {
+  auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+    const char* v = std::getenv(k);
+    return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string{});
+  };
+  struct EnvGuard {
+    std::pair<bool, std::string> stg, min_t, dnt;
+    ~EnvGuard() {
+      auto put = [](const char* k, const std::pair<bool, std::string>& s) {
+        if (s.first) ::setenv(k, s.second.c_str(), 1);
+        else ::unsetenv(k);
+      };
+      put("AFF_LMHEAD_STAGED_WMMA", stg);
+      put("AFF_LMHEAD_BF16_WMMA_MIN_T", min_t);
+      put("AFF_DENSE_NT_LOAD", dnt);
+    }
+  } guard{
+      save_env("AFF_LMHEAD_STAGED_WMMA"),
+      save_env("AFF_LMHEAD_BF16_WMMA_MIN_T"),
+      save_env("AFF_DENSE_NT_LOAD"),
+  };
+
+  const uint32_t rows = 300u, cols = 512u, sc_cols = cols / 128u;
+  std::vector<uint8_t> h_w((size_t)rows * cols);
+  std::vector<uint16_t> h_s((size_t)rows * sc_cols);
+  uint32_t rng = 918273u;
+  for (size_t i = 0; i < h_w.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    uint8_t b = (uint8_t)(rng >> 24);
+    if ((b & 0x7Fu) == 0x7Fu) b = 0x38u;
+    h_w[i] = b;
+  }
+  for (size_t i = 0; i < h_s.size(); ++i) {
+    rng = rng * 1664525u + 1013904223u;
+    h_s[i] = aff::float_to_bf16(0.03f + 0.002f * (float)((rng >> 16) & 31u));
+  }
+
+  uint8_t* d_w = nullptr;
+  uint16_t* d_s = nullptr;
+  if (hipMalloc(&d_w, h_w.size()) != hipSuccess ||
+      hipMalloc(&d_s, h_s.size() * sizeof(uint16_t)) != hipSuccess) {
+    return 1;
+  }
+  (void)hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice);
+  (void)hipMemcpy(d_s, h_s.data(), h_s.size() * sizeof(uint16_t), hipMemcpyHostToDevice);
+
+  double worst_stg_cos = 1.0, worst_bf_cos = 1.0;
+  for (uint32_t nt : {1u, 4u, 6u, 8u, 16u}) {
+    std::vector<float> h_x((size_t)nt * cols);
+    for (size_t i = 0; i < h_x.size(); ++i) {
+      rng = rng * 1664525u + 1013904223u;
+      h_x[i] = ((float)(int32_t)(rng >> 8) - (float)(1 << 23)) * 1e-6f;
+    }
+
+    float *d_x = nullptr, *d_ref = nullptr, *d_stg_def = nullptr, *d_stg_on = nullptr,
+          *d_stg_off = nullptr, *d_mv_bf = nullptr;
+    uint16_t *d_wb_on = nullptr, *d_wb_off = nullptr, *d_mb_on = nullptr;
+    (void)hipMalloc(&d_x, h_x.size() * sizeof(float));
+    (void)hipMalloc(&d_ref, (size_t)nt * rows * sizeof(float));
+    (void)hipMalloc(&d_stg_def, (size_t)nt * rows * sizeof(float));
+    (void)hipMalloc(&d_stg_on, (size_t)nt * rows * sizeof(float));
+    (void)hipMalloc(&d_stg_off, (size_t)nt * rows * sizeof(float));
+    (void)hipMalloc(&d_mv_bf, (size_t)nt * rows * sizeof(float));
+    (void)hipMalloc(&d_wb_on, (size_t)nt * rows * sizeof(uint16_t));
+    (void)hipMalloc(&d_wb_off, (size_t)nt * rows * sizeof(uint16_t));
+    (void)hipMalloc(&d_mb_on, (size_t)nt * rows * sizeof(uint16_t));
+    (void)hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice);
+
+    for (int dnt : {0, 1}) {
+      ::setenv("AFF_DENSE_NT_LOAD", dnt ? "1" : "0", 1);
+      for (int out_tm : {1, 0}) {
+        const uint32_t out_ld = out_tm ? rows : nt;
+        ::setenv("AFF_LMHEAD_BF16_WMMA_MIN_T", "0", 1);
+        if (!aff::matvec_fp8_g128_multix_hip(d_w, d_s, d_x, d_ref, rows, cols, nt, out_ld, out_tm, nullptr))
+          return 1;
+        ::unsetenv("AFF_LMHEAD_BF16_WMMA_MIN_T");
+        if (!aff::matvec_fp8_g128_multix_hip(d_w, d_s, d_x, d_mv_bf, rows, cols, nt, out_ld, out_tm, nullptr) ||
+            !aff::matvec_fp8_g128_multix_bf16_hip(d_w, d_s, d_x, d_mb_on, rows, cols, nt, out_ld, out_tm, nullptr))
+          return 1;
+
+        ::unsetenv("AFF_LMHEAD_STAGED_WMMA");
+        if (!aff::lmhead_fp8_g128_wmma_hip(d_w, d_s, d_x, d_stg_def, rows, cols, nt, out_ld, out_tm, nullptr))
+          return 1;
+        ::setenv("AFF_LMHEAD_STAGED_WMMA", "1", 1);
+        if (!aff::lmhead_fp8_g128_wmma_hip(d_w, d_s, d_x, d_stg_on, rows, cols, nt, out_ld, out_tm, nullptr) ||
+            !aff::lmhead_fp8_g128_wmma_bf16_hip(d_w, d_s, d_x, d_wb_on, rows, cols, nt, out_ld, out_tm, nullptr))
+          return 1;
+        ::setenv("AFF_LMHEAD_STAGED_WMMA", "0", 1);
+        if (!aff::lmhead_fp8_g128_wmma_hip(d_w, d_s, d_x, d_stg_off, rows, cols, nt, out_ld, out_tm, nullptr) ||
+            !aff::lmhead_fp8_g128_wmma_bf16_hip(d_w, d_s, d_x, d_wb_off, rows, cols, nt, out_ld, out_tm, nullptr))
+          return 1;
+        (void)hipDeviceSynchronize();
+
+        const size_t n_out = (size_t)nt * rows;
+        std::vector<float> h_ref(n_out), h_sd(n_out), h_s1(n_out), h_s0(n_out), h_mb(n_out);
+        std::vector<uint16_t> h_wb1(n_out), h_wb0(n_out), h_mbb(n_out);
+        (void)hipMemcpy(h_ref.data(), d_ref, n_out * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_sd.data(), d_stg_def, n_out * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_s1.data(), d_stg_on, n_out * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_s0.data(), d_stg_off, n_out * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_mb.data(), d_mv_bf, n_out * sizeof(float), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_wb1.data(), d_wb_on, n_out * sizeof(uint16_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_wb0.data(), d_wb_off, n_out * sizeof(uint16_t), hipMemcpyDeviceToHost);
+        (void)hipMemcpy(h_mbb.data(), d_mb_on, n_out * sizeof(uint16_t), hipMemcpyDeviceToHost);
+
+        if (std::memcmp(h_sd.data(), h_s1.data(), n_out * sizeof(float)) != 0) {
+          std::fprintf(stderr, "FAIL: AFF_LMHEAD_STAGED_WMMA default != 1\n");
+          return 1;
+        }
+        double ds = 0.0, na = 0.0, nb = 0.0, db = 0.0, nr = 0.0, nm = 0.0;
+        for (size_t i = 0; i < n_out; ++i) {
+          ds += (double)h_s0[i] * h_s1[i];
+          na += (double)h_s0[i] * h_s0[i];
+          nb += (double)h_s1[i] * h_s1[i];
+          db += (double)h_ref[i] * h_mb[i];
+          nr += (double)h_ref[i] * h_ref[i];
+          nm += (double)h_mb[i] * h_mb[i];
+          const float b1 = aff::bf16_to_float(h_wb1[i]);
+          const float b0 = aff::bf16_to_float(h_wb0[i]);
+          if (std::fabs(b1 - b0) > 1e-3f + 1.5e-2f * std::fmax(std::fabs(b1), std::fabs(b0))) {
+            std::fprintf(stderr, "FAIL: lmhead_bf16 staged=1 (%g) vs 0 (%g) mismatch\n", b1, b0);
+            return 1;
+          }
+          if (std::fabs(aff::bf16_to_float(h_mbb[i]) - h_mb[i]) >
+              1e-3f + 1.5e-2f * std::fabs(h_mb[i])) {
+            std::fprintf(stderr, "FAIL: multix_bf16 mismatch\n");
+            return 1;
+          }
+        }
+        const double cos_s = ds / std::sqrt(na * nb + 1e-30);
+        const double cos_b = db / std::sqrt(nr * nm + 1e-30);
+        worst_stg_cos = std::fmin(worst_stg_cos, cos_s);
+        worst_bf_cos = std::fmin(worst_bf_cos, cos_b);
+        if (cos_s < 0.9999 || cos_b < 0.9999) {
+          std::fprintf(stderr, "FAIL: staged=%g bf16_wmma=%g nt=%u tm=%d dnt=%d\n",
+                       cos_s, cos_b, nt, out_tm, dnt);
+          return 1;
+        }
+      }
+    }
+    for (void* p : {(void*)d_x, (void*)d_ref, (void*)d_stg_def, (void*)d_stg_on, (void*)d_stg_off,
+                    (void*)d_mv_bf, (void*)d_wb_on, (void*)d_wb_off, (void*)d_mb_on})
+      (void)hipFree(p);
+  }
+  (void)hipFree(d_w); (void)hipFree(d_s);
+  std::printf("PASS: check_lmhead_staged_and_bf16_wmma_parity (staged_cos=%.6f bf16_wmma_cos=%.6f)\n",
+              worst_stg_cos, worst_bf_cos);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -415,6 +567,7 @@ int main() {
   if (check_indexer_nt_store_parity() != 0) return 1;
   if (check_flash_longctx_nt_parity() != 0) return 1;
   if (check_lmhead_wmma_parity() != 0) return 1;
+  if (check_lmhead_staged_and_bf16_wmma_parity() != 0) return 1;
   std::printf("PASS: all v511 kernel tests passed.\n");
   return 0;
 }

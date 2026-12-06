@@ -1,8 +1,105 @@
 //! Suffix Automaton (SAM) with O(1) incremental push, non-destructive rollback, and AVX2 slice compare.
 
+use std::sync::Arc;
+
 const EMPTY_TARGET: u32 = u32::MAX;
 const MAX_STATS_WALK: usize = 24;
 const INLINE_CAP: usize = 4;
+pub const DIGIT_VOCAB_MAX: usize = 10_000;
+
+/// Exact bidirectional lookup between canonical non-leading-zero ASCII integer tokens (`"0".."9999"`)
+/// and their integer values.
+#[derive(Clone, Debug)]
+pub struct DigitVocabTable {
+    tok_to_val: Vec<i32>,
+    val_to_tok: Box<[u32; DIGIT_VOCAB_MAX]>,
+}
+
+impl DigitVocabTable {
+    /// Builds a `DigitVocabTable` from a model vocabulary's single-token decoder and string encoder.
+    ///
+    /// A token `id` is admitted as integer `v` (`0 <= v < 10_000`) iff its decoded bytes are 1..=4
+    /// ASCII digits with no leading zero (`"0"` or `[1-9][0-9]*`) and `encode_str(&v.to_string()) == [id]`.
+    pub fn from_vocab<B, FDec, FEnc>(
+        vocab_size: u32,
+        mut decode_one: FDec,
+        mut encode_str: FEnc,
+    ) -> Self
+    where
+        B: AsRef<[u8]>,
+        FDec: FnMut(u32) -> B,
+        FEnc: FnMut(&str) -> Vec<u32>,
+    {
+        let mut tok_to_val = vec![-1i32; vocab_size as usize];
+        let mut val_to_tok = Box::new([u32::MAX; DIGIT_VOCAB_MAX]);
+
+        for id in 0..vocab_size {
+            let raw = decode_one(id);
+            let bytes = raw.as_ref();
+            if bytes.is_empty() || bytes.len() > 4 || !bytes.iter().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+            if bytes.len() > 1 && bytes[0] == b'0' {
+                continue;
+            }
+            let Ok(s) = std::str::from_utf8(bytes) else {
+                continue;
+            };
+            let Ok(v) = s.parse::<usize>() else {
+                continue;
+            };
+            if v >= DIGIT_VOCAB_MAX || val_to_tok[v] != u32::MAX {
+                continue;
+            }
+            let enc = encode_str(s);
+            if enc.as_slice() != [id] {
+                continue;
+            }
+            val_to_tok[v] = id;
+            tok_to_val[id as usize] = v as i32;
+        }
+
+        Self {
+            tok_to_val,
+            val_to_tok,
+        }
+    }
+
+    #[inline]
+    pub fn val_of(&self, tok_id: u32) -> Option<i32> {
+        self.tok_to_val
+            .get(tok_id as usize)
+            .copied()
+            .filter(|&v| v >= 0)
+    }
+
+    #[inline]
+    pub fn tok_of(&self, val: i32) -> Option<u32> {
+        if !(0..DIGIT_VOCAB_MAX as i32).contains(&val) {
+            return None;
+        }
+        let id = self.val_to_tok[val as usize];
+        if id != u32::MAX {
+            Some(id)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn vocab_size(&self) -> usize {
+        self.tok_to_val.len()
+    }
+}
+
+/// Returns whether conservative SAM numeric progression fallback is enabled (`AFF_SAM_PROGRESSION`, default `1`).
+#[inline]
+pub fn sam_progression_enabled() -> bool {
+    match std::env::var_os("AFF_SAM_PROGRESSION") {
+        Some(v) => v != "0" && !v.is_empty(),
+        None => true,
+    }
+}
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -293,6 +390,7 @@ pub struct AffSam {
     step_meta: Vec<StepMeta>,
     undo_ops: Vec<UndoOp>,
     stats_undo: Vec<NodeStats>,
+    digit_vocab: Option<Arc<DigitVocabTable>>,
 }
 
 #[repr(C)]
@@ -316,9 +414,24 @@ impl AffSam {
             step_meta: Vec::new(),
             undo_ops: Vec::new(),
             stats_undo: Vec::new(),
+            digit_vocab: None,
         };
         sam.states.push(State::new(0, -1, 0));
         sam
+    }
+
+    pub fn set_digit_vocab(&mut self, table: Option<Arc<DigitVocabTable>>) {
+        self.digit_vocab = table;
+    }
+
+    #[inline]
+    pub fn has_digit_vocab(&self) -> bool {
+        self.digit_vocab.is_some()
+    }
+
+    #[inline]
+    pub fn digit_vocab(&self) -> Option<&Arc<DigitVocabTable>> {
+        self.digit_vocab.as_ref()
     }
 
     pub fn clear(&mut self) {
@@ -643,6 +756,142 @@ impl AffSam {
         }
     }
 
+    /// Conservative arithmetic progression fallback when SAM exact match is shorter than `min_match`.
+    ///
+    /// Requires an attached `DigitVocabTable`. Scans only the trailing 24 tokens for
+    /// `[num0, sep[0..L], num1, sep[0..L], num2, sep[0..L]]` with `1 <= L <= 4`, non-digit
+    /// separator tokens, canonical integer values `v0, v1, v2`, and constant `d = v1 - v0 == v2 - v1`
+    /// (`d != 0`, `|d| <= 10`), extrapolating up to 4 terms mapped back through `DigitVocabTable`.
+    pub fn propose_progression(
+        &self,
+        ctx: &[u32],
+        max_draft: usize,
+        min_score: f32,
+        out_toks: &mut [u32],
+    ) -> AffSamProposal {
+        const MAX_TAIL: usize = 24;
+        const MAX_SEP: usize = 4;
+        const MAX_PROG_TERMS: usize = 4;
+        const P_NUM: f32 = 0.88;
+        const P_SEP: f32 = 0.98;
+
+        let Some(dv) = self.digit_vocab.as_deref() else {
+            return AffSamProposal::default();
+        };
+        if max_draft == 0 || out_toks.len() < max_draft || !min_score.is_finite() {
+            return AffSamProposal::default();
+        }
+        let ctx_tail = &ctx[ctx.len().saturating_sub(MAX_TAIL)..];
+        let n = ctx_tail.len();
+        if n < 6 {
+            return AffSamProposal::default();
+        }
+        let min_score = min_score.max(0.0);
+
+        for sep_len in 1..=MAX_SEP {
+            let need = 3 + 3 * sep_len;
+            if n < need {
+                break;
+            }
+            let s2_start = n - sep_len;
+            let num2_idx = s2_start - 1;
+            let s1_start = num2_idx - sep_len;
+            let num1_idx = s1_start - 1;
+            let s0_start = num1_idx - sep_len;
+            let num0_idx = s0_start - 1;
+
+            let sep = &ctx_tail[s2_start..n];
+            if &ctx_tail[s1_start..num2_idx] != sep || &ctx_tail[s0_start..num1_idx] != sep {
+                continue;
+            }
+            if sep.iter().any(|&st| dv.val_of(st).is_some()) {
+                continue;
+            }
+
+            let (Some(v0), Some(v1), Some(v2)) = (
+                dv.val_of(ctx_tail[num0_idx]),
+                dv.val_of(ctx_tail[num1_idx]),
+                dv.val_of(ctx_tail[num2_idx]),
+            ) else {
+                continue;
+            };
+            let d1 = v1 - v0;
+            let d2 = v2 - v1;
+            if d1 != d2 || d1 == 0 || d1.abs() > 10 {
+                continue;
+            }
+
+            let mut kept = 0usize;
+            let mut d_cum = 1.0f32;
+            let mut last_d = 0.0f32;
+            let mut expect = 0.0f32;
+            let mut cur_val = v2;
+
+            for _ in 0..MAX_PROG_TERMS {
+                cur_val += d1;
+                let Some(next_tok) = dv.tok_of(cur_val) else {
+                    break;
+                };
+                d_cum *= P_NUM;
+                if d_cum < min_score || kept >= max_draft {
+                    break;
+                }
+                out_toks[kept] = next_tok;
+                kept += 1;
+                last_d = d_cum;
+                expect += d_cum;
+
+                for &st in sep {
+                    if kept >= max_draft {
+                        break;
+                    }
+                    d_cum *= P_SEP;
+                    if d_cum < min_score {
+                        break;
+                    }
+                    out_toks[kept] = st;
+                    kept += 1;
+                    last_d = d_cum;
+                    expect += d_cum;
+                }
+                if kept >= max_draft || d_cum < min_score {
+                    break;
+                }
+            }
+
+            if kept > 0 {
+                return AffSamProposal {
+                    len: kept,
+                    match_len: need,
+                    score: last_d,
+                    expect,
+                };
+            }
+            return AffSamProposal::default();
+        }
+        AffSamProposal::default()
+    }
+
+    #[inline]
+    fn fallback_progression(
+        &self,
+        ctx: &[u32],
+        max_draft: usize,
+        min_match: usize,
+        min_score: f32,
+        out_toks: &mut [u32],
+    ) -> AffSamProposal {
+        if !sam_progression_enabled() {
+            return AffSamProposal::default();
+        }
+        let prop = self.propose_progression(ctx, max_draft, min_score, out_toks);
+        if prop.match_len >= min_match {
+            prop
+        } else {
+            AffSamProposal::default()
+        }
+    }
+
     pub fn propose_impl(
         &self,
         ctx: &[u32],
@@ -664,7 +913,7 @@ impl AffSam {
                 || self.cur_state == 0
                 || ctx.len() < min_match
             {
-                return AffSamProposal::default();
+                return self.fallback_progression(ctx, max_draft, min_match, min_score, out_toks);
             }
             if ctx.len() >= self.match_len as usize {
                 (self.cur_state as usize, self.match_len as usize)
@@ -707,13 +956,13 @@ impl AffSam {
                 mlen = self.states[u].len as usize;
             }
             if u == 0 || mlen < min_match {
-                return AffSamProposal::default();
+                return self.fallback_progression(ctx, max_draft, min_match, min_score, out_toks);
             }
             (u, mlen)
         };
 
         if self.states[start_state].stats.total_cnt == 0 {
-            return AffSamProposal::default();
+            return self.fallback_progression(ctx, max_draft, min_match, min_score, out_toks);
         }
 
         let mut cur = start_state;
@@ -746,7 +995,7 @@ impl AffSam {
         }
 
         if kept == 0 {
-            return AffSamProposal::default();
+            return self.fallback_progression(ctx, max_draft, min_match, min_score, out_toks);
         }
 
         AffSamProposal {
@@ -934,5 +1183,183 @@ mod tests {
                 b[pos] ^= 1;
             }
         }
+    }
+
+    fn build_test_digit_vocab() -> Arc<DigitVocabTable> {
+        // Synthetic vocab simulating DeepSeek non-contiguous multi-digit BPE IDs:
+        // 0..=9 -> 18..=27, "98"->500, "99"->777, "100"->1457, "101"->4460, "102"->5769,
+        // "05"->800 (leading zero, rejected), "1000"->801 (multi-token in encode, rejected),
+        // prose words at 100..=105 ("the","quick","brown","fox" with adjacent IDs!).
+        let mut dec: Vec<&'static [u8]> = vec![b""; 6000];
+        for v in 0..=9usize {
+            dec[18 + v] = Box::leak(v.to_string().into_bytes().into_boxed_slice());
+        }
+        dec[14] = b",";
+        dec[16] = b".";
+        dec[220] = b" ";
+        dec[500] = b"98";
+        dec[777] = b"99";
+        dec[1457] = b"100";
+        dec[4460] = b"101";
+        dec[5769] = b"102";
+        dec[800] = b"05";
+        dec[801] = b"1000";
+        dec[100] = b"alpha";
+        dec[101] = b"beta";
+        dec[102] = b"gamma";
+        for v in 10usize..=97usize {
+            let id = 2000 + v;
+            dec[id] = Box::leak(v.to_string().into_bytes().into_boxed_slice());
+        }
+
+        let enc = |s: &str| -> Vec<u32> {
+            match s {
+                "98" => vec![500],
+                "99" => vec![777],
+                "100" => vec![1457],
+                "101" => vec![4460],
+                "102" => vec![5769],
+                "1000" => vec![1457, 18], // splits into "100" + "0" -> NOT canonical!
+                _ if s.len() == 1 => {
+                    let d = (s.as_bytes()[0] - b'0') as u32;
+                    vec![18 + d]
+                }
+                _ => {
+                    if let Ok(v) = s.parse::<usize>() {
+                        if (10..=97).contains(&v) {
+                            return vec![2000 + v as u32];
+                        }
+                    }
+                    vec![]
+                }
+            }
+        };
+
+        Arc::new(DigitVocabTable::from_vocab(6000, |id| dec[id as usize], enc))
+    }
+
+    #[test]
+    fn test_digit_vocab_table_canonical_and_progression_non_adjacent_ids() {
+        let dv = build_test_digit_vocab();
+        assert_eq!(dv.val_of(18), Some(0));
+        assert_eq!(dv.val_of(27), Some(9));
+        assert_eq!(dv.val_of(777), Some(99));
+        assert_eq!(dv.val_of(1457), Some(100));
+        assert_eq!(dv.val_of(4460), Some(101));
+        assert_eq!(dv.val_of(800), None); // leading zero "05" rejected
+        assert_eq!(dv.val_of(801), None); // multi-token "1000" rejected
+        assert_eq!(dv.val_of(100), None); // prose word rejected
+        assert_eq!(dv.tok_of(1000), None);
+        assert_eq!(dv.tok_of(101), Some(4460));
+
+        // Without DigitVocabTable attached, progression MUST return 0 (never guess raw IDs).
+        let sam_no_dv = AffSam::new();
+        let mut out = [0u32; 12];
+        assert_eq!(
+            sam_no_dv
+                .propose_progression(&[19, 14, 220, 20, 14, 220, 21, 14, 220], 12, 0.35, &mut out)
+                .len,
+            0
+        );
+
+        let mut sam = AffSam::new();
+        sam.set_digit_vocab(Some(Arc::clone(&dv)));
+
+        // "1, 2, 3, " (L=2 sep [14, 220], d=+1) -> proposes 4, 5, 6, 7
+        let ctx = vec![100, 101, 19, 14, 220, 20, 14, 220, 21, 14, 220];
+        sam.push_slice(&ctx);
+        let prop = sam.propose_impl(&ctx, 12, 4, 0.35, &mut out);
+        assert_eq!(prop.match_len, 9);
+        assert_eq!(prop.len, 12);
+        assert_eq!(
+            &out[..12],
+            &[22, 14, 220, 23, 14, 220, 24, 14, 220, 25, 14, 220]
+        );
+
+        // Non-adjacent BPE IDs "98. 99. 100. " (500, 777, 1457) -> proposes "101. 102. " (4460, 5769)!
+        let mut out_bpe = [0u32; 12];
+        let ctx_bpe = vec![100, 500, 16, 220, 777, 16, 220, 1457, 16, 220];
+        let prop_bpe = sam.propose_progression(&ctx_bpe, 6, 0.35, &mut out_bpe);
+        assert_eq!(prop_bpe.match_len, 9);
+        assert_eq!(prop_bpe.len, 6);
+        assert_eq!(&out_bpe[..6], &[4460, 16, 220, 5769, 16, 220]);
+
+        // Step d = +5 (supported up to |d| <= 10) and descending d = -1.
+        let mut out_step = [0u32; 8];
+        let prop_step = sam.propose_progression(&[2010, 14, 2015, 14, 2020, 14], 4, 0.35, &mut out_step);
+        assert_eq!(prop_step.len, 4);
+        assert_eq!(&out_step[..4], &[2025, 14, 2030, 14]);
+
+        let mut out_desc = [0u32; 8];
+        let prop_desc = sam.propose_progression(&[21, 14, 20, 14, 19, 14], 8, 0.35, &mut out_desc);
+        assert_eq!(prop_desc.len, 2);
+        assert_eq!(&out_desc[..2], &[18, 14]); // stops at 0 because -1 has no token
+    }
+
+    #[test]
+    fn test_progression_rejects_prose_digits_in_sep_and_defers_to_exact_sam() {
+        let dv = build_test_digit_vocab();
+        let mut sam = AffSam::new();
+        sam.set_digit_vocab(Some(dv));
+        let mut out = [0u32; 12];
+
+        // Prose tokens with adjacent IDs (100, 101, 102) MUST be rejected.
+        assert_eq!(
+            sam.propose_progression(&[100, 14, 101, 14, 102, 14], 8, 0.35, &mut out)
+                .len,
+            0
+        );
+        // Digit tokens inside separator (e.g. "123456" split as digits) MUST be rejected.
+        assert_eq!(
+            sam.propose_progression(&[19, 18, 20, 18, 21, 18], 8, 0.35, &mut out)
+                .len,
+            0
+        );
+        // d = 0 (constant repeat) rejected.
+        assert_eq!(
+            sam.propose_progression(&[19, 14, 19, 14, 19, 14], 8, 0.35, &mut out)
+                .len,
+            0
+        );
+        // |d| = 11 (> 10) rejected.
+        assert_eq!(
+            sam.propose_progression(&[2010, 14, 2021, 14, 2032, 14], 8, 0.35, &mut out)
+                .len,
+            0
+        );
+        // Mismatched separator rejected.
+        assert_eq!(
+            sam.propose_progression(&[19, 14, 20, 16, 21, 14], 8, 0.35, &mut out)
+                .len,
+            0
+        );
+        // Only 2 terms rejected.
+        assert_eq!(
+            sam.propose_progression(&[100, 19, 14, 20, 14], 8, 0.35, &mut out)
+                .len,
+            0
+        );
+        // Separator L = 5 (> 4) rejected.
+        assert_eq!(
+            sam.propose_progression(
+                &[
+                    19, 14, 16, 220, 100, 101, 20, 14, 16, 220, 100, 101, 21, 14, 16, 220, 100, 101
+                ],
+                8,
+                0.35,
+                &mut out
+            )
+            .len,
+            0
+        );
+
+        // Exact SAM match >= min_match must take precedence over progression fallback.
+        let mut sam_exact = AffSam::new();
+        sam_exact.set_digit_vocab(sam.digit_vocab().cloned());
+        sam_exact.push_slice(&[19, 14, 20, 14, 21, 14, 9001, 9002, 9003, 9004]);
+        sam_exact.push_slice(&[555, 19, 14, 20, 14, 21, 14]);
+        let prop = sam_exact.propose_impl(sam_exact.tokens(), 4, 4, 0.35, &mut out);
+        assert_eq!(prop.len, 4);
+        assert_eq!(&out[..4], &[9001, 9002, 9003, 9004]);
     }
 }

@@ -1315,6 +1315,190 @@ int main() {
         }
         tp_free(&ctx_c);
       }
+
+      // 13d. TpReduce::Wht6 + TpReduce::Auto (AFF_TP_AR_WHT6=1, STAGES=4, STAGED_CACHE=0 vs 1)
+      {
+        const char* kKeys[6] = {
+            "AFF_TP_AR_WHT6",
+            "AFF_TP_AR_WHT6_STAGES",
+            "AFF_TP_AR_CODED",
+            "AFF_TP_AR_MODE",
+            "AFF_TP_AR_STAGED_CACHE",
+            "AFF_TP_AR_STAGED",
+        };
+        bool had[6] = {};
+        std::string prev[6];
+        for (int i = 0; i < 6; ++i) {
+          const char* v = std::getenv(kKeys[i]);
+          had[i] = (v != nullptr);
+          if (v) prev[i] = v;
+        }
+        struct Wht6EnvGuard {
+          const char* const* keys;
+          const bool* had;
+          const std::string* prev;
+          ~Wht6EnvGuard() {
+            for (int i = 0; i < 6; ++i) {
+              if (had[i]) setenv(keys[i], prev[i].c_str(), 1);
+              else unsetenv(keys[i]);
+            }
+          }
+        } wguard{kKeys, had, prev};
+
+        unsetenv("AFF_TP_AR_MODE");
+        setenv("AFF_TP_AR_CODED", "0", 1);
+        setenv("AFF_TP_AR_WHT6", "1", 1);
+        unsetenv("AFF_TP_AR_WHT6_STAGES");
+        setenv("AFF_TP_AR_STAGED", "1", 1);
+
+        TpContext ctx_w;
+        std::string werr;
+        const size_t max_nw = 2097152u;
+        assert(tp_init(&ctx_w, max_nw, &werr));
+        float *w_in[2] = {}, *w_out0[2] = {}, *w_out1[2] = {};
+        for (int r = 0; r < 2; ++r) {
+          assert(hipSetDevice(ctx_w.dev[r]) == hipSuccess);
+          assert(hipMalloc(&w_in[r], max_nw * sizeof(float)) == hipSuccess);
+          assert(hipMalloc(&w_out0[r], max_nw * sizeof(float)) == hipSuccess);
+          assert(hipMalloc(&w_out1[r], max_nw * sizeof(float)) == hipSuccess);
+        }
+
+        struct Wht6Case {
+          size_t n;
+          TpReduce mode;
+          bool alias;
+          bool reset_after;
+          const char* stages;
+        };
+        const Wht6Case wcases[] = {
+            {65536u, TpReduce::Wht6, false, false, ""},      // 256 KiB WHT6 floor (default STAGES=1)
+            {65536u, TpReduce::Auto, false, false, ""},      // Auto selects WHT6 when AFF_TP_AR_WHT6=1
+            {131072u, TpReduce::Wht6, false, false, ""},     // 512 KiB 1-stage WHT6 default
+            {1048576u, TpReduce::Auto, false, false, "4"},   // 4 MiB Auto -> staged=4 WHT6
+            {1049024u, TpReduce::Wht6, true, true, ""},      // %64==0 non-pow2 + in-place + reset
+            {2097152u, TpReduce::Auto, false, false, "4"},   // 8 MiB multi-group cache + recompute
+        };
+        for (const Wht6Case& tc : wcases) {
+          const size_t n = tc.n;
+          if (tc.stages[0]) setenv("AFF_TP_AR_WHT6_STAGES", tc.stages, 1);
+          else unsetenv("AFF_TP_AR_WHT6_STAGES");
+          std::vector<float> h0(n), h1(n), ref(n);
+          uint32_t rng = (uint32_t)(n * 2654435761u + (tc.alias ? 17u : 3u));
+          for (size_t i = 0; i < n; ++i) {
+            rng = rng * 1664525u + 1013904223u;
+            h0[i] = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 2.5f;
+            rng = rng * 1664525u + 1013904223u;
+            h1[i] = ((float)(int32_t)(rng >> 16) / 32768.0f - 1.0f) * 2.0f;
+            ref[i] = h0[i] + h1[i];
+          }
+          // Boundary zeros in one 64-element group
+          for (size_t i = 0; i < 64u; ++i) {
+            h0[i] = 0.0f;
+            h1[i] = 0.0f;
+            ref[i] = 0.0f;
+          }
+
+          setenv("AFF_TP_AR_STAGED_CACHE", "0", 1);
+          assert(hipSetDevice(ctx_w.dev[0]) == hipSuccess);
+          assert(hipMemcpy(w_in[0], h0.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+          assert(hipSetDevice(ctx_w.dev[1]) == hipSuccess);
+          assert(hipMemcpy(w_in[1], h1.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+          float* const* dst0 = tc.alias ? w_in : w_out0;
+          tp_all_reduce(ctx_w, w_in, dst0, n, tc.mode);
+          tp_sync(ctx_w);
+          tp_check(ctx_w);
+          std::vector<float> g0_r0(n), g0_r1(n);
+          assert(hipSetDevice(ctx_w.dev[0]) == hipSuccess);
+          assert(hipMemcpy(g0_r0.data(), dst0[0], n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+          assert(hipSetDevice(ctx_w.dev[1]) == hipSuccess);
+          assert(hipMemcpy(g0_r1.data(), dst0[1], n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+          assert(std::memcmp(g0_r0.data(), g0_r1.data(), n * sizeof(float)) == 0);
+
+          setenv("AFF_TP_AR_STAGED_CACHE", "1", 1);
+          assert(hipSetDevice(ctx_w.dev[0]) == hipSuccess);
+          assert(hipMemcpy(w_in[0], h0.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+          assert(hipSetDevice(ctx_w.dev[1]) == hipSuccess);
+          assert(hipMemcpy(w_in[1], h1.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+          float* const* dst1 = tc.alias ? w_in : w_out1;
+          tp_all_reduce(ctx_w, w_in, dst1, n, tc.mode);
+          tp_sync(ctx_w);
+          tp_check(ctx_w);
+          std::vector<float> g1_r0(n), g1_r1(n);
+          assert(hipSetDevice(ctx_w.dev[0]) == hipSuccess);
+          assert(hipMemcpy(g1_r0.data(), dst1[0], n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+          assert(hipSetDevice(ctx_w.dev[1]) == hipSuccess);
+          assert(hipMemcpy(g1_r1.data(), dst1[1], n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+          assert(std::memcmp(g1_r0.data(), g1_r1.data(), n * sizeof(float)) == 0);
+          assert(std::memcmp(g0_r0.data(), g1_r0.data(), n * sizeof(float)) == 0);
+
+          double dot = 0.0, nr = 0.0, ng = 0.0, err2 = 0.0;
+          for (size_t i = 0; i < n; ++i) {
+            const double r_v = ref[i], g_v = g1_r0[i];
+            assert(std::isfinite(g_v));
+            dot += r_v * g_v;
+            nr += r_v * r_v;
+            ng += g_v * g_v;
+            err2 += (g_v - r_v) * (g_v - r_v);
+          }
+          const double cos_sim = dot / std::sqrt(nr * ng + 1e-30);
+          const double l2_rel = std::sqrt(err2 / (nr + 1e-30));
+          assert(cos_sim >= 0.995 && l2_rel <= 0.06);
+          if (tc.reset_after) {
+            tp_reset_seq(ctx_w);
+            tp_sync(ctx_w);
+          }
+        }
+
+        // Verify AFF_TP_AR_WHT6 defaults OFF (unset) and =0 both fall back to E4M3 FP8.
+        {
+          const size_t n = 65536u;
+          std::vector<float> h0(n), h1(n), fp8_ref(n);
+          for (size_t i = 0; i < n; ++i) {
+            h0[i] = std::sin((float)(i % 331u) * 0.043f) * 3.0f;
+            h1[i] = std::cos((float)(i % 277u) * 0.059f) * 2.5f;
+          }
+          for (size_t g0 = 0; g0 < n; g0 += 128u) {
+            const size_t ge = std::min(n, g0 + 128u);
+            float a0 = 0.0f, a1 = 0.0f;
+            for (size_t i = g0; i < ge; ++i) {
+              a0 = std::max(a0, std::fabs(h0[i]));
+              a1 = std::max(a1, std::fabs(h1[i]));
+            }
+            const float s0 = a0 > 0.0f ? a0 / 448.0f : 1.0f;
+            const float s1 = a1 > 0.0f ? a1 / 448.0f : 1.0f;
+            for (size_t i = g0; i < ge; ++i) {
+              fp8_ref[i] = e4m3_round_ref(std::min(448.0f, std::max(-448.0f, h0[i] / s0))) * s0 +
+                           e4m3_round_ref(std::min(448.0f, std::max(-448.0f, h1[i] / s1))) * s1;
+            }
+          }
+          for (int opt : {-1, 0}) {
+            if (opt < 0) unsetenv("AFF_TP_AR_WHT6");
+            else setenv("AFF_TP_AR_WHT6", "0", 1);
+            assert(hipSetDevice(ctx_w.dev[0]) == hipSuccess);
+            assert(hipMemcpy(w_in[0], h0.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+            assert(hipSetDevice(ctx_w.dev[1]) == hipSuccess);
+            assert(hipMemcpy(w_in[1], h1.data(), n * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+            tp_all_reduce(ctx_w, w_in, w_out0, n, TpReduce::Auto);
+            tp_sync(ctx_w);
+            tp_check(ctx_w);
+            std::vector<float> got(n);
+            assert(hipSetDevice(ctx_w.dev[0]) == hipSuccess);
+            assert(hipMemcpy(got.data(), w_out0[0], n * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < n; ++i) max_diff = std::max(max_diff, std::fabs(got[i] - fp8_ref[i]));
+            assert(max_diff <= 1e-2f);
+          }
+        }
+
+        for (int r = 0; r < 2; ++r) {
+          assert(hipSetDevice(ctx_w.dev[r]) == hipSuccess);
+          (void)hipFree(w_in[r]);
+          (void)hipFree(w_out0[r]);
+          (void)hipFree(w_out1[r]);
+        }
+        tp_free(&ctx_w);
+        std::printf("PASS: TP=2 TpReduce::Wht6 + Auto (default=OFF FP8 fallback; opt-in STAGES=1/4 STAGED_CACHE=0/1 memcmp==0)\n");
+      }
       assert(hipSetDevice(0) == hipSuccess);
     } else {
       std::printf("SKIP: TP=2 fp8 all-reduce test (%d device(s))\n", ndev);

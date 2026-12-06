@@ -91,8 +91,15 @@ inline bool prefill_hyb_split_enabled() {
 inline bool sp_dspark_hip_graph_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_dspark_hip_graph, [] {
     const char* s = std::getenv("AFF_DSPARK_HIP_GRAPH");
-    return s && *s && std::strcmp(s, "0") != 0;
+    const char* v2 = std::getenv("AFF_DSPARK_HIP_GRAPH_V2");
+    const bool v1_on = s && *s && !(s[0] == '0' && s[1] == '\0');
+    const bool v2_on = !v2 || !*v2 || !(v2[0] == '0' && v2[1] == '\0');
+    return v1_on || v2_on;
   }());
+}
+inline void sp_stage_kick(hipEvent_t ev) {
+  if (!ev || !aff::aff_stage_kick_enabled()) return;
+  if (hipEventQuery(ev) != hipSuccess) (void)hipGetLastError();
 }
 inline bool sp_prefill_freeze_plc_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_prefill_freeze_plc, env_default_on("AFF_PREFILL_FREEZE_PLC"));
@@ -489,10 +496,9 @@ static void unregister_host_chunks(std::vector<void*>& chunks) {
 }
 
 void StaticPlacement::free_batch_arenas() {
-  int prev = 0;
-  const bool have_prev = hipGetDevice(&prev) == hipSuccess;
+  HipDeviceGuard dev_guard;
   for (size_t i = 0; i < devs_.size() && i < 8; ++i) {
-    (void)hipSetDevice(devs_[i]);
+    (void)aff_set_device_force(devs_[i]);
     // Interior/external pointers aliased into dense/bydn arenas must NEVER be passed to hipFree().
     if (!barena_aliased_[i]) {
       for (void* p : {bg_[i], bu_[i], bq8_[i], bqs_[i]})
@@ -528,7 +534,6 @@ void StaticPlacement::free_batch_arenas() {
       }
     }
   }
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 StaticPlacement::~StaticPlacement() {
@@ -547,7 +552,7 @@ StaticPlacement::~StaticPlacement() {
   free_prefill_stager();
   if (impl_) {
     for (size_t dv = 0; dv < impl_->loan_slots.size(); ++dv) {
-      if (dv < devs_.size()) (void)hipSetDevice(devs_[dv]);
+      if (dv < devs_.size()) (void)aff_set_device_force(devs_[dv]);
       if (dv < impl_->mv.size() && impl_->mv[dv]) (void)hipStreamSynchronize(impl_->mv[dv]);
       for (auto& ls : impl_->loan_slots[dv]) {
         if (ls.ev_copy) (void)hipEventDestroy(ls.ev_copy);
@@ -556,7 +561,7 @@ StaticPlacement::~StaticPlacement() {
     }
     impl_->loan_slots.clear();
     for (size_t dv = 0; dv < impl_->loan_prefill_barrier.size(); ++dv) {
-      if (dv < devs_.size()) (void)hipSetDevice(devs_[dv]);
+      if (dv < devs_.size()) (void)aff_set_device_force(devs_[dv]);
       if (impl_->loan_prefill_barrier[dv]) (void)hipEventDestroy(impl_->loan_prefill_barrier[dv]);
     }
     impl_->loan_prefill_barrier.clear();
@@ -564,7 +569,7 @@ StaticPlacement::~StaticPlacement() {
   free_batch_arenas();
   if (!impl_) return;
   for (size_t i = 0; i < impl_->mv.size(); ++i) {
-    if (i < devs_.size()) (void)hipSetDevice(devs_[i]);
+    if (i < devs_.size()) (void)aff_set_device_force(devs_[i]);
     if (impl_->mv[i]) (void)hipStreamDestroy(impl_->mv[i]);
     if (i < impl_->ev_layer.size() && impl_->ev_layer[i])
       (void)hipEventDestroy(impl_->ev_layer[i]);
@@ -574,12 +579,12 @@ StaticPlacement::~StaticPlacement() {
       if (m.ev[i]) (void)hipEventDestroy(m.ev[i]);
   for (auto& br : impl_->bonus_retires) {
     if (br.ev && br.dv < devs_.size()) {
-      (void)hipSetDevice(devs_[br.dv]);
+      (void)aff_set_device_force(devs_[br.dv]);
       (void)hipEventDestroy(br.ev);
     }
   }
   for (size_t i = 0; i < impl_->slab.size(); ++i) {
-    (void)hipSetDevice(devs_[i]);
+    (void)aff_set_device_force(devs_[i]);
     if (i < impl_->slab_span.size() && impl_->slab_span[i].reserved() > 0u) {
       impl_->slab_span[i].release();
     } else if (impl_->slab[i]) {
@@ -595,10 +600,10 @@ StaticPlacement::~StaticPlacement() {
     if (i < impl_->d_cb.size() && impl_->d_cb[i]) (void)hipFree(impl_->d_cb[i]);
   }
   for (size_t i = 0; i < plc_.size(); ++i)
-    if (plc_[i]) { (void)hipSetDevice(devs_[i]); (void)hipFree(plc_[i]); }
+    if (plc_[i]) { (void)aff_set_device_force(devs_[i]); (void)hipFree(plc_[i]); }
   plc_.clear();
   for (size_t i = 0; i < devs_.size() && i < 8; ++i) {
-    (void)hipSetDevice(devs_[i]);
+    (void)aff_set_device_force(devs_[i]);
     if (impl_->plan_ev[i]) {
       if (impl_->plan_inflight[i]) (void)hipEventSynchronize(impl_->plan_ev[i]);
       (void)hipEventDestroy(impl_->plan_ev[i]);
@@ -616,7 +621,7 @@ StaticPlacement::~StaticPlacement() {
     d_pref_src_[i] = nullptr;
   }
   if (!devs_.empty()) {
-    (void)hipSetDevice(devs_[0]);
+    (void)aff_set_device_force(devs_[0]);
     if (d_imat_w13_) { (void)hipFree(d_imat_w13_); d_imat_w13_ = nullptr; }
     if (d_imat_cnt_) { (void)hipFree(d_imat_cnt_); d_imat_cnt_ = nullptr; }
     if (act_dev_head_) { (void)hipFree(act_dev_head_); act_dev_head_ = nullptr; }
@@ -730,7 +735,7 @@ bool StaticPlacement::plc_alloc(std::string* err) {
   plc_host_.assign(devs_.size() * n, 0ull);
   ssd_layer_.assign(n_layer_, 0u);
   for (size_t dv = 0; dv < devs_.size(); ++dv) {
-    if (hipSetDevice(devs_[dv]) != hipSuccess) { if (err) *err = "plc: hipSetDevice"; return false; }
+    if (aff_set_device_force(devs_[dv]) != hipSuccess) { if (err) *err = "plc: hipSetDevice"; return false; }
     void* p = nullptr;
     // Fine-grained so the CPU can store into it directly — same allocation the all-reduce uses for
     // its flags. A plain hipMalloc would need a copy per publish and a stream to order it on.
@@ -868,7 +873,7 @@ bool StaticPlacement::plan_scratch(size_t dv, uint32_t total) {
 bool StaticPlacement::act_alloc() {
   if (act_ring_) return true;
   if (devs_.empty()) return false;
-  AFF_HIP_CHECK(hipSetDevice(devs_[0]));
+  AFF_HIP_CHECK(aff_set_device_force(devs_[0]));
   void* h = nullptr;
   if (hipHostMalloc(&h, sizeof(ActRing), hipHostMallocMapped) != hipSuccess) return false;
   std::memset(h, 0, sizeof(ActRing));
@@ -935,7 +940,7 @@ bool StaticPlacement::lead_gate(void* const* streams, uint32_t nb_tok, size_t R)
   if (I.lead_ev.empty()) {
     I.lead_ev.assign(kLeadRing * R, nullptr);
     for (size_t i = 0; i < I.lead_ev.size(); ++i) {
-      if (hipSetDevice(devs_[i % R]) != hipSuccess) return true;
+      if (aff_set_device_force(devs_[i % R]) != hipSuccess) return true;
       if (hipEventCreateWithFlags(&I.lead_ev[i], hipEventDisableTiming) != hipSuccess) return true;
     }
   }
@@ -957,7 +962,7 @@ bool StaticPlacement::lead_gate(void* const* streams, uint32_t nb_tok, size_t R)
   const size_t cur = (size_t)(blk % kLeadRing) * R;
   for (size_t dv = 0; dv < R; ++dv) {
     if (!streams[dv] || !I.lead_ev[cur + dv]) continue;
-    if (hipSetDevice(devs_[dv]) != hipSuccess) continue;
+    if (aff_set_device(devs_[dv]) != hipSuccess) continue;
     (void)hipEventRecord(I.lead_ev[cur + dv], (hipStream_t)streams[dv]);
   }
   return true;
@@ -1126,7 +1131,7 @@ void StaticPlacement::ssd_stage_arm(void* const* streams) {
   for (uint32_t s : I.stage_claimed) {
     for (size_t i = 0; i < devs_.size(); ++i) {
       if (!I.stage[s].ev[i] || !streams[i]) continue;
-      if (hipSetDevice(devs_[i]) != hipSuccess) continue;
+      if (aff_set_device(devs_[i]) != hipSuccess) continue;
       (void)hipEventRecord(I.stage[s].ev[i], (hipStream_t)streams[i]);
     }
     I.stage[s].armed = true;
@@ -1277,7 +1282,7 @@ bool StaticPlacement::set_host_pool_view(const HostPoolView& p) {
     I2.ev_dn.assign(devs_.size(), zero);
     I2.ev_seq.assign(devs_.size(), 0ull);
     for (size_t i = 0; i < devs_.size(); ++i) {
-      if (hipSetDevice(devs_[i]) != hipSuccess) { I2.hyb[i] = nullptr; continue; }
+      if (aff_set_device_force(devs_[i]) != hipSuccess) { I2.hyb[i] = nullptr; continue; }
       hipDeviceProp_t prop{};
       (void)hipGetDeviceProperties(&prop, devs_[i]);
       const bool wgp_mask = std::strncmp(prop.gcnArchName, "gfx12", 5) == 0;
@@ -1391,7 +1396,7 @@ bool StaticPlacement::set_host_pool_view(const HostPoolView& p) {
     I3.stage_raw.resize(p.stride);
     for (auto& s : I3.stage)
       for (size_t i = 0; i < devs_.size(); ++i) {
-        if (hipSetDevice(devs_[i]) != hipSuccess) continue;
+        if (aff_set_device_force(devs_[i]) != hipSuccess) continue;
         (void)hipEventCreateWithFlags(&s.ev[i], hipEventDisableTiming);
       }
     if (!I3.stage.empty())
@@ -1636,7 +1641,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
           bound, 8ull * aff::moe_plan_tile_cap(batch_tok, k, n_expert));
     }
     for (size_t i = 0; i < devs_.size(); ++i) {
-      AFF_HIP_CHECK(hipSetDevice(devs_[i]));
+      AFF_HIP_CHECK(aff_set_device_force(devs_[i]));
       if (!grow_w8a8(i, (uint32_t)bound, n_tiles_init, batch_tok, hidden, inter_shard, batch_tok,
                      /*exact_cap=*/true, /*need_bpin=*/false)) {
         if (err) *err = "no VRAM for the batched routed arena at this prefill chunk";
@@ -1661,7 +1666,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
         (uint64_t)n_layer * n_expert > 512u) {
       pref_cap_ = std::min<uint32_t>((uint32_t)want_pref, 64u);
       for (size_t i = 0; i < devs_.size() && i < 8; ++i) {
-        AFF_HIP_CHECK(hipSetDevice(devs_[i]));
+        AFF_HIP_CHECK(aff_set_device_force(devs_[i]));
         if (hipMalloc((void**)&d_pref_slab_[i], (size_t)pref_cap_ * max_slot_stride_) != hipSuccess ||
             hipMalloc((void**)&d_pref_src_[i], (size_t)pref_cap_ * sizeof(uint8_t*)) != hipSuccess) {
           pref_cap_ = 0;
@@ -1676,7 +1681,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   if (pref_cap_ == 0 && tp_parts_ > 1 && route_tag_ != 'S') {
     for (size_t i = 0; i < devs_.size() && i < 8; ++i) {
       if (d_pref_src_[i]) continue;
-      if (hipSetDevice(devs_[i]) == hipSuccess) {
+      if (aff_set_device_force(devs_[i]) == hipSuccess) {
         if (hipMalloc((void**)&d_pref_src_[i], size_t{128} * sizeof(uint8_t*)) != hipSuccess) {
           d_pref_src_[i] = nullptr;
           (void)hipGetLastError();
@@ -1772,7 +1777,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   full_bytes_.assign(devs_.size(), 0);
   uint64_t shared_cap_bytes = UINT64_MAX;
   for (size_t i = 0; i < devs_.size(); ++i) {
-    AFF_HIP_CHECK(hipSetDevice(devs_[i]));
+    AFF_HIP_CHECK(aff_set_device_force(devs_[i]));
     size_t freeb = 0, totalb = 0;
     // Driver counter, not hipMemGetInfo alone: see hip_free_vram_checked. HIP over-reports free
     // VRAM by ~350 MiB a card here, which is the same order as the KV growth this reserve pays for.
@@ -1923,7 +1928,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   std::vector<std::vector<uint32_t>> bonus_items(devs_.size());
 
   for (size_t i = 0; i < devs_.size(); ++i) {
-    AFF_HIP_CHECK(hipSetDevice(devs_[i]));
+    AFF_HIP_CHECK(aff_set_device_force(devs_[i]));
     uint64_t cur_off = 0;
     uint64_t alloc_slots = 0;
     for (uint32_t c = 0; c < n_cls_; ++c) {
@@ -2082,7 +2087,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
         std::vector<hipStream_t> worker_st(devs_.size(), nullptr);
         std::vector<uint8_t> scratch;      // one plane's worth, reused; grows once per reader
         for (size_t d = 0; d < devs_.size(); ++d) {
-          note(hipSetDevice(devs_[d]), "hipSetDevice", d, 0);
+          note(aff_set_device_force(devs_[d]), "hipSetDevice", d, 0);
           note(hipStreamCreateWithFlags(&worker_st[d], hipStreamNonBlocking),
                "hipStreamCreateWithFlags", d, 0);
           note(hipHostMalloc(&pin[d], max_disk_stride_, hipHostMallocDefault),
@@ -2093,7 +2098,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
         // pinned buffer, so the H2D is still a DMA from pinned memory and still one per card.
         std::vector<void*> pin_sh(tp_parts_ > 1 ? devs_.size() : 0, nullptr);
         for (size_t d = 0; d < pin_sh.size(); ++d) {
-          note(hipSetDevice(devs_[d]), "hipSetDevice", d, 0);
+          note(aff_set_device_force(devs_[d]), "hipSetDevice", d, 0);
           note(hipHostMalloc(&pin_sh[d], max_slot_stride_, hipHostMallocDefault),
                "hipHostMalloc(pin_sh)", d, 0);
         }
@@ -2134,13 +2139,13 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
                     (const uint8_t*)pin_sh[p]);
                 if (bad) tp2_bad.fetch_add(bad);
               }
-              note(hipSetDevice(devs_[p]), "hipSetDevice", p, slot);
+              note(aff_set_device_force(devs_[p]), "hipSetDevice", p, slot);
               note(hipMemcpyAsync(I.slab[p] + dst_off, pin_sh[p], ss,
                                   hipMemcpyHostToDevice, worker_st[p]), "hipMemcpyAsync(shard)", p, slot);
             }
             for (size_t p = 0; p < devs_.size(); ++p) {
               const uint64_t dst_off = cls_base_[p][c] + slot * ss;
-              note(hipSetDevice(devs_[p]), "hipSetDevice", p, slot);
+              note(aff_set_device_force(devs_[p]), "hipSetDevice", p, slot);
               note(hipStreamSynchronize(worker_st[p]), "hipStreamSynchronize(shard)", p, slot);
               if (verify_every && j % verify_every == 0) {
                 if (vrf.size() < ss) vrf.resize(ss);
@@ -2154,7 +2159,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
             offset_of_[idx] = cls_base_[0][c] + slot * ss;
           } else {
             const uint64_t dst_off = cls_base_[d][c] + slot * ss;
-            note(hipSetDevice(devs_[d]), "hipSetDevice", d, slot);
+            note(aff_set_device_force(devs_[d]), "hipSetDevice", d, slot);
             note(hipMemcpyAsync(I.slab[d] + dst_off, pin[d], ss,
                                 hipMemcpyHostToDevice, worker_st[d]), "hipMemcpyAsync", d, slot);
             note(hipStreamSynchronize(worker_st[d]), "hipStreamSynchronize", d, slot);
@@ -2192,7 +2197,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
           if (tr) aff::expert_transpose_planes_host((uint8_t*)pin[0], L, scratch, tp_parts_);
           aff::expert_shard_host((const uint8_t*)pin[0], L, S, tp_parts_,
                                  (uint32_t)d, (uint8_t*)pin_sh[d]);
-          note(hipSetDevice(devs_[d]), "hipSetDevice(bonus)", d, bslot);
+          note(aff_set_device_force(devs_[d]), "hipSetDevice(bonus)", d, bslot);
           note(hipMemcpyAsync(I.bonus_slab[d] + boff, pin_sh[d], ss,
                               hipMemcpyHostToDevice, worker_st[d]), "hipMemcpyAsync(bonus)", d, bslot);
           note(hipStreamSynchronize(worker_st[d]), "hipStreamSynchronize(bonus)", d, bslot);
@@ -2200,12 +2205,12 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
           I.bonus_owner[d][c][bslot] = idx;
         }
         for (size_t d = 0; d < devs_.size(); ++d) {
-          (void)hipSetDevice(devs_[d]);
+          (void)aff_set_device_force(devs_[d]);
           if (worker_st[d]) (void)hipStreamDestroy(worker_st[d]);
           (void)hipHostFree(pin[d]);
         }
         for (size_t d = 0; d < pin_sh.size(); ++d) {
-          (void)hipSetDevice(devs_[d]);
+          (void)aff_set_device_force(devs_[d]);
           (void)hipHostFree(pin_sh[d]);
         }
       });
@@ -2283,7 +2288,7 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
 
   for (size_t d = 0; d < devs_.size(); ++d) {
     size_t fb = 0, tb = 0;
-    (void)hipSetDevice(devs_[d]);
+    (void)aff_set_device_force(devs_[d]);
     (void)hipMemGetInfo(&fb, &tb);
     uint64_t sfb = 0, stb = 0;
     const bool ok_sys = hip_free_vram_checked(devs_[d], &sfb, &stb);
@@ -2372,10 +2377,10 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
     if (!grew) {
       grew = true;
       for (size_t i = 0; i < devs_.size(); ++i) {
-        if (hipSetDevice(devs_[i]) != hipSuccess) continue;
+        if (aff_set_device_force(devs_[i]) != hipSuccess) continue;
         AFF_BLOCK_AT(aff::BlockSite::ArenaGrow, (void)hipDeviceSynchronize());
       }
-      AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+      AFF_HIP_CHECK(aff_set_device_force(devs_[dv]));
     }
   };
   auto grow = [&](void** p, size_t bytes) {
@@ -2709,6 +2714,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
   const size_t R = devs_.size();
   if (R > 8) return 0;
   const bool capturing = aff::trace::g_capturing || (streams[0] && sp_capturing((hipStream_t)streams[0]));
+  if (!capturing) aff_invalidate_tls_device();
   const bool lead_ok = capturing ? true : lead_gate(streams, nb_tok, R);
   inter = shard_inter(inter);
   if (nb_tok <= 16u && pstage_active_) drain_prefill_stager();
@@ -2717,7 +2723,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     if (ensure_loan_streams_and_stager()) {
       for (size_t dv = 0; dv < R; ++dv) {
         if (dv < I.mv.size() && I.mv[dv]) {
-          AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+          AFF_HIP_CHECK(aff_set_device_force(devs_[dv]));
           AFF_HIP_CHECK(hipStreamSynchronize(I.mv[dv]));
         }
       }
@@ -2913,7 +2919,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     if (!capturing && nb_tok > 16u && pstage_cap_ > 0u && pool_full_ && sp_prefill_stager_enabled() &&
         dv < I.pstage_slots.size() && !I.pstage_slots[dv].empty()) {
       if (I.pstage_addr.size() != R * n_total) I.pstage_addr.assign(R * n_total, 0ull);
-      AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+      AFF_HIP_CHECK(aff_set_device(devs_[dv]));
       hipStream_t pst = (hipStream_t)streams[dv];
       PlcPatch sp_dv;
       auto flush_sp = [&] {
@@ -2982,9 +2988,9 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       }
     }
 
-    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    AFF_HIP_CHECK(aff_set_device(devs_[dv]));
     hipStream_t st = (hipStream_t)streams[dv];
-    if (plan_on && route[dv].ready)
+    if (plan_on && route[dv].ready && route[dv].ready != aff::p2p_route_done_token())
       AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)route[dv].ready, 0));
 
     if (!plan_on) {
@@ -3299,7 +3305,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                          route[0].sel, plan_col_[0], d_x[0], nb_tok, k, n_expert_, hidden,
                          nb_stride, d_imat_w13_ + (size_t)layer * n_expert_ * hidden,
                          d_imat_cnt_ + (size_t)layer * n_expert_);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
     const uint32_t q_gate = layer < layers_.size() ? (uint32_t)layers_[layer].gate.quant : 0u;
     const uint32_t q_up = layer < layers_.size() ? (uint32_t)layers_[layer].up.quant : 0u;
@@ -3393,7 +3399,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
   auto run_phase2 = [&](size_t dv) {
     RankState& Rst = rs[dv];
     if (!Rst.active) return;
-    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    AFF_HIP_CHECK(aff_set_device(devs_[dv]));
     hipStream_t st = Rst.st;
     hipStream_t hyb = Rst.hyb;
     const uint32_t es = Rst.es;
@@ -3452,7 +3458,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                            route[dv].sel, plan_col_[dv], (const uint16_t*)bg_[dv],
                            (const uint16_t*)bu_[dv], nb_tok, k, n_expert_, inter, taken, limit,
                            d_imat_w2_[dv] + (size_t)layer * n_expert_ * inter);
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
       }
       // Launch Phase-2 down copy on hyb BEFORE waiting on ev_sw so the PCIe copy overlaps SwiGLU.
       { AFF_XTRACE((int)dv, 9, hyb);
@@ -3557,6 +3563,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
           });
           const uint64_t ss = slot_stride(next_l);
           const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
+          AFF_HIP_CHECK(aff_set_device(devs_[dv]));
           size_t ci = 0;
           for (auto& s : I.pstage_slots[dv]) {
             if (s.staged || ci >= cands.size()) continue;
@@ -3571,6 +3578,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
             if (s.ev_mv) {
               AFF_HIP_CHECK(hipEventRecord(s.ev_mv, I.mv[dv]));
               s.mv_pending = true;
+              sp_stage_kick(s.ev_mv);
             }
             s.owner_idx = c.idx;
             s.pool_slot = (int32_t)c.pslot;
@@ -3613,11 +3621,18 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     bool still = false;
     for (size_t dv = 0; dv < R && dv < 8; ++dv) {
       if (!impl_->plan_inflight[dv]) continue;
-      if (hipSetDevice(devs_[dv]) != hipSuccess) { still = true; continue; }
+      if (aff_set_device(devs_[dv]) != hipSuccess) { still = true; continue; }
       const hipError_t q = hipEventQuery(impl_->plan_ev[dv]);
-      if (q == hipErrorNotReady) { still = true; continue; }
+      if (q == hipErrorNotReady) {
+        (void)hipGetLastError();
+        still = true;
+        continue;
+      }
       impl_->plan_inflight[dv] = false;
-      if (q != hipSuccess) continue;
+      if (q != hipSuccess) {
+        (void)hipGetLastError();
+        continue;
+      }
       const MoePlanStatus S = *impl_->plan_h_st[dv];
       if (S.bad > plan_bad_ || S.over > plan_over_) {
         aff::ui::err("fatal: the device dispatch could not place %u routed (token, expert) slots "
@@ -3642,7 +3657,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
   if (plan_on && !capturing && (++plan_calls_ & 511u) == 0u) {
     for (size_t dv = 0; dv < R && dv < 8; ++dv) {
       if (impl_->plan_inflight[dv] || !plan_st_[dv]) continue;
-      if (hipSetDevice(devs_[dv]) != hipSuccess) continue;
+      if (aff_set_device(devs_[dv]) != hipSuccess) continue;
       if (!impl_->plan_h_st[dv] &&
           hipHostMalloc((void**)&impl_->plan_h_st[dv], sizeof(MoePlanStatus),
                         hipHostMallocDefault) != hipSuccess)
@@ -3796,7 +3811,7 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
   if (I.mv.size() < R) I.mv.resize(R, nullptr);
   if (I.ev_layer.size() < R) I.ev_layer.resize(R, nullptr);
   for (size_t i = 0; i < R; ++i) {
-    if (hipSetDevice(devs_[i]) != hipSuccess) return fail("hipSetDevice failed for the mover");
+    if (aff_set_device_force(devs_[i]) != hipSuccess) return fail("hipSetDevice failed for the mover");
     if (!I.mv[i] && hipStreamCreateWithFlags(&I.mv[i], hipStreamNonBlocking) != hipSuccess)
       return fail("could not create the mover stream");
     if (!I.ev_layer[i] &&
@@ -3811,7 +3826,7 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
 
   for (uint32_t m = 0; m < move_slots; ++m) {
     for (size_t i = 0; i < R; ++i) {
-      if (hipSetDevice(devs_[i]) != hipSuccess) return fail("hipSetDevice failed for a move event");
+      if (aff_set_device_force(devs_[i]) != hipSuccess) return fail("hipSetDevice failed for a move event");
       if (hipEventCreateWithFlags(&I.moves[m].ev[i], hipEventDisableTiming) != hipSuccess)
         return fail("could not create a move event");
     }
@@ -3821,7 +3836,7 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
   I.bonus_evict_want.assign(R * n_cls_, 0u);
   for (auto& br : I.bonus_retires) {
     if (br.ev && br.dv < R) {
-      (void)hipSetDevice(devs_[br.dv]);
+      (void)aff_set_device_force(devs_[br.dv]);
       (void)hipEventDestroy(br.ev);
     }
   }
@@ -3832,7 +3847,7 @@ bool StaticPlacement::placement_engine_init_view(const HostPoolView& pool,
         if (c < I.bonus_busy[i].size()) std::fill(I.bonus_busy[i][c].begin(), I.bonus_busy[i][c].end(), 0u);
         if (c < I.free_bonus[i].size()) I.free_bonus[i][c].clear();
       }
-      if (hipSetDevice(devs_[i]) != hipSuccess) return fail("hipSetDevice failed for bonus retire");
+      if (aff_set_device_force(devs_[i]) != hipSuccess) return fail("hipSetDevice failed for bonus retire");
       constexpr uint32_t kBonusRetireEvents = 16u;
       for (uint32_t k = 0; k < kBonusRetireEvents; ++k) {
         Impl::BonusRetire br;
@@ -4219,7 +4234,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
   auto ensure_ev_layer = [&] {
     if (I.gate_tick != estats_.ticks) {
       for (size_t dv = 0; dv < R; ++dv) {
-        AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+        AFF_HIP_CHECK(aff_set_device(devs_[dv]));
         AFF_HIP_CHECK(hipEventRecord(I.ev_layer[dv], (hipStream_t)streams[dv]));
       }
       I.gate_tick = estats_.ticks;
@@ -4265,7 +4280,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
     M.slab_slot = I.free_slab_cls[c].back();
     I.free_slab_cls[c].pop_back();
     for (size_t dv = 0; dv < R; ++dv) {
-      AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+      AFF_HIP_CHECK(aff_set_device(devs_[dv]));
       const uint64_t dst_off = cls_base_[dv][c] + M.slab_slot * ss;
       if (M.bonus_src[dv] >= 0) {
         const uint64_t bs = (uint64_t)M.bonus_src[dv];
@@ -4289,6 +4304,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
       }
       AFF_HIP_CHECK(hipEventRecord(M.ev[dv], I.mv[dv]));
       M.copy_issued[dv] = true;
+      if (M.bonus_src[dv] < 0) sp_stage_kick(M.ev[dv]);
     }
   } else {
     const bool bonus_d2d = bonus_d2d_enabled();
@@ -4336,7 +4352,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
       const bool do_d2h = !M.zero_d2h;
       const bool do_d2d = M.bonus_dst[dv] >= 0;
       if (!do_d2h && !do_d2d) continue;
-      AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+      AFF_HIP_CHECK(aff_set_device(devs_[dv]));
       if (do_d2h) {
         AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.ev_layer[dv], 0));
         const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
@@ -4355,6 +4371,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
       }
       AFF_HIP_CHECK(hipEventRecord(M.ev[dv], I.mv[dv]));
       M.copy_issued[dv] = true;
+      if (M.bonus_src[dv] < 0) sp_stage_kick(M.ev[dv]);
     }
   }
   heat_.set_busy(idx, true);
@@ -4383,13 +4400,7 @@ void StaticPlacement::engine_retire(void* const* streams) {
 
   const size_t R = devs_.size();
   const size_t n_total = (size_t)n_layer_ * n_expert_;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  struct DevRestore {
-    int dev;
-    bool active;
-    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
-  } dev_restore{prev, have_prev};
+  HipDeviceGuard dev_guard;
   auto recount_bonus_locked = [&] {
     uint64_t cnt = 0;
     for (const auto& cls_vecs : I.bonus_owner)
@@ -4440,7 +4451,7 @@ void StaticPlacement::engine_retire(void* const* streams) {
                      "cannot publish %u table edits in order.\n", dv, patch[dv].n);
         std::abort();
       }
-      AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+      AFF_HIP_CHECK(aff_set_device(devs_[dv]));
       if (!plc_publish_hip(plc_[dv], patch[dv], (hipStream_t)streams[dv])) std::abort();
       patch[dv] = PlcPatch{};
     }
@@ -4464,7 +4475,7 @@ void StaticPlacement::engine_retire(void* const* streams) {
           for (size_t dv = 0; dv < R && src_v; ++dv) {
             const uint64_t dst_off = cls_base_[dv][c] + M.slab_slot * ss;
             const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
-            AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+            AFF_HIP_CHECK(aff_set_device(devs_[dv]));
             AFF_HIP_CHECK(hipMemcpy(rb.data(), I.slab[dv] + dst_off, ss, hipMemcpyDeviceToHost));
             ++mv_verified_;
             if (std::memcmp(rb.data(), src_v + dv_off, ss) != 0) {
@@ -4523,7 +4534,7 @@ void StaticPlacement::engine_retire(void* const* streams) {
             if (!dst_v && M.bonus_dst[dv] < 0) continue;
             const uint64_t src_off = cls_base_[dv][c] + M.slab_slot * ss;
             const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
-            AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+            AFF_HIP_CHECK(aff_set_device(devs_[dv]));
             AFF_HIP_CHECK(hipMemcpy(rb2.data(), I.slab[dv] + src_off, ss, hipMemcpyDeviceToHost));
             if (dst_v) {
               ++mv_verified_;
@@ -4737,7 +4748,7 @@ void StaticPlacement::engine_retire(void* const* streams) {
                      "cannot quarantine the slot it just freed.\n", dv);
         std::abort();
       }
-      AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+      AFF_HIP_CHECK(aff_set_device(devs_[dv]));
       AFF_HIP_CHECK(hipEventRecord(M.ev[dv], (hipStream_t)streams[dv]));
     }
     M.state = Impl::Move::State::Quarantine;
@@ -4749,7 +4760,7 @@ void StaticPlacement::engine_retire(void* const* streams) {
                    "cannot quarantine the bonus slot it just evicted.\n", br.dv);
       std::abort();
     }
-    AFF_HIP_CHECK(hipSetDevice(devs_[br.dv]));
+    AFF_HIP_CHECK(aff_set_device(devs_[br.dv]));
     AFF_HIP_CHECK(hipEventRecord(br.ev, (hipStream_t)streams[br.dv]));
     br.pending_record = false;
     br.active = true;
@@ -4761,7 +4772,7 @@ void StaticPlacement::engine_retire(void* const* streams) {
     for (auto& ls : I.loan_slots[dv]) {
       if (!ls.pending_use_record) continue;
       if (ls.ev_use && streams[dv]) {
-        AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+        AFF_HIP_CHECK(aff_set_device(devs_[dv]));
         AFF_HIP_CHECK(hipEventRecord(ls.ev_use, (hipStream_t)streams[dv]));
         ls.use_pending = true;
       }
@@ -4975,6 +4986,7 @@ void StaticPlacement::hint_preload(uint32_t layer, const uint32_t* experts, uint
                                    void* const* streams) {
   if (!enabled_ || !engine_on_ || !pool_mut_ready_ || !experts || !n || !streams || layer >= n_layer_)
     return;
+  aff_invalidate_tls_device();
   Impl& I = *impl_;
   engine_retire(streams);
 
@@ -5030,13 +5042,11 @@ bool StaticPlacement::ensure_loan_streams_and_stager() {
   if (I.compute_streams.size() < R) I.compute_streams.resize(R, nullptr);
   if (I.loan_prefill_barrier.size() < R) I.loan_prefill_barrier.resize(R, nullptr);
   if (I.loan_need_barrier.size() < R) I.loan_need_barrier.resize(R, 0u);
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
   for (size_t dv = 0; dv < R; ++dv) {
-    if (hipSetDevice(devs_[dv]) != hipSuccess) continue;
+    if (aff_set_device_force(devs_[dv]) != hipSuccess) continue;
     if (!I.mv[dv]) {
       if (hipStreamCreateWithFlags(&I.mv[dv], hipStreamNonBlocking) != hipSuccess) {
-        if (have_prev) (void)hipSetDevice(prev);
         return false;
       }
     }
@@ -5044,7 +5054,6 @@ bool StaticPlacement::ensure_loan_streams_and_stager() {
     if (!I.loan_prefill_barrier[dv])
       (void)hipEventCreateWithFlags(&I.loan_prefill_barrier[dv], hipEventDisableTiming);
   }
-  if (have_prev) (void)hipSetDevice(prev);
   return true;
 }
 
@@ -5057,11 +5066,10 @@ void StaticPlacement::init_prefill_stager() {
   const size_t R = devs_.size();
   const uint64_t ss = max_slot_stride_;
   uint32_t fit = want;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
   constexpr uint64_t kStagerReserve = 64ull << 20;
   for (size_t dv = 0; dv < R && dv < 8; ++dv) {
-    if (hipSetDevice(devs_[dv]) != hipSuccess) { fit = 0u; break; }
+    if (aff_set_device_force(devs_[dv]) != hipSuccess) { fit = 0u; break; }
     size_t fb = 0, tb = 0;
     if (!hip_free_vram_checked(devs_[dv], (uint64_t*)&fb, (uint64_t*)&tb))
       (void)hipMemGetInfo(&fb, &tb);
@@ -5069,18 +5077,16 @@ void StaticPlacement::init_prefill_stager() {
     fit = std::min<uint32_t>(fit, (uint32_t)card_slots);
   }
   if (!fit) {
-    if (have_prev) (void)hipSetDevice(prev);
     return;
   }
   if (!ensure_loan_streams_and_stager()) {
-    if (have_prev) (void)hipSetDevice(prev);
     return;
   }
   Impl& I = *impl_;
   I.pstage_slots.assign(R, {});
   bool ok = true;
   for (size_t dv = 0; dv < R && dv < 8; ++dv) {
-    if (hipSetDevice(devs_[dv]) != hipSuccess ||
+    if (aff_set_device_force(devs_[dv]) != hipSuccess ||
         hipMalloc((void**)&pstage_slab_[dv], (size_t)fit * ss) != hipSuccess) {
       ok = false;
       break;
@@ -5100,23 +5106,20 @@ void StaticPlacement::init_prefill_stager() {
   if (!ok) {
     free_prefill_stager();
     (void)hipGetLastError();
-    if (have_prev) (void)hipSetDevice(prev);
     return;
   }
   pstage_cap_ = fit;
   I.pstage_addr.assign(R * (size_t)n_layer_ * n_expert_, 0ull);
   aff::ui::err("prefill stager: %u SDMA staging slots/card (%.1f MiB/card, immutable pool)\n",
                pstage_cap_, (double)pstage_cap_ * (double)ss / 1048576.0);
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 void StaticPlacement::free_prefill_stager() {
   if (!impl_) return;
   Impl& I = *impl_;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
   for (size_t dv = 0; dv < devs_.size() && dv < 8; ++dv) {
-    (void)hipSetDevice(devs_[dv]);
+    (void)aff_set_device_force(devs_[dv]);
     if (dv < I.pstage_slots.size()) {
       for (auto& ps : I.pstage_slots[dv]) {
         if (ps.ev_mv) (void)hipEventDestroy(ps.ev_mv);
@@ -5133,16 +5136,14 @@ void StaticPlacement::free_prefill_stager() {
   pstage_cap_ = 0u;
   pstage_active_ = false;
   pstage_mover_drained_ = false;
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 void StaticPlacement::drain_prefill_stager() {
   if (!impl_ || !pstage_active_) return;
   Impl& I = *impl_;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
   for (size_t dv = 0; dv < devs_.size(); ++dv) {
-    (void)hipSetDevice(devs_[dv]);
+    (void)aff_set_device_force(devs_[dv]);
     if (dv < I.mv.size() && I.mv[dv]) (void)hipStreamSynchronize(I.mv[dv]);
     if (dv < I.pstage_slots.size()) {
       for (auto& ps : I.pstage_slots[dv]) {
@@ -5158,7 +5159,6 @@ void StaticPlacement::drain_prefill_stager() {
   if (!I.pstage_addr.empty()) std::fill(I.pstage_addr.begin(), I.pstage_addr.end(), 0ull);
   pstage_active_ = false;
   pstage_mover_drained_ = false;
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 void StaticPlacement::set_compute_streams(void* const* streams, size_t n) {
@@ -5177,9 +5177,8 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
   if (I.loan_slots.size() < R) I.loan_slots.resize(R);
   if (loan_addr_.size() != R * (size_t)n_layer_ * n_expert_)
     loan_addr_.assign(R * (size_t)n_layer_ * n_expert_, 0ull);
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  (void)hipSetDevice(devs_[dv]);
+  HipDeviceGuard dev_guard;
+  (void)aff_set_device_force(devs_[dv]);
   for (auto& ls : I.loan_slots[dv]) {
     if (ls.ev_copy) (void)hipEventDestroy(ls.ev_copy);
     if (ls.ev_use) (void)hipEventDestroy(ls.ev_use);
@@ -5194,7 +5193,6 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
   }
 
   if (!sp_vram_loan_enabled() || !ranges || !n || !max_slot_stride_) {
-    if (have_prev) (void)hipSetDevice(prev);
     return true;
   }
 
@@ -5255,7 +5253,6 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
     }
   }
   if (min_ss == UINT64_MAX || max_ss == 0ull) {
-    if (have_prev) (void)hipSetDevice(prev);
     return true;
   }
 
@@ -5409,7 +5406,6 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
       }
     }
   }
-  if (have_prev) (void)hipSetDevice(prev);
   return true;
 }
 
@@ -5535,12 +5531,10 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
   }
   if (!slot) return false;
   const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+  HipDeviceGuard dev_guard;
+  AFF_HIP_CHECK(aff_set_device_force(devs_[dv]));
   hipStream_t mst = copy_stream ? (hipStream_t)copy_stream : I.mv[dv];
   if (!mst) {
-    if (have_prev) (void)hipSetDevice(prev);
     return false;
   }
   if (dv < I.loan_need_barrier.size() && I.loan_need_barrier[dv]) {
@@ -5556,12 +5550,14 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
     slot->use_pending = false;
   }
   AFF_HIP_CHECK(hip_memcpy_h2d_pinchunk_async(slot->ptr, src + dv_off, ss, mst));
-  if (slot->ev_copy) AFF_HIP_CHECK(hipEventRecord(slot->ev_copy, mst));
+  if (slot->ev_copy) {
+    AFF_HIP_CHECK(hipEventRecord(slot->ev_copy, mst));
+    sp_stage_kick(slot->ev_copy);
+  }
   slot->owner = idx;
   slot->copying = true;
   loan_any_active_ = true;
   estats_.loan_bytes += ss;
-  if (have_prev) (void)hipSetDevice(prev);
   return true;
 }
 
@@ -5577,8 +5573,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
   if (loan_addr_.size() != R * n_total) loan_addr_.assign(R * n_total, 0ull);
   if (!ensure_loan_streams_and_stager()) return;
   const uint64_t tick = ++I.loan_calls;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
 
   const uint32_t nc = n_cls_;
   static thread_local std::vector<uint8_t> dv_ready;
@@ -5606,7 +5601,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
     if (dv >= I.loan_slots.size() || I.loan_slots[dv].empty() || !streams[dv] || !I.mv[dv])
       continue;
     dv_ready[dv] = 1u;
-    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    AFF_HIP_CHECK(aff_set_device(devs_[dv]));
     hipStream_t cst = (hipStream_t)streams[dv];
     PlcPatch patch_dv;
     auto flush_dv = [&] {
@@ -5665,7 +5660,6 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
   for (const auto& fs : I.free_slab_cls) free_slab_total += fs.size();
   const size_t min_free_slab = std::max<size_t>(2u, shadow_slots_ / 2u);
   if (free_slab_total < min_free_slab || !heat_.ready()) {
-    if (have_prev) (void)hipSetDevice(prev);
     return;
   }
 
@@ -5732,7 +5726,6 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
     any_dv_work |= (can_admit || can_evict);
   }
   if (!any_dv_work) {
-    if (have_prev) (void)hipSetDevice(prev);
     return;
   }
 
@@ -5859,7 +5852,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
   bool refreshed_this_tick = false;
   for (size_t dv = 0; dv < R_lim; ++dv) {
     if (!dv_do_admit[dv] && !dv_do_evict[dv]) continue;
-    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    AFF_HIP_CHECK(aff_set_device(devs_[dv]));
     hipStream_t cst = (hipStream_t)streams[dv];
     hipStream_t mst = I.mv[dv];
     size_t issued = 0u;
@@ -6100,7 +6093,6 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
     }
     (void)issued;
   }
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 void StaticPlacement::reclaim_vram_loan() {
@@ -6117,8 +6109,7 @@ void StaticPlacement::reclaim_vram_loan() {
   }
   if (!loan_any_active_) return;
   const size_t n_total = (size_t)n_layer_ * n_expert_;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
   bool need_mv_sync[8] = {};
   bool need_cst_sync[8] = {};
   for (size_t dv = 0; dv < R; ++dv) {
@@ -6132,7 +6123,7 @@ void StaticPlacement::reclaim_vram_loan() {
            ls.owner != UINT32_MAX);
     }
     if (!has_mv && !any_state) continue;
-    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    AFF_HIP_CHECK(aff_set_device_force(devs_[dv]));
     hipStream_t cst = (dv < I.compute_streams.size()) ? I.compute_streams[dv] : nullptr;
     PlcPatch patch_dv;
     auto flush_dv = [&] {
@@ -6166,7 +6157,7 @@ void StaticPlacement::reclaim_vram_loan() {
   }
   for (size_t dv = 0; dv < R; ++dv) {
     if (!need_mv_sync[dv] && !need_cst_sync[dv]) continue;
-    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    AFF_HIP_CHECK(aff_set_device_force(devs_[dv]));
     if (need_mv_sync[dv]) AFF_HIP_CHECK(hipStreamSynchronize(I.mv[dv]));
     if (need_cst_sync[dv]) {
       hipStream_t cst = I.compute_streams[dv];
@@ -6175,7 +6166,6 @@ void StaticPlacement::reclaim_vram_loan() {
   }
   loan_any_active_ = false;
   ++estats_.loan_reclaims;
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* const* used_per_rank,
@@ -6193,8 +6183,7 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
     reclaim_vram_loan();
     return;
   }
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
   bool need_mv_sync[8] = {};
   bool need_cst_sync[8] = {};
   bool any_reclaimed_all = false;
@@ -6222,7 +6211,7 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
     bool dev_selected = false;
     auto ensure_dev = [&] {
       if (!dev_selected) {
-        AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+        AFF_HIP_CHECK(aff_set_device_force(devs_[dv]));
         dev_selected = true;
       }
     };
@@ -6269,7 +6258,7 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
   }
   for (size_t dv = 0; dv < R; ++dv) {
     if (!need_mv_sync[dv] && !need_cst_sync[dv]) continue;
-    AFF_HIP_CHECK(hipSetDevice(devs_[dv]));
+    AFF_HIP_CHECK(aff_set_device_force(devs_[dv]));
     if (need_mv_sync[dv]) AFF_HIP_CHECK(hipStreamSynchronize(I.mv[dv]));
     if (need_cst_sync[dv]) AFF_HIP_CHECK(hipStreamSynchronize(I.compute_streams[dv]));
   }
@@ -6285,7 +6274,6 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
   }
   loan_any_active_ = still_active;
   if (any_reclaimed_all) ++estats_.loan_reclaims;
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 void StaticPlacement::mark_vram_loan_eligible(bool on) {
@@ -6352,20 +6340,14 @@ bool StaticPlacement::elastic_quiesce_mover(std::string* err) {
   Impl& I = *impl_;
   const size_t R = devs_.size();
 
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  struct DevRestore {
-    int dev;
-    bool active;
-    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
-  } dev_restore{prev, have_prev};
+  HipDeviceGuard dev_guard;
 
   if (pstage_active_) drain_prefill_stager();
   reclaim_vram_loan();
 
   auto sync_all = [&]() -> bool {
     for (size_t d = 0; d < R; ++d) {
-      if (hipSetDevice(devs_[d]) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
+      if (aff_set_device_force(devs_[d]) != hipSuccess || hipDeviceSynchronize() != hipSuccess) {
         if (err) *err = "hipDeviceSynchronize failed on device " + std::to_string(devs_[d]);
         return false;
       }
@@ -6485,7 +6467,7 @@ bool StaticPlacement::elastic_quiesce_mover(std::string* err) {
   if (I.mv.size() < R) I.mv.resize(R, nullptr);
   for (size_t d = 0; d < R; ++d) {
     if (!I.mv[d]) {
-      if (hipSetDevice(devs_[d]) != hipSuccess ||
+      if (aff_set_device_force(devs_[d]) != hipSuccess ||
           hipStreamCreateWithFlags(&I.mv[d], hipStreamNonBlocking) != hipSuccess) {
         if (err) *err = "failed to create transfer stream for elastic resize";
         return false;
@@ -6502,13 +6484,7 @@ bool StaticPlacement::elastic_publish_cards(const std::vector<std::pair<size_t, 
   Impl& I = *impl_;
   const size_t R = plc_.size();
 
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  struct DevRestore {
-    int dev;
-    bool active;
-    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
-  } dev_restore{prev, have_prev};
+  HipDeviceGuard dev_guard;
 
   std::vector<std::pair<size_t, uint32_t>> uniq = edits;
   std::sort(uniq.begin(), uniq.end());
@@ -6520,7 +6496,7 @@ bool StaticPlacement::elastic_publish_cards(const std::vector<std::pair<size_t, 
     if (dv >= R || !patch[dv].n) return true;
     if (!plc_[dv]) { patch[dv].n = 0; return true; }
     if (dv < I.compute_streams.size() && I.compute_streams[dv]) {
-      if (hipSetDevice(devs_[dv]) != hipSuccess) {
+      if (aff_set_device_force(devs_[dv]) != hipSuccess) {
         if (err) *err = "hipSetDevice failed during placement table publish";
         return false;
       }
@@ -6551,7 +6527,7 @@ bool StaticPlacement::elastic_publish_cards(const std::vector<std::pair<size_t, 
   for (size_t dv = 0; dv < R; ++dv) {
     if (!flush_dv(dv)) return false;
     if (touched[dv]) {
-      if (hipSetDevice(devs_[dv]) != hipSuccess ||
+      if (aff_set_device_force(devs_[dv]) != hipSuccess ||
           hipStreamSynchronize(I.compute_streams[dv]) != hipSuccess) {
         if (err) *err = "hipStreamSynchronize failed after placement table publish";
         return false;
@@ -6571,13 +6547,7 @@ VramElasticStatus StaticPlacement::build_vram_elastic_status_locked(int64_t rese
   if (!enabled_ || !impl_) return st;
 
   const size_t R = devs_.size();
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  struct DevRestore {
-    int dev;
-    bool active;
-    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
-  } dev_restore{prev, have_prev};
+  HipDeviceGuard dev_guard;
 
   uint64_t cache_bytes = 0, cache_full_bytes = 0;
   uint64_t min_usable = UINT64_MAX, sum_usable = 0;
@@ -6585,7 +6555,7 @@ VramElasticStatus StaticPlacement::build_vram_elastic_status_locked(int64_t rese
   uint64_t min_free_mib = UINT64_MAX;
   st.per_device.reserve(R);
   for (size_t d = 0; d < R; ++d) {
-    (void)hipSetDevice(devs_[d]);
+    (void)aff_set_device_force(devs_[d]);
     uint64_t freeb = 0, totalb = 0;
     if (!hip_free_vram_checked(devs_[d], &freeb, &totalb)) {
       size_t fb = 0, tb = 0;
@@ -6677,18 +6647,12 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
     return false;
   }
 
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  struct DevRestore {
-    int dev;
-    bool active;
-    ~DevRestore() { if (active) (void)hipSetDevice(dev); }
-  } dev_restore{prev, have_prev};
+  HipDeviceGuard dev_guard;
 
   if (!elastic_quiesce_mover(err)) return false;
 
   auto query_free = [&](size_t d) -> uint64_t {
-    (void)hipSetDevice(devs_[d]);
+    (void)aff_set_device_force(devs_[d]);
     uint64_t fb = 0, tb = 0;
     if (!hip_free_vram_checked(devs_[d], &fb, &tb)) {
       size_t hfb = 0, htb = 0;
@@ -6779,7 +6743,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
         (UINT64_MAX - free_before >= min_gain) ? (free_before + min_gain) : UINT64_MAX;
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
     for (;;) {
-      (void)hipSetDevice(devs_[d]);
+      (void)aff_set_device_force(devs_[d]);
       size_t hfb = 0, htb = 0;
       const bool have_hip = (hipMemGetInfo(&hfb, &htb) == hipSuccess);
       uint64_t fb = have_hip ? (uint64_t)hfb : 0ull;
@@ -7101,7 +7065,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
                 cls_slot_owner_[p][c][s] == UINT32_MAX && src) {
               const uint64_t dst_off = cls_base_[p][c] + s * ssc;
               const uint64_t dv_off = (uint64_t)p * ssc;
-              if (hipSetDevice(devs_[p]) != hipSuccess ||
+              if (aff_set_device_force(devs_[p]) != hipSuccess ||
                   hip_memcpy_h2d_pinchunk_async(I.slab[p] + dst_off, src + dv_off, ssc, I.mv[p]) !=
                       hipSuccess) {
                 if (err && refill_ok) *err = "elastic grow H2D shard repair failed";
@@ -7283,7 +7247,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
           bool slot_copy_ok = true;
           for (size_t p = 0; p < R; ++p) {
             const uint64_t dst_off = cls_base_[p][c] + s * ssc;
-            if (hipSetDevice(devs_[p]) != hipSuccess ||
+            if (aff_set_device_force(devs_[p]) != hipSuccess ||
                 hip_memcpy_h2d_pinchunk_async(I.slab[p] + dst_off, src + (size_t)p * ssc, ssc,
                                               I.mv[p]) != hipSuccess) {
               if (err && refill_ok) *err = "elastic grow H2D refill failed";
@@ -7352,7 +7316,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             }
             const uint8_t* src = pool_resident(idx / n_expert_, idx % n_expert_);
             const uint64_t dst_off = cls_base_[p][c] + s * ssc;
-            if (hipSetDevice(devs_[p]) != hipSuccess ||
+            if (aff_set_device_force(devs_[p]) != hipSuccess ||
                 hip_memcpy_h2d_pinchunk_async(I.slab[p] + dst_off, src, ssc, I.mv[p]) != hipSuccess) {
               if (err && refill_ok) *err = "elastic grow H2D refill failed";
               if (engine_on_ && p == 0 && have_fs && I.free_slab_cls[c].size() < card_shadow) I.free_slab_cls[c].push_back(s);
@@ -7410,7 +7374,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             }
             const uint8_t* src = pool_resident(bidx / n_expert_, bidx % n_expert_);
             const uint64_t boff = bonus_cls_base_[d][c] + bs * ssc;
-            if (hipSetDevice(devs_[d]) != hipSuccess ||
+            if (aff_set_device_force(devs_[d]) != hipSuccess ||
                 hip_memcpy_h2d_pinchunk_async(I.bonus_slab[d] + boff, src + d * ssc, ssc,
                                               I.mv[d]) != hipSuccess) {
               if (err && refill_ok) *err = "elastic grow H2D bonus refill failed";
@@ -7441,7 +7405,7 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
 
     for (size_t c = 0; c < R; ++c) {
       if (!copied_dev[c]) continue;
-      if (hipSetDevice(devs_[c]) != hipSuccess || hipStreamSynchronize(I.mv[c]) != hipSuccess) {
+      if (aff_set_device_force(devs_[c]) != hipSuccess || hipStreamSynchronize(I.mv[c]) != hipSuccess) {
         if (err && refill_ok) *err = "hipStreamSynchronize failed during elastic H2D refill";
         refill_ok = false;
       }
@@ -7490,7 +7454,7 @@ void aff::StaticPlacement::verify_plc(const char* tag) const {
     if (plc_checks_ <= plc_.size())
       aff::ui::err("plc-verify [%s]: card %zu first check, %zu words, %zu differ before sync\n", tag, dv, n, bad.size());
     if (bad.empty()) continue;
-    (void)hipSetDevice(devs_[dv]);
+    (void)aff::aff_set_device_force(devs_[dv]);
     (void)hipDeviceSynchronize();
     auto decode = [&](size_t idx, uint64_t v, char* out, size_t cap) {
       if (v == 0) { snprintf(out, cap, "ssd(0)"); return; }
@@ -7554,11 +7518,11 @@ uint64_t aff_sp_hash(const uint8_t* p, size_t n, uint64_t h) {
 
 uint64_t aff::StaticPlacement::digest_invariants(std::vector<std::pair<std::string, uint64_t>>* out) const {
   if (!impl_) return 0;
-  int prev = 0; (void)hipGetDevice(&prev);
+  aff::HipDeviceGuard dev_guard;
   std::vector<uint8_t> buf;
   uint64_t total = 0;
   for (size_t dv = 0; dv < devs_.size(); ++dv) {
-    (void)hipSetDevice(devs_[dv]);
+    (void)aff::aff_set_device_force(devs_[dv]);
     if (dv < impl_->d_cb.size() && impl_->d_cb[dv] && cb_bytes_) {
       buf.resize(cb_bytes_);
       uint64_t h = 0xCBF29CE484222325ull;
@@ -7578,7 +7542,6 @@ uint64_t aff::StaticPlacement::digest_invariants(std::vector<std::pair<std::stri
       total += 4096;
     }
   }
-  (void)hipSetDevice(prev);
   return total;
 }
 
@@ -7626,14 +7589,12 @@ bool aff::StaticPlacement::imatrix_init(uint32_t hidden, uint32_t inter_full,
     }
   }
 
-  int prev = 0;
-  (void)hipGetDevice(&prev);
-  (void)hipSetDevice(devs_[0]);
+  aff::HipDeviceGuard dev_guard;
+  (void)aff::aff_set_device_force(devs_[0]);
   const size_t b_w13 = n_le * hidden * sizeof(float);
   const size_t b_cnt = n_le * sizeof(float);
   if (hipMalloc(&d_imat_w13_, b_w13) != hipSuccess ||
       hipMalloc(&d_imat_cnt_, b_cnt) != hipSuccess) {
-    (void)hipSetDevice(prev);
     if (err) *err = "hipMalloc failed for d_imat_w13 / d_imat_cnt on card 0";
     return false;
   }
@@ -7642,9 +7603,8 @@ bool aff::StaticPlacement::imatrix_init(uint32_t hidden, uint32_t inter_full,
 
   const size_t b_w2 = n_le * imat_inter_shard_ * sizeof(float);
   for (size_t dv = 0; dv < devs_.size() && dv < 8; ++dv) {
-    (void)hipSetDevice(devs_[dv]);
+    (void)aff::aff_set_device_force(devs_[dv]);
     if (hipMalloc(&d_imat_w2_[dv], b_w2) != hipSuccess) {
-      (void)hipSetDevice(prev);
       if (err) *err = "hipMalloc failed for d_imat_w2 on card " + std::to_string(dv);
       return false;
     }
@@ -7661,7 +7621,6 @@ bool aff::StaticPlacement::imatrix_init(uint32_t hidden, uint32_t inter_full,
           (s_bq8 && hipMalloc(&n_bq8, s_bq8) != hipSuccess) ||
           (s_bqs && hipMalloc(&n_bqs, s_bqs) != hipSuccess)) {
         for (void* p : {n_bg, n_bu, n_bq8, n_bqs}) if (p) (void)hipFree(p);
-        (void)hipSetDevice(prev);
         if (err) *err = "hipMalloc failed un-aliasing batch arena for imatrix on card " + std::to_string(dv);
         return false;
       }
@@ -7669,19 +7628,17 @@ bool aff::StaticPlacement::imatrix_init(uint32_t hidden, uint32_t inter_full,
       barena_aliased_[dv] = false;
     }
   }
-  (void)hipSetDevice(prev);
   imat_on_ = true;
   return true;
 }
 
 void aff::StaticPlacement::imatrix_flush_chunk() {
   if (!imat_on_ || devs_.empty()) return;
-  int prev = 0;
-  (void)hipGetDevice(&prev);
+  aff::HipDeviceGuard dev_guard;
   const size_t n_le = (size_t)n_layer_ * n_expert_;
   std::vector<float> tmp_w13(n_le * imat_hidden_);
   std::vector<float> tmp_cnt(n_le);
-  (void)hipSetDevice(devs_[0]);
+  (void)aff::aff_set_device_force(devs_[0]);
   (void)hipDeviceSynchronize();
   (void)hipMemcpy(tmp_w13.data(), d_imat_w13_, tmp_w13.size() * sizeof(float), hipMemcpyDeviceToHost);
   (void)hipMemcpy(tmp_cnt.data(), d_imat_cnt_, tmp_cnt.size() * sizeof(float), hipMemcpyDeviceToHost);
@@ -7692,7 +7649,7 @@ void aff::StaticPlacement::imatrix_flush_chunk() {
 
   std::vector<float> tmp_w2(n_le * imat_inter_shard_);
   for (size_t dv = 0; dv < devs_.size() && dv < 8; ++dv) {
-    (void)hipSetDevice(devs_[dv]);
+    (void)aff::aff_set_device_force(devs_[dv]);
     (void)hipDeviceSynchronize();
     (void)hipMemcpy(tmp_w2.data(), d_imat_w2_[dv], tmp_w2.size() * sizeof(float), hipMemcpyDeviceToHost);
     (void)hipMemset(d_imat_w2_[dv], 0, tmp_w2.size() * sizeof(float));
@@ -7703,7 +7660,6 @@ void aff::StaticPlacement::imatrix_flush_chunk() {
       for (uint32_t c = 0; c < imat_inter_shard_; ++c) dst[c] += (double)src[c];
     }
   }
-  (void)hipSetDevice(prev);
 }
 
 bool aff::StaticPlacement::imatrix_save_gguf(const std::string& path, const std::string& dataset,

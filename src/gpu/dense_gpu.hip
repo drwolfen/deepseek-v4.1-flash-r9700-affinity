@@ -24,6 +24,7 @@
 
 #include <string>
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -92,6 +93,12 @@ constexpr uint32_t kAdmCap = 512;
 constexpr uint32_t kPenaltyCap = 256;
 
 namespace {
+
+struct SmpCtrlBuf {
+  uint32_t query[kNarrowTok];
+  float u[2u * kNarrowTok];
+  uint32_t tail[2u * kPenaltyCap];
+};
 // FP8 carries one UE8M0 scale per 128x128 tile picked by row, so every shard split must land on a
 // tile boundary or a shard reads another's scales. Every dense tensor here divides cleanly at 128.
 constexpr uint64_t kRowAlign = 128;
@@ -267,6 +274,138 @@ __global__ __launch_bounds__(256) void rms_norm_rope_kernel(const float* __restr
     rope_pair(out + (n - n_rot), k, pos, freq_scale, theta_scale, ext_factor, lo, hi, sin_sign);
 }
 
+__global__ __launch_bounds__(1) void aff_signal_drain_kernel(
+    unsigned long long* __restrict__ d_seq, unsigned long long val) {
+  __threadfence_system();
+  __hip_atomic_store(d_seq, val, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+}
+
+__global__ __launch_bounds__(256) void seed_pre_identity_kernel(
+    float* __restrict__ pre, uint32_t n_hc, uint32_t n) {
+  const uint32_t total = n_hc * n;
+  for (uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x; idx < total;
+       idx += gridDim.x * blockDim.x) {
+    pre[idx] = (idx < n) ? 1.0f : 0.0f;
+  }
+}
+
+__global__ __launch_bounds__(64) void p2p_push_bytes_flag_kernel(
+    const uint32_t* __restrict__ src, uint32_t* __restrict__ dst_peer,
+    uint32_t n_u32, unsigned long long* __restrict__ peer_flag,
+    unsigned long long* __restrict__ local_seq, unsigned long long eager_tag) {
+  const uint32_t tid = threadIdx.x;
+  if ((n_u32 & 3u) == 0u &&
+      (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst_peer)) & 15u) == 0u)) {
+    const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+    uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst_peer);
+    const uint32_t n4 = n_u32 >> 2;
+    for (uint32_t i = tid; i < n4; i += blockDim.x) d4[i] = s4[i];
+  } else {
+    for (uint32_t i = tid; i < n_u32; i += blockDim.x) dst_peer[i] = src[i];
+  }
+  asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  __syncthreads();
+  if (tid == 0u && peer_flag) {
+    unsigned long long tag = eager_tag;
+    if (!tag && local_seq) {
+      tag = *local_seq + 1ull;
+      *local_seq = tag;
+    }
+    __hip_atomic_store(peer_flag, tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ __launch_bounds__(1) void p2p_wait_flags_kernel(
+    const unsigned long long* __restrict__ peer_flags, uint32_t wait_n,
+    unsigned long long* __restrict__ local_seq, unsigned long long eager_tag) {
+  if (threadIdx.x != 0u || !wait_n) return;
+  unsigned long long want = eager_tag;
+  if (!want && local_seq) {
+    want = *local_seq + 1ull;
+    *local_seq = want;
+  }
+  unsigned long long z = 0;
+#ifdef __HIP_DEVICE_COMPILE__
+  const unsigned long long t0 = wall_clock64();
+#endif
+  for (uint32_t i = 0u; i < wait_n; ++i) {
+    if (__hip_atomic_load(&peer_flags[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) >= want) {
+      continue;
+    }
+    do {
+#ifdef __HIP_DEVICE_COMPILE__
+      if (z > 1ull) __builtin_amdgcn_s_sleep(1);
+      if ((++z & 63u) == 0u && (wall_clock64() - t0 > 200000000ull)) break;
+#else
+      if (++z > (1ull << 26)) break;
+#endif
+    } while (__hip_atomic_load(&peer_flags[i], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_SYSTEM) < want);
+  }
+#ifdef __HIP_DEVICE_COMPILE__
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "");
+#else
+  std::atomic_thread_fence(std::memory_order_acquire);
+#endif
+}
+
+}
+
+template <typename DevT>
+inline void aff_drain_stream_at(DevT& D, aff::BlockSite site) {
+  const bool direct_site =
+      (site == aff::BlockSite::HeadSample || site == aff::BlockSite::Head ||
+       site == aff::BlockSite::DraftHead || site == aff::BlockSite::HcRead);
+  auto run_drain = [&]() {
+    if (direct_site && aff::aff_direct_signal_drain_enabled() &&
+        D.h_drain_seq && D.d_drain_seq && !aff::trace::g_capturing) {
+      (void)aff::aff_set_device(D.id);
+      hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(D.stream, &cs) == hipSuccess &&
+          cs == hipStreamCaptureStatusNone) {
+        const uint64_t seq = ++D.drain_seq_next;
+        hipLaunchKernelGGL(
+            aff_signal_drain_kernel, dim3(1), dim3(1), 0, D.stream,
+            reinterpret_cast<unsigned long long*>(D.d_drain_seq),
+            static_cast<unsigned long long>(seq));
+        AFF_HIP_LAUNCH_CHECK();
+        if (__atomic_load_n(D.h_drain_seq, __ATOMIC_ACQUIRE) < seq) {
+          const auto t0 = std::chrono::steady_clock::now();
+          uint32_t iter = 0;
+          for (;;) {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+            __builtin_ia32_pause();
+#endif
+            if (__atomic_load_n(D.h_drain_seq, __ATOMIC_ACQUIRE) >= seq) break;
+            if ((++iter & 63u) == 0u) {
+              const auto elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::steady_clock::now() - t0)
+                                          .count();
+              if (elapsed_ns >= 150000ll) {
+                AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
+                break;
+              }
+            }
+          }
+        }
+        AFF_HIP_CHECK(hipGetLastError());
+        ++D.drained;
+        return;
+      }
+    }
+    (void)aff::aff_set_device(D.id);
+    AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
+    AFF_HIP_CHECK(hipGetLastError());
+    ++D.drained;
+  };
+  if (aff::block_timed()) {
+    const auto _d0 = std::chrono::steady_clock::now();
+    run_drain();
+    aff::block_record(site, (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now() - _d0)
+                                .count());
+  } else {
+    run_drain();
+  }
 }
 
 // Every full drain of a device stream bumps a counter, so code that only needs "did an async copy
@@ -284,16 +423,7 @@ __global__ __launch_bounds__(256) void rms_norm_rope_kernel(const float* __restr
 // TAGGED BY SITE, not just counted. A single aggregate is what lets a drain hide inside a phase
 // named for host work; the per-site table in engine/instrument.h is the fix, and the target for
 // each row is zero rather than "small in sum". See the second half of that header.
-#define AFF_DRAIN_AT(D, SITE) do { \
-    if (aff::block_timed()) { \
-      const auto _d0 = std::chrono::steady_clock::now(); \
-      AFF_HIP_CHECK(hipStreamSynchronize((D).stream)); \
-      aff::block_record((SITE), (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>( \
-          std::chrono::steady_clock::now() - _d0).count()); \
-    } else { \
-      AFF_HIP_CHECK(hipStreamSynchronize((D).stream)); \
-    } \
-    ++(D).drained; } while (0)
+#define AFF_DRAIN_AT(D, SITE) aff_drain_stream_at((D), (SITE))
 
 // Untagged sites still count, into `Other`. Widening the instrument must never shrink the total it
 // is meant to widen, so there is no untracked spelling of a drain.
@@ -353,11 +483,12 @@ struct StageRing {
   // wastefully big, so the prefill -> decode transition pays one realloc and the steady state pays
   // none. `nb` is constant within a phase, which is what makes this a transition cost and not a
   // per-call one.
-  bool fit(size_t bytes_per_slot, size_t budget_bytes) {
+  bool fit(size_t bytes_per_slot, size_t budget_bytes, int dev_id = -1) {
     if (!bytes_per_slot) return false;
     if (ready() && stride >= bytes_per_slot &&
         (stride <= (2u << 20) || stride <= 4 * bytes_per_slot))
       return true;
+    if (dev_id >= 0) (void)aff_set_device_force(dev_id);
     // Every outstanding transfer is reading the memory about to be freed. This is the one place the
     // ring blocks by design, and it is a phase change rather than a call.
     for (uint32_t i = 0; i < slots; ++i) {
@@ -419,7 +550,7 @@ struct SharedStageRing {
     for (uint32_t i = 0; i < slots; ++i) {
       for (size_t d = 0; d < ranks; ++d) {
         if (ev[i][d]) {
-          (void)hipSetDevice(devs[d].id);
+          (void)aff_set_device_force(devs[d].id);
           if (hipEventSynchronize(ev[i][d]) != hipSuccess) {
             (void)hipDeviceSynchronize();
             break;
@@ -440,7 +571,7 @@ struct SharedStageRing {
     ranks = devs.size();
     next = 0;
     for (size_t d = 0; d < ranks; ++d) {
-      if (hipSetDevice(devs[d].id) != hipSuccess) { free(devs); return false; }
+      if (aff_set_device_force(devs[d].id) != hipSuccess) { free(devs); return false; }
       for (uint32_t i = 0; i < slots; ++i) {
         if (hipEventCreateWithFlags(&ev[i][d], hipEventDisableTiming) != hipSuccess) {
           free(devs);
@@ -456,7 +587,7 @@ struct SharedStageRing {
     for (uint32_t i = 0; i < kMaxSlots; ++i) {
       for (size_t d = 0; d < kMaxRanks; ++d) {
         if (ev[i][d]) {
-          if (d < devs.size()) (void)hipSetDevice(devs[d].id);
+          if (d < devs.size()) (void)aff_set_device_force(devs[d].id);
           (void)hipEventDestroy(ev[i][d]);
           ev[i][d] = nullptr;
         }
@@ -683,6 +814,8 @@ struct DenseGpu::Impl {
     // they are 64 and 128 bytes, and two logically different things sharing one allocation is how a
     // reordering becomes a silent wrong token.
     float* b_apeer = nullptr;
+    float* b_apeer_fg = nullptr;
+    unsigned long long* b_amx_fg_flag = nullptr;
     uint32_t* b_hids = nullptr;  uint32_t* h_hids = nullptr;
     uint32_t* b_pen = nullptr;   uint32_t* h_pen = nullptr;
     hipEvent_t ev_amx = nullptr;
@@ -819,9 +952,15 @@ struct DenseGpu::Impl {
     // layers ahead is not the bottleneck, so blocking it there costs nothing.
     static constexpr uint32_t kRouteSlots = 64;
     static constexpr size_t kRouteDecSlotStride = 2048u;
+    static constexpr size_t kRouteFgSlotStride = 4096u;
     uint32_t* b_rsel_m = nullptr;  float* b_rwt_m = nullptr;   // owner: its own block, unringed
     void* m_ring = nullptr;                      // peer: kRouteSlots blocks
     void* m_ring_dec = nullptr;                  // tiny decode peer ring (<= kNarrowTok)
+    void* m_route_fg = nullptr;                  // finegrained P2P route slots (<= kRouteFgSlotStride)
+    unsigned long long* route_fg_eager_flag = nullptr; // [kMaxRanks][kRouteSlots] finegrained
+    unsigned long long* route_fg_graph_flag = nullptr; // [kMaxRanks][kRouteSlots] finegrained
+    unsigned long long* route_prod_seq = nullptr;      // device [kMaxRanks][kRouteSlots]
+    unsigned long long* route_cons_seq = nullptr;      // device [kMaxRanks][kRouteSlots]
     size_t m_ring_bytes = 0;                     // byte capacity of m_ring
     size_t b_adm_bytes = 0;                      // byte capacity of b_adm
     size_t b_cand_ids_bytes = 0;                 // byte capacity of b_cand_ids
@@ -830,6 +969,7 @@ struct DenseGpu::Impl {
     mutable bool route_cons_recorded[kRouteSlots] = {};
     mutable bool route_cons_pending = false;
     mutable uint32_t route_cons_slot = 0;
+    mutable uint64_t route_cons_waited_seq = 0;
     size_t b_q_floats = 0;                       // float capacity of b_q (nq * b_cap_)
     size_t b_qtm_bytes = 0;                      // byte capacity of b_qtm
     mutable size_t b_q_c_end = 0;                // byte end of c_* alias band in b_q
@@ -951,6 +1091,9 @@ struct DenseGpu::Impl {
     size_t h_last_head_cap = 0;
     // Bumped by AFF_DRAIN. See the macro for why this is cheaper than asking HIP.
     uint64_t drained = 0;
+    uint64_t* h_drain_seq = nullptr;
+    uint64_t* d_drain_seq = nullptr;
+    uint64_t drain_seq_next = 0;
     struct Stage { float* h = nullptr; hipEvent_t ev = nullptr; };
     Stage stg[5];                  // indexed by StageSlot below
     struct WeightSlab {
@@ -980,6 +1123,7 @@ struct DenseGpu::Impl {
     uint32_t B = 0;
     uint32_t stage = 0;
     uint32_t b_nb = 0;
+    uint32_t b_live = 0;
     uint32_t norm_rows_in = 0;
     uint32_t ar_pending_in = 0;
     uint8_t  with_collapse = 0;
@@ -988,9 +1132,10 @@ struct DenseGpu::Impl {
     uint8_t  precollapsed_in = 0;
     bool operator==(const DraftGraphKey& o) const {
       return slot == o.slot && B == o.B && stage == o.stage && b_nb == o.b_nb &&
-             norm_rows_in == o.norm_rows_in && ar_pending_in == o.ar_pending_in &&
-             with_collapse == o.with_collapse && hc_parity == o.hc_parity &&
-             pre_parity == o.pre_parity && precollapsed_in == o.precollapsed_in;
+             b_live == o.b_live && norm_rows_in == o.norm_rows_in &&
+             ar_pending_in == o.ar_pending_in && with_collapse == o.with_collapse &&
+             hc_parity == o.hc_parity && pre_parity == o.pre_parity &&
+             precollapsed_in == o.precollapsed_in;
     }
   };
   struct DraftGraphEntry {
@@ -1019,7 +1164,21 @@ struct DenseGpu::Impl {
   size_t route_owner_slot[Dev::kRouteSlots] = {};
   size_t route_woff_slot[Dev::kRouteSlots] = {};
   bool route_dec_slot[Dev::kRouteSlots] = {};
+  bool route_p2p_slot[Dev::kRouteSlots] = {};
+  bool route_p2p_graph_slot[Dev::kRouteSlots] = {};
+  bool route_has_ev_slot[Dev::kRouteSlots] = {};
+  uint64_t route_p2p_tag_slot[Dev::kRouteSlots][kMaxRanks] = {};
+  uint64_t route_fg_eager_seq[kMaxRanks][kMaxRanks][Dev::kRouteSlots] = {};
+  uint64_t head_p2p_seq = 0;
   uint8_t route_ready_owner[kMaxRanks] = {};
+  struct RegisteredRouterBias {
+    const float* src = nullptr;
+    uint32_t n_expert = 0;
+    bool replicated = false;
+    size_t owner = 0;
+    std::vector<float> host_copy;
+  };
+  std::vector<RegisteredRouterBias> reg_bias;
   size_t router_owner_for(int32_t h) const {
     const size_t R = dev.size();
     if (R < 2u) return 0u;
@@ -1036,6 +1195,12 @@ struct DenseGpu::Impl {
   uint16_t* d_embed_uva = nullptr;
   size_t embed_bytes = 0;
   uint32_t embed_n_embd = 0;
+  void* coherent_host_base = nullptr;
+  size_t coherent_host_bytes = 0;
+  void* coherent_host_ctrl = nullptr;
+  void* coherent_dev_ctrl = nullptr;
+  void* coherent_host_out = nullptr;
+  void* coherent_dev_out = nullptr;
   uint32_t mk_seq = 0;
   ihipStream_t* const* streams() {
     for (size_t r = 0; r < dev.size(); ++r) sp[r] = (ihipStream_t*)dev[r].stream;
@@ -1437,6 +1602,13 @@ inline bool dspark_hip_graph_enabled() {
   }());
 }
 
+inline bool dspark_hip_graph_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(dspark_hip_graph_v2, []() {
+    const char* v = std::getenv("AFF_DSPARK_HIP_GRAPH_V2");
+    return !v || !*v || !(v[0] == '0' && v[1] == '\0');
+  }());
+}
+
 inline bool dg_tp_ar_parity_enabled() {
   static const bool on = [] {
     const char* v = std::getenv("AFF_TP_AR_PARITY");
@@ -1783,6 +1955,48 @@ inline bool runtime_slab_alloc(DevT& D, const RuntimeAllocItem* items, size_t n,
   return true;
 }
 
+template <typename DevVecT>
+inline bool all_ranks_p2p_ok(const DevVecT& devs) {
+  const size_t R = devs.size();
+  for (size_t d = 0; d < R; ++d) {
+    for (size_t rr = 0; rr < R; ++rr) {
+      if (d != rr && !p2p_peer_access_ok(devs[d].id, devs[rr].id)) return false;
+    }
+  }
+  return true;
+}
+
+// Consolidate finegrained P2P buffers (Markov top-1, MoE route mirror, vocab argmax) into a
+// single KFD finegrained allocation per device so sub-2 MiB allocations share one BO.
+template <typename DevT>
+inline bool p2p_fg_slab_alloc_dev(DevT& D, bool is_rank0, bool need_mk, bool need_route,
+                                  bool need_head, std::string* err) {
+  std::vector<RuntimeAllocItem> fg_items;
+  fg_items.reserve(7);
+  if (need_mk && !D.b_mk_fg && !D.b_mk_flag) {
+    const size_t fg_cnt = 2u * kNarrowTok * (kMaxRanks - 1u);
+    fg_items.push_back({reinterpret_cast<void**>(&D.b_mk_fg), fg_cnt * sizeof(uint64_t), true});
+    fg_items.push_back(
+        {reinterpret_cast<void**>(&D.b_mk_flag), fg_cnt * sizeof(unsigned int), true});
+  }
+  if (need_route && !D.m_route_fg && !D.route_fg_eager_flag && !D.route_fg_graph_flag) {
+    const size_t flag_bytes = (size_t)kMaxRanks * DevT::kRouteSlots * sizeof(unsigned long long);
+    fg_items.push_back({&D.m_route_fg, DevT::kRouteFgSlotStride * DevT::kRouteSlots, false});
+    fg_items.push_back({reinterpret_cast<void**>(&D.route_fg_eager_flag), flag_bytes, true});
+    fg_items.push_back({reinterpret_cast<void**>(&D.route_fg_graph_flag), flag_bytes, true});
+  }
+  if (need_head && is_rank0 && !D.b_apeer_fg && !D.b_amx_fg_flag) {
+    const size_t apeer_bytes =
+        std::max<size_t>(4096u, (kMaxRanks - 1u) * 2u * kNarrowTok * sizeof(float));
+    const size_t fl_bytes = (size_t)kMaxRanks * sizeof(unsigned long long);
+    fg_items.push_back({reinterpret_cast<void**>(&D.b_apeer_fg), apeer_bytes, false});
+    fg_items.push_back({reinterpret_cast<void**>(&D.b_amx_fg_flag), fl_bytes, true});
+  }
+  if (fg_items.empty()) return true;
+  return runtime_slab_alloc(D, fg_items.data(), fg_items.size(), "p2p finegrained slab", err,
+                            /*finegrained=*/true);
+}
+
 struct WeightSlabMark {
   size_t dev_idx = 0;
   size_t slab_idx = 0;
@@ -1915,6 +2129,33 @@ inline void free_shard_bufs(ShardT& sh, const DevT& D) {
   sh.b12_n_esc = 0;
 }
 
+void DenseGpu::release_sampler_staging() {
+  if (smp_slab_) {
+    (void)hipFree(smp_slab_);
+    smp_slab_ = nullptr;
+    smp_ctrl_ = nullptr;
+    smp_out_ = nullptr;
+  } else if (!smp_uva_mapped_) {
+    for (void* p : {smp_ctrl_, smp_out_}) if (p) (void)hipFree(p);
+    smp_ctrl_ = nullptr;
+    smp_out_ = nullptr;
+  } else {
+    smp_ctrl_ = nullptr;
+    smp_out_ = nullptr;
+  }
+  if (smp_uva_mapped_) {
+    if (smp_uva_owns_alloc_ && smp_h_ctrl_) (void)hipHostFree(smp_h_ctrl_);
+  } else {
+    if (smp_h_ctrl_) (void)hipHostFree(smp_h_ctrl_);
+    if (smp_h_out_) (void)hipHostFree(smp_h_out_);
+  }
+  smp_h_ctrl_ = nullptr;
+  smp_h_out_ = nullptr;
+  smp_uva_mapped_ = false;
+  smp_uva_owns_alloc_ = false;
+  smp_cap_ = 0u;
+}
+
 DenseGpu::~DenseGpu() {
   if (!impl_) return;
   invalidate_draft_graphs();
@@ -1923,10 +2164,13 @@ DenseGpu::~DenseGpu() {
     impl_->h_embed_pinned = nullptr;
     impl_->d_embed_uva = nullptr;
   }
-  if (impl_->tp.ready) tp_free(&impl_->tp);
+  if (impl_->tp.ready) {
+    tp_free(&impl_->tp);
+    aff_invalidate_tls_device();
+  }
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    (void)hipSetDevice(D.id);
+    (void)aff_set_device_force(D.id);
     for (Entry& e : ent_) free_shard_bufs(e.sh[d], D);
     // Non-owning aliases: b_conf==b_ids, b_htm==b_q, b_heads==b_qtm, and under
     // AFF_DENSE_ARENA_ALIAS[_V2] b_emb==b_y, b_head==b_u, b_u==b_qtm, b_qr in b_g,
@@ -2048,6 +2292,8 @@ DenseGpu::~DenseGpu() {
     for (hipEvent_t& e : D.ev_mk) if (e) (void)hipEventDestroy(e);
     if (D.ev_amx) (void)hipEventDestroy(D.ev_amx);
     free_rt(D.b_apeer);
+    free_rt(D.b_apeer_fg);
+    free_rt(D.b_amx_fg_flag);
     free_rt(D.b_hids);
     if (D.h_hids) (void)hipHostFree(D.h_hids);
     free_rt(D.b_pen);
@@ -2072,6 +2318,11 @@ DenseGpu::~DenseGpu() {
     free_rt(D.b_rres);
     free_rt(D.m_ring);
     free_rt(D.m_ring_dec);
+    free_rt(D.m_route_fg);
+    free_rt(D.route_fg_eager_flag);
+    free_rt(D.route_fg_graph_flag);
+    free_rt(D.route_prod_seq);
+    free_rt(D.route_cons_seq);
     for (auto& sl : D.runtime_slabs) if (sl.base) { (void)hipFree(sl.base); sl.base = nullptr; }
     D.runtime_slabs.clear();
     for (void*& ev : D.ev_route) if (ev) { (void)hipEventDestroy((hipEvent_t)ev); ev = nullptr; }
@@ -2093,6 +2344,8 @@ DenseGpu::~DenseGpu() {
     }
     batch_splitk_release_hip(D.stream);
     if (D.stream) (void)hipStreamDestroy(D.stream);
+    D.h_drain_seq = nullptr;
+    D.d_drain_seq = nullptr;
   }
   impl_->eng.free(impl_->dev);
   impl_->eng_dec.free(impl_->dev);
@@ -2101,16 +2354,17 @@ DenseGpu::~DenseGpu() {
   for (Entry& e : ent_) {
     if (e.uva_host) { (void)hipHostFree(e.uva_host); e.uva_host = nullptr; }
   }
-  if (!impl_->dev.empty()) (void)hipSetDevice(impl_->dev[0].id);
-  if (smp_slab_) {
-    (void)hipFree(smp_slab_);
-    smp_slab_ = nullptr;
-    smp_ctrl_ = nullptr;
-    smp_out_ = nullptr;
-  } else {
-    for (void* p : {smp_ctrl_, smp_out_}) if (p) (void)hipFree(p);
+  if (!impl_->dev.empty()) (void)aff_set_device_force(impl_->dev[0].id);
+  release_sampler_staging();
+  if (impl_->coherent_host_base) {
+    (void)hipHostFree(impl_->coherent_host_base);
+    impl_->coherent_host_base = nullptr;
+    impl_->coherent_host_bytes = 0;
+    impl_->coherent_host_ctrl = nullptr;
+    impl_->coherent_dev_ctrl = nullptr;
+    impl_->coherent_host_out = nullptr;
+    impl_->coherent_dev_out = nullptr;
   }
-  for (void* p : {smp_h_ctrl_, smp_h_out_}) if (p) (void)hipHostFree(p);
   delete impl_;
   impl_ = nullptr;
 }
@@ -2148,7 +2402,7 @@ static size_t rank_plan(const std::vector<int>& devs, size_t want, std::vector<i
 bool DenseGpu::ensure_single_arena(Impl& I, size_t d) {
   Impl::Dev& D = I.dev[d];
   if (D.single_ready) return true;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   const RuntimeAllocItem items[] = {
     {reinterpret_cast<void**>(&D.d_x), I.single_max_cols * sizeof(float), false},
     {reinterpret_cast<void**>(&D.d_y), I.single_max_rows * sizeof(float), false},
@@ -2172,7 +2426,7 @@ bool DenseGpu::ensure_single_attn(size_t d) {
   if (!attn_ok_) return true;
   Impl::Dev& D = impl_->dev[d];
   if (D.a_q && D.a_out && D.a_allow) return true;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   const size_t q_bytes = (size_t)a_hpr_ * a_width_ * sizeof(float);
   const size_t allow_bytes = a_maxcomp_ ? a_maxcomp_ : 1u;
   const RuntimeAllocItem items[] = {
@@ -2186,7 +2440,7 @@ bool DenseGpu::ensure_single_attn(size_t d) {
 bool DenseGpu::ensure_shexp_stream(size_t d) {
   Impl::Dev& D = impl_->dev[d];
   if (D.sstream) return true;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   if (hipStreamCreate(&D.sstream) != hipSuccess) return false;
   constexpr size_t kSplitKSidePeakFloats = 262144u;  // 1.00 MiB for overlapped shexp
   (void)batch_splitk_reserve_hip(kSplitKSidePeakFloats, D.sstream);
@@ -2227,12 +2481,49 @@ bool DenseGpu::init(uint64_t max_rows, uint64_t max_cols, std::string* err, size
     D.ci_hkv_s.resize(n_slots_);  D.ci_hsc_s.resize(n_slots_);
   }
   const bool defer_single = skip_single_arena_enabled();
+  const size_t coh_seq_area = align_up_sz(use * 64u, 256u);
+  const size_t coh_ctrl_b = align_up_sz(sizeof(SmpCtrlBuf), 256u);
+  const size_t coh_out_b = align_up_sz((size_t)kNarrowTok * sizeof(SpecDraw), 256u);
+  const size_t coh_total = align_up_sz(coh_seq_area + coh_ctrl_b + coh_out_b, 4096u);
   for (size_t d = 0; d < use; ++d) {
     impl_->dev[d].id = plan[d];
-    AFF_HIP_CHECK(hipSetDevice(plan[d]));
+    AFF_HIP_CHECK(aff_set_device_force(plan[d]));
     // Each rank only ever writes its own row slice, but sizing to the full width keeps the
     // arithmetic obvious and costs half a megabyte.
     AFF_HIP_CHECK(hipStreamCreate(&impl_->dev[d].stream));
+    if (d == 0 && !impl_->coherent_host_base) {
+      void* h_base = nullptr;
+      if (hipHostMalloc(&h_base, coh_total,
+                        hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable) ==
+              hipSuccess &&
+          h_base) {
+        std::memset(h_base, 0, coh_total);
+        impl_->coherent_host_base = h_base;
+        impl_->coherent_host_bytes = coh_total;
+        void* d0_base = nullptr;
+        if (hipHostGetDevicePointer(&d0_base, h_base, 0) == hipSuccess && d0_base) {
+          impl_->coherent_host_ctrl = static_cast<uint8_t*>(h_base) + coh_seq_area;
+          impl_->coherent_dev_ctrl = static_cast<uint8_t*>(d0_base) + coh_seq_area;
+          impl_->coherent_host_out = static_cast<uint8_t*>(h_base) + coh_seq_area + coh_ctrl_b;
+          impl_->coherent_dev_out = static_cast<uint8_t*>(d0_base) + coh_seq_area + coh_ctrl_b;
+        } else {
+          (void)hipGetLastError();
+        }
+      } else {
+        (void)hipGetLastError();
+      }
+    }
+    if (impl_->coherent_host_base) {
+      void* d_base = nullptr;
+      if (hipHostGetDevicePointer(&d_base, impl_->coherent_host_base, 0) == hipSuccess && d_base) {
+        impl_->dev[d].h_drain_seq = reinterpret_cast<uint64_t*>(
+            static_cast<uint8_t*>(impl_->coherent_host_base) + d * 64u);
+        impl_->dev[d].d_drain_seq =
+            reinterpret_cast<uint64_t*>(static_cast<uint8_t*>(d_base) + d * 64u);
+      } else {
+        (void)hipGetLastError();
+      }
+    }
     // The trace watches ONE card's stream. Its events are created here, not lazily: an event
     // belongs to the device current at creation and may only be recorded on that device's stream.
     // Read a slot the two cards run differently (`reduce`) as "somebody waited", not as a cost.
@@ -2259,8 +2550,9 @@ bool DenseGpu::init(uint64_t max_rows, uint64_t max_cols, std::string* err, size
     AFF_HIP_CHECK(hipEventCreateWithFlags(&impl_->dev[d].ev_sx, hipEventDisableTiming));
     AFF_HIP_CHECK(hipEventCreateWithFlags(&impl_->dev[d].ev_sd, hipEventDisableTiming));
     // Pre-allocate per-stream Split-K buffers to exact 2.00 MiB (524288 floats total incl.
-    // 1024-float header) so steady-state decode GEMMs fit inside a single 2 MiB KFD BO.
-    constexpr size_t kSplitKMainPeakFloats = 523264u;
+    // 1028-float header: 1024 Split-K counters + 4 HCN barrier words) so steady-state decode GEMMs
+    // fit inside a single 2 MiB KFD BO.
+    constexpr size_t kSplitKMainPeakFloats = 523260u;
     (void)batch_splitk_reserve_hip(kSplitKMainPeakFloats, impl_->dev[d].stream);
   }
   st_.ranks = use;
@@ -2275,7 +2567,10 @@ bool DenseGpu::init(uint64_t max_rows, uint64_t max_cols, std::string* err, size
   // on that stream produced, and a separate stream would need an event pair per call — 86 a token
   // to express an ordering the stream already had. batch_init grows it for a wider chunk.
   std::string terr;
-  if (!tp_init(&impl_->tp, max_cols, &terr, impl_->streams(), impl_->dev.size(), plan.data())) {
+  const bool tp_ok =
+      tp_init(&impl_->tp, max_cols, &terr, impl_->streams(), impl_->dev.size(), plan.data());
+  aff_invalidate_tls_device();
+  if (!tp_ok) {
     if (err) *err = "tp_init: " + terr;
     return false;
   }
@@ -2289,6 +2584,7 @@ void DenseGpu::reduce(float* const in[kMaxRanks], float* const out[kMaxRanks], u
   AFF_TRACE(19);
   if (!impl_ || !impl_->tp.ready || !n) return;
   tp_all_reduce(impl_->tp, in, out, (size_t)n);
+  aff_invalidate_tls_device();
 }
 
 Model::DenseOps DenseGpu::ops() {
@@ -2552,7 +2848,7 @@ int32_t DenseGpu::reg(const char* name, const void* host, const uint8_t* scales,
     marks.clear();
     for (size_t k = 0; k <= max_d; ++k) {
       if (e.sh[k].nrows == 0 || e.sh[k].ncols == 0) continue;
-      (void)hipSetDevice(impl_->dev[k].id);
+      (void)aff_set_device_force(impl_->dev[k].id);
       free_shard_bufs(e.sh[k], impl_->dev[k]);
     }
     if (e.uva_host) {
@@ -2617,7 +2913,7 @@ int32_t DenseGpu::reg(const char* name, const void* host, const uint8_t* scales,
     if (s.nrows == 0 || s.ncols == 0) continue;
 
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     const uint64_t nbytes = s.nrows * s.ncols * elem;
     const uint64_t sh_sc_cols = (s.ncols + 127) / 128;
     const uint64_t sc_bytes = (quant == AFF_FP8_E4M3) ? ((s.nrows + 127) / 128) * sh_sc_cols : 0;
@@ -3017,7 +3313,7 @@ int32_t DenseGpu::reg_vec(const float* host, uint64_t n) {
   if (!impl_ || !host || impl_->dev.empty()) return -1;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     float* p = nullptr;
     const size_t bytes = n * sizeof(float);
     size_t freeb = 0, totalb = 0;
@@ -3054,6 +3350,7 @@ bool DenseGpu::mv_multi(const int32_t* h, const uint64_t* rows, uint64_t cols, u
                         const float* x, float* const* y) {
   AFF_TRACE(0);
   if (!impl_ || impl_->dev.empty() || !n) return false;
+  aff_invalidate_tls_device();
   const size_t R = impl_->dev.size();
   for (uint32_t i = 0; i < n; ++i) {
     if (h[i] < 0 || (size_t)h[i] >= ent_.size() || !y[i]) return false;
@@ -3078,7 +3375,7 @@ bool DenseGpu::mv_multi(const int32_t* h, const uint64_t* rows, uint64_t cols, u
     Impl::Dev& D = impl_->dev[d];
     if (!total[d]) continue;
     if (!ensure_single_arena(*impl_, d)) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const float* xin = x ? D.d_x : D.d_norm;
     if (x) AFF_STAGE_UP(D, kStgMv, D.d_x, x, cols, D.stream);
     // ONE launch for all of them: they already shared a round trip, but not the grid. Issued
@@ -3131,7 +3428,7 @@ bool DenseGpu::mv_multi(const int32_t* h, const uint64_t* rows, uint64_t cols, u
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!total[d]) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_DRAIN(D);
     uint64_t off = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -3189,7 +3486,7 @@ bool DenseGpu::attn_pre(int32_t qa, int32_t kv, uint64_t qr, uint32_t width, con
 
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
 
     MvJob jobs[kMvBatchMax];
     no_ps(A.sh[d].ps || K.sh[d].ps, "the fused single-token wq_a/wkv matvec");
@@ -3239,7 +3536,7 @@ bool DenseGpu::comp_collect() {
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!pre_total_[d]) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_DRAIN(D);
     uint64_t off = 0;
     for (uint32_t i = 0; i < n; ++i) {
@@ -3304,7 +3601,7 @@ int32_t DenseGpu::reg_router(const uint16_t* w, const float* bias, uint32_t n_ex
       Impl::Dev& KD = impl_->dev[k];
       if (KD.router.size() > (size_t)h) {
         if (KD.router.back() && !weight_slab_owns(KD, KD.router.back())) {
-          (void)hipSetDevice(KD.id);
+          (void)aff_set_device_force(KD.id);
           (void)hipFree(KD.router.back());
         }
         KD.router.pop_back();
@@ -3313,7 +3610,7 @@ int32_t DenseGpu::reg_router(const uint16_t* w, const float* bias, uint32_t n_ex
   };
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     uint64_t r0 = 0, nr = 0;
     router_band(d, R, n_expert, r0_only, owner, &r0, &nr);
     if (r0_only && d != owner) {
@@ -3351,14 +3648,50 @@ int32_t DenseGpu::reg_router(const uint16_t* w, const float* bias, uint32_t n_ex
   }
   impl_->router_owners.push_back(owner);
   impl_->router_replicated.push_back(rep_here ? 1u : 0u);
+  {
+    Impl::RegisteredRouterBias rb{};
+    rb.src = bias;
+    rb.n_expert = n_expert;
+    rb.replicated = rep_here;
+    rb.owner = owner;
+    if (bias && n_expert) rb.host_copy.assign(bias, bias + n_expert);
+    impl_->reg_bias.push_back(std::move(rb));
+  }
   ++st_.tensors;
   return (int32_t)(n_router_++);
+}
+
+bool DenseGpu::ensure_router_biases_uploaded() {
+  if (!impl_) return false;
+  const size_t R = impl_->dev.size();
+  for (size_t h = 0; h < impl_->reg_bias.size() && h < n_router_; ++h) {
+    const auto& rb = impl_->reg_bias[h];
+    if (!rb.src || rb.host_copy.empty()) continue;
+    auto upload_rank = [&](size_t d) {
+      Impl::Dev& D = impl_->dev[d];
+      if (!D.router[h] || !D.b_rbias || rb.n_expert > D.r_bias_stride || h >= D.rbias_src.size())
+        return;
+      if (D.rbias_src[h] != rb.src) {
+        AFF_HIP_CHECK(aff_set_device_force(D.id));
+        AFF_HIP_CHECK(hipMemcpyAsync(D.b_rbias + h * D.r_bias_stride, rb.host_copy.data(),
+                                     rb.n_expert * sizeof(float), hipMemcpyHostToDevice, D.stream));
+        D.rbias_src[h] = rb.src;
+      }
+    };
+    if (rb.replicated) {
+      for (size_t d = 0; d < R; ++d) upload_rank(d);
+    } else {
+      upload_rank(rb.owner < R ? rb.owner : 0u);
+    }
+  }
+  return true;
 }
 
 bool DenseGpu::router(int32_t h, const float* x, uint32_t n_expert, uint64_t n_embd,
                       float* logits) {
   AFF_TRACE(12);
   if (h < 0 || (size_t)h >= n_router_ || !logits) return false;
+  aff_invalidate_tls_device();
   const size_t R = impl_->dev.size();
   const bool r0_only = router_rank0_only_enabled();
   const size_t owner = impl_->router_owner_for(h);
@@ -3368,7 +3701,7 @@ bool DenseGpu::router(int32_t h, const float* x, uint32_t n_expert, uint64_t n_e
     router_band(d, R, n_expert, r0_only, owner, &r0, &nr);
     if (!D.router[h] || !D.d_rlog || !nr) continue;
     if (!ensure_single_arena(*impl_, d)) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     // x == null: the norm is already in VRAM from hc_pre, so nothing crosses the bus on the way in
     // and only 512 B of logits comes back from each card.
     const float* xin = x ? D.d_x : D.d_norm;
@@ -3384,7 +3717,7 @@ bool DenseGpu::router(int32_t h, const float* x, uint32_t n_expert, uint64_t n_e
     uint64_t r0 = 0, nr = 0;
     router_band(d, R, n_expert, r0_only, owner, &r0, &nr);
     if (!D.router[h] || !D.d_rlog || !nr) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_DRAIN(D);
     std::memcpy(logits + r0, D.h_y, nr * sizeof(float));
   }
@@ -4182,7 +4515,7 @@ bool DenseGpu::attn_q(int32_t qa, int32_t qb, int32_t qn, const float* x, uint64
     Impl::Dev& D = impl_->dev[d];
     const uint64_t nq = B.sh[d].nrows;                // this card's heads, in floats
     const uint32_t nh = (uint32_t)(nq / width);
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const float* xin = x ? D.d_x : D.d_norm;
     if (x) AFF_STAGE_UP(D, kStgQ, D.d_x, x, hidden, D.stream);
     // wq_a may already be done: attn_pre puts it in the layer's one batched launch and leaves the
@@ -4211,7 +4544,7 @@ bool DenseGpu::attn_q(int32_t qa, int32_t qb, int32_t qn, const float* x, uint64
     } else {
       hipLaunchKernelGGL(rms_norm_f32_kernel, dim3(1), dim3(256), 0, D.stream,
                          qa_out, D.vec[qn], D.d_u, (uint32_t)qr, eps);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
       launch_mv({B.sh[d].data, B.sh[d].scales, B.quant, B.sh[d].ps}, D.d_u, (uint32_t)nq,
                 (uint32_t)qr, qdst, D.stream);
     }
@@ -4220,7 +4553,7 @@ bool DenseGpu::attn_q(int32_t qa, int32_t qb, int32_t qn, const float* x, uint64
     hipLaunchKernelGGL(head_rms_rope_kernel, dim3(nh), dim3(128), 0, D.stream,
                        qdst, width, eps, n_rot, pos, rope.freq_scale, rope.theta_scale,
                        rope.ext_factor, rope.lo, rope.hi, 1.0f, no_qrms_ ? 0 : 1);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
     bool need_sync = false;
     if (!to_aq && q_out) {
       AFF_HIP_CHECK(hipMemcpyAsync(q_out + B.sh[d].row0, qdst, nq * sizeof(float),
@@ -4269,7 +4602,7 @@ bool DenseGpu::attn_kv(int32_t kv, int32_t kvn, const float* x, uint64_t hidden,
                          n_rot == a_rot_;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const float* xin = x ? D.d_x : D.d_norm;
     if (x) AFF_STAGE_UP(D, kStgKv, D.d_x, x, hidden, D.stream);
     // Same handoff as attn_q: wkv's rows sit at d_y + qr when attn_pre ran.
@@ -4289,7 +4622,7 @@ bool DenseGpu::attn_kv(int32_t kv, int32_t kvn, const float* x, uint64_t hidden,
       hipLaunchKernelGGL(rms_norm_rope_kernel, dim3(1), dim3(256), 0, D.stream,
                          kv_out, D.vec[kvn], D.d_u, width, eps, n_rot, pos, rope.freq_scale,
                          rope.theta_scale, rope.ext_factor, rope.lo, rope.hi, 1.0f);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
     // No sync when the latent stays on device: kv_commit and attend run on this same stream and are
     // already ordered behind it. Syncing here was 43 stalls a token for nothing.
@@ -4325,7 +4658,7 @@ bool DenseGpu::kv_commit(uint32_t layer, uint32_t pos, uint32_t width, uint32_t 
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     if (!ensure_single_arena(*impl_, d)) { kvn_pending_ = false; return false; }
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     hipStream_t kst = D.stream;
     // The same fused kernel the batched path uses, at n = 1 — d_u is one token's contiguous [width]
     // latent, which IS the dim-major [width][nb] layout at nb = 1, b0 = 0.
@@ -4345,7 +4678,7 @@ bool DenseGpu::kv_commit(uint32_t layer, uint32_t pos, uint32_t width, uint32_t 
                            kvn_w_[d], D.d_u, width, kvn_eps_, n_rot, kvn_pos_,
                            kvn_rope_.freq_scale, kvn_rope_.theta_scale, kvn_rope_.ext_factor,
                            kvn_rope_.lo, kvn_rope_.hi, 1.0f);
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
       }
       kv_commit_batch_hip(a_dt_, D.d_u, 1, 0, 1, D.a_raw_s[slot_][layer], pos, a_ring_, width, n_rot,
                           D.stream);
@@ -4394,7 +4727,7 @@ bool DenseGpu::shexp(int32_t hg, int32_t hu, int32_t hd, const float* x, uint64_
     if (!ensure_single_arena(*impl_, d)) return false;
     Impl::Dev& D = impl_->dev[d];
     const uint32_t li = (uint32_t)G.sh[d].nrows;      // this card's share of the intermediate
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const float* xin = x ? D.d_x : D.d_norm;
     if (x) AFF_STAGE_UP(D, kStgShexp, D.d_x, x, hidden, D.stream);
     if (hold) {
@@ -4429,7 +4762,7 @@ bool DenseGpu::shexp(int32_t hg, int32_t hu, int32_t hd, const float* x, uint64_
       // ZB=false: `D.d_p` is the shared expert's own output, not the sublayer accumulator.
       hipLaunchKernelGGL(HIP_KERNEL_NAME(hc_add_kernel<false>), dim3(blk), dim3(thr), 0, D.stream,
                          D.d_block, D.d_p, (uint32_t)hidden);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
   }
   ++st_.calls;
@@ -4440,7 +4773,7 @@ bool DenseGpu::shexp(int32_t hg, int32_t hu, int32_t hd, const float* x, uint64_
   // would spend the one window in the sublayer where the cards and the host have independent work.
   reduce(in, outp, hidden);
   Impl::Dev& D = impl_->dev[0];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   AFF_HIP_CHECK(hipMemcpyAsync(D.h_y, D.d_p, hidden * sizeof(float), hipMemcpyDeviceToHost,
                                D.stream));
   if (defer) return true;                    // caller collects
@@ -4455,7 +4788,7 @@ void DenseGpu::shexp_release(size_t d) {
   Impl::Dev& D = impl_->dev[d];
   if (!D.sx_g) return;
   if (!ensure_shexp_stream(d)) return;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   // Recorded HERE, so the side stream starts behind everything the main stream has been given since
   // shexp() ran — the router's two kernels and the routed dispatch.
   AFF_HIP_CHECK(hipEventRecord(D.ev_sx, D.stream));
@@ -4482,20 +4815,20 @@ bool DenseGpu::shexp_collect(float* out, uint64_t hidden) {
     if (!D.shexp_side) continue;
     D.shexp_side = false;
     shexp_release(d);                              // no-op unless shexp() held the launches back
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (D.sx_ev) AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, D.ev_sd, 0));
     D.sx_ev = false;
     const uint32_t thr = 256, blk = (uint32_t)((hidden + thr - 1) / thr);
     // ZB=false: `D.d_p` is the shared expert's own output, not the sublayer accumulator.
     hipLaunchKernelGGL(HIP_KERNEL_NAME(hc_add_kernel<false>), dim3(blk), dim3(thr), 0, D.stream,
                        D.d_block, D.d_p, (uint32_t)hidden);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
   }
   // Nothing to collect when the result stayed on device: it was accumulated into the blocks, and
   // block_reduce / hc_post run on these same streams already ordered behind it.
   if (!out) return true;
   Impl::Dev& D = impl_->dev[0];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   AFF_DRAIN(D);
   std::memcpy(out, D.h_y, hidden * sizeof(float));
   return true;
@@ -4514,7 +4847,7 @@ bool DenseGpu::hc_init(uint32_t n_embd, uint32_t n_hc, std::string* err) {
   const uint32_t nblk = (n_embd + kHcThreads - 1) / kHcThreads;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     const RuntimeAllocItem items[] = {
       {reinterpret_cast<void**>(&D.d_hc), (size_t)hc_dim * sizeof(float), false},
       {reinterpret_cast<void**>(&D.d_hc_next), (size_t)hc_dim * sizeof(float), false},
@@ -4540,7 +4873,16 @@ bool DenseGpu::hc_init(uint32_t n_embd, uint32_t n_hc, std::string* err) {
 // `make_identity_pre_mix`, one-hot on lane 0. Lanes are laid out [h][tok], so lane 0's row is the
 // leading `n` floats and the rest are zero.
 void DenseGpu::seed_pre_identity(float* pre, uint32_t n_hc, uint32_t n, void* stream) {
-  if (!pre) return;
+  if (!pre || !n_hc || !n) return;
+  if (aff_fast_memset_p2p_enabled()) {
+    const uint32_t total = n_hc * n;
+    const uint32_t thr = (total <= 32u) ? 32u : ((total <= 64u) ? 64u : 256u);
+    const uint32_t blk = std::min<uint32_t>(256u, (total + thr - 1u) / thr);
+    hipLaunchKernelGGL(seed_pre_identity_kernel, dim3(blk), dim3(thr), 0, (hipStream_t)stream, pre,
+                       n_hc, n);
+    AFF_HIP_LAUNCH_CHECK();
+    return;
+  }
   const float one = 1.0f;
   uint32_t bits;
   std::memcpy(&bits, &one, 4);
@@ -4556,9 +4898,10 @@ void DenseGpu::hc_seed(const float* embed, uint32_t n_embd, uint32_t n_hc) {
   a_cand_src_[slot_] = -1;
   a_cand_bypassed_[slot_] = false;
   if (!hc_ok_) return;
+  aff_invalidate_tls_device();
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     for (uint32_t h = 0; h < n_hc; ++h)
       AFF_HIP_CHECK(hipMemcpyAsync(D.d_hc + (size_t)h * n_embd, embed, n_embd * sizeof(float),
                                    hipMemcpyHostToDevice, D.stream));
@@ -4585,7 +4928,7 @@ bool DenseGpu::embed_host_init(uint64_t vocab, uint64_t n_embd, const void* host
 
   void* d_ptr = nullptr;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
-    AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+    AFF_HIP_CHECK(aff_set_device_force(impl_->dev[d].id));
     void* dev_p = nullptr;
     hipError_t gerr = hipHostGetDevicePointer(&dev_p, impl_->h_embed_pinned, 0);
     if (gerr != hipSuccess || !dev_p) {
@@ -4609,7 +4952,7 @@ const uint16_t* DenseGpu::embed_dev_ptr() const {
 void DenseGpu::hc_read(float* dst, uint32_t n_embd, uint32_t n_hc) {
   if (!hc_ok_) return;
   Impl::Dev& D = impl_->dev[0];                       // the two are identical
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   AFF_HIP_CHECK(hipMemcpyAsync(dst, D.d_hc, (uint64_t)n_embd * n_hc * sizeof(float),
                                hipMemcpyDeviceToHost, D.stream));
   AFF_DRAIN(D);
@@ -4646,7 +4989,7 @@ bool DenseGpu::hc_pre(int32_t fn, int32_t scale_v, int32_t base_v, int32_t norm_
   const uint32_t KM = 2 * n_hc + n_hc * n_hc;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const float* nw = (norm_w >= 0 && (size_t)norm_w < n_vec_) ? D.vec[norm_w] : nullptr;
     // The apply's grid is nblk + 1: the extra block runs the Sinkhorn and maps nothing.
 #define AFF_HC_LAUNCH(NH)                                                                        \
@@ -4655,13 +4998,13 @@ bool DenseGpu::hc_pre(int32_t fn, int32_t scale_v, int32_t base_v, int32_t norm_
     hipLaunchKernelGGL(HIP_KERNEL_NAME(hc_mixgram_kernel<NH, kHcSplit>),                         \
                        dim3(KM * kHcSplit), dim3(kHcThreads), 0, D.stream, D.d_hc,               \
                        (const uint16_t*)F.sh[d].data, D.d_mpart, D.d_gpart, n_embd);             \
-    AFF_HIP_CHECK(hipGetLastError());                                                            \
+    AFF_HIP_LAUNCH_CHECK();                                                                      \
     hipLaunchKernelGGL(HIP_KERNEL_NAME(hc_apply_mg2_kernel<NH, KMR, kHcSplit>),                   \
                        dim3(nblk + 1), dim3(kHcThreads), 0, D.stream, D.d_hc, D.d_gpart,         \
                        D.d_mpart, D.vec[scale_v], D.vec[base_v], nw, D.d_pre, D.d_post,          \
                        D.d_comb, D.d_cur, D.d_norm, shift_pre_ ? D.d_pre_prev : nullptr,         \
                        n_embd, iters, hc_eps, rms_eps);                                          \
-    AFF_HIP_CHECK(hipGetLastError());                                                            \
+    AFF_HIP_LAUNCH_CHECK();                                                                      \
   } while (0)
     if (n_hc == 1)      AFF_HC_LAUNCH(1);
     else if (n_hc == 2) AFF_HC_LAUNCH(2);
@@ -4669,15 +5012,20 @@ bool DenseGpu::hc_pre(int32_t fn, int32_t scale_v, int32_t base_v, int32_t norm_
 #undef AFF_HC_LAUNCH
     // What this sublayer computed is what the NEXT one collapses with (V4.1). Done after the
     // launch, not before, so the identity seeded at the start of a token survives to the first.
-    if (shift_pre_)
-      AFF_HIP_CHECK(hipMemcpyAsync(D.d_pre_prev, D.d_pre, n_hc * sizeof(float),
-                                   hipMemcpyDeviceToDevice, D.stream));
+    if (shift_pre_) {
+      if (aff_fast_memset_p2p_enabled()) {
+        std::swap(D.d_pre, D.d_pre_prev);
+      } else {
+        AFF_HIP_CHECK(hipMemcpyAsync(D.d_pre_prev, D.d_pre, n_hc * sizeof(float),
+                                     hipMemcpyDeviceToDevice, D.stream));
+      }
+    }
   }
   {
     // The pinned landing buffer exists whether or not this call wants the copy, because
     // norm_collect can issue one on demand — see there.
     Impl::Dev& D = impl_->dev[0];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (norm_cap_ < n_embd) {
       if (D.h_norm) AFF_HIP_CHECK(hipHostFree(D.h_norm));
       AFF_HIP_CHECK(hipHostMalloc(&D.h_norm, (size_t)n_embd * sizeof(float),
@@ -4710,7 +5058,7 @@ bool DenseGpu::norm_collect(float* norm_host, uint32_t n_embd) {
     // device-routed path the host never reads it; skipping it on a guess without this fallback would
     // hand out a stale activation, which reads as fluent text. A mis-guess costs a stall instead.
     if (!hc_ok_ || !D.d_norm || !D.h_norm || norm_cap_ < n_embd) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_HIP_CHECK(hipMemcpyAsync(D.h_norm, D.d_norm, n_embd * sizeof(float),
                                  hipMemcpyDeviceToHost, D.stream));
     AFF_DRAIN(D);
@@ -4722,7 +5070,7 @@ bool DenseGpu::norm_collect(float* norm_host, uint32_t n_embd) {
   // layer the device router drains between the two and this skips; on the hash-routed layers there
   // is no device router and the wait is real, and large.
   if (D.drained == norm_epoch_) {
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_DRAIN(D);
   }
   std::memcpy(norm_host, D.h_norm,
@@ -4738,13 +5086,13 @@ bool DenseGpu::block_add_host(const float* src, uint32_t n_embd) {
   if (!hc_ok_) return false;
   if (!ensure_single_arena(*impl_, 0)) return false;
   Impl::Dev& D = impl_->dev[0];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   AFF_STAGE_UP(D, kStgShexp, D.d_x, src, n_embd, D.stream);
   const uint32_t thr = 256, blk = (n_embd + thr - 1) / thr;
   // ZB=false: `D.d_x` is the staging buffer this partial arrived in, not the sublayer accumulator.
   hipLaunchKernelGGL(HIP_KERNEL_NAME(hc_add_kernel<false>), dim3(blk), dim3(thr), 0, D.stream,
                      D.d_block, D.d_x, n_embd);
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
   return true;
 }
 
@@ -4763,7 +5111,9 @@ bool DenseGpu::block_reduce(uint32_t n_embd) {
   // costs the launch the fold exists to save and is otherwise identical.
   if (impl_ && impl_->tp.ready && impl_->dev.size() == 2) {
     std::string err;
-    if (tp_fold_prepare(&impl_->tp, n_embd, &err)) {
+    const bool fold_ok = tp_fold_prepare(&impl_->tp, n_embd, &err);
+    aff_invalidate_tls_device();
+    if (fold_ok) {
       ar_pending_ = n_embd;
       return true;
     }
@@ -4803,7 +5153,7 @@ void DenseGpu::batch_shexp_join(size_t r) {
   if (!impl_ || r >= impl_->dev.size()) return;
   Impl::Dev& D = impl_->dev[r];
   if (!D.b_shexp_ev) return;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, D.ev_sd, 0));
   D.b_shexp_ev = false;
 }
@@ -4828,7 +5178,7 @@ bool DenseGpu::hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
   ar_pending_ = 0;                                    // cleared on EVERY path out of here
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     keepalive_notify_active(D.id);
     // The peer's index. `ar` is only ever set at TWO ranks — block_reduce checks the count before
     // arming it and tp_fold_prepare refuses otherwise — so `1 - d` is in range exactly when it is
@@ -4867,7 +5217,7 @@ bool DenseGpu::hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
                   0, D.stream, D.d_hc_next, D.d_block, D.d_hc, D.d_post, D.d_comb, n_embd, f_peer,
                   f_mine, fl_peer, fl_mine, f_seq, f_stride, per_blk4); break;
       }
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
       std::swap(D.d_hc, D.d_hc_next);
     } else if (has_control && ar) {
       // Bit-identical to the reduce-then-expand pair below.
@@ -4885,7 +5235,7 @@ bool DenseGpu::hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
                   0, D.stream, D.d_hc_next, D.d_block, D.d_hc, D.d_post, D.d_comb, n_embd, f_peer,
                   f_mine, fl_peer, fl_mine, f_seq, f_stride); break;
       }
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
       std::swap(D.d_hc, D.d_hc_next);
     } else if (ar && vec4) {
       const uint32_t n4 = n_embd >> 2;
@@ -4895,11 +5245,11 @@ bool DenseGpu::hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
       const uint32_t thr4 = std::min<uint32_t>(1024u, ((per_blk4 + 31u) & ~31u));
       hipLaunchKernelGGL(hc_add_ar_vec_kernel, dim3(blk4), dim3(thr4), 0, D.stream, D.d_hc, D.d_block,
                          n_embd, f_peer, f_mine, fl_peer, fl_mine, f_seq, f_stride, per_blk4);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     } else if (ar) {
       hipLaunchKernelGGL(hc_add_ar_kernel, dim3(blk), dim3(thr), 0, D.stream, D.d_hc, D.d_block,
                          n_embd, f_peer, f_mine, fl_peer, fl_mine, f_seq, f_stride);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     } else if (has_control) {
       // n_hc is a TEMPLATE argument here, not a runtime one: the runtime-n_hc kernel it replaced
       // re-read hc once per destination and could not unroll either loop. Bit-identical, so the
@@ -4911,13 +5261,13 @@ bool DenseGpu::hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
       else if (n_hc == 2) { AFF_HC_XP_LAUNCH(2); }
       else if (n_hc == 8) { AFF_HC_XP_LAUNCH(8); }
       else                { AFF_HC_XP_LAUNCH(4); }
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
 #undef AFF_HC_XP_LAUNCH
       std::swap(D.d_hc, D.d_hc_next);
     } else {
       hipLaunchKernelGGL(HIP_KERNEL_NAME(hc_add_kernel<true>), dim3(blk), dim3(thr), 0, D.stream,
                          D.d_hc, D.d_block, n_embd);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
   }
   return true;
@@ -4939,12 +5289,7 @@ bool DenseGpu::kv_commit_positions(uint64_t positions, std::string* err) {
   // is this thread's own business, and the prefill path, where it is the DISPATCH thread's. Leaving
   // it pointed at the last card sends the next launch to a stream that does not belong to it, which
   // surfaces as "invalid resource handle" from a batched GEMM and nothing that names this function.
-  int prev = 0;
-  AFF_HIP_CHECK(hipGetDevice(&prev));
-  struct Restore {
-    int d;
-    ~Restore() { (void)hipSetDevice(d); }
-  } restore{prev};
+  HipDeviceGuard restore;
   if (positions > a_max_pos_) {
     if (err) *err = "context " + std::to_string(positions) + " exceeds --kv-size " +
                     std::to_string(a_max_pos_);
@@ -4952,7 +5297,7 @@ bool DenseGpu::kv_commit_positions(uint64_t positions, std::string* err) {
   }
   const uint64_t rb = kv_row_bytes(a_dt_, a_width_, a_rot_);
   for (Impl::Dev& D : impl_->dev) {
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     for (size_t l = 0; l < D.a_comp_span_s[slot_].size(); ++l) {
       if (D.a_comp_span_s[slot_][l].reserved()) {
         const size_t was = D.a_comp_span_s[slot_][l].committed();
@@ -5087,7 +5432,7 @@ bool DenseGpu::attn_init(uint32_t n_layer, uint32_t n_head, uint32_t width, uint
   // 2 KiB and the duplicate costs about one expert of VRAM.
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     if (!D.weight_slabs.empty()) {
       size_t sl_used = 0, sl_cap = 0;
       for (const auto& sl : D.weight_slabs) { sl_used += sl.used; sl_cap += sl.cap; }
@@ -5214,7 +5559,7 @@ void DenseGpu::upload_sink(uint32_t layer) {
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (layer >= D.a_sink.size()) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     const size_t off = std::min(h.size(), (size_t)d * a_hpr_);
     const size_t n = std::min((size_t)a_hpr_, h.size() - off);
     if (!n) continue;
@@ -5319,7 +5664,7 @@ bool DenseGpu::kv_part_save_async(KvPart part, uint32_t layer, uint32_t rank, ui
   // Issued on the rank's own stream so the copy is ordered behind the kernels that wrote the rows,
   // and the caller's next launch behind the copy.
   Impl::Dev& D = impl_->dev[rank];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   hipError_t e = hipSuccess;
   const bool ok = kv_walk(b, nb, rb, re, row0, nrows,
                           [&](uint64_t off, void* src, uint64_t bytes) {
@@ -5336,7 +5681,7 @@ bool DenseGpu::kv_part_load_async(KvPart part, uint32_t layer, uint32_t rank, ui
   void* b[2]; uint32_t nb = 0; uint64_t re = 0, rb = 0;
   if (!kv_part_bufs(part, layer, rank, &rb, &re, b, &nb)) return false;
   Impl::Dev& D = impl_->dev[rank];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   hipError_t e = hipSuccess;
   const bool ok = kv_walk(b, nb, rb, re, row0, nrows,
                           [&](uint64_t off, void* dst, uint64_t bytes) {
@@ -5350,7 +5695,7 @@ bool DenseGpu::kv_part_load_async(KvPart part, uint32_t layer, uint32_t rank, ui
 bool DenseGpu::kv_sync_rank(uint32_t rank) const {
   if (!impl_ || rank >= impl_->dev.size()) return false;
   Impl::Dev& D = impl_->dev[rank];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
   return true;
 }
@@ -5359,7 +5704,7 @@ bool DenseGpu::kv_sync_all() const {
   if (!impl_) return false;
   for (size_t rk = 0; rk < impl_->dev.size(); ++rk) {
     Impl::Dev& D = impl_->dev[rk];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
   }
   return true;
@@ -5437,7 +5782,7 @@ bool DenseGpu::kv_part_hash(KvPart part, uint32_t layer, uint64_t row0, uint64_t
   void* b[2]; uint32_t nb = 0; uint64_t re = 0, rb = 0;
   if (!kv_part_bufs(part, layer, rank, &rb, &re, b, &nb)) return false;
   Impl::Dev& D = impl_->dev[rank];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   // Staged a few MiB at a time: a_comp is 138 MB a layer at a 1M cache, and a diagnostic that has
   // to allocate that much to run is one that stops being run.
   std::vector<uint8_t> stage;
@@ -5480,7 +5825,7 @@ bool DenseGpu::attn_run(uint32_t layer, const float* q, const uint8_t* allowed, 
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     if (!ensure_single_attn(d)) return false;
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     // Every host buffer touched below is a caller local that dies at the end of the layer, so an
     // async copy out of one obliges this call to synchronise before returning. When nothing crosses
     // the bus — q already in a_q, no indexer mask, heads staying for attn_out — there is nothing to
@@ -5542,7 +5887,7 @@ bool DenseGpu::attn_run(uint32_t layer, const float* q, const uint8_t* allowed, 
   }
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     if (!need_sync[d]) continue;
-    AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+    AFF_HIP_CHECK(aff_set_device(impl_->dev[d].id));
     AFF_DRAIN(impl_->dev[d]);
   }
   ++st_.calls;
@@ -5578,7 +5923,7 @@ bool DenseGpu::attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_t widt
     if (!ensure_single_arena(*impl_, d)) return false;
     Impl::Dev& D = impl_->dev[d];
     const uint32_t ng = (uint32_t)(A.sh[d].nrows / rank);   // groups on this card
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     // V carried the rotated tail, so the rotation has to be undone on the heads attention produced.
     // wo_a is the only thing that reads them again, so it undoes it on the way in rather than paying
     // a tiny launch of its own to do it in place first.
@@ -5612,7 +5957,7 @@ bool DenseGpu::attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_t widt
         hipLaunchKernelGGL(rope_tail_kernel, dim3(blk), dim3(thr), 0, D.stream, D.a_out, a_hpr_,
                            width, n_rot, pos, rope.freq_scale, rope.theta_scale, rope.ext_factor,
                            rope.lo, rope.hi, -1.0f);     // sine negated: this is the INVERSE
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
         if (do_qdq) {
           o_fp8_qdq_f32_hip(D.a_out, (a_hpr_ * width) / 32u, D.stream);
         }
@@ -5630,7 +5975,7 @@ bool DenseGpu::attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_t widt
     // to the sublayer's block_reduce.
     reduce(in, outp, hidden);
     Impl::Dev& D = impl_->dev[0];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_HIP_CHECK(hipMemcpyAsync(D.h_y, D.d_p, hidden * sizeof(float), hipMemcpyDeviceToHost,
                                  D.stream));
     AFF_DRAIN(D);
@@ -5643,6 +5988,7 @@ bool DenseGpu::attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_t widt
 void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float* y) {
   AFF_TRACE(0);
   if (h < 0 || (size_t)h >= ent_.size()) return;
+  aff_invalidate_tls_device();
   const Entry& e = ent_[h];
   Impl& I = *impl_;
 
@@ -5655,7 +6001,7 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
     for (size_t d = 0; d < I.dev.size(); ++d) {
       if (!ensure_single_arena(I, d)) return;
       const Shard& s = e.sh[d];
-      AFF_HIP_CHECK(hipSetDevice(I.dev[d].id));
+      AFF_HIP_CHECK(aff_set_device(I.dev[d].id));
       AFF_STAGE_UP(I.dev[d], kStgMv, I.dev[d].d_x, x + s.col0, s.ncols, I.dev[d].stream);
       if (!s.data && s.b12_sm && (s.ncols % 256) == 0)
         matvec_bf16x12_multix_hip(s.b12_sm, s.b12_exp4, s.b12_mexp, s.b12_esc_off,
@@ -5676,7 +6022,7 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
       in[d] = I.dev[d].d_y; out[d] = I.dev[d].d_y;
     }
     if (e.split == Split::Col) reduce(in, out, rows);
-    AFF_HIP_CHECK(hipSetDevice(I.dev[0].id));
+    AFF_HIP_CHECK(aff_set_device(I.dev[0].id));
     AFF_HIP_CHECK(hipMemcpyAsync(I.dev[0].h_y, I.dev[0].d_y, rows * sizeof(float),
                                  hipMemcpyDeviceToHost, I.dev[0].stream));
     AFF_DRAIN(I.dev[0]);
@@ -5693,7 +6039,7 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
     if (!s.nrows || s.row0 >= rows) continue;
     if (!ensure_single_arena(I, d)) return;
     const uint64_t n = std::min(s.nrows, rows - s.row0);
-    AFF_HIP_CHECK(hipSetDevice(I.dev[d].id));
+    AFF_HIP_CHECK(aff_set_device(I.dev[d].id));
     AFF_STAGE_UP(I.dev[d], kStgMv, I.dev[d].d_x, x, cols, I.dev[d].stream);
     no_ps(s.ps, "mv");
     if (!s.data && s.b12_sm && (cols % 256) == 0)
@@ -5721,7 +6067,7 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
   for (size_t d = 0; d < I.dev.size(); ++d) {
     const Shard& s = e.sh[d];
     if (!s.nrows || s.row0 >= rows) continue;
-    AFF_HIP_CHECK(hipSetDevice(I.dev[d].id));
+    AFF_HIP_CHECK(aff_set_device(I.dev[d].id));
     AFF_DRAIN(I.dev[d]);
     std::memcpy(y + s.row0, I.dev[d].h_y, std::min(s.nrows, rows - s.row0) * sizeof(float));
   }
@@ -5732,6 +6078,7 @@ void DenseGpu::mvg(int32_t h, const float* x, uint32_t n_groups, uint64_t group_
                    float* y) {
   AFF_TRACE(0);
   if (h < 0 || (size_t)h >= ent_.size()) return;
+  aff_invalidate_tls_device();
   const Entry& e = ent_[h];
   Impl& I = *impl_;
   const uint64_t sc_cols = (group_dim + 127) / 128;
@@ -5754,7 +6101,7 @@ void DenseGpu::mvg(int32_t h, const float* x, uint32_t n_groups, uint64_t group_
       return;
     }
     if (!ensure_single_arena(I, d)) return;
-    AFF_HIP_CHECK(hipSetDevice(I.dev[d].id));
+    AFF_HIP_CHECK(aff_set_device(I.dev[d].id));
     const uint32_t g0 = (uint32_t)(s.row0 / rank), gn = (uint32_t)(s.nrows / rank);
     // The WHOLE input, staged once. Per-group staging would race: the host memcpy for group g+1 is
     // not ordered against group g's in-flight H2D out of the same buffer, and nothing on the stream
@@ -5809,7 +6156,7 @@ void DenseGpu::mvg(int32_t h, const float* x, uint32_t n_groups, uint64_t group_
   for (size_t d = 0; d < I.dev.size(); ++d) {
     const Shard& s = e.sh[d];
     if (!s.nrows) continue;
-    AFF_HIP_CHECK(hipSetDevice(I.dev[d].id));
+    AFF_HIP_CHECK(aff_set_device(I.dev[d].id));
     AFF_DRAIN(I.dev[d]);
     const uint32_t g0 = (uint32_t)(s.row0 / rank), gn = (uint32_t)(s.nrows / rank);
     const uint32_t g1 = std::min<uint32_t>(g0 + gn, n_groups);
@@ -5889,7 +6236,7 @@ bool DenseGpu::batch_init(uint32_t max_tokens, uint32_t n_embd, uint32_t n_hc, u
   b_kv_width_ = lazy_bkv ? 0u : (uint32_t)width;
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     struct Alloc { float** p; size_t bytes; uint64_t rows; const char* name; bool small_rt; };
     const size_t cur_bytes = cur_narrow ? ((size_t)n_embd * kNarrowTok * sizeof(float))
                                         : ((size_t)n_embd * nb * sizeof(float));
@@ -5926,7 +6273,7 @@ bool DenseGpu::batch_init(uint32_t max_tokens, uint32_t n_embd, uint32_t n_hc, u
     uint64_t arena_rows = 0;
     size_t arena_f32_bytes = 0;
     std::vector<RuntimeAllocItem> small_items;
-    small_items.reserve(16);
+    small_items.reserve(18);
     for (const Alloc& a : as) {
       if (!a.bytes) continue;
       if (a.small_rt) {
@@ -5947,6 +6294,15 @@ bool DenseGpu::batch_init(uint32_t max_tokens, uint32_t n_embd, uint32_t n_hc, u
                            (size_t)kNarrowTok * sizeof(uint32_t), false});
     small_items.push_back({reinterpret_cast<void**>(&D.b_pen),
                            (size_t)(2u * kPenaltyCap) * sizeof(uint32_t), false});
+    if (R > 1u) {
+      const size_t flag_bytes = (size_t)kMaxRanks * Impl::Dev::kRouteSlots * sizeof(unsigned long long);
+      if (!D.route_prod_seq) {
+        small_items.push_back({reinterpret_cast<void**>(&D.route_prod_seq), flag_bytes, true});
+      }
+      if (!D.route_cons_seq) {
+        small_items.push_back({reinterpret_cast<void**>(&D.route_cons_seq), flag_bytes, true});
+      }
+    }
     if (!runtime_slab_alloc(D, small_items.data(), small_items.size(), "batch runtime slab", err))
       return false;
     if (emb_aliases_y) D.b_emb = D.b_y;
@@ -6075,7 +6431,9 @@ bool DenseGpu::batch_init(uint32_t max_tokens, uint32_t n_embd, uint32_t n_hc, u
       return false;
   }
   // The chunk's block is the largest thing that ever crosses between the cards.
-  if (!tp_grow(&impl_->tp, (size_t)n_embd * nb, err)) return false;
+  const bool tp_grew = tp_grow(&impl_->tp, (size_t)n_embd * nb, err);
+  aff_invalidate_tls_device();
+  if (!tp_grew) return false;
   b_cap_ = nb;
   b_mid_ = mid_tp;
   b_embd_ = n_embd;
@@ -6084,7 +6442,7 @@ bool DenseGpu::batch_init(uint32_t max_tokens, uint32_t n_embd, uint32_t n_hc, u
   b_vocab_ = vocab;
   if (alias_on) {
     for (size_t d = 0; d < R; ++d) {
-      AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+      AFF_HIP_CHECK(aff_set_device_force(impl_->dev[d].id));
       if (!q_slot(d, 6144u)) {
         if (err) *err = "hipMalloc q_slot";
         return false;
@@ -6171,7 +6529,7 @@ bool DenseGpu::draft_init(uint32_t n_embd, uint32_t tap_in, uint32_t vocab, uint
   uint64_t bytes = 0;
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     std::vector<RuntimeAllocItem> items;
     if (dx_alias_bq && D.b_q && D.b_q_floats >= (size_t)tap_in * kNarrowTok) {
       D.b_dx = D.b_q;
@@ -6205,13 +6563,13 @@ bool DenseGpu::draft_init(uint32_t n_embd, uint32_t tap_in, uint32_t vocab, uint
     D.mk_w2_rank = 0;
     D.mk_w2_norm_cap = (uint32_t)max_nr;
     if (R > 1u) {
-      const size_t fg_cnt = 2u * kNarrowTok * (kMaxRanks - 1u);
-      const RuntimeAllocItem fg_items[] = {
-        {reinterpret_cast<void**>(&D.b_mk_fg), fg_cnt * sizeof(uint64_t), true},
-        {reinterpret_cast<void**>(&D.b_mk_flag), fg_cnt * sizeof(unsigned int), true},
-      };
-      if (!runtime_slab_alloc(D, fg_items, 2, "markov p2p fg slab", err, /*finegrained=*/true))
-        return false;
+      const bool p2p_fg_ok = aff_fast_memset_p2p_enabled() && all_ranks_p2p_ok(impl_->dev);
+      if (!p2p_fg_slab_alloc_dev(D, d == 0u, /*need_mk=*/true, p2p_fg_ok, p2p_fg_ok,
+                                 p2p_fg_ok ? nullptr : err)) {
+        if (!p2p_fg_ok) return false;
+        (void)hipGetLastError();
+        if (!p2p_fg_slab_alloc_dev(D, d == 0u, /*need_mk=*/true, false, false, err)) return false;
+      }
     }
     if (!hip_try(hipHostMalloc(&D.h_ids, (size_t)(2u * kNarrowTok + 4u) * sizeof(uint32_t),
                                hipHostMallocDefault), "markov ids readback", err))
@@ -6222,7 +6580,7 @@ bool DenseGpu::draft_init(uint32_t n_embd, uint32_t tap_in, uint32_t vocab, uint
       if (!hip_try(hipEventCreateWithFlags(&e, hipEventDisableTiming), "markov event", err))
         return false;
     // Four bytes a slot, so the depth is the ring's maximum whatever the budget says.
-    if (!D.tok.fit(sizeof(uint32_t), kRingCountBudget)) {
+    if (!D.tok.fit(sizeof(uint32_t), kRingCountBudget, D.id)) {
       if (err) *err = "markov token ring";
       return false;
     }
@@ -6244,11 +6602,6 @@ bool DenseGpu::draft_init(uint32_t n_embd, uint32_t tap_in, uint32_t vocab, uint
 // Every helper below is capacity-guarded and idempotent, so calling them here with the widest
 // arguments the run can present makes every later call a no-op rather than a resize.
 namespace {
-struct HipDeviceGuard {
-  int prev = -1;
-  HipDeviceGuard() { (void)hipGetDevice(&prev); }
-  ~HipDeviceGuard() { if (prev >= 0) (void)hipSetDevice(prev); }
-};
 struct HistResetJob {
   uint32_t slot = 0;
   uint32_t layer = 0;
@@ -6269,9 +6622,10 @@ bool DenseGpu::ensure_by(uint32_t need_rows, std::string* err) {
     }
   }
   reclaim_vram_loan_for_prefill();
+  if (!impl_->draft_graphs.empty() || impl_->capture_active) invalidate_draft_graphs();
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     AFF_BLOCK_AT(aff::BlockSite::ArenaGrow, AFF_HIP_CHECK(hipStreamSynchronize(D.stream)));
     float* p = nullptr;
     if (!hip_try(hipMalloc(&p, (size_t)need_rows * nb * sizeof(float)), "hipMalloc batch y", err))
@@ -6301,11 +6655,12 @@ bool DenseGpu::ensure_b_kv(uint32_t width, std::string* err) {
   if (width <= b_kv_width_ &&
       std::all_of(impl_->dev.begin(), impl_->dev.end(), [](const Impl::Dev& D) { return D.b_kv != nullptr; }))
     return true;
+  if (!impl_->draft_graphs.empty() || impl_->capture_active) invalidate_draft_graphs();
   const uint32_t new_w = std::max(width, b_kv_width_);
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (D.b_kv && width <= b_kv_width_) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     if (D.b_kv) {
       AFF_HIP_CHECK(hipDeviceSynchronize());
       (void)hipFree(D.b_kv);
@@ -6324,9 +6679,10 @@ bool DenseGpu::ensure_btm(uint32_t need_rows, std::string* err) {
   const uint32_t nb = b_cap_ ? b_cap_ : b_nb_;
   if (!nb) return false;
   if (!need_rows || need_rows <= b_tm_cap_) return true;
+  if (!impl_->draft_graphs.empty() || impl_->capture_active) invalidate_draft_graphs();
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     AFF_BLOCK_AT(aff::BlockSite::ArenaGrow, AFF_HIP_CHECK(hipStreamSynchronize(D.stream)));
     float* dp = nullptr;
     if (!hip_try(hipMalloc(&dp, (size_t)need_rows * nb * sizeof(float)), "hipMalloc batch tm", err))
@@ -6383,9 +6739,12 @@ bool DenseGpu::reserve_runtime(uint32_t n_layer, const uint32_t* ratios, uint32_
     uint32_t saved;
     ~SlotGuard() { s = saved; }
   } slot_guard{slot_, slot_};
-  for (size_t d = 0; d < impl_->dev.size(); ++d) {
+  const size_t R = impl_->dev.size();
+  const bool p2p_fg_ok =
+      (R > 1u) && aff_fast_memset_p2p_enabled() && all_ranks_p2p_ok(impl_->dev);
+  for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     std::vector<RuntimeAllocItem> rt_items;
     std::vector<HistResetJob> hist_resets;
     for (uint32_t s = 0; s < n_slots_; ++s) {
@@ -6523,6 +6882,20 @@ bool DenseGpu::reserve_runtime(uint32_t n_layer, const uint32_t* ratios, uint32_
             return false;
         }
         impl_->route_slot_stride = need_stride;
+      }
+    }
+    if (p2p_fg_ok) {
+      const size_t flag_bytes =
+          (size_t)kMaxRanks * Impl::Dev::kRouteSlots * sizeof(unsigned long long);
+      if (!D.route_prod_seq) {
+        rt_items.push_back({reinterpret_cast<void**>(&D.route_prod_seq), flag_bytes, true});
+      }
+      if (!D.route_cons_seq) {
+        rt_items.push_back({reinterpret_cast<void**>(&D.route_cons_seq), flag_bytes, true});
+      }
+      if (!p2p_fg_slab_alloc_dev(D, d == 0u, /*need_mk=*/false, /*need_route=*/true,
+                                 /*need_head=*/true, nullptr)) {
+        (void)hipGetLastError();
       }
     }
     if (!runtime_slab_alloc(D, rt_items.data(), rt_items.size(), "runtime slab", err))
@@ -6712,7 +7085,7 @@ bool DenseGpu::q8_ok(int32_t h, uint64_t cols) const {
 
 void DenseGpu::batch_stage_out(size_t r, const float* src_dm, uint32_t n, uint32_t off) {
   Impl::Dev& D = impl_->dev[r];
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   batch_transpose_hip(src_dm, D.b_tm + (size_t)off * b_nb_, n, b_nb_, 1, D.stream);
   AFF_HIP_CHECK(hipMemcpyAsync(D.h_tm + (size_t)off * b_nb_, D.b_tm + (size_t)off * b_nb_,
                                (size_t)b_live_ * n * sizeof(float), hipMemcpyDeviceToHost,
@@ -6723,6 +7096,7 @@ bool DenseGpu::batch_begin(uint32_t n_live, uint32_t pos0, const float* emb, uin
                            uint32_t n_hc) {
   AFF_TRACE(20);
   if (!b_cap_ || !n_live || !emb) return false;
+  aff_invalidate_tls_device();
   // A new chunk: whatever admissions the b_* buffers hold were written for a previous chunk's
   // token count and are garbage past it. batch_indexer re-arms this for its own layer.
   b_idx_layer_[slot_] = -1;
@@ -6768,7 +7142,7 @@ bool DenseGpu::batch_begin(uint32_t n_live, uint32_t pos0, const float* emb, uin
     D.b_shexp_ev = false;
     D.b_ar_precollapsed = false;
     D.b_ar_npart = 0;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     keepalive_notify_active(D.id);
     if (nb <= kNarrowTok) {
       D.check_by_loan_write("batch_begin(b_emb)", d, D.b_emb, (size_t)nb * n_embd * sizeof(float));
@@ -6794,6 +7168,7 @@ bool DenseGpu::batch_begin_bf16(uint32_t n_live, uint32_t pos0, const uint16_t* 
                                 uint32_t n_embd, uint32_t n_hc) {
   AFF_TRACE(20);
   if (!b_cap_ || !n_live || !emb_bf16) return false;
+  aff_invalidate_tls_device();
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
   b_cand_bypassed_[slot_] = false;
@@ -6828,7 +7203,7 @@ bool DenseGpu::batch_begin_bf16(uint32_t n_live, uint32_t pos0, const uint16_t* 
     D.b_shexp_ev = false;
     D.b_ar_precollapsed = false;
     D.b_ar_npart = 0;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     keepalive_notify_active(D.id);
     if (nb <= kNarrowTok) {
       D.check_by_loan_write("batch_begin_bf16(b_emb)", d, D.b_emb,
@@ -6851,6 +7226,7 @@ bool DenseGpu::batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint
                                       uint32_t n_embd, uint32_t n_hc) {
   AFF_TRACE(20);
   if (!b_cap_ || !n_live || !row0_bf16 || !noise_bf16) return false;
+  aff_invalidate_tls_device();
   b_idx_layer_[slot_] = -1;
   b_cand_src_[slot_] = -1;
   b_cand_bypassed_[slot_] = false;
@@ -6885,7 +7261,7 @@ bool DenseGpu::batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint
     D.b_shexp_ev = false;
     D.b_ar_precollapsed = false;
     D.b_ar_npart = 0;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     keepalive_notify_active(D.id);
     if (!D.b_noise_bf16 || D.b_noise_embd != n_embd || D.b_noise_tok != noise_tok) {
       if (D.b_noise_bf16 && D.b_noise_embd != n_embd) {
@@ -6923,6 +7299,7 @@ bool DenseGpu::batch_begin_ids_uva(uint32_t n_live, uint32_t pos0, const uint32_
       n_embd != impl_->embed_n_embd || (n_embd & 1u) != 0u || n_live > 65535u) {
     return false;
   }
+  aff_invalidate_tls_device();
   for (const Impl::Dev& D : impl_->dev) {
     if (!D.b_ncomp) return false;
   }
@@ -6963,7 +7340,7 @@ bool DenseGpu::batch_begin_ids_uva(uint32_t n_live, uint32_t pos0, const uint32_
     D.b_shexp_ev = false;
     D.b_ar_precollapsed = false;
     D.b_ar_npart = 0;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     keepalive_notify_active(D.id);
     if (nb <= kNarrowTok) {
       D.check_by_loan_write("batch_begin_ids_uva(b_emb)", d, D.b_emb,
@@ -6974,7 +7351,7 @@ bool DenseGpu::batch_begin_ids_uva(uint32_t n_live, uint32_t pos0, const uint32_
     uint16_t* const dst_bf16 = reinterpret_cast<uint16_t*>(D.b_emb);
     hipLaunchKernelGGL(batch_gather_embed_bf16_kernel, gx, dim3(256), 0, D.stream,
                        impl_->d_embed_uva, embed_elems, D.b_ncomp, dst_bf16, n_live, n_embd);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
     batch_hc_seed_bf16_hip(dst_bf16, D.b_hc, n_embd, n_hc, n_live, nb, D.stream);
     if (shift_pre_) seed_pre_identity(D.b_pre_prev, n_hc, nb, D.stream);
     D.q8_src = nullptr;
@@ -7002,7 +7379,7 @@ bool DenseGpu::batch_hc_pre(int32_t fn, int32_t sv, int32_t bv, int32_t nw, uint
       });
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     keepalive_notify_active(D.id);
     if (ctl) {
       AFF_TRACE(37);
@@ -7197,7 +7574,7 @@ bool DenseGpu::batch_attn_qkv(int32_t qa, int32_t qb, int32_t qnorm, int32_t kv,
     }
     const uint64_t nq = B.sh[d].nrows;
     const uint32_t nh = (uint32_t)(nq / width);
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (!no_qrms_ && !D.b_hinv) {
       if (hipMalloc(&D.b_hinv, (size_t)nh * b_cap_ * sizeof(float)) != hipSuccess) return false;
     }
@@ -7319,7 +7696,7 @@ bool DenseGpu::batch_attn_kv_tail(int32_t kv, int32_t kvnorm, uint32_t tok_start
   AFF_TRACE(22);
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (!(D.q8_src == D.b_norm && D.q_dim == (uint32_t)hidden)) {
       if (!quant_act(d, D.b_norm, (uint32_t)hidden)) {
         b_kvn_pending_ = false;
@@ -7377,7 +7754,7 @@ bool DenseGpu::batch_attn_q_only(int32_t qa, int32_t qb, int32_t qnorm, uint64_t
     }
     const uint64_t nq = B.sh[d].nrows;
     const uint32_t nh = (uint32_t)(nq / width);
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (!no_qrms_ && !D.b_hinv) {
       if (hipMalloc(&D.b_hinv, (size_t)nh * b_cap_ * sizeof(float)) != hipSuccess) return false;
     }
@@ -7423,7 +7800,7 @@ bool DenseGpu::batch_mv_host(int src, const int32_t* h, const uint64_t* rows, ui
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!total[d]) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const float* x = (src == 0) ? D.b_norm : D.b_qr;
     uint64_t off = 0;
     // One launch when the group agrees on a format and fits — see the compressor above.
@@ -7463,7 +7840,7 @@ bool DenseGpu::batch_mv_host(int src, const int32_t* h, const uint64_t* rows, ui
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!total[d]) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_DRAIN(D);
     uint64_t off = 0;
     for (uint32_t j = 0; j < n; ++j) {
@@ -7494,7 +7871,7 @@ bool DenseGpu::batch_kv_commit(uint32_t layer, uint32_t b0, uint32_t n, uint32_t
   bool any_fallback = false;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     bool done = false;
     if (b_kvn_pending_ && b_kvn_src_[d] && b_kvn_nb_) {
       done = kv_norm_commit_batch_hip(a_dt_, b_kvn_src_[d], b_kvn_w_[d], b_kvn_eps_, b_kvn_nb_, b0,
@@ -7568,6 +7945,7 @@ bool DenseGpu::idx_grow(void* devp, uint32_t n, uint32_t n_head, uint32_t dim,
       return true;
     }
   }
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   const uint32_t cap = std::max(n, D.i_cap_tok);
   for (void** p : {(void**)&D.i_q, (void**)&D.i_q8, (void**)&D.i_qs, (void**)&D.i_w,
                    (void**)&D.i_sc}) {
@@ -7635,10 +8013,10 @@ bool DenseGpu::idx_grow(void* devp, uint32_t n, uint32_t n_head, uint32_t dim,
       if (hipMalloc(&D.i_nc, (size_t)cap * sizeof(uint32_t)) != hipSuccess) return false;
       if (hipMalloc(&D.i_ncb, (size_t)cap * sizeof(uint32_t)) != hipSuccess) return false;
     }
-    if (!D.ncomp_idx.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget)) return false;
+    if (!D.ncomp_idx.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget, D.id)) return false;
     // The same counts in BLOCKS, for the candidate pre-filter's select. Allocated whether or not the
     // model has one: two arrays of `cap` uint32 against branching this function on a config value.
-    if (!D.ncomp_idxb.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget)) return false;
+    if (!D.ncomp_idxb.fit((size_t)cap * sizeof(uint32_t), kRingCountBudget, D.id)) return false;
     D.i_cap_tok = cap;
   }
   D.i_q_row_elems = n_head * dim;
@@ -7674,7 +8052,7 @@ bool DenseGpu::batch_indexer_q(int32_t h, uint64_t rows, uint64_t cols, uint32_t
   const uint32_t half = b_live_ >> 1;
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (!idx_grow(&D, b_live_, n_head, dim)) return false;
     const uint32_t rank_t0 = tp_split_q ? ((d == 0u) ? 0u : half) : 0u;
     const uint32_t rank_n = tp_split_q ? ((d == 0u) ? half : (b_live_ - half)) : b_nb_;
@@ -7781,6 +8159,7 @@ bool DenseGpu::compress_grow(void* devp, uint32_t layer, uint32_t ratio, uint32_
     D.a_idx8_s[slot_].assign(nl, nullptr); D.a_idxs_s[slot_].assign(nl, nullptr);
   }
   if (D.c_hkv_s[slot_][layer]) return true;
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   auto* rt_items = static_cast<std::vector<RuntimeAllocItem>*>(rt_items_v);
   auto* hist_resets = static_cast<std::vector<HistResetJob>*>(hist_resets_v);
   const uint32_t hist = comp_hist(ratio);
@@ -8005,7 +8384,7 @@ bool DenseGpu::batch_compress(const Model::CompressArgs& a) {
 
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     hipStream_t st = D.stream;
     if (!compress_grow(&D, a.layer, a.ratio, cw, iw, a.h_idx_wk >= 0)) return false;
     // One arena for every layer, sized from the widest: the ratio-4 layers carry both halves of the
@@ -8155,8 +8534,11 @@ static void engram_buf_bytes(uint32_t tile, uint32_t in_dim, uint32_t out_dim, b
 bool DenseGpu::engram_grow(void* devp, uint32_t tile, uint32_t in_dim, uint32_t out_dim,
                            bool raw_mxfp8, bool allow_native_b32) {
   Impl::Dev& D = *(Impl::Dev*)devp;
-  if (!D.ev_eng) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng, hipEventDisableTiming));
-  if (!D.ev_eng_done) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng_done, hipEventDisableTiming));
+  if (!D.ev_eng || !D.ev_eng_done) {
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
+    if (!D.ev_eng) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng, hipEventDisableTiming));
+    if (!D.ev_eng_done) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng_done, hipEventDisableTiming));
+  }
   const bool want_narrow = (tile <= kNarrowTok);
   const uint32_t eff_tile = want_narrow ? kNarrowTok : tile;
   size_t raw_in = 0, raw_out = 0, raw_stg = 0;
@@ -8173,6 +8555,7 @@ bool DenseGpu::engram_grow(void* devp, uint32_t tile, uint32_t in_dim, uint32_t 
       D.e_stage_buf[0] && D.e_stage_buf[1] &&
       D.e_in_bytes >= raw_in && D.e_out_bytes >= raw_out && D.e_stg_bytes >= raw_stg)
     return true;
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   if (D.e_stage_buf[1] && D.e_stage_buf[1] != D.e_stage_buf[0] && !D.is_bq_alias(D.e_stage_buf[1])) {
     (void)hipFree(D.e_stage_buf[1]);
   }
@@ -8240,7 +8623,7 @@ bool DenseGpu::engram_reserve(uint32_t tile, uint32_t in_dim, uint32_t out_dim) 
   e_out_dim_ = out_dim;
   e_raw_mxfp8_ = true;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
-    AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+    AFF_HIP_CHECK(aff_set_device_force(impl_->dev[d].id));
     if (!engram_grow(&impl_->dev[d], tile, in_dim, out_dim, true)) return false;
   }
   return true;
@@ -8279,6 +8662,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
   if (raw_mxfp8 && (!engram_fp8_enabled() || !engram_raw_h2d_enabled() ||
                     e.quant != AFF_FP8_E4M3 || (in_dim % 128u) != 0u))
     return false;
+  if (!batched) aff_invalidate_tls_device();
   e_in_dim_ = in_dim;
   e_out_dim_ = (uint32_t)out_dim;
   e_raw_mxfp8_ = raw_mxfp8;
@@ -8324,7 +8708,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
                                        : (size_t)in_dim * sizeof(float);
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (!engram_grow(&D, tile, in_dim, (uint32_t)out_dim, raw_mxfp8, all_rel_r_aligned))
       return false;
     if (tile <= kNarrowTok &&
@@ -8435,7 +8819,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
     }
     for (size_t d = 0; d < R; ++d) {
       Impl::Dev& D = impl_->dev[d];
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       hipStream_t st = D.stream;
       const uint32_t stg_idx = tile_idx & 1u;
       D.e_stage_idx = stg_idx;
@@ -8513,7 +8897,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
     if (row_sharded) {
       for (size_t d = 0; d < R; ++d) {
         Impl::Dev& D = impl_->dev[d];
-        AFF_HIP_CHECK(hipSetDevice(D.id));
+        AFF_HIP_CHECK(aff_set_device(D.id));
         for (size_t p = 0; p < R; ++p) {
           if (p == d || !nr[p]) continue;
           Impl::Dev& P = impl_->dev[p];
@@ -8546,7 +8930,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
     }
     for (size_t d = 0; d < R; ++d) {
       Impl::Dev& D = impl_->dev[d];
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       void* const hc = batched ? (void*)((uint16_t*)D.b_hc + off)
                                : (void*)((float*)D.d_hc + off);
       // `e_out` is [out_dim][nt]; the state is [n_hc*n_embd][hc_stride], so shifting by `off`
@@ -8567,7 +8951,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
     for (size_t d = 0; d < R; ++d) {
       if (!nr[d]) continue;
       Impl::Dev& D = impl_->dev[d];
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       for (size_t p = 0; p < R; ++p) {
         if (p != d) AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, impl_->dev[p].ev_eng_done, 0));
       }
@@ -8600,6 +8984,7 @@ bool DenseGpu::compress_one(const Model::CompressArgs& a) {
   // explicitly rather than left to the fact that idx_slot0 tracks slot0 on that path.
   if ((has_idx || a.h_idx_wk >= 0) && a.idx_slot0 + a.n_out > a_maxcomp_) return false;
   AFF_TRACE(32);
+  aff_invalidate_tls_device();
   const uint32_t cw = comp_width(a.ratio, a.width);
   const uint32_t iw = has_idx ? comp_width(a.ratio, a.idx_dim) : 0u;
   const int32_t hs[5] = {a.h_kv, a.h_sc, a.h_ikv, a.h_isc, a.h_iproj};
@@ -8612,7 +8997,7 @@ bool DenseGpu::compress_one(const Model::CompressArgs& a) {
   if (!v41_idx_ok(a)) return false;                // see batch_compress
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     hipStream_t st = D.stream;
     if (!compress_grow(&D, a.layer, a.ratio, cw, iw, a.h_idx_wk >= 0)) return false;
     if (2u * (uint64_t)(cw + iw) + a.idx_heads > D.cap_mid) return false;
@@ -8816,7 +9201,7 @@ bool DenseGpu::indexer_one(const Model::IndexArgs& a) {
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     if (!ensure_single_attn(d)) return false;
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     hipStream_t st = D.stream;
     // The KEYS come from this layer's kv owner — on V4 that is the layer itself.
     const uint32_t kl = kvl(layer);
@@ -8947,7 +9332,7 @@ bool DenseGpu::compress_reset() {
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (D.c_hkv_s[slot_].empty()) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
     for (size_t l = 0; l < D.c_hkv_s[slot_].size(); ++l) {
       if (!D.c_hkv_s[slot_][l]) continue;
       const uint32_t r = D.c_ratio[l], hist = comp_hist(r);
@@ -9002,7 +9387,7 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
   if (b_idx_tp_read_pending_) {
     for (size_t d = 0; d < R; ++d) {
       Impl::Dev& D = impl_->dev[d];
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       if (R == 2u && impl_->dev[1u - d].ev_idx_read)
         AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, impl_->dev[1u - d].ev_idx_read, 0));
     }
@@ -9010,9 +9395,10 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
   }
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     hipStream_t st = D.stream;
-    if (tp_split) {
+    if (tp_split && (!D.ev_idx || !D.ev_idx_read)) {
+      AFF_HIP_CHECK(aff_set_device_force(D.id));
       if (!D.ev_idx) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_idx, hipEventDisableTiming));
       if (!D.ev_idx_read)
         AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_idx_read, hipEventDisableTiming));
@@ -9025,7 +9411,7 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
     const uint32_t kl = kvl(layer);          // the keys live under this layer's kv owner
     if (layer >= D.a_idx8_s[slot_].size() || !D.a_idx8_s[slot_][kl]) return false;
     {
-      if (!D.ncomp_idx.fit((size_t)n * sizeof(uint32_t), kRingCountBudget)) return false;
+      if (!D.ncomp_idx.fit((size_t)n * sizeof(uint32_t), kRingCountBudget, D.id)) return false;
       uint32_t is = 0;
       uint32_t* const pin = reinterpret_cast<uint32_t*>(D.ncomp_idx.claim(&is));
       AFF_BLOCK_AT(aff::BlockSite::NcompRing, AFF_HIP_CHECK(D.ncomp_idx.wait(is)));
@@ -9038,7 +9424,7 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
     // ceil, so the partly-filled block holding a token's newest position is INSIDE its own count —
     // that block is the one the reference pins, and a floor here would put it out of reach.
     if (cand_block_ && a.cand_source >= 0 && layer == (uint32_t)a.cand_source && !bypass_cand) {
-      if (!D.ncomp_idxb.fit((size_t)n * sizeof(uint32_t), kRingCountBudget)) return false;
+      if (!D.ncomp_idxb.fit((size_t)n * sizeof(uint32_t), kRingCountBudget, D.id)) return false;
       uint32_t bs = 0;
       uint32_t* const pinb = reinterpret_cast<uint32_t*>(D.ncomp_idxb.claim(&bs));
       AFF_BLOCK_AT(aff::BlockSite::NcompRing, AFF_HIP_CHECK(D.ncomp_idxb.wait(bs)));
@@ -9179,7 +9565,7 @@ bool DenseGpu::batch_indexer(const Model::IndexArgs& a) {
       Impl::Dev& P = impl_->dev[p];
       const uint32_t p_t0 = (p == 0u) ? 0u : half;
       const uint32_t p_n = (p == 0u) ? half : (n - half);
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, P.ev_idx, 0));
       AFF_HIP_CHECK(hipMemcpyPeerAsync(D.b_adm + (size_t)p_t0 * kAdmCap, D.id,
                                        P.b_adm + (size_t)p_t0 * kAdmCap, P.id,
@@ -9231,9 +9617,9 @@ bool DenseGpu::batch_attend(uint32_t layer, uint32_t b0, uint32_t n, uint32_t po
       kv_skip_dead_ncomp_enabled() && flash && (gather || n_comp_max == 0u);
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (!skip_ncomp) {
-      if (!D.b_ncomp || !D.ncomp.fit((size_t)b_nb_ * sizeof(uint32_t), kRingCountBudget)) return false;
+      if (!D.b_ncomp || !D.ncomp.fit((size_t)b_nb_ * sizeof(uint32_t), kRingCountBudget, D.id)) return false;
       // The ring slot, and the wait that says its last transfer is done. Only binds when the host is a
       // whole ring of layers ahead of the card, where it is not the thing holding anything up.
       uint32_t ns = 0;
@@ -9331,7 +9717,7 @@ bool DenseGpu::batch_attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_
     Impl::Dev& D = impl_->dev[d];
     float* const woa_buf = (D.b_g == D.b_block) ? D.b_y : D.b_g;
     const uint32_t ng = (uint32_t)(A.sh[d].nrows / rank);
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     // Both sides of the flash kernel, taken here because here is where both are still live and the
     // shapes are in scope. b_heads aliases b_qtm and at this point still holds the transposed q the
     // kernel READ; b_htm aliases b_q and holds what it WROTE. See the alias note in batch_init.
@@ -9490,8 +9876,11 @@ bool DenseGpu::try_tp_ar_fp8_hc_expand(bool has_control, uint32_t n_embd, uint32
     post_p[d] = D.b_post;
     comb_p[d] = D.b_comb;
   }
-  if (!tp_ar_fp8_batch_hc_expand_live(impl_->tp, out_p, blk_p, hc_p, post_p, comb_p, n_embd,
-                                      n_hc, b_nb_, b_live_, has_control, /*zb=*/1)) {
+  const bool tp_fp8_ok = tp_ar_fp8_batch_hc_expand_live(
+      impl_->tp, out_p, blk_p, hc_p, post_p, comb_p, n_embd, n_hc, b_nb_, b_live_, has_control,
+      /*zb=*/1);
+  aff_invalidate_tls_device();
+  if (!tp_fp8_ok) {
     return false;
   }
   b_ar_pending_ = 0;
@@ -9517,7 +9906,7 @@ bool DenseGpu::batch_hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
     batch_shexp_join(d);
     if (!impl_->draft_graph_capturing && D.route_cons_pending &&
         D.ev_route_cons[D.route_cons_slot]) {
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       const uint32_t rslot = D.route_cons_slot;
       AFF_HIP_CHECK(hipEventRecord((hipEvent_t)D.ev_route_cons[rslot], D.stream));
       D.route_cons_recorded[rslot] = true;
@@ -9539,7 +9928,7 @@ bool DenseGpu::batch_hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
     reduce(p, p, (uint64_t)b_ar_pending_ * b_nb_);
     if (!impl_->draft_graph_capturing) {
       for (size_t d = 0; d < impl_->dev.size(); ++d) {
-        AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+        AFF_HIP_CHECK(aff_set_device(impl_->dev[d].id));
         xrank_trace((uint32_t)d, "blk", impl_->dev[d].b_block,
                     (size_t)b_ar_pending_ * b_nb_ * sizeof(float), impl_->dev[d].stream);
       }
@@ -9586,10 +9975,12 @@ bool DenseGpu::batch_hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
       if (pf_b0 > 0u || pf_b1 > 0u) pf_blocks = prefetch_blocks_cfg();
     }
     uint32_t npart = 0u;
-    if (!tp_ar_batch_hc_expand(impl_->tp, out_p, blk_p, hc_p, post_p, comb_p, n_embd, n_hc,
-                               b_nb_, b_live_, has_control, /*zb=*/1, nullptr, 0u, 0u, 0u, 0u,
-                               0u, 0u, pre_p, cur_p, part_p, &npart, pf_p0, pf_b0, pf_p1, pf_b1,
-                               pf_blocks))
+    const bool tp_hc_ok = tp_ar_batch_hc_expand(
+        impl_->tp, out_p, blk_p, hc_p, post_p, comb_p, n_embd, n_hc, b_nb_, b_live_, has_control,
+        /*zb=*/1, nullptr, 0u, 0u, 0u, 0u, 0u, 0u, pre_p, cur_p, part_p, &npart, pf_p0, pf_b0,
+        pf_p1, pf_b1, pf_blocks);
+    aff_invalidate_tls_device();
+    if (!tp_hc_ok)
       return false;
     for (size_t d = 0; d < 2; ++d) {
       Impl::Dev& D = impl_->dev[d];
@@ -9604,7 +9995,7 @@ bool DenseGpu::batch_hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
     Impl::Dev& D = impl_->dev[d];
     D.b_ar_precollapsed = false;
     D.b_ar_npart = 0;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (has_control) {
       // `zb`: this pass visits every element of the sublayer accumulator, so it leaves it zeroed
       // and the next sublayer needs no memset. See batch_hc_expand_reg_kernel.
@@ -9632,7 +10023,7 @@ bool DenseGpu::batch_router(int32_t h, uint32_t n_expert, uint64_t n_embd, float
     uint64_t r0 = 0, nr = 0;
     router_band(d, R, n_expert, r0_only, owner, &r0, &nr);
     if (!D.router[h] || !nr) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     batch_gemm_hip(AFF_BF16, D.router[h] + r0 * n_embd, nullptr, D.b_norm, D.b_y,
                    (uint32_t)nr, (uint32_t)n_embd, b_nb_, D.stream);
     batch_stage_out(d, D.b_y, (uint32_t)nr, 0);
@@ -9642,7 +10033,7 @@ bool DenseGpu::batch_router(int32_t h, uint32_t n_expert, uint64_t n_embd, float
     uint64_t r0 = 0, nr = 0;
     router_band(d, R, n_expert, r0_only, owner, &r0, &nr);
     if (!D.router[h] || !nr) continue;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_DRAIN_AT(D, aff::BlockSite::Router);
     for (uint32_t b = 0; b < b_live_; ++b)
       std::memcpy(logits + (size_t)b * n_expert + r0,
@@ -9657,7 +10048,7 @@ bool DenseGpu::batch_norm_fetch(float* norm_host) {
   AFF_TRACE(30);
   if (!ensure_btm(b_norm_rows_)) return false;
   Impl::Dev& D = impl_->dev[0];                       // replicated: the two are identical
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   batch_stage_out(0, D.b_norm, b_norm_rows_, 0);
   AFF_DRAIN_AT(D, aff::BlockSite::NormFetch);
   std::memcpy(norm_host, D.h_tm, (size_t)b_live_ * b_norm_rows_ * sizeof(float));
@@ -9672,6 +10063,7 @@ bool DenseGpu::router_scratch(size_t rank, uint32_t n_expert, uint32_t k) {
   if (D.h_rn && k <= D.r_k_cap && n_expert <= D.r_bias_stride &&
       D.rbias_src.size() >= n_router_)
     return true;
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   const bool first_alloc = !D.h_rn;
   if (!first_alloc) AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
   const uint32_t k_alloc = std::max(D.r_k_cap, k);
@@ -9690,7 +10082,7 @@ bool DenseGpu::router_scratch(size_t rank, uint32_t n_expert, uint32_t k) {
   // the host looked up and then goes straight on to the next layer. `hb` below stays a single block:
   // it is the D2H direction, where the host is the consumer and the copy has already landed by the
   // time anything reads it. Only the H2D direction can be overwritten under a pending DMA.
-  if (!D.rsel.fit(back, kRingCountBudget)) return false;
+  if (!D.rsel.fit(back, kRingCountBudget, D.id)) return false;
   void* hb_raw = nullptr;
   if (hipHostMalloc(&hb_raw, back, hipHostMallocDefault) != hipSuccess) return false;
   void* b_rsel_new = nullptr;
@@ -9769,7 +10161,7 @@ bool DenseGpu::route_mirror(size_t owner, uint32_t n_expert, uint32_t k) {
         if (Dsync.ev_route[s] || Dsync.ev_route_cons[s]) { any_ev = true; break; }
       }
       if (!any_ev) continue;
-      AFF_HIP_CHECK(hipSetDevice(Dsync.id));
+      AFF_HIP_CHECK(aff_set_device_force(Dsync.id));
       for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s) {
         if (Dsync.ev_route[s]) AFF_HIP_CHECK(hipEventSynchronize((hipEvent_t)Dsync.ev_route[s]));
         if (Dsync.ev_route_cons[s])
@@ -9781,6 +10173,7 @@ bool DenseGpu::route_mirror(size_t owner, uint32_t n_expert, uint32_t k) {
       if (Dr.m_ring_loan_hi > Dr.m_ring_loan_lo && !vram_loan_reclaimed_) {
         reclaim_vram_loan_for_prefill();
       }
+      if (!impl_->draft_graphs.empty() || impl_->capture_active) invalidate_draft_graphs();
       if (Dr.m_ring && !runtime_slab_owns(Dr, Dr.m_ring)) (void)hipFree(Dr.m_ring);
       Dr.m_ring = nullptr;
       Dr.m_ring_bytes = 0u;
@@ -9791,14 +10184,17 @@ bool DenseGpu::route_mirror(size_t owner, uint32_t n_expert, uint32_t k) {
       Dr.route_cons_slot = 0u;
       for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s) Dr.route_cons_recorded[s] = false;
     }
-    for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s) impl_->route_dec_slot[s] = false;
+    for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s) {
+      impl_->route_dec_slot[s] = false;
+      impl_->route_has_ev_slot[s] = false;
+    }
     for (size_t rr = 0; rr < kMaxRanks; ++rr) impl_->route_ready_owner[rr] = 0;
   }
   for (size_t r = 0; r < R; ++r) {
     if (r == owner) continue;
     Impl::Dev& D = impl_->dev[r];
     if (!D.m_ring) {
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device_force(D.id));
       void* p = nullptr;
       const size_t ring_bytes = need_stride * Impl::Dev::kRouteSlots;
       if (hipMalloc(&p, ring_bytes) != hipSuccess) return false;
@@ -9806,18 +10202,46 @@ bool DenseGpu::route_mirror(size_t owner, uint32_t n_expert, uint32_t k) {
       D.m_ring_bytes = ring_bytes;
     }
     if (loan_extra_ranges_enabled() && !D.m_ring_dec) {
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device_force(D.id));
       void* pdec = nullptr;
       if (hipMalloc(&pdec, Impl::Dev::kRouteDecSlotStride * Impl::Dev::kRouteSlots) != hipSuccess)
         return false;
       D.m_ring_dec = pdec;
     }
   }
+  if (aff_fast_memset_p2p_enabled() && impl_->tp.ready && all_ranks_p2p_ok(impl_->dev)) {
+    const size_t flag_bytes =
+        (size_t)kMaxRanks * Impl::Dev::kRouteSlots * sizeof(unsigned long long);
+    for (size_t r = 0; r < R; ++r) {
+      Impl::Dev& Dr = impl_->dev[r];
+      if (!Dr.m_route_fg || !Dr.route_fg_eager_flag || !Dr.route_fg_graph_flag) {
+        AFF_HIP_CHECK(aff_set_device_force(Dr.id));
+        if (!p2p_fg_slab_alloc_dev(Dr, r == 0u, /*need_mk=*/false, /*need_route=*/true,
+                                   /*need_head=*/(r == 0u), nullptr)) {
+          (void)hipGetLastError();
+        }
+      }
+      if (!Dr.route_prod_seq || !Dr.route_cons_seq) {
+        AFF_HIP_CHECK(aff_set_device_force(Dr.id));
+        std::vector<RuntimeAllocItem> seq_items;
+        if (!Dr.route_prod_seq) {
+          seq_items.push_back({reinterpret_cast<void**>(&Dr.route_prod_seq), flag_bytes, true});
+        }
+        if (!Dr.route_cons_seq) {
+          seq_items.push_back({reinterpret_cast<void**>(&Dr.route_cons_seq), flag_bytes, true});
+        }
+        if (!runtime_slab_alloc(Dr, seq_items.data(), seq_items.size(), "route p2p seq slab",
+                                nullptr)) {
+          (void)hipGetLastError();
+        }
+      }
+    }
+  }
   if (impl_->route_slot_stride < need_stride) impl_->route_slot_stride = need_stride;
   for (size_t r = 0; r < R; ++r) {
     Impl::Dev& Dr = impl_->dev[r];
     if (!Dr.ev_route_cons[0]) {
-      AFF_HIP_CHECK(hipSetDevice(Dr.id));
+      AFF_HIP_CHECK(aff_set_device_force(Dr.id));
       for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s) {
         if (!Dr.ev_route_cons[s] &&
             hipEventCreateWithFlags((hipEvent_t*)&Dr.ev_route_cons[s], hipEventDisableTiming) !=
@@ -9827,7 +10251,7 @@ bool DenseGpu::route_mirror(size_t owner, uint32_t n_expert, uint32_t k) {
       }
     }
   }
-  AFF_HIP_CHECK(hipSetDevice(Downer.id));
+  AFF_HIP_CHECK(aff_set_device_force(Downer.id));
   for (uint32_t s = 0; s < Impl::Dev::kRouteSlots; ++s)
     if (!Downer.ev_route[s] &&
         hipEventCreateWithFlags((hipEvent_t*)&Downer.ev_route[s], hipEventDisableTiming) != hipSuccess)
@@ -9852,19 +10276,19 @@ void DenseGpu::route_publish(size_t owner) {
   const bool async_ring = route_async_ring_enabled();
   // Reusing a slot means reusing its ring slot and event across possibly different layer owners, so
   // the record from the previous cycle's owner on that slot has to be done first.
-  if (route_seq_ >= Impl::Dev::kRouteSlots) {
+  if (route_seq_ >= Impl::Dev::kRouteSlots && !impl_->draft_graph_capturing) {
     const size_t prev_owner = impl_->route_owner_slot[slot];
     Impl::Dev& Dprev = impl_->dev[prev_owner < R ? prev_owner : 0u];
-    if (Dprev.ev_route[slot]) {
+    if (impl_->route_has_ev_slot[slot] && Dprev.ev_route[slot]) {
       if (async_ring) {
         if (prev_owner < R && prev_owner != owner) {
           AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, (hipEvent_t)Dprev.ev_route[slot], 0));
         }
       } else {
-        if (Dprev.id != D.id) AFF_HIP_CHECK(hipSetDevice(Dprev.id));
+        if (Dprev.id != D.id) AFF_HIP_CHECK(aff_set_device(Dprev.id));
         AFF_BLOCK_AT(aff::BlockSite::RouteRing,
                      AFF_HIP_CHECK(hipEventSynchronize((hipEvent_t)Dprev.ev_route[slot])));
-        if (Dprev.id != D.id) AFF_HIP_CHECK(hipSetDevice(D.id));
+        if (Dprev.id != D.id) AFF_HIP_CHECK(aff_set_device(D.id));
       }
     }
   }
@@ -9880,14 +10304,30 @@ void DenseGpu::route_publish(size_t owner) {
     if (!D.route_wt_packed) {
       hipLaunchKernelGGL(pack_route_wt_kernel, dim3((nk + 255u) / 256u), dim3(256), 0, D.stream,
                          D.b_rsel, D.b_rwt, nk);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
     peer_woff = live_nk * sizeof(uint32_t);
     copy_bytes = live_nk * (sizeof(uint32_t) + sizeof(float));
   }
   const size_t stride = impl_->route_slot_stride ? impl_->route_slot_stride : D.r_back;
+  bool use_p2p_fg =
+      aff_fast_memset_p2p_enabled() && impl_->tp.ready &&
+      (async_ring || impl_->draft_graph_capturing) &&
+      copy_bytes <= Impl::Dev::kRouteFgSlotStride && (copy_bytes % sizeof(uint32_t)) == 0u;
+  if (use_p2p_fg) {
+    for (size_t r = 0; r < R; ++r) {
+      if (r == owner) continue;
+      const Impl::Dev& Dr = impl_->dev[r];
+      if (!Dr.m_route_fg || !Dr.route_fg_eager_flag || !Dr.route_fg_graph_flag ||
+          !D.route_prod_seq || !Dr.route_cons_seq || !p2p_peer_access_ok(D.id, Dr.id)) {
+        use_p2p_fg = false;
+        break;
+      }
+    }
+  }
   bool use_dec_ring =
-      loan_extra_ranges_enabled() && b_nb_ <= kNarrowTok && copy_bytes <= Impl::Dev::kRouteDecSlotStride;
+      !use_p2p_fg && loan_extra_ranges_enabled() && b_nb_ <= kNarrowTok &&
+      copy_bytes <= Impl::Dev::kRouteDecSlotStride;
   if (use_dec_ring) {
     for (size_t r = 0; r < R; ++r) {
       if (r != owner && !impl_->dev[r].m_ring_dec) {
@@ -9899,28 +10339,44 @@ void DenseGpu::route_publish(size_t owner) {
   for (size_t r = 0; r < R; ++r) {
     if (r == owner) continue;
     Impl::Dev& Dr = impl_->dev[r];
-    if (use_dec_ring ? !Dr.m_ring_dec : !Dr.m_ring) continue;
-    if (async_ring) {
+    if (!use_p2p_fg && (use_dec_ring ? !Dr.m_ring_dec : !Dr.m_ring)) continue;
+    if (!impl_->draft_graph_capturing && async_ring) {
       if (Dr.route_cons_pending && Dr.route_cons_slot == slot && Dr.ev_route_cons[slot]) {
-        AFF_HIP_CHECK(hipSetDevice(Dr.id));
+        AFF_HIP_CHECK(aff_set_device(Dr.id));
         AFF_HIP_CHECK(hipEventRecord((hipEvent_t)Dr.ev_route_cons[slot], Dr.stream));
         Dr.route_cons_recorded[slot] = true;
         Dr.route_cons_pending = false;
-        AFF_HIP_CHECK(hipSetDevice(D.id));
+        AFF_HIP_CHECK(aff_set_device(D.id));
       }
       if (Dr.route_cons_recorded[slot] && Dr.ev_route_cons[slot]) {
         AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, (hipEvent_t)Dr.ev_route_cons[slot], 0));
         Dr.route_cons_recorded[slot] = false;
       }
     }
-    // THIS COSTS NOTHING, so do not replace it with a recompute. Both cards hold the full gate
-    // replica, so each could route independently and skip the crossing entirely. Priced by issuing
-    // this copy TWICE, which is bit-identical (same source, same destination, same stream) and
-    // charges exactly one extra push: the doubled arm sits inside the run-to-run spread, so the
-    // push is free. Recomputing would buy at most that, while putting the two cards back in the
-    // business of deciding something independently — the failure mode the FP8 all-reduce asymmetry
-    // already cost a long hunt to find.
-    if (use_dec_ring) {
+    if (use_p2p_fg) {
+      const uint32_t n_u32 = (uint32_t)(copy_bytes / sizeof(uint32_t));
+      uint32_t* const dst_peer = reinterpret_cast<uint32_t*>(
+          (uint8_t*)Dr.m_route_fg + (size_t)slot * Impl::Dev::kRouteFgSlotStride);
+      if (impl_->draft_graph_capturing) {
+        unsigned long long* const pflag =
+            Dr.route_fg_graph_flag + (size_t)owner * Impl::Dev::kRouteSlots + slot;
+        unsigned long long* const lseq =
+            D.route_prod_seq + (size_t)r * Impl::Dev::kRouteSlots + slot;
+        hipLaunchKernelGGL(p2p_push_bytes_flag_kernel, dim3(1), dim3(64), 0, D.stream,
+                           reinterpret_cast<const uint32_t*>(D.b_rsel), dst_peer, n_u32,
+                           pflag, lseq, 0ull);
+        AFF_HIP_LAUNCH_CHECK();
+      } else {
+        const uint64_t eager_tag = ++impl_->route_fg_eager_seq[owner][r][slot];
+        unsigned long long* const pflag =
+            Dr.route_fg_eager_flag + (size_t)owner * Impl::Dev::kRouteSlots + slot;
+        hipLaunchKernelGGL(p2p_push_bytes_flag_kernel, dim3(1), dim3(64), 0, D.stream,
+                           reinterpret_cast<const uint32_t*>(D.b_rsel), dst_peer, n_u32,
+                           pflag, nullptr, static_cast<unsigned long long>(eager_tag));
+        AFF_HIP_LAUNCH_CHECK();
+        impl_->route_p2p_tag_slot[slot][r] = eager_tag;
+      }
+    } else if (use_dec_ring) {
       AFF_HIP_CHECK(hipMemcpyPeerAsync(
           (uint8_t*)Dr.m_ring_dec + (size_t)slot * Impl::Dev::kRouteDecSlotStride, Dr.id,
           D.b_rsel, D.id, copy_bytes, D.stream));
@@ -9933,8 +10389,15 @@ void DenseGpu::route_publish(size_t owner) {
   impl_->route_owner_slot[slot] = owner;
   impl_->route_woff_slot[slot] = peer_woff;
   impl_->route_dec_slot[slot] = use_dec_ring;
+  impl_->route_p2p_slot[slot] = use_p2p_fg;
+  impl_->route_p2p_graph_slot[slot] = use_p2p_fg && impl_->draft_graph_capturing;
   impl_->last_route_owner = owner;
-  AFF_HIP_CHECK(hipEventRecord((hipEvent_t)D.ev_route[slot], D.stream));
+  if (!use_p2p_fg) {
+    AFF_HIP_CHECK(hipEventRecord((hipEvent_t)D.ev_route[slot], D.stream));
+    impl_->route_has_ev_slot[slot] = !impl_->draft_graph_capturing;
+  } else {
+    impl_->route_has_ev_slot[slot] = false;
+  }
   ++route_seq_;
 }
 
@@ -9959,6 +10422,52 @@ DenseGpu::RouteDev DenseGpu::route_dev(size_t r) const {
   const Impl::Dev& D = impl_->dev[r];
   // The slot the LAST publish used, which is the selection the caller is about to dispatch on.
   const uint32_t slot = (uint32_t)((route_seq_ - 1) % Impl::Dev::kRouteSlots);
+  if (impl_->route_p2p_slot[slot]) {
+    if (r == owner) {
+      R.sel = D.b_rsel_m;
+      R.wt = D.b_rwt_m;
+      R.ready = p2p_route_done_token();
+      return R;
+    }
+    const uint8_t* const base =
+        (const uint8_t*)D.m_route_fg + (size_t)slot * Impl::Dev::kRouteFgSlotStride;
+    R.sel = (const uint32_t*)base;
+    R.wt = (const float*)(base + impl_->route_woff_slot[slot]);
+    if (D.route_cons_waited_seq != route_seq_) {
+      HipDeviceGuard dev_guard(D.id);
+      if (route_async_ring_enabled() && !impl_->route_p2p_graph_slot[slot] &&
+          D.route_cons_pending && D.route_cons_slot != slot && !impl_->draft_graph_capturing &&
+          D.ev_route_cons[D.route_cons_slot]) {
+        const uint32_t ps = D.route_cons_slot;
+        AFF_HIP_CHECK(hipEventRecord((hipEvent_t)D.ev_route_cons[ps], D.stream));
+        D.route_cons_recorded[ps] = true;
+        D.route_cons_pending = false;
+      }
+      if (impl_->route_p2p_graph_slot[slot]) {
+        const unsigned long long* const pflag =
+            D.route_fg_graph_flag + (size_t)owner * Impl::Dev::kRouteSlots + slot;
+        unsigned long long* const cseq =
+            D.route_cons_seq + (size_t)owner * Impl::Dev::kRouteSlots + slot;
+        hipLaunchKernelGGL(p2p_wait_flags_kernel, dim3(1), dim3(1), 0, D.stream, pflag, 1u, cseq,
+                           0ull);
+      } else {
+        const unsigned long long* const pflag =
+            D.route_fg_eager_flag + (size_t)owner * Impl::Dev::kRouteSlots + slot;
+        const unsigned long long eager_tag =
+            static_cast<unsigned long long>(impl_->route_p2p_tag_slot[slot][r]);
+        hipLaunchKernelGGL(p2p_wait_flags_kernel, dim3(1), dim3(1), 0, D.stream, pflag, 1u,
+                           nullptr, eager_tag);
+      }
+      AFF_HIP_LAUNCH_CHECK();
+      D.route_cons_waited_seq = route_seq_;
+    }
+    if (route_async_ring_enabled()) {
+      D.route_cons_slot = slot;
+      D.route_cons_pending = true;
+    }
+    R.ready = p2p_route_done_token();
+    return R;
+  }
   if (r == owner) {
     // Owner rank's producer is the top-k kernel and its consumer is the plan kernel, both on
     // owner's compute stream, so same-stream ordering is the whole guarantee and no ring is needed.
@@ -9973,14 +10482,11 @@ DenseGpu::RouteDev DenseGpu::route_dev(size_t r) const {
     if (route_async_ring_enabled()) {
       if (D.route_cons_pending && D.route_cons_slot != slot && !impl_->draft_graph_capturing &&
           D.ev_route_cons[D.route_cons_slot]) {
-        int prev_dev = -1;
-        const bool had_dev = (hipGetDevice(&prev_dev) == hipSuccess);
-        if (!had_dev || prev_dev != D.id) AFF_HIP_CHECK(hipSetDevice(D.id));
+        HipDeviceGuard dev_guard(D.id);
         const uint32_t ps = D.route_cons_slot;
         AFF_HIP_CHECK(hipEventRecord((hipEvent_t)D.ev_route_cons[ps], D.stream));
         D.route_cons_recorded[ps] = true;
         D.route_cons_pending = false;
-        if (had_dev && prev_dev != D.id) AFF_HIP_CHECK(hipSetDevice(prev_dev));
       }
       D.route_cons_slot = slot;
       D.route_cons_pending = true;
@@ -10015,7 +10521,7 @@ bool DenseGpu::batch_router_hash(int32_t h, uint32_t n_expert, uint64_t n_embd, 
   Impl::Dev& D = impl_->dev[owner];
   if (!D.router[h]) return false;
   impl_->last_route_replicated = false;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   if (!router_scratch(owner, n_expert, k)) return false;
   D.r_k = k;
   // The mirror is latched by whichever router path runs first, and on this model that is a HASH
@@ -10112,7 +10618,7 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
     for (size_t d = 0; d < impl_->dev.size(); ++d) {
       Impl::Dev& D = impl_->dev[d];
       if (!D.router[h]) return false;
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       if (!router_scratch(d, n_expert, k)) return false;
       D.r_k = k;
       const float* dbias = nullptr;
@@ -10129,7 +10635,7 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
       }
       if (resident) {
         if (impl_->draft_graph_capturing || n_expert > D.r_bias_stride) return false;
-        if (D.rres.fit(n_expert, kRingCountBudget)) {
+        if (D.rres.fit(n_expert, kRingCountBudget, D.id)) {
           uint32_t rs = 0;
           uint8_t* const pin = D.rres.claim(&rs);
           AFF_BLOCK_AT(aff::BlockSite::Begin, AFF_HIP_CHECK(D.rres.wait(rs)));
@@ -10162,7 +10668,7 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
   Impl::Dev& D = impl_->dev[owner];
   if (!D.router[h]) return false;
   impl_->last_route_replicated = false;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
 
   if (!router_scratch(owner, n_expert, k)) return false;
   D.r_k = k;
@@ -10191,6 +10697,7 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
     if (n_expert > D.r_bias_stride) return false;
     float* const slot = D.b_rbias + (size_t)h * D.r_bias_stride;
     if (D.rbias_src[(size_t)h] != bias) {
+      if (impl_->draft_graph_capturing) return false;
       AFF_HIP_CHECK(hipMemcpyAsync(slot, bias, n_expert * sizeof(float), hipMemcpyHostToDevice,
                                    D.stream));
       D.rbias_src[(size_t)h] = bias;             // ordered on D.stream against the top-k below
@@ -10198,8 +10705,8 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
     dbias = slot;
   }
   if (resident) {
-    if (n_expert > D.r_bias_stride) return false;
-    if (D.rres.fit(n_expert, kRingCountBudget)) {
+    if (impl_->draft_graph_capturing || n_expert > D.r_bias_stride) return false;
+    if (D.rres.fit(n_expert, kRingCountBudget, D.id)) {
       uint32_t rs = 0;
       uint8_t* const pin = D.rres.claim(&rs);
       AFF_BLOCK_AT(aff::BlockSite::Begin, AFF_HIP_CHECK(D.rres.wait(rs)));
@@ -10300,7 +10807,8 @@ bool DenseGpu::batch_shexp(int32_t hg, int32_t hu, int32_t hd, uint64_t hidden, 
   if (g_is_blk && !ensure_by((uint32_t)(shexp_off + 2ull * max_li))) return false;
   const bool overlap_shexp = overlap_shexp_enabled();
   const bool preserve_q8 = shexp_preserve_q8_enabled();
-  const bool want_overlap = overlap_shexp && !impl_->draft_graph_capturing;
+  const bool want_overlap =
+      overlap_shexp && (!impl_->draft_graph_capturing || dspark_hip_graph_v2_enabled());
 
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
@@ -10317,7 +10825,7 @@ bool DenseGpu::batch_shexp(int32_t hg, int32_t hu, int32_t hd, uint64_t hidden, 
                                (size_t)li * b_nb_ * sizeof(float));
       }
     }
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     batch_shexp_join(d);
 
     auto pick_sw_scratch = [&](bool for_overlap, uint8_t** out_q8, float** out_qs) -> bool {
@@ -10469,7 +10977,7 @@ bool DenseGpu::batch_block_add(const float* src, uint32_t n_embd) {
     D.check_by_loan_write("batch_block_add(b_emb)", 0, D.b_emb,
                           (size_t)b_nb_ * n_embd * sizeof(float));
   }
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   AFF_HIP_CHECK(hipMemsetAsync(D.b_emb, 0, (size_t)b_nb_ * n_embd * sizeof(float), D.stream));
   AFF_HIP_CHECK(hipMemcpyAsync(D.b_emb, src, (size_t)b_live_ * n_embd * sizeof(float),
                                hipMemcpyHostToDevice, D.stream));
@@ -10535,7 +11043,7 @@ bool DenseGpu::batch_block_reduce(uint32_t n_embd) {
   // Post-reduce, so it is the one value every card holds and therefore the one thing comparable
   // between two RANK COUNTS. The partials before it are each a different share and always differ.
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
-    AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));   // reduce() left the last rank's device current
+    AFF_HIP_CHECK(aff_set_device(impl_->dev[d].id));   // reduce() left the last rank's device current
     if (!impl_->draft_graph_capturing) {
       xrank_trace((uint32_t)d, "blk", impl_->dev[d].b_block,
                   (size_t)n_embd * b_nb_ * sizeof(float), impl_->dev[d].stream);
@@ -10553,7 +11061,7 @@ bool DenseGpu::batch_hc_read(uint32_t b, float* dst, uint32_t n_embd, uint32_t n
   if (!b_nb_) return false;
   if (!ensure_single_arena(*impl_, 0)) return false;
   Impl::Dev& D = impl_->dev[0];                       // replicated
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   const uint32_t n = n_embd * n_hc;
   batch_column_bf16_hip(D.b_hc, D.d_g, n, b_nb_, b, D.stream);
   AFF_HIP_CHECK(hipMemcpyAsync(D.h_y, D.d_g, (size_t)n * sizeof(float), hipMemcpyDeviceToHost,
@@ -10569,7 +11077,7 @@ bool DenseGpu::batch_hc_read_pre(uint32_t b, float* dst, uint32_t n_hc) {
   Impl::Dev& D = impl_->dev[0];
   const float* const pre_last = shift_pre_ ? D.b_pre_prev : D.b_pre;
   if (!pre_last) return false;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   batch_column_f32_hip(pre_last, D.d_g, n_hc, b_nb_, b, D.stream);
   AFF_HIP_CHECK(hipMemcpyAsync(D.h_y, D.d_g, (size_t)n_hc * sizeof(float), hipMemcpyDeviceToHost,
                                D.stream));
@@ -10603,7 +11111,7 @@ bool DenseGpu::batch_hc_tap(uint32_t slot, uint32_t n_taps, uint32_t b_lo, uint3
   const size_t want = (size_t)rows_cap * stride * sizeof(float);
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     // Grown, never shrunk: `rows_cap` is `sliding` for the prompt's tail and B+1 for every block
     // after it, so one allocation on the first chunk serves the whole run.
     if (!D.ensure_tap_slot(slot_, n_slots_, want)) return false;
@@ -10634,7 +11142,7 @@ bool DenseGpu::batch_hc_post_tap(bool has_control, uint32_t slot, uint32_t n_tap
   const size_t want = (size_t)rows_cap * stride * sizeof(float);
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     batch_shexp_join(d);
     if (!impl_->draft_graph_capturing && D.route_cons_pending &&
         D.ev_route_cons[D.route_cons_slot]) {
@@ -10654,7 +11162,7 @@ bool DenseGpu::batch_hc_post_tap(bool has_control, uint32_t slot, uint32_t n_tap
   if (!ar_fits && try_tp_ar_fp8_hc_expand(/*has_control=*/true, n_embd, n_hc)) {
     for (size_t d = 0; d < 2; ++d) {
       Impl::Dev& D = impl_->dev[d];
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       batch_hc_tap_hip(D.b_hc, D.b_tap_s[slot_], n_embd, n_hc, b_nb_, b_lo, n_keep, row0,
                        rows_cap, (uint32_t)stride, slot * n_embd, D.stream);
     }
@@ -10665,7 +11173,7 @@ bool DenseGpu::batch_hc_post_tap(bool has_control, uint32_t slot, uint32_t n_tap
     for (size_t d = 0; d < impl_->dev.size(); ++d) p[d] = impl_->dev[d].b_block;
     reduce(p, p, (uint64_t)b_ar_pending_ * b_nb_);
     for (size_t d = 0; d < impl_->dev.size(); ++d) {
-      AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+      AFF_HIP_CHECK(aff_set_device(impl_->dev[d].id));
       if (!impl_->draft_graph_capturing) {
         xrank_trace((uint32_t)d, "blk", impl_->dev[d].b_block,
                     (size_t)b_ar_pending_ * b_nb_ * sizeof(float), impl_->dev[d].stream);
@@ -10714,10 +11222,12 @@ bool DenseGpu::batch_hc_post_tap(bool has_control, uint32_t slot, uint32_t n_tap
       if (pf_b0 > 0u || pf_b1 > 0u) pf_blocks = prefetch_blocks_cfg();
     }
     uint32_t npart = 0u;
-    if (!tp_ar_batch_hc_expand(impl_->tp, out_p, blk_p, hc_p, post_p, comb_p, n_embd, n_hc,
-                               b_nb_, b_live_, /*has_control=*/true, /*zb=*/1, tap_p, b_lo, n_keep,
-                               row0, rows_cap, (uint32_t)stride, slot * n_embd, pre_p, cur_p,
-                               part_p, &npart, pf_p0, pf_b0, pf_p1, pf_b1, pf_blocks))
+    const bool tp_hc_ok = tp_ar_batch_hc_expand(
+        impl_->tp, out_p, blk_p, hc_p, post_p, comb_p, n_embd, n_hc, b_nb_, b_live_,
+        /*has_control=*/true, /*zb=*/1, tap_p, b_lo, n_keep, row0, rows_cap, (uint32_t)stride,
+        slot * n_embd, pre_p, cur_p, part_p, &npart, pf_p0, pf_b0, pf_p1, pf_b1, pf_blocks);
+    aff_invalidate_tls_device();
+    if (!tp_hc_ok)
       return false;
     for (size_t d = 0; d < 2; ++d) {
       Impl::Dev& D = impl_->dev[d];
@@ -10732,7 +11242,7 @@ bool DenseGpu::batch_hc_post_tap(bool has_control, uint32_t slot, uint32_t n_tap
     Impl::Dev& D = impl_->dev[d];
     D.b_ar_precollapsed = false;
     D.b_ar_npart = 0;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     uint16_t* const out_hc = D.b_hc_next ? D.b_hc_next : D.b_hc;
     batch_hc_expand_hip(out_hc, D.b_block, D.b_hc, D.b_post, D.b_comb, n_embd, n_hc, b_nb_,
                         /*zb=*/1, D.stream, D.b_tap_s[slot_], b_lo, n_keep, row0, rows_cap,
@@ -10769,6 +11279,7 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
                                        bool head_sample_site, uint32_t* ids) {
   if (!b_nb_ || !n || !ids || h < 0 || (size_t)h >= ent_.size()) return false;
   if (n > b_live_ || b_nb_ > kNarrowTok || vocab > b_vocab_) return false;
+  aff_invalidate_tls_device();
   const Entry& e = ent_[h];
   if (e.split == Split::Col || e.cols != n_embd) return false;
   const size_t R = impl_->dev.size();
@@ -10784,6 +11295,35 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
     covered += band[d];
   }
   if (require_full_vocab && covered != vocab) return false;
+  uint32_t staged = 0;
+  uint32_t peer_slot[kMaxRanks] = {};
+  for (size_t d = 1; d < R; ++d) {
+    if (band[d]) peer_slot[d] = staged++;
+  }
+  const size_t plane = 2u * (size_t)b_nb_;
+  const size_t fg_bytes =
+      std::max<size_t>(4096u, (kMaxRanks - 1u) * 2u * kNarrowTok * sizeof(float));
+  bool use_p2p_head =
+      (R > 1u) && (staged > 0u) && (b_nb_ <= kNarrowTok) &&
+      ((size_t)staged * plane * sizeof(float) <= fg_bytes) &&
+      aff_fast_memset_p2p_enabled() && impl_->tp.ready &&
+      !impl_->draft_graph_capturing;
+  for (size_t d = 1; d < R && use_p2p_head; ++d) {
+    if (band[d] && !p2p_peer_access_ok(impl_->dev[d].id, impl_->dev[0].id)) use_p2p_head = false;
+  }
+  if (use_p2p_head) {
+    Impl::Dev& D0 = impl_->dev[0];
+    if (!D0.b_apeer_fg || !D0.b_amx_fg_flag) {
+      AFF_HIP_CHECK(aff_set_device_force(D0.id));
+      if (!p2p_fg_slab_alloc_dev(D0, /*is_rank0=*/true, /*need_mk=*/false, /*need_route=*/false,
+                                 /*need_head=*/true, nullptr) ||
+          !D0.b_apeer_fg || !D0.b_amx_fg_flag) {
+        (void)hipGetLastError();
+        use_p2p_head = false;
+      }
+    }
+  }
+  const uint64_t head_tag = use_p2p_head ? ++impl_->head_p2p_seq : 0ull;
   const bool has_rep = pen_all && n_pen && (repeat_penalty > 0.0f) && (repeat_penalty != 1.0f);
   const bool has_dry = dry_all && n_dry && (dry_delta > 0.0f);
   static auto launch_w4_head = [](const uint8_t* w4, const uint16_t* sc, const float* x_tm,
@@ -10803,7 +11343,7 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
     Impl::Dev& D = impl_->dev[d];
     if (!D.b_head || !D.b_amx || !D.b_apeer || !D.b_hids || !D.h_hids || !D.ev_amx) return false;
     if ((has_rep || has_dry) && (!D.b_pen || !D.h_pen)) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const bool lmhead_int4 = lmhead_int4_enabled();
     const bool use_fp8 = !lmhead_int4 && !e.sh[d].data && e.sh[d].fp8_data &&
                          e.sh[d].fp8_scales && (n_embd % 256) == 0;
@@ -10925,9 +11465,21 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
     }
     batch_argmax_hip(D.b_head, D.b_amx, (uint32_t)nr, b_nb_, n, (uint32_t)r0, D.stream,
                      mx ? 1 : 0);
-    // The instant this card's plane exists. Rank 0's stream waits on rank 1's record; nothing waits
-    // on rank 0's, and it costs one event record a block to have it.
-    AFF_HIP_CHECK(hipEventRecord(D.ev_amx, D.stream));
+    // The instant this card's plane exists. Rank 0 waits either on P2P finegrained flag or peer event.
+    if (use_p2p_head) {
+      if (d > 0u) {
+        Impl::Dev& D0 = impl_->dev[0];
+        uint32_t* const dst_peer =
+            reinterpret_cast<uint32_t*>(D0.b_apeer_fg + peer_slot[d] * plane);
+        unsigned long long* const pflag = D0.b_amx_fg_flag + peer_slot[d];
+        hipLaunchKernelGGL(p2p_push_bytes_flag_kernel, dim3(1), dim3(64), 0, D.stream,
+                           reinterpret_cast<const uint32_t*>(D.b_amx), dst_peer, (uint32_t)plane,
+                           pflag, nullptr, static_cast<unsigned long long>(head_tag));
+        AFF_HIP_LAUNCH_CHECK();
+      }
+    } else {
+      AFF_HIP_CHECK(hipEventRecord(D.ev_amx, D.stream));
+    }
   }
   // ---- THE CROSS-CARD COMBINE, ON THE CARD -----------------------------------------------------
   {
@@ -10935,21 +11487,30 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
     for (size_t d = 0; d < R; ++d) nband += band[d] ? 1 : 0;
     if (!nband) return false;                             // no card owns any of the vocabulary
     Impl::Dev& D = impl_->dev[0];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
-    const size_t plane = 2u * (size_t)b_nb_;
-    uint32_t staged = 0;
-    for (size_t d = 1; d < R; ++d) {
-      if (!band[d]) continue;
-      Impl::Dev& P = impl_->dev[d];
-      AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, P.ev_amx, 0));
-      AFF_HIP_CHECK(hipMemcpyPeerAsync(D.b_apeer + staged * plane, D.id, P.b_amx, P.id,
-                                       plane * sizeof(float), D.stream));
-      ++staged;
+    AFF_HIP_CHECK(aff_set_device(D.id));
+    if (use_p2p_head) {
+      hipLaunchKernelGGL(p2p_wait_flags_kernel, dim3(1), dim3(1), 0, D.stream, D.b_amx_fg_flag,
+                         staged, nullptr, static_cast<unsigned long long>(head_tag));
+      AFF_HIP_LAUNCH_CHECK();
+      const float* const own = band[0] ? D.b_amx : D.b_apeer_fg;
+      const float* const peers = band[0] ? D.b_apeer_fg : (D.b_apeer_fg + plane);
+      const uint32_t npeer = band[0] ? staged : (staged - 1u);
+      batch_head_combine_hip(own, peers, npeer, D.b_hids, n, b_nb_, D.stream);
+    } else {
+      uint32_t cp_staged = 0;
+      for (size_t d = 1; d < R; ++d) {
+        if (!band[d]) continue;
+        Impl::Dev& P = impl_->dev[d];
+        AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, P.ev_amx, 0));
+        AFF_HIP_CHECK(hipMemcpyPeerAsync(D.b_apeer + cp_staged * plane, D.id, P.b_amx, P.id,
+                                         plane * sizeof(float), D.stream));
+        ++cp_staged;
+      }
+      const float* const own = band[0] ? D.b_amx : D.b_apeer;
+      const float* const peers = band[0] ? D.b_apeer : D.b_apeer + plane;
+      const uint32_t npeer = band[0] ? cp_staged : cp_staged - 1;
+      batch_head_combine_hip(own, peers, npeer, D.b_hids, n, b_nb_, D.stream);
     }
-    const float* const own = band[0] ? D.b_amx : D.b_apeer;
-    const float* const peers = band[0] ? D.b_apeer : D.b_apeer + plane;
-    const uint32_t npeer = band[0] ? staged : staged - 1;
-    batch_head_combine_hip(own, peers, npeer, D.b_hids, n, b_nb_, D.stream);
     AFF_HIP_CHECK(hipMemcpyAsync(D.h_hids, D.b_hids, (size_t)n * sizeof(uint32_t),
                                  hipMemcpyDeviceToHost, D.stream));
     if (head_sample_site) {
@@ -10984,6 +11545,7 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
   const Entry& e = ent_[h];
   if (e.split == Split::Col) return no("the head is Col-split; it must be Row or Rep");
   if (e.cols != n_embd) return no("the head's column count is not n_embd");
+  aff_invalidate_tls_device();
   const size_t R = impl_->dev.size();
 
   // Deduplicate repetition window once across [0, vocab) so greedy local and full sampling apply
@@ -11080,7 +11642,7 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!D.b_head) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     const bool lmhead_int4 = lmhead_int4_enabled();
     const bool use_fp8 = !lmhead_int4 && !e.sh[d].data && e.sh[d].fp8_data &&
                          e.sh[d].fp8_scales && (n_embd % 256) == 0;
@@ -11160,7 +11722,7 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
                            dim3(((uint32_t)nr + 255u) / 256u, n), dim3(256), 0, D.stream,
                            D.b_head + (size_t)r0 * b_nb_, peer_src[d], (uint32_t)nr, b_nb_);
       }
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
     if (d > 0 && D.ev_amx) AFF_HIP_CHECK(hipEventRecord(D.ev_amx, D.stream));
   }
@@ -11168,13 +11730,13 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
     return no("the cards' bands do not tile the vocabulary");
 
   // Gather every other card's band onto card 0 asynchronously, ordered by each peer's ev_amx.
-  AFF_HIP_CHECK(hipSetDevice(D0.id));
+  AFF_HIP_CHECK(aff_set_device(D0.id));
   if (pack_tm && !r0_tm_direct && nr_band[0]) {
     hipLaunchKernelGGL(head_unpack_tm_kernel,
                        dim3(((uint32_t)nr_band[0] + 255u) / 256u, n), dim3(256), 0, D0.stream,
                        D0.b_head + (size_t)r0_band[0] * b_nb_, D0.b_q, (uint32_t)nr_band[0], b_nb_,
                        (uint32_t)r0_band[0], (uint32_t)vocab);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
   }
   for (size_t d = 1; d < R; ++d) {
     const uint64_t r0 = r0_band[d], nr = nr_band[d];
@@ -11205,39 +11767,60 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
                            D0.b_head + (size_t)r0 * b_nb_, D0.b_q, (uint32_t)nr, 1u,
                            (uint32_t)r0, (uint32_t)vocab);
       }
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
     }
   }
   float* const logits_plane = pack_tm ? D0.b_q : D0.b_head;
   const uint32_t smp_row_stride = pack_tm ? 1u : b_nb_;
   const uint32_t smp_col_stride = pack_tm ? (uint32_t)vocab : 1u;
 
-  struct SmpCtrlBuf {
-    uint32_t query[kNarrowTok];
-    float u[2u * kNarrowTok];
-    uint32_t tail[2u * kPenaltyCap];
-  };
-  if (!smp_cap_ || smp_cap_ < n) {
-    if (smp_slab_) {
-      (void)hipFree(smp_slab_);
-      smp_slab_ = nullptr;
-      smp_ctrl_ = nullptr;
-      smp_out_ = nullptr;
-    } else {
-      for (void** p : {(void**)&smp_ctrl_, (void**)&smp_out_})
-        if (*p) { (void)hipFree(*p); *p = nullptr; }
-    }
-    for (void** p : {(void**)&smp_h_ctrl_, (void**)&smp_h_out_})
-      if (*p) { (void)hipHostFree(*p); *p = nullptr; }
+  const bool want_uva_smp = aff_direct_signal_drain_enabled() && !impl_->draft_graph_capturing;
+  if (!smp_cap_ || smp_cap_ < n || smp_uva_mapped_ != want_uva_smp) {
+    AFF_HIP_CHECK(aff_set_device_force(D0.id));
+    release_sampler_staging();
     const size_t ctrl_b = align_up_sz(sizeof(SmpCtrlBuf), 256u);
     const size_t out_b = (size_t)kNarrowTok * sizeof(SpecDraw);
-    if (hipMalloc(&smp_slab_, ctrl_b + out_b) != hipSuccess) return false;
-    smp_ctrl_ = smp_slab_;
-    smp_out_ = static_cast<uint8_t*>(smp_slab_) + ctrl_b;
-    if (hipHostMalloc(&smp_h_ctrl_, sizeof(SmpCtrlBuf), hipHostMallocDefault) != hipSuccess)
-      return false;
-    if (hipHostMalloc(&smp_h_out_, out_b, hipHostMallocDefault) != hipSuccess)
-      return false;
+    bool uva_ok = false;
+    if (want_uva_smp) {
+      if (impl_->coherent_host_ctrl && impl_->coherent_dev_ctrl &&
+          impl_->coherent_host_out && impl_->coherent_dev_out) {
+        smp_h_ctrl_ = impl_->coherent_host_ctrl;
+        smp_ctrl_ = impl_->coherent_dev_ctrl;
+        smp_h_out_ = impl_->coherent_host_out;
+        smp_out_ = impl_->coherent_dev_out;
+        smp_uva_mapped_ = true;
+        smp_uva_owns_alloc_ = false;
+        uva_ok = true;
+      } else {
+        const size_t total_uva = align_up_sz(ctrl_b + out_b, 4096u);
+        void* h_base = nullptr;
+        void* d_base = nullptr;
+        const unsigned flags = hipHostMallocMapped | hipHostMallocCoherent | hipHostMallocPortable;
+        if (hipHostMalloc(&h_base, total_uva, flags) == hipSuccess && h_base &&
+            hipHostGetDevicePointer(&d_base, h_base, 0) == hipSuccess && d_base) {
+          smp_h_ctrl_ = h_base;
+          smp_h_out_ = static_cast<uint8_t*>(h_base) + ctrl_b;
+          smp_ctrl_ = d_base;
+          smp_out_ = static_cast<uint8_t*>(d_base) + ctrl_b;
+          smp_uva_mapped_ = true;
+          smp_uva_owns_alloc_ = true;
+          uva_ok = true;
+        } else {
+          (void)hipGetLastError();
+          if (h_base) (void)hipHostFree(h_base);
+        }
+      }
+    }
+    if (!uva_ok) {
+      if (hipMalloc(&smp_slab_, ctrl_b + out_b) != hipSuccess) return false;
+      smp_ctrl_ = smp_slab_;
+      smp_out_ = static_cast<uint8_t*>(smp_slab_) + ctrl_b;
+      if (hipHostMalloc(&smp_h_ctrl_, sizeof(SmpCtrlBuf), hipHostMallocDefault) != hipSuccess ||
+          hipHostMalloc(&smp_h_out_, out_b, hipHostMallocDefault) != hipSuccess) {
+        release_sampler_staging();
+        return false;
+      }
+    }
     smp_cap_ = kNarrowTok;
   }
   auto* const h_ctrl = reinterpret_cast<SmpCtrlBuf*>(smp_h_ctrl_);
@@ -11246,9 +11829,14 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
   std::memcpy(h_ctrl->u, u, (size_t)2u * n * sizeof(float));
   if (n_pen) std::memcpy(h_ctrl->tail, pen_all, (size_t)n_pen * sizeof(uint32_t));
   if (n_dry) std::memcpy(h_ctrl->tail + n_pen, dry_src, (size_t)n_dry * sizeof(uint32_t));
-  const size_t tail_off = (size_t)((const uint8_t*)h_ctrl->tail - (const uint8_t*)h_ctrl);
-  const size_t ctrl_bytes = tail_off + (size_t)(n_pen + n_dry) * sizeof(uint32_t);
-  AFF_HIP_CHECK(hipMemcpyAsync(smp_ctrl_, smp_h_ctrl_, ctrl_bytes, hipMemcpyHostToDevice, D0.stream));
+  if (!smp_uva_mapped_) {
+    const size_t tail_off = (size_t)((const uint8_t*)h_ctrl->tail - (const uint8_t*)h_ctrl);
+    const size_t ctrl_bytes = tail_off + (size_t)(n_pen + n_dry) * sizeof(uint32_t);
+    AFF_HIP_CHECK(hipMemcpyAsync(smp_ctrl_, smp_h_ctrl_, ctrl_bytes, hipMemcpyHostToDevice,
+                                 D0.stream));
+  } else {
+    std::atomic_thread_fence(std::memory_order_release);
+  }
   if (n_pen || n_dry) {
     if (!apply_penalties_hip(logits_plane, (uint32_t)vocab, n, smp_row_stride, smp_col_stride,
                              d_ctrl->tail, n_pen, repeat_penalty, d_ctrl->tail + n_pen, n_dry,
@@ -11260,8 +11848,10 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
   if (!batch_sample_hip(logits_plane, (uint32_t)vocab, n, smp_row_stride, smp_col_stride,
                         d_ctrl->query, d_ctrl->u, sp, (SpecDraw*)smp_out_, D0.stream))
     return no("batch_sample_hip refused the plane");
-  AFF_HIP_CHECK(hipMemcpyAsync(smp_h_out_, smp_out_, (size_t)n * sizeof(SpecDraw),
-                               hipMemcpyDeviceToHost, D0.stream));
+  if (!smp_uva_mapped_) {
+    AFF_HIP_CHECK(hipMemcpyAsync(smp_h_out_, smp_out_, (size_t)n * sizeof(SpecDraw),
+                                 hipMemcpyDeviceToHost, D0.stream));
+  }
   AFF_DRAIN_AT(D0, aff::BlockSite::HeadSample);
   const SpecDraw* host = (const SpecDraw*)smp_h_out_;
   for (uint32_t i = 0; i < n; ++i)
@@ -11285,6 +11875,7 @@ bool DenseGpu::batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t
                                    uint32_t n_hc, float hc_eps, float rms_eps,
                                    float* logits_out) {
   if (!impl_ || !b_nb_ || tok_idx >= b_live_ || !logits_out) return false;
+  aff_invalidate_tls_device();
   if (head < 0 || (size_t)head >= ent_.size()) return false;
   if (nw < 0 || (size_t)nw >= n_vec_) return false;
   if (!n_hc || n_hc > 8u || !n_embd || !vocab) return false;
@@ -11349,7 +11940,7 @@ bool DenseGpu::batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t
     if (!dst) return false;
     head_dsts[d] = dst;
     if (D.h_last_head_cap < nr[d]) {
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       if (D.h_last_head) {
         (void)hipHostFree(D.h_last_head);
         D.h_last_head = nullptr;
@@ -11367,7 +11958,7 @@ bool DenseGpu::batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t
     if (!nr[d]) continue;
     Impl::Dev& D = impl_->dev[d];
     float* const head_dst = head_dsts[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (b_nb_ <= kNarrowTok) {
       D.check_by_loan_write("batch_last_tok_head(b_emb)", d, D.b_emb,
                             (size_t)n_embd * sizeof(float));
@@ -11391,7 +11982,7 @@ bool DenseGpu::batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t
                        shift_pre_ ? nullptr : D.vec[sv], shift_pre_ ? nullptr : D.vec[bv],
                        D.vec[nw], D.b_emb, (uint32_t)n_embd, n_hc, b_nb_, tok_idx, hc_eps,
                        rms_eps);
-    AFF_HIP_CHECK(hipGetLastError());
+    AFF_HIP_LAUNCH_CHECK();
 
     const uint64_t off = r0[d] - H.sh[d].row0;
     const bool use_fp8 = !lmhead_int4 && !H.sh[d].data && H.sh[d].fp8_data &&
@@ -11436,7 +12027,7 @@ bool DenseGpu::batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t
   for (size_t d = 0; d < n_run; ++d) {
     if (!nr[d]) continue;
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     AFF_DRAIN_AT(D, aff::BlockSite::Head);
     std::memcpy(logits_out + r0[d], D.h_last_head, (size_t)nr[d] * sizeof(float));
   }
@@ -11510,7 +12101,7 @@ bool DenseGpu::draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t col
   draft_seed_dm_in_by_ = wide;
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     float* const dx_buf = wide ? D.b_q : D.b_dx;
     float* const dm_buf = wide ? D.b_y : D.b_dm;
     const float* const tap_src = D.b_tap_s[slot_] + (size_t)tap_row0 * cols;
@@ -11531,7 +12122,7 @@ bool DenseGpu::draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t col
                          dim3((scols + 31u) / 32u, (nb + 31u) / 32u), dim3(256),
                          0, D.stream, tap_src, dx_buf, n, nb, scols, col0,
                          (uint32_t)cols);
-      AFF_HIP_CHECK(hipGetLastError());
+      AFF_HIP_LAUNCH_CHECK();
       batch_gemm_ent(d, h, dx_buf, dm_buf, rows, scols);
     }
   }
@@ -11545,32 +12136,34 @@ bool DenseGpu::draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t col
         Impl::Dev& D = impl_->dev[d];
         float* const dx_buf = wide ? D.b_q : D.b_dx;
         float* const dm_buf = wide ? D.b_y : D.b_dm;
-        AFF_HIP_CHECK(hipSetDevice(D.id));
+        AFF_HIP_CHECK(aff_set_device(D.id));
         hipLaunchKernelGGL(draft_pack_f4_kernel, dim3((n_vec4 + 255u) / 256u), dim3(256), 0,
                            D.stream, dm_buf, dx_buf, n_vec4, row_vec4, nb >> 2);
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
         dx_p[d] = dx_buf;
       }
       tp_all_reduce(impl_->tp, dx_p, dx_p, (size_t)rows * n_ar, TpReduce::Exact);
+      aff_invalidate_tls_device();
       for (size_t d = 0; d < R; ++d) {
         Impl::Dev& D = impl_->dev[d];
         float* const dx_buf = wide ? D.b_q : D.b_dx;
         float* const dm_buf = wide ? D.b_y : D.b_dm;
-        AFF_HIP_CHECK(hipSetDevice(D.id));
+        AFF_HIP_CHECK(aff_set_device(D.id));
         hipLaunchKernelGGL(draft_scatter_f4_kernel, dim3((n_vec4 + 255u) / 256u), dim3(256), 0,
                            D.stream, dx_buf, dm_buf, n_vec4, row_vec4, nb >> 2);
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
       }
     } else {
       float* dm_p[kMaxRanks]{};
       for (size_t d = 0; d < R; ++d) dm_p[d] = wide ? impl_->dev[d].b_y : impl_->dev[d].b_dm;
       tp_all_reduce(impl_->tp, dm_p, dm_p, (size_t)rows * nb, TpReduce::Exact);
+      aff_invalidate_tls_device();
     }
   }
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     float* const dm_buf = wide ? D.b_y : D.b_dm;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     batch_rms_norm_hip(dm_buf, D.vec[norm_w], nullptr, dm_buf, (uint32_t)rows, nb, eps,
                        D.stream);
   }
@@ -11593,7 +12186,7 @@ uint64_t DenseGpu::kv_hash_debug(uint32_t layer) {
     return 0;
   const size_t n = std::min<size_t>((size_t)a_ring_ * kv_row_bytes(a_dt_, a_width_, a_rot_), 4u*1024u*1024u);
   std::vector<uint8_t> h(n);
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   AFF_HIP_CHECK(hipMemcpy(h.data(), D.a_raw_s[slot_][layer], n, hipMemcpyDeviceToHost));
   uint64_t v = 1469598103934665603ull;
   for (size_t i = 0; i < n; ++i) { v ^= h[i]; v *= 1099511628211ull; }
@@ -11601,12 +12194,15 @@ uint64_t DenseGpu::kv_hash_debug(uint32_t layer) {
 }
 
 void DenseGpu::tp_reset_seq() {
-  if (impl_ && impl_->tp.ready) aff::tp_reset_seq(impl_->tp);
+  if (impl_ && impl_->tp.ready) {
+    aff::tp_reset_seq(impl_->tp);
+    aff_invalidate_tls_device();
+  }
 }
 
 void DenseGpu::sync_devices() {
   if (!impl_) return;
-  for (auto& D : impl_->dev) { AFF_HIP_CHECK(hipSetDevice(D.id)); AFF_HIP_CHECK(hipDeviceSynchronize()); }
+  for (auto& D : impl_->dev) { AFF_HIP_CHECK(aff_set_device_force(D.id)); AFF_HIP_CHECK(hipDeviceSynchronize()); }
 }
 
 bool DenseGpu::set_slot(uint32_t s) {
@@ -11625,7 +12221,7 @@ uint64_t DenseGpu::tap_hash_debug() {
   if (slot_ >= D.b_tap_s.size() || !D.b_tap_s[slot_] || !D.tap_bytes_s[slot_]) return 0;
   const size_t n = std::min<size_t>(D.tap_bytes_s[slot_], 4u*1024u*1024u);
   std::vector<uint8_t> h(n);
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device_force(D.id));
   AFF_HIP_CHECK(hipMemcpy(h.data(), D.b_tap_s[slot_], n, hipMemcpyDeviceToHost));
   uint64_t v = 1469598103934665603ull;
   for (size_t i = 0; i < n; ++i) { v ^= h[i]; v *= 1099511628211ull; }
@@ -11668,7 +12264,7 @@ bool DenseGpu::draft_kv(uint32_t layer, int32_t kv, int32_t kvnorm, uint32_t n, 
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
     float* const dm_buf = wide ? D.b_y : D.b_dm;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     // Still the bf16 kernel, which dequants this E4M3 weight through an LDS LUT and so runs the
     // matrix core at half rate on operands that are already fp8. W8A8 here is flat on ms a cycle and
     // it MOVES THE EMITTED TEXT — acceptance rose sharply but the speculative output stopped
@@ -11720,7 +12316,7 @@ bool DenseGpu::draft_attend(uint32_t layer, uint32_t n, uint32_t pos0, uint32_t 
       draft_flash && a_dt_ == KvDtype::FP8R && a_width_ == kFlashWidth && (a_hpr_ % 16u) == 0u;
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (use_flash) {
       if (b_nb_ <= kNarrowTok && D.fsplit.o && a_hpr_ && D.fsplit.slots && D.fsplit.tok_cap) {
         D.check_by_loan_write("draft_attend(fsplit.o)", d, D.fsplit.o,
@@ -11767,7 +12363,7 @@ bool DenseGpu::collapse_pre(int32_t nw, uint32_t n_embd, uint32_t n_hc, float hc
     Impl::Dev& D = impl_->dev[d];
     const float* const pre_last = shift_pre_ ? D.b_pre_prev : D.b_pre;
     if (!D.b_hc || !pre_last || !D.b_cur || !D.b_norm || !D.b_hcp || !D.b_emb) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (all_precollapsed) {
       batch_hc_head_norm_only_hip(D.b_cur, D.vec[nw], D.b_norm, D.b_emb, D.b_hcp, n_embd, b_nb_,
                                   D.b_ar_npart, rms_eps, D.stream);
@@ -11797,7 +12393,7 @@ bool DenseGpu::draft_collapse(int32_t fn, int32_t sv, int32_t bv, int32_t nw, ui
   for (size_t d = 0; d < impl_->dev.size(); ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!D.b_hc || !D.b_mix || !D.b_cur || !D.b_norm || !D.b_hcp) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (!batch_gemm_bf16x_live_hip(F.quant, F.sh[d].data, F.sh[d].scales, D.b_hc, D.b_mix, n_hc,
                                    (uint32_t)((uint64_t)n_embd * n_hc), b_nb_, b_live_, D.stream))
       return false;
@@ -11842,6 +12438,7 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
   if (W1.split != Split::Rep || (W2.split != Split::Row && W2.split != Split::Rep)) return false;
   if (W1.cols != rank || W2.cols != rank || W1.quant != AFF_BF16 || W2.quant != AFF_BF16)
     return false;
+  if (x) aff_invalidate_tls_device();
   const size_t R = impl_->dev.size();
   b_nb_ = kNarrowTok; b_live_ = n;
   uint64_t r0[kMaxRanks] = {0}, nr[kMaxRanks] = {0};
@@ -11852,7 +12449,7 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!D.b_head || !D.b_amx || !D.b_mbest) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (x) {
       AFF_HIP_CHECK(hipMemsetAsync(D.b_emb, 0, (size_t)n_embd * kNarrowTok * sizeof(float),
                                    D.stream));
@@ -11971,8 +12568,8 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
     if (!D.b_ids || !D.b_mpeer) return false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
     if (want_prune && nr[d]) {
+      AFF_HIP_CHECK(aff_set_device(D.id));
       const uint64_t w2_rel_row = (W2.split == Split::Row) ? (r0[d] - W2.sh[d].row0) : r0[d];
       const bool fp8_w2 = !W2.sh[d].data && W2.sh[d].fp8_data && W2.sh[d].fp8_scales;
       const bool shape_ok = fp8_w2 ? ((rank % 128u) == 0u) : ((rank % 256u) == 0u);
@@ -12030,7 +12627,7 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
     for (size_t ai = 0; ai < n_active; ++ai) {
       const size_t d = active_ranks[ai];
       Impl::Dev& D = impl_->dev[d];
-      AFF_HIP_CHECK(hipSetDevice(D.id));
+      AFF_HIP_CHECK(aff_set_device(D.id));
       if (dev_stage_ok && (i == 0u || !have_p2p_fg)) {
         markov_stage_w1_row_hip((const uint16_t*)W1.sh[d].data, D.b_ids, D.b_mw1_row, rank, i,
                                 first_id, use_first_id, D.stream);
@@ -12079,10 +12676,10 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
       const uint32_t tag = ++impl_->mk_seq;
       const uint32_t slot = tag % (2u * kNarrowTok);
       const size_t peer_stride = kMaxRanks - 1u;
-      for (size_t ai = 0; ai < n_active; ++ai) {
+      for (size_t ai = n_active; ai-- > 0;) {
         const size_t d = active_ranks[ai];
         Impl::Dev& D = impl_->dev[d];
-        AFF_HIP_CHECK(hipSetDevice(D.id));
+        AFF_HIP_CHECK(aff_set_device(D.id));
         const bool last_step = (i + 1u == n);
         const bool is_head_rank = (ai == 0u);
         MarkovP2PTargets targets{};
@@ -12112,11 +12709,11 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
             next_w1, next_w1_stage, next_w1_rank);
       }
     } else {
-      for (size_t ai = 0; ai < n_active; ++ai) {
+      for (size_t ai = n_active; ai-- > 0;) {
         if (i + 1u == n && ai != 0u) continue;
         const size_t d = active_ranks[ai];
         Impl::Dev& D = impl_->dev[d];
-        AFF_HIP_CHECK(hipSetDevice(D.id));
+        AFF_HIP_CHECK(aff_set_device(D.id));
         uint32_t staged = 0;
         for (size_t ao = 0; ao < n_active; ++ao) {
           if (ao == ai) continue;
@@ -12139,7 +12736,7 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
   {
     Impl::Dev& D = impl_->dev[head_r];
     if (do_conf && (!D.b_conf || !D.b_cur || !D.b_ids || !D.h_conf)) do_conf = false;
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     if (do_conf) {
       dspark_confidence_hip(D.vec[conf_cw], (const uint16_t*)W1.sh[head_r].data, D.b_cur, D.b_ids,
                             D.b_conf, n, (uint32_t)n_embd, rank, kNarrowTok, D.stream);
@@ -12171,7 +12768,7 @@ bool DenseGpu::draft_confidence(int32_t cw, int32_t h_w1, uint32_t n_embd, uint3
   // single readback the head already uses.
   Impl::Dev& D = impl_->dev[0];
   if (!D.b_conf || !D.b_cur || !D.b_ids || !D.h_conf) return false;
-  AFF_HIP_CHECK(hipSetDevice(D.id));
+  AFF_HIP_CHECK(aff_set_device(D.id));
   dspark_confidence_hip(D.vec[cw], (const uint16_t*)W1.sh[0].data, D.b_cur, D.b_ids, D.b_conf,
                         n, n_embd, rank, kNarrowTok, D.stream);
   AFF_HIP_CHECK(hipMemcpyAsync(D.h_conf, D.b_conf, (size_t)n * sizeof(float),
@@ -12196,7 +12793,7 @@ bool DenseGpu::batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, ui
 
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    AFF_HIP_CHECK(hipSetDevice(D.id));
+    AFF_HIP_CHECK(aff_set_device(D.id));
     hipStream_t st = D.stream;
     auto pack_rows_to = [&](auto* src_buf, auto* dst_buf, uint32_t total_rows) {
       using T = std::remove_pointer_t<decltype(src_buf)>;
@@ -12208,7 +12805,7 @@ bool DenseGpu::batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, ui
         const uint32_t cnt = std::min(band_rows, total_rows - r0);
         hipLaunchKernelGGL((slice_tail_pack_kernel<T>), dim3(gx, cnt), block, 0, st,
                            src_buf + (size_t)r0 * old_nb, stg, cnt, old_nb, new_nb, off, keep);
-        AFF_HIP_CHECK(hipGetLastError());
+        AFF_HIP_LAUNCH_CHECK();
         AFF_HIP_CHECK(hipMemcpyAsync(dst_buf + (size_t)r0 * new_nb, stg,
                                      (size_t)cnt * new_nb * sizeof(T), hipMemcpyDeviceToDevice, st));
       }
@@ -13172,17 +13769,28 @@ void DenseGpu::vram_loan_ranges(size_t rank, std::vector<VramLoanRange>* out) co
 
 void DenseGpu::invalidate_draft_graphs() {
   if (!impl_) return;
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
+  HipDeviceGuard dev_guard;
   if (impl_->capture_active) {
     for (size_t d = 0; d < impl_->dev.size(); ++d) {
       Impl::Dev& D = impl_->dev[d];
       if (!D.stream) continue;
-      (void)hipSetDevice(D.id);
+      (void)aff_set_device_force(D.id);
+      if (D.b_shexp_ev && D.ev_sd) {
+        (void)hipStreamWaitEvent(D.stream, D.ev_sd, 0);
+        D.b_shexp_ev = false;
+      }
       hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
       if (hipStreamIsCapturing(D.stream, &cs) == hipSuccess && cs != hipStreamCaptureStatusNone) {
         hipGraph_t g = nullptr;
         if (hipStreamEndCapture(D.stream, &g) == hipSuccess && g) (void)hipGraphDestroy(g);
+      }
+      if (D.sstream) {
+        hipStreamCaptureStatus scs = hipStreamCaptureStatusNone;
+        if (hipStreamIsCapturing(D.sstream, &scs) == hipSuccess &&
+            scs != hipStreamCaptureStatusNone) {
+          hipGraph_t sg = nullptr;
+          if (hipStreamEndCapture(D.sstream, &sg) == hipSuccess && sg) (void)hipGraphDestroy(sg);
+        }
       }
     }
     (void)hipGetLastError();
@@ -13193,7 +13801,7 @@ void DenseGpu::invalidate_draft_graphs() {
   for (auto& e : impl_->draft_graphs) {
     for (size_t d = 0; d < impl_->dev.size() && d < kMaxRanks; ++d) {
       if (e.exec[d]) {
-        (void)hipSetDevice(impl_->dev[d].id);
+        (void)aff_set_device_force(impl_->dev[d].id);
         (void)hipGraphExecDestroy(e.exec[d]);
         e.exec[d] = nullptr;
       }
@@ -13201,12 +13809,12 @@ void DenseGpu::invalidate_draft_graphs() {
   }
   impl_->draft_graphs.clear();
   impl_->draft_warms.clear();
-  if (have_prev) (void)hipSetDevice(prev);
 }
 
 bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse) {
-  if (!impl_ || impl_->dev.empty() || !b_nb_ || b_nb_ != kNarrowTok || !B ||
-      !dspark_hip_graph_enabled() || route_trace().on() || xrank_trace_enabled())
+  const bool graph_on = dspark_hip_graph_enabled() || dspark_hip_graph_v2_enabled();
+  if (!impl_ || impl_->dev.empty() || !b_nb_ || b_nb_ != kNarrowTok || !B || !b_live_ ||
+      !graph_on || route_trace().on() || xrank_trace_enabled())
     return false;
   const size_t R = impl_->dev.size();
   if (R > kMaxRanks || (R > 1u && !dg_tp_ar_parity_enabled())) return false;
@@ -13224,6 +13832,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   key.B = B;
   key.stage = stage;
   key.b_nb = b_nb_;
+  key.b_live = b_live_;
   key.norm_rows_in = b_norm_rows_;
   key.ar_pending_in = b_ar_pending_;
   key.with_collapse = with_collapse ? 1u : 0u;
@@ -13253,7 +13862,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
     pending_pf0_ = -1;
     pending_pf1_ = -1;
     for (size_t d = 0; d < R; ++d) {
-      AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+      AFF_HIP_CHECK(aff_set_device(impl_->dev[d].id));
       AFF_HIP_CHECK(hipGraphLaunch(e.exec[d], impl_->dev[d].stream));
     }
     ++st_.calls;
@@ -13266,6 +13875,13 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   }
   if (!warmed) return false;
 
+  (void)ensure_router_biases_uploaded();
+  if (dspark_hip_graph_v2_enabled() && overlap_shexp_enabled()) {
+    for (size_t d = 0; d < R; ++d) {
+      (void)ensure_shexp_stream(d);
+    }
+  }
+
   impl_->capture_key = key;
   for (size_t d = 0; d < R; ++d) impl_->capture_entry_ar_npart[d] = impl_->dev[d].b_ar_npart;
   impl_->capture_entry_b_ar_pending = b_ar_pending_;
@@ -13275,7 +13891,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   bool cap_ok = true;
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
-    if (hipSetDevice(D.id) != hipSuccess ||
+    if (aff_set_device_force(D.id) != hipSuccess ||
         hipStreamBeginCapture(D.stream, hipStreamCaptureModeRelaxed) != hipSuccess) {
       cap_ok = false;
       break;
@@ -13284,7 +13900,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   }
   if (!cap_ok) {
     for (size_t d = 0; d < started; ++d) {
-      (void)hipSetDevice(impl_->dev[d].id);
+      (void)aff_set_device_force(impl_->dev[d].id);
       hipGraph_t g = nullptr;
       if (hipStreamEndCapture(impl_->dev[d].stream, &g) == hipSuccess && g) (void)hipGraphDestroy(g);
     }
@@ -13304,8 +13920,9 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
 bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, bool body_ok) {
   (void)with_collapse;
   if (!impl_) return false;
+  const bool graph_on = dspark_hip_graph_enabled() || dspark_hip_graph_v2_enabled();
   if (!impl_->capture_active) {
-    if (body_ok && b_nb_ == kNarrowTok && B && dspark_hip_graph_enabled()) {
+    if (body_ok && b_nb_ == kNarrowTok && B && graph_on) {
       bool found = false;
       for (const auto& w : impl_->draft_warms)
         if (w.slot == slot_ && w.B == B && w.stage == stage) { found = true; break; }
@@ -13322,14 +13939,31 @@ bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, b
   hipGraphExec_t execs[kMaxRanks] = {};
   bool ok = body_ok && (R <= kMaxRanks);
   for (size_t d = 0; d < R; ++d) {
-    if (hipSetDevice(impl_->dev[d].id) != hipSuccess ||
-        hipStreamEndCapture(impl_->dev[d].stream, &graphs[d]) != hipSuccess || !graphs[d]) {
+    Impl::Dev& D = impl_->dev[d];
+    if (aff_set_device_force(D.id) != hipSuccess) {
       ok = false;
+      continue;
+    }
+    if (D.b_shexp_ev && D.ev_sd) {
+      if (hipStreamWaitEvent(D.stream, D.ev_sd, 0) != hipSuccess) ok = false;
+      D.b_shexp_ev = false;
+    }
+    if (hipStreamEndCapture(D.stream, &graphs[d]) != hipSuccess || !graphs[d]) {
+      ok = false;
+    }
+    if (D.sstream) {
+      hipStreamCaptureStatus scs = hipStreamCaptureStatusNone;
+      if (hipStreamIsCapturing(D.sstream, &scs) == hipSuccess &&
+          scs != hipStreamCaptureStatusNone) {
+        hipGraph_t sg = nullptr;
+        if (hipStreamEndCapture(D.sstream, &sg) == hipSuccess && sg) (void)hipGraphDestroy(sg);
+        ok = false;
+      }
     }
   }
   if (ok) {
     for (size_t d = 0; d < R; ++d) {
-      if (hipSetDevice(impl_->dev[d].id) != hipSuccess ||
+      if (aff_set_device_force(impl_->dev[d].id) != hipSuccess ||
           hipGraphInstantiate(&execs[d], graphs[d], nullptr, nullptr, 0) != hipSuccess ||
           !execs[d]) {
         ok = false;
@@ -13339,14 +13973,14 @@ bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, b
   }
   for (size_t d = 0; d < R; ++d) {
     if (graphs[d]) {
-      (void)hipSetDevice(impl_->dev[d].id);
+      (void)aff_set_device_force(impl_->dev[d].id);
       (void)hipGraphDestroy(graphs[d]);
     }
   }
   if (!ok) {
     for (size_t d = 0; d < R; ++d) {
       if (execs[d]) {
-        (void)hipSetDevice(impl_->dev[d].id);
+        (void)aff_set_device_force(impl_->dev[d].id);
         (void)hipGraphExecDestroy(execs[d]);
       }
     }
@@ -13391,7 +14025,7 @@ bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, b
   impl_->draft_graphs.push_back(e);
   impl_->draft_graphs_splitk_epoch = batch_splitk_epoch_hip();
   for (size_t d = 0; d < R; ++d) {
-    AFF_HIP_CHECK(hipSetDevice(impl_->dev[d].id));
+    AFF_HIP_CHECK(aff_set_device(impl_->dev[d].id));
     AFF_HIP_CHECK(hipGraphLaunch(e.exec[d], impl_->dev[d].stream));
   }
   ++st_.calls;
@@ -13400,16 +14034,15 @@ bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, b
 
 std::vector<VramSample> vram_sample() {
   std::vector<VramSample> out;
-  int cur = 0;
-  if (hipGetDevice(&cur) != hipSuccess) return out;
+  if (aff_get_device_cached() < 0) return out;
+  HipDeviceGuard dev_guard;
   for (int d : gfx12_devices()) {
     size_t freeb = 0, totb = 0;
-    if (hipSetDevice(d) != hipSuccess || hipMemGetInfo(&freeb, &totb) != hipSuccess) continue;
+    if (aff_set_device_force(d) != hipSuccess || hipMemGetInfo(&freeb, &totb) != hipSuccess) continue;
     out.push_back({(double)(totb - freeb) / 1073741824.0, (double)totb / 1073741824.0});
   }
   // Restoring is not tidiness: the caller is mid-load with a current device, and every allocation
   // after this would land on whichever card the loop finished on.
-  (void)hipSetDevice(cur);
   return out;
 }
 
@@ -13459,7 +14092,7 @@ uint64_t aff_wv_digest_dev(const void* dptr, uint64_t bytes, std::vector<uint8_t
 
 uint64_t aff::DenseGpu::digest_weights(std::vector<std::pair<std::string, uint64_t>>* out) const {
   if (!impl_) return 0;
-  int prev = 0; (void)hipGetDevice(&prev);
+  aff::HipDeviceGuard dev_guard;
   static std::vector<uint8_t> stage;
   uint64_t total = 0;
   for (size_t i = 0; i < ent_.size(); ++i) {
@@ -13467,7 +14100,7 @@ uint64_t aff::DenseGpu::digest_weights(std::vector<std::pair<std::string, uint64
     for (size_t d = 0; d < impl_->dev.size() && d < kMaxRanks; ++d) {
       const Shard& sh = e.sh[d];
       if (!sh.data && sh.b12_sm) {
-        (void)hipSetDevice(impl_->dev[d].id);
+        (void)aff::aff_set_device_force(impl_->dev[d].id);
         const uint64_t sm_b = sh.nrows * sh.ncols;
         const uint64_t e4_b = sh.nrows * (sh.ncols / 2);
         const uint64_t me_b = sh.nrows * (sh.ncols / 32);
@@ -13501,7 +14134,7 @@ uint64_t aff::DenseGpu::digest_weights(std::vector<std::pair<std::string, uint64
         continue;
       }
       if (!sh.data && sh.fp8_data && sh.fp8_scales) {
-        (void)hipSetDevice(impl_->dev[d].id);
+        (void)aff::aff_set_device_force(impl_->dev[d].id);
         const uint64_t fp8_b = sh.nrows * sh.ncols;
         const uint64_t sc_b = sh.nrows * (sh.ncols / 128) * sizeof(uint16_t);
         out->emplace_back("ent" + std::to_string(i) + " rank" + std::to_string(d) + " fp8_data",
@@ -13513,7 +14146,7 @@ uint64_t aff::DenseGpu::digest_weights(std::vector<std::pair<std::string, uint64
         continue;
       }
       if (!sh.data || !sh.data_bytes) continue;
-      (void)hipSetDevice(impl_->dev[d].id);
+      (void)aff::aff_set_device_force(impl_->dev[d].id);
       out->emplace_back("ent" + std::to_string(i) + " rank" + std::to_string(d) + " data",
                         aff_wv_digest_dev(sh.data, sh.data_bytes, stage));
       total += sh.data_bytes;
@@ -13524,6 +14157,5 @@ uint64_t aff::DenseGpu::digest_weights(std::vector<std::pair<std::string, uint64
       }
     }
   }
-  (void)hipSetDevice(prev);
   return total;
 }

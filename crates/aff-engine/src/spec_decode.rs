@@ -15,8 +15,12 @@ pub const K_MAX_Q: usize = (K_SPEC_TOK as usize) + 1;
 const K_MAX_MIN_MATCH: i32 = 32;
 const INIT_SURV: [f32; 8] = [1.0f32, 0.75, 0.60, 0.48, 0.38, 0.30, 0.24, 0.19];
 const INIT_COST: [f32; 8] = [0.0f32, 92.0, 104.0, 115.0, 126.0, 137.0, 148.0, 159.0];
+const QUAD_INIT_ALPHA: f32 = 0.08;
+const QUAD_INIT_GAMMA: f32 = 0.006;
 
-fn init_spec_ema_priors() -> ([f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q]) {
+fn init_spec_ema_priors_with(
+    quad_init: bool,
+) -> ([f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q]) {
     let mut surv_ema = [0.0f32; K_MAX_Q];
     let mut conf_pred_ema = [0.75f32; K_MAX_Q];
     let mut conf_act_ema = [0.75f32; K_MAX_Q];
@@ -33,7 +37,19 @@ fn init_spec_ema_priors() -> ([f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q], [f
         conf_act_ema[q] = 0.75;
         cost_ema[q] = cost_ema[7] + 11.0 * ((q - 7) as f32);
     }
+    if quad_init {
+        let norm = 1.0 + QUAD_INIT_ALPHA + QUAD_INIT_GAMMA;
+        for (q, slot) in cost_ema.iter_mut().enumerate().skip(1) {
+            let qf = q as f32;
+            *slot = INIT_COST[1] * (1.0 + QUAD_INIT_ALPHA * qf + QUAD_INIT_GAMMA * qf * qf) / norm;
+        }
+    }
     (surv_ema, conf_pred_ema, conf_act_ema, cost_ema)
+}
+
+#[cfg(test)]
+fn init_spec_ema_priors() -> ([f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q]) {
+    init_spec_ema_priors_with(false)
 }
 
 #[inline]
@@ -371,6 +387,80 @@ impl Default for SpecEmaBucket {
     }
 }
 
+impl SpecEmaBucket {
+    /// Restore warm hardware verify cost, confidence-ratio calibration, and monotonic-floored
+    /// survival EMAs (`max(b.surv_ema[q], init_surv[q])`) for a new request.
+    /// High warm acceptance stays wide; low prior acceptance is floored to `init_surv` so a
+    /// difficult request cannot prematurely choke the next request.
+    pub fn restore_warm_calibration(
+        &self,
+        surv_ema: &mut [f32; K_MAX_Q],
+        init_surv: &[f32; K_MAX_Q],
+        conf_pred_ema: &mut [f32; K_MAX_Q],
+        conf_act_ema: &mut [f32; K_MAX_Q],
+        cost_ema: &mut [f32; K_MAX_Q],
+        cost_samples: &mut [u32; K_MAX_Q],
+    ) -> bool {
+        let b = self.inner.lock();
+        if !b.initialized {
+            return false;
+        }
+        for qi in 0..K_MAX_Q {
+            if b.surv_ema[qi].is_finite() && b.surv_ema[qi] > 0.0 {
+                surv_ema[qi] = b.surv_ema[qi].max(init_surv[qi]).clamp(0.05, 1.0);
+            }
+            if b.conf_pred_ema[qi].is_finite() && b.conf_pred_ema[qi] > 0.0 {
+                conf_pred_ema[qi] = b.conf_pred_ema[qi].clamp(0.05, 1.0);
+            }
+            if b.conf_act_ema[qi].is_finite() && b.conf_act_ema[qi] > 0.0 {
+                conf_act_ema[qi] = b.conf_act_ema[qi].clamp(0.05, 1.0);
+            }
+            if qi > 0 && b.cost_ema[qi].is_finite() && b.cost_ema[qi] > 0.0 {
+                cost_ema[qi] = b.cost_ema[qi].clamp(5.0, 500.0);
+            }
+            cost_samples[qi] = b.cost_samples[qi].min(256);
+        }
+        true
+    }
+
+    pub fn commit_warm_calibration(
+        &self,
+        surv_ema: &[f32; K_MAX_Q],
+        conf_pred_ema: &[f32; K_MAX_Q],
+        conf_act_ema: &[f32; K_MAX_Q],
+        cost_ema: &[f32; K_MAX_Q],
+        cost_samples: &[u32; K_MAX_Q],
+    ) {
+        let mut b = self.inner.lock();
+        let alpha = if b.initialized { 0.5f32 } else { 1.0f32 };
+        let blend_clamp = |cur: f32, prev: f32, lo: f32, hi: f32, init: bool| -> f32 {
+            if !cur.is_finite() {
+                return prev;
+            }
+            let v = if init {
+                (1.0 - alpha) * prev + alpha * cur
+            } else {
+                cur
+            };
+            v.clamp(lo, hi)
+        };
+        let init = b.initialized;
+        for qi in 0..K_MAX_Q {
+            b.surv_ema[qi] = blend_clamp(surv_ema[qi], b.surv_ema[qi], 0.05, 1.0, init);
+            b.conf_pred_ema[qi] =
+                blend_clamp(conf_pred_ema[qi], b.conf_pred_ema[qi], 0.05, 1.0, init);
+            b.conf_act_ema[qi] = blend_clamp(conf_act_ema[qi], b.conf_act_ema[qi], 0.05, 1.0, init);
+            b.cost_ema[qi] = if qi == 0 {
+                0.0
+            } else {
+                blend_clamp(cost_ema[qi], b.cost_ema[qi], 5.0, 500.0, init)
+            };
+            b.cost_samples[qi] = b.cost_samples[qi].max(cost_samples[qi]).min(256);
+        }
+        b.initialized = true;
+    }
+}
+
 pub type SpecEmaBuckets = [SpecEmaBucket; 3];
 
 pub fn new_spec_ema_buckets() -> SpecEmaBuckets {
@@ -391,6 +481,63 @@ fn probe_neighbor_enabled() -> bool {
 
 fn spec_cost_recovery_v2_enabled() -> bool {
     env_bool_default_on("AFF_SPEC_COST_RECOVERY_V2")
+}
+
+fn spec_quad_init_enabled() -> bool {
+    env_bool_default_on("AFF_SPEC_QUAD_INIT")
+}
+
+fn parse_draft_conf_stop_tau(stop_raw: Option<&str>, tau_raw: Option<&str>) -> Option<f32> {
+    let stop = stop_raw.map(str::trim)?;
+    if stop.is_empty()
+        || stop == "0"
+        || stop.eq_ignore_ascii_case("false")
+        || stop.eq_ignore_ascii_case("off")
+    {
+        return None;
+    }
+    if let Some(t) = tau_raw
+        .map(str::trim)
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0 && *v < 1.0)
+    {
+        return Some(t);
+    }
+    if let Ok(v) = stop.parse::<f32>() {
+        if v <= 0.0 {
+            return None;
+        }
+        if v < 1.0 && v.is_finite() {
+            return Some(v);
+        }
+    }
+    Some(0.06)
+}
+
+fn draft_conf_stop_tau() -> Option<f32> {
+    let stop = std::env::var("AFF_DRAFT_CONF_STOP").ok();
+    let tau = std::env::var("AFF_DRAFT_CONF_TAU").ok();
+    parse_draft_conf_stop_tau(stop.as_deref(), tau.as_deref())
+}
+
+#[inline]
+fn apply_draft_conf_stop(nd: u32, conf: &[f32], tau: f32) -> u32 {
+    if nd <= 1 || !tau.is_finite() || tau <= 0.0 || conf.is_empty() {
+        return nd;
+    }
+    let limit = (nd as usize).min(conf.len());
+    let mut prod = 1.0f32;
+    for (i, &c) in conf.iter().take(limit).enumerate() {
+        prod *= if c.is_finite() {
+            c.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if i >= 1 && prod < tau {
+            return i as u32;
+        }
+    }
+    nd
 }
 
 /// Launches async acquisition of a `SuffixLease` if suffix drafting or DRY is needed.
@@ -588,12 +735,16 @@ where
     let mut suffix_buf = vec![0u32; K_SPEC_TOK as usize];
     let cactus_params = CactusParams::from_env();
 
-    let (mut surv_ema, mut conf_pred_ema, mut conf_act_ema, mut cost_ema) = init_spec_ema_priors();
+    let (mut surv_ema, mut conf_pred_ema, mut conf_act_ema, mut cost_ema) =
+        init_spec_ema_priors_with(spec_quad_init_enabled());
+    let init_surv = surv_ema;
 
     let mut cost_samples = [0u32; K_MAX_Q];
     let mut cost_last_step = [0u32; K_MAX_Q];
     let adaptive_cost_rescale_on = env_bool_default_on("AFF_ADAPTIVE_COST_RESCALE");
     let cost_recovery_v2_on = spec_cost_recovery_v2_enabled();
+    let draft_conf_stop = draft_conf_stop_tau();
+    let sam_progression_on = aff_draft::sam_progression_enabled();
     let ema_bucket_idx = if st.pos < 32768 {
         0
     } else if st.pos < 131072 {
@@ -602,14 +753,14 @@ where
         2
     };
     if persist_spec_ema && adaptive_width_on {
-        let b = ema_buckets[ema_bucket_idx].inner.lock();
-        if b.initialized {
-            surv_ema = b.surv_ema;
-            conf_pred_ema = b.conf_pred_ema;
-            conf_act_ema = b.conf_act_ema;
-            cost_ema = b.cost_ema;
-            cost_samples = b.cost_samples;
-        }
+        ema_buckets[ema_bucket_idx].restore_warm_calibration(
+            &mut surv_ema,
+            &init_surv,
+            &mut conf_pred_ema,
+            &mut conf_act_ema,
+            &mut cost_ema,
+            &mut cost_samples,
+        );
     }
 
     let probe_neighbor_on = probe_neighbor_enabled();
@@ -789,9 +940,12 @@ where
             if draft_suffix_on && sfx_lease.is_some() && max_nd >= sfx_min_match as u32 {
                 let sam = sfx_lease.as_ref().unwrap().sam();
                 let cur_mlen = sam.match_len();
-                if cur_mlen >= sfx_min_match as usize {
+                let exact_ready = cur_mlen >= sfx_min_match as usize;
+                let prog_ready = !exact_ready && sam_progression_on && sam.has_digit_vocab();
+                if exact_ready || prog_ready {
                     let v2_on = suffix_gate_v2_enabled();
-                    let burst_ok = v2_on
+                    let burst_ok = exact_ready
+                        && v2_on
                         && sfx_gate.good_steps >= 2
                         && sfx_gate.miss_streak == 0
                         && sfx_gate.acc_ema >= 0.85
@@ -808,14 +962,24 @@ where
                         sfx_max
                     };
                     let max_draft = eff_sfx_max.min(max_nd) as usize;
-                    let tail_len = hist.len().min(64.max(cur_mlen + 1));
-                    let prop = sam.propose_impl(
-                        &hist[hist.len() - tail_len..],
-                        max_draft,
-                        sfx_min_match as usize,
-                        sfx_min_score,
-                        &mut suffix_buf[..max_draft],
-                    );
+                    let prop = if exact_ready {
+                        let tail_len = hist.len().min(64.max(cur_mlen + 1));
+                        sam.propose_impl(
+                            &hist[hist.len() - tail_len..],
+                            max_draft,
+                            sfx_min_match as usize,
+                            sfx_min_score,
+                            &mut suffix_buf[..max_draft],
+                        )
+                    } else {
+                        let tail = &hist[hist.len().saturating_sub(24)..];
+                        sam.propose_progression(
+                            tail,
+                            max_draft,
+                            sfx_min_score,
+                            &mut suffix_buf[..max_draft],
+                        )
+                    };
                     let accept_suffix = if draft_suffix_dynamic_on {
                         let max_d = (b_sz as usize).min(K_MAX_Q - 1);
                         let mut dspark_exp_acc = 0.0f32;
@@ -985,6 +1149,11 @@ where
                             }
                         } else {
                             nd = best_q - 1;
+                        }
+                    }
+                    if let Some(tau) = draft_conf_stop {
+                        if !probe_in_flight {
+                            nd = apply_draft_conf_stop(nd, &conf, tau);
                         }
                     }
                     if conf_dbg {
@@ -1353,33 +1522,13 @@ where
     }
 
     if persist_spec_ema && adaptive_width_on && my_blocks >= 4 {
-        let mut b = ema_buckets[ema_bucket_idx].inner.lock();
-        let alpha = if b.initialized { 0.5f32 } else { 1.0f32 };
-        let blend_clamp = |cur: f32, prev: f32, lo: f32, hi: f32, init: bool| -> f32 {
-            if !cur.is_finite() {
-                return prev;
-            }
-            let v = if init {
-                (1.0 - alpha) * prev + alpha * cur
-            } else {
-                cur
-            };
-            v.clamp(lo, hi)
-        };
-        let init = b.initialized;
-        for qi in 0..K_MAX_Q {
-            b.surv_ema[qi] = blend_clamp(surv_ema[qi], b.surv_ema[qi], 0.05, 1.0, init);
-            b.conf_pred_ema[qi] =
-                blend_clamp(conf_pred_ema[qi], b.conf_pred_ema[qi], 0.05, 1.0, init);
-            b.conf_act_ema[qi] = blend_clamp(conf_act_ema[qi], b.conf_act_ema[qi], 0.05, 1.0, init);
-            b.cost_ema[qi] = if qi == 0 {
-                0.0
-            } else {
-                blend_clamp(cost_ema[qi], b.cost_ema[qi], 5.0, 500.0, init)
-            };
-            b.cost_samples[qi] = b.cost_samples[qi].max(cost_samples[qi]).min(256);
-        }
-        b.initialized = true;
+        ema_buckets[ema_bucket_idx].commit_warm_calibration(
+            &surv_ema,
+            &conf_pred_ema,
+            &conf_act_ema,
+            &cost_ema,
+            &cost_samples,
+        );
     }
 
     if let Some(lease) = sfx_lease {
@@ -1716,5 +1865,110 @@ mod tests {
         if std::env::var_os("AFF_SPEC_PROBE_NEIGHBOR").is_none() {
             assert!(!probe_neighbor_enabled());
         }
+    }
+
+    #[test]
+    fn spec_quad_init_curve_and_cost_recovery_v2_takeover() {
+        if std::env::var_os("AFF_SPEC_QUAD_INIT").is_none() {
+            assert!(spec_quad_init_enabled());
+        }
+        let (_, _, _, lin_cost) = init_spec_ema_priors_with(false);
+        let (_, _, _, mut quad_cost) = init_spec_ema_priors_with(true);
+
+        assert_eq!(quad_cost[0], 0.0);
+        assert!((quad_cost[1] - INIT_COST[1]).abs() < 1e-4);
+        // q=1..6 stays gentle (at or below linear priors so short/mid widths aren't choked).
+        for q in 2..=6 {
+            assert!(quad_cost[q] > quad_cost[q - 1] * 1.01);
+            assert!(quad_cost[q] <= lin_cost[q] + 1e-3);
+        }
+        // q >= 8 reflects super-linear MoE unique-expert growth prior to real measurements.
+        assert!(quad_cost[8] > lin_cost[8]);
+        assert!(quad_cost[K_MAX_Q - 1] > lin_cost[K_MAX_Q - 1] + 50.0);
+
+        // Once real measurements arrive, cost_recovery_v2 converges smoothly to observed latency.
+        let mut cost_samples = [0u32; K_MAX_Q];
+        let mut cost_last_step = [0u32; K_MAX_Q];
+        let before_q8 = quad_cost[8];
+        for blk in 1..=12 {
+            update_cost_ema(
+                &mut quad_cost,
+                &mut cost_samples,
+                &mut cost_last_step,
+                8,
+                140.0,
+                blk,
+                true,
+                true,
+            );
+        }
+        assert!(quad_cost[8] < before_q8 - 10.0);
+        assert!(quad_cost[8] < 155.0);
+    }
+
+    #[test]
+    fn spec_ema_bucket_reuse_resets_sequence_state_and_preserves_cost_calibration() {
+        let buckets = new_spec_ema_buckets();
+        // Request 1 ends with terrible q=1 survival (0.05 < INIT_SURV[1]=0.75) and high q=2..4 survival (0.88 > INIT_SURV),
+        // plus warm calibrated costs (q=1: 75ms, q=2: 118ms).
+        let (mut s1, cp1, ca1, mut c1) = init_spec_ema_priors_with(true);
+        s1[1] = 0.05;
+        s1[2] = 0.88;
+        c1[1] = 75.0;
+        c1[2] = 118.0;
+        let mut samp1 = [0u32; K_MAX_Q];
+        samp1[1] = 12;
+        samp1[2] = 12;
+        buckets[0].commit_warm_calibration(&s1, &cp1, &ca1, &c1, &samp1);
+
+        // Request 2 starts with clean priors, restores warm hardware calibration, floors low s1[1] to INIT_SURV[1],
+        // and preserves high s1[2] (0.88) so wide Turn-2 sequences stay fast.
+        let (mut s2, mut cp2, mut ca2, mut c2) = init_spec_ema_priors_with(true);
+        let init_surv = s2;
+        let mut samp2 = [0u32; K_MAX_Q];
+        assert!(buckets[0].restore_warm_calibration(
+            &mut s2,
+            &init_surv,
+            &mut cp2,
+            &mut ca2,
+            &mut c2,
+            &mut samp2
+        ));
+        assert!((c2[1] - 75.0).abs() < 1e-4);
+        assert!((c2[2] - 118.0).abs() < 1e-4);
+        assert_eq!(samp2[1], 12);
+        assert!((s2[1] - INIT_SURV[1]).abs() < 1e-6);
+        assert!((s2[2] - 0.88).abs() < 1e-6);
+        assert!(!should_use_cost_depth_stop(
+            true,
+            4,
+            4,
+            &samp2,
+            &s2,
+            &c2,
+        ));
+    }
+
+    #[test]
+    fn draft_conf_stop_truncates_cumulative_product_preserving_first_token() {
+        if std::env::var_os("AFF_DRAFT_CONF_STOP").is_none() {
+            assert!(draft_conf_stop_tau().is_none());
+        }
+        assert_eq!(parse_draft_conf_stop_tau(Some("0"), Some("0.06")), None);
+        assert_eq!(parse_draft_conf_stop_tau(Some("1"), None), Some(0.06));
+        assert_eq!(
+            parse_draft_conf_stop_tau(Some("1"), Some("0.12")),
+            Some(0.12)
+        );
+        assert_eq!(parse_draft_conf_stop_tau(Some("0.08"), None), Some(0.08));
+
+        // High cumulative confidence keeps all draft tokens.
+        assert_eq!(apply_draft_conf_stop(4, &[0.9, 0.9, 0.9, 0.9], 0.06), 4);
+        // Cumulative product at i=2: 0.8 * 0.5 * 0.1 = 0.04 < 0.06 -> truncates beyond i=2 (keeps 2 tokens).
+        assert_eq!(apply_draft_conf_stop(5, &[0.8, 0.5, 0.1, 0.9, 0.9], 0.06), 2);
+        // Even if i=0 is below tau, i>=1 guard preserves at least 1 token unless i=1 also drops below tau.
+        assert_eq!(apply_draft_conf_stop(3, &[0.02, 1.0, 1.0], 0.06), 1);
+        assert_eq!(apply_draft_conf_stop(1, &[0.01], 0.06), 1);
+        assert_eq!(apply_draft_conf_stop(4, &[], 0.06), 4);
     }
 }

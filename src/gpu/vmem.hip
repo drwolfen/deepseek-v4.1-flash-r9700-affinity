@@ -1,10 +1,17 @@
 #include "gpu/vmem.h"
+#include "gpu/hip_common.h"
 
 #include <algorithm>
 #include <limits>
 #include <utility>
 
 namespace aff {
+
+int& aff_tls_dev_slot() noexcept {
+  static thread_local int g_aff_tls_dev = -1;
+  return g_aff_tls_dev;
+}
+
 namespace {
 
 hipMemAllocationProp device_prop(int dev) {
@@ -19,20 +26,7 @@ std::string hip_err(const std::string& what, hipError_t e) {
   return what + ": " + hipGetErrorString(e);
 }
 
-struct DevGuard {
-  int prev = -1;
-  bool restore = false;
-  explicit DevGuard(int dev) {
-    if (dev >= 0 && hipGetDevice(&prev) == hipSuccess && prev != dev) {
-      if (hipSetDevice(dev) == hipSuccess) restore = true;
-    }
-  }
-  ~DevGuard() {
-    if (restore) (void)hipSetDevice(prev);
-  }
-  DevGuard(const DevGuard&) = delete;
-  DevGuard& operator=(const DevGuard&) = delete;
-};
+using DevGuard = HipDeviceGuard;
 
 size_t align_up_gran(size_t bytes, size_t gran, size_t cap) {
   if (!gran) return std::min(bytes, cap);
