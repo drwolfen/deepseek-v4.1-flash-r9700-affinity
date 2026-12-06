@@ -28,7 +28,7 @@
   <text x="916" y="32" fill="#2dd4bf" font-size="10.4" font-weight="700">q2p875q4 v6.10.0: l64k 2,656.0 pp1 (+0.7%) / 5,437.4 pp2 · l16k 2,407.4</text>
   <text x="916" y="49" fill="#fb923c" font-size="10.4" font-weight="700">mxfp4mix v6.10.0 ◇: l64k 2,492.1 pp1 / 5,096.7 pp2 · Startup 78.5s (-23.6%)</text>
   <rect x="88" y="76" width="1324" height="458" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="102" y="98" fill="#e6edf3" font-size="13.2" font-weight="700">Prompt Processing / Prefill Throughput (tok/s, 0–6,000)</text>
+  <text x="102" y="98" fill="#e6edf3" font-size="13.0" font-weight="700">Prompt Processing / Prefill Throughput (tok/s · higher is better ↑)</text>
   <rect x="612" y="81" width="786" height="24" rx="5" fill="#0d1117" fill-opacity="0.92" stroke="#30363d" />
   <line x1="626" y1="93" x2="642" y2="93" stroke="#2dd4bf" stroke-width="2.2" stroke-dasharray="6,3" />
   <circle cx="634" cy="93" r="3.2" fill="#2dd4bf" />

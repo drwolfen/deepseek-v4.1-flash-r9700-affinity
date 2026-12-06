@@ -23,14 +23,14 @@
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5" />
   <text x="30" y="34" fill="#f0f6fc" font-size="18.5" font-weight="700">DSpark Speculative Decode (suite_c) &amp; Fast Startup Acceleration</text>
-  <text x="30" y="54" fill="#8b949e" font-size="11.2">4-Prompt Suite (temp=0.0, 4×256 = 1,024 tok): aggregate 1024/tot_s tok/s &amp; acc% · Plus v6.10.0 AFF_FAST_STARTUP=1 dual-PCIe3 SDMA boot speedup</text>
+  <text x="30" y="54" fill="#8b949e" font-size="11.2">Left: 4-Prompt Suite (temp=0.0, 1,024 tok · tok/s: higher ↑) · Right: v6.10.0 AFF_FAST_STARTUP=1 boot &amp; upload times (seconds: lower ↓)</text>
   <rect x="902" y="14" width="510" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="916" y="32" fill="#fbbf24" font-size="10.4" font-weight="700">v6.10.0 q2p875q4: suite_c 24.99 tok/s (40.98s, 328 blk, 73.0% acc)</text>
-  <text x="916" y="49" fill="#38bdf8" font-size="10.4" font-weight="700">v6.10.0 Fast Startup: 78.5s mxfp4mix (-23.6%) · 77.7s q2 (-16.3%) · 1.77s slabs</text>
+  <text x="916" y="49" fill="#38bdf8" font-size="10.4" font-weight="700">v6.10.0 Fast Startup (lower ↓): 78.5s mxfp4mix (-23.6%) · 77.7s q2 (-16.3%) · 1.77s slabs</text>
   <rect x="84" y="76" width="864" height="458" rx="8" fill="#161b22" stroke="#30363d" />
   <rect x="972" y="76" width="440" height="458" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="98" y="98" fill="#e6edf3" font-size="13.0" font-weight="700">4-Prompt DSpark Aggregate Throughput (suite_c, tok/s)</text>
-  <text x="986" y="98" fill="#e6edf3" font-size="13.0" font-weight="700">v6.10.0 Fast Startup (AFF_FAST_STARTUP=1)</text>
+  <text x="98" y="98" fill="#e6edf3" font-size="12.6" font-weight="700">4-Prompt DSpark Throughput (suite_c, tok/s · higher ↑)</text>
+  <text x="986" y="98" fill="#e6edf3" font-size="12.6" font-weight="700">v6.10.0 Fast Startup (seconds · lower is better ↓)</text>
   <rect x="492" y="81" width="444" height="24" rx="5" fill="#0d1117" fill-opacity="0.92" stroke="#30363d" />
   <line x1="506" y1="93" x2="522" y2="93" stroke="#fbbf24" stroke-width="2.4" />
   <circle cx="514" cy="93" r="3.4" fill="#fbbf24" />
@@ -198,15 +198,16 @@
   <polygon points="910.0,311.6 914.8,316.4 910.0,321.2 905.2,316.4" fill="#f97316" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
   <text x="922.0" y="332.4" text-anchor="end" fill="#fb923c" font-size="8.7" font-weight="700">21.43◇</text>
   <rect x="246.7" y="424" width="382" height="82" rx="6" fill="#0d1117" fill-opacity="0.92" stroke="#30363d" />
-  <text x="260.7" y="443" fill="#fcd34d" font-size="10.2" font-weight="700">suite_c Details: Acceptance Rate &amp; Block Latency</text>
+  <text x="260.7" y="443" fill="#fcd34d" font-size="10.2" font-weight="700">suite_c Details (wall time &amp; ms/blk: lower ↓)</text>
   <text x="260.7" y="460" fill="#c9d1d9" font-size="9.2">q2 v6.9.0 Record: 39.28s (26.6 str, 316 blk, 124.30 ms/blk, 75.6%)</text>
   <text x="260.7" y="476" fill="#c9d1d9" font-size="9.2">q2 v6.10.0: 40.98s (25.0 agg, 328 blk, 124.94 ms/blk, 73.0% acc)</text>
   <text x="260.7" y="492" fill="#fb923c" font-size="9.2">mxfp4mix v6.10.0 ◇: 47.78s (147.02 ms/blk, 75.32% acc, cpp 11.89s)</text>
   <line x1="972" y1="110" x2="1412" y2="110" stroke="#21262d" stroke-width="1" />
   <rect x="988" y="118" width="12" height="10" rx="2" fill="#475569" />
-  <text x="1006" y="127" fill="#94a3b8" font-size="10.4" font-weight="600">v6.9.0 Boot</text>
-  <rect x="1106" y="118" width="12" height="10" rx="2" fill="#38bdf8" />
-  <text x="1124" y="127" fill="#7dd3fc" font-size="10.4" font-weight="700">v6.10.0 AFF_FAST_STARTUP=1</text>
+  <text x="1006" y="127" fill="#94a3b8" font-size="10.2" font-weight="600">v6.9.0</text>
+  <rect x="1058" y="118" width="12" height="10" rx="2" fill="#38bdf8" />
+  <text x="1076" y="127" fill="#7dd3fc" font-size="10.2" font-weight="700">v6.10.0 (AFF_FAST_STARTUP=1)</text>
+  <text x="1396" y="127" text-anchor="end" fill="#8b949e" font-size="9.6" font-weight="600">shorter bar = faster ↓</text>
   <text x="990" y="146" fill="#e6edf3" font-size="10.8" font-weight="700">mxfp4mix Cold Boot</text>
   <text x="1394" y="146" text-anchor="end" fill="#38bdf8" font-size="10.2" font-weight="700">-23.6% (-24.2s)</text>
   <rect x="990" y="152" width="289.3" height="11" rx="3" fill="#475569" />
