@@ -8,6 +8,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
+use std::sync::Once;
 
 pub const AFF_VERSION: &str = env!("AFF_VERSION");
 pub const AFF_GIT_SHA: &str = env!("AFF_GIT_SHA");
@@ -18,8 +19,230 @@ pub fn print_build_stamp(who: &str) {
     eprintln!("[build] {who}  {AFF_BUILD_ID}  compiled {AFF_BUILD_STAMP}");
 }
 
+pub const KFD_FOREIGN_VRAM_WARN_BYTES: u64 = 256 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKfdUser {
+    pub pid: u32,
+    pub comm: String,
+    pub gpu_ids: Vec<u32>,
+    pub vram_bytes: u64,
+    pub has_queues: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PcieLinkWarning {
+    pub device: String,
+    pub speed: String,
+    pub width: u32,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KfdPreflightReport {
+    pub gfx12_gpu_ids: Vec<u32>,
+    pub foreign_users: Vec<ForeignKfdUser>,
+    pub pcie_warnings: Vec<PcieLinkWarning>,
+}
+
+fn kfd_preflight_enabled() -> bool {
+    match std::env::var("AFF_KFD_PREFLIGHT") {
+        Ok(v) => {
+            let t = v.trim();
+            !(t.is_empty() || t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
+fn read_trimmed(path: &Path) -> Option<String> {
+    fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+}
+
+pub fn probe_kfd_and_pcie_at(
+    kfd_root: &Path,
+    drm_root: &Path,
+    proc_root: &Path,
+    self_pid: u32,
+) -> KfdPreflightReport {
+    let mut report = KfdPreflightReport::default();
+    let mut render_minors: Vec<u32> = Vec::new();
+
+    if let Ok(nodes) = fs::read_dir(kfd_root.join("topology/nodes")) {
+        for ent in nodes.flatten() {
+            if ent.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let props_path = ent.path().join("properties");
+            let Ok(props) = fs::read_to_string(&props_path) else {
+                continue;
+            };
+            let mut is_gfx12 = false;
+            let mut drm_minor: Option<u32> = None;
+            let mut prop_gpu_id: Option<u32> = None;
+            for line in props.lines() {
+                if let Some(rest) = line.strip_prefix("gfx_target_version ") {
+                    if let Ok(ver) = rest.trim().parse::<u64>() {
+                        if (120_000..121_000).contains(&ver) {
+                            is_gfx12 = true;
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("drm_render_minor ") {
+                    if let Ok(m) = rest.trim().parse::<u32>() {
+                        if m > 0 {
+                            drm_minor = Some(m);
+                        }
+                    }
+                } else if let Some(rest) = line.strip_prefix("gpu_id ") {
+                    if let Ok(g) = rest.trim().parse::<u32>() {
+                        if g > 0 {
+                            prop_gpu_id = Some(g);
+                        }
+                    }
+                }
+            }
+            if !is_gfx12 {
+                continue;
+            }
+            let gpu_id = read_trimmed(&ent.path().join("gpu_id"))
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&g| g > 0)
+                .or(prop_gpu_id);
+            if let Some(gid) = gpu_id {
+                if !report.gfx12_gpu_ids.contains(&gid) {
+                    report.gfx12_gpu_ids.push(gid);
+                }
+            }
+            if let Some(m) = drm_minor {
+                if !render_minors.contains(&m) {
+                    render_minors.push(m);
+                }
+            }
+        }
+    }
+
+    if !report.gfx12_gpu_ids.is_empty() {
+        if let Ok(procs) = fs::read_dir(kfd_root.join("proc")) {
+            for ent in procs.flatten() {
+                let pid_str = ent.file_name().to_string_lossy().into_owned();
+                let Ok(pid) = pid_str.parse::<u32>() else {
+                    continue;
+                };
+                if pid == self_pid {
+                    continue;
+                }
+                let mut queue_gpus: Vec<u32> = Vec::new();
+                if let Ok(queues) = fs::read_dir(ent.path().join("queues")) {
+                    for q in queues.flatten() {
+                        if let Some(gid) = read_trimmed(&q.path().join("gpuid"))
+                            .and_then(|s| s.parse::<u32>().ok())
+                        {
+                            queue_gpus.push(gid);
+                        }
+                    }
+                }
+                let mut hit_gpus = Vec::new();
+                let mut total_vram = 0u64;
+                let mut any_queues = false;
+                for &gid in &report.gfx12_gpu_ids {
+                    let has_q = queue_gpus.contains(&gid);
+                    let vram = read_trimmed(&ent.path().join(format!("vram_{gid}")))
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    if has_q || vram > KFD_FOREIGN_VRAM_WARN_BYTES {
+                        hit_gpus.push(gid);
+                        total_vram = total_vram.saturating_add(vram);
+                        any_queues |= has_q;
+                    }
+                }
+                if !hit_gpus.is_empty() {
+                    let comm = read_trimmed(&proc_root.join(pid_str).join("comm"))
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| "unknown".into());
+                    report.foreign_users.push(ForeignKfdUser {
+                        pid,
+                        comm,
+                        gpu_ids: hit_gpus,
+                        vram_bytes: total_vram,
+                        has_queues: any_queues,
+                    });
+                }
+            }
+        }
+    }
+
+    let mut drm_candidates: Vec<String> = render_minors
+        .iter()
+        .map(|m| format!("renderD{m}"))
+        .collect();
+    if drm_candidates.is_empty() {
+        if let Ok(entries) = fs::read_dir(drm_root) {
+            for ent in entries.flatten() {
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if name.starts_with("renderD") {
+                    drm_candidates.push(name);
+                }
+            }
+        }
+    }
+    drm_candidates.sort();
+    for dev_name in drm_candidates {
+        let dev_dir = drm_root.join(&dev_name).join("device");
+        let Some(width) =
+            read_trimmed(&dev_dir.join("current_link_width")).and_then(|s| s.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if width > 0 && width < 16 {
+            let speed = read_trimmed(&dev_dir.join("current_link_speed"))
+                .unwrap_or_else(|| "unknown".into());
+            report.pcie_warnings.push(PcieLinkWarning {
+                device: dev_name,
+                speed,
+                width,
+            });
+        }
+    }
+
+    report
+}
+
+/// Runs lightweight read-only KFD foreign-process and PCIe link diagnostics once per process.
+pub fn run_kfd_preflight_probe() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if !kfd_preflight_enabled() {
+            return;
+        }
+        let report = probe_kfd_and_pcie_at(
+            Path::new("/sys/class/kfd/kfd"),
+            Path::new("/sys/class/drm"),
+            Path::new("/proc"),
+            std::process::id(),
+        );
+        for u in &report.foreign_users {
+            let gpus: Vec<String> = u.gpu_ids.iter().map(u32::to_string).collect();
+            let vram_mib = u.vram_bytes / (1024 * 1024);
+            eprintln!(
+                "[kfd-preflight] warning: foreign pid {} ({}) holds {} MiB VRAM / queues={} on gfx12 gpu_id(s) [{}]",
+                u.pid,
+                u.comm,
+                vram_mib,
+                u.has_queues,
+                gpus.join(",")
+            );
+        }
+        for w in &report.pcie_warnings {
+            eprintln!(
+                "[kfd-preflight] note: {} PCIe link width x{} (< x16) at {}",
+                w.device, w.width, w.speed
+            );
+        }
+    });
+}
+
 /// On RDNA4 (gfx12xx), limits HIP to 1 normal hardware queue per priority unless overridden.
 pub fn apply_gfx12_hw_queue_workaround() -> bool {
+    run_kfd_preflight_probe();
     if std::env::var_os("GPU_MAX_HW_QUEUES").is_some() {
         return false;
     }
@@ -960,5 +1183,79 @@ mod tests {
         assert_eq!(drop_ext("/a.b/foo"), "/a.b/foo");
         assert_eq!(gcd_u64(1408, 512), 128);
         assert_eq!(parse_u32_csv("1,2,30"), vec![1, 2, 30]);
+    }
+
+    #[test]
+    fn kfd_preflight_handles_missing_sysfs_and_detects_foreign_users_and_narrow_pcie() {
+        let missing = Path::new("/tmp/aff-nonexistent-sysfs-probe-test");
+        let empty_rep = probe_kfd_and_pcie_at(missing, missing, missing, 1000);
+        assert!(empty_rep.gfx12_gpu_ids.is_empty());
+        assert!(empty_rep.foreign_users.is_empty());
+        assert!(empty_rep.pcie_warnings.is_empty());
+
+        let base = std::env::temp_dir().join(format!("aff-kfd-preflight-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let kfd = base.join("kfd");
+        let drm = base.join("drm");
+        let proc_dir = base.join("proc");
+
+        // Node 2: gfx12 GPU 14328 on renderD128
+        let n2 = kfd.join("topology/nodes/2");
+        fs::create_dir_all(&n2).unwrap();
+        fs::write(n2.join("gpu_id"), "14328\n").unwrap();
+        fs::write(
+            n2.join("properties"),
+            "gfx_target_version 120001\ndrm_render_minor 128\n",
+        )
+        .unwrap();
+
+        // Self PID (ignored even with large VRAM/queue)
+        let self_p = kfd.join("proc/1000/queues/0");
+        fs::create_dir_all(&self_p).unwrap();
+        fs::write(kfd.join("proc/1000/vram_14328"), "1073741824\n").unwrap();
+        fs::write(self_p.join("gpuid"), "14328\n").unwrap();
+
+        // Foreign PID 2001 holding > 256 MiB VRAM (no queues)
+        fs::create_dir_all(kfd.join("proc/2001")).unwrap();
+        fs::write(
+            kfd.join("proc/2001/vram_14328"),
+            format!("{}\n", 300u64 * 1024 * 1024),
+        )
+        .unwrap();
+        fs::create_dir_all(proc_dir.join("2001")).unwrap();
+        fs::write(proc_dir.join("2001/comm"), "other_llm\n").unwrap();
+
+        // Foreign PID 2002 holding 0 VRAM but active KFD queue
+        let q2002 = kfd.join("proc/2002/queues/1");
+        fs::create_dir_all(&q2002).unwrap();
+        fs::write(kfd.join("proc/2002/vram_14328"), "0\n").unwrap();
+        fs::write(q2002.join("gpuid"), "14328\n").unwrap();
+        fs::create_dir_all(proc_dir.join("2002")).unwrap();
+        fs::write(proc_dir.join("2002/comm"), "kfd_worker\n").unwrap();
+
+        // Foreign PID 2003 holding <= 256 MiB and no queues (ignored)
+        fs::create_dir_all(kfd.join("proc/2003")).unwrap();
+        fs::write(
+            kfd.join("proc/2003/vram_14328"),
+            format!("{}\n", 128u64 * 1024 * 1024),
+        )
+        .unwrap();
+
+        // renderD128 narrow x8 link -> flagged; renderD129 x16 -> clean
+        let d128 = drm.join("renderD128/device");
+        fs::create_dir_all(&d128).unwrap();
+        fs::write(d128.join("current_link_speed"), "16.0 GT/s PCIe\n").unwrap();
+        fs::write(d128.join("current_link_width"), "8\n").unwrap();
+
+        let rep = probe_kfd_and_pcie_at(&kfd, &drm, &proc_dir, 1000);
+        assert_eq!(rep.gfx12_gpu_ids, vec![14328]);
+        assert_eq!(rep.foreign_users.len(), 2);
+        assert!(rep.foreign_users.iter().any(|u| u.pid == 2001 && u.comm == "other_llm" && !u.has_queues));
+        assert!(rep.foreign_users.iter().any(|u| u.pid == 2002 && u.comm == "kfd_worker" && u.has_queues));
+        assert_eq!(rep.pcie_warnings.len(), 1);
+        assert_eq!(rep.pcie_warnings[0].device, "renderD128");
+        assert_eq!(rep.pcie_warnings[0].width, 8);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

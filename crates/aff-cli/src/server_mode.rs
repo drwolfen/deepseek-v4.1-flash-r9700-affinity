@@ -3,8 +3,9 @@
 use crate::cli::{gcd_u64, AFF_BUILD_STAMP, AFF_GIT_SHA, AFF_VERSION};
 use crate::runtime::{kv_part_from_u8, EngineRuntime, RunView};
 use aff_chat::{
-    encode_messages, parse_completion, split_thinking_fallback, ChatMsg, EncodeOpts,
-    ReasoningEffort, ThinkingMode, ToolBlockScanState, ToolCall, ToolDef, K_EOS_STR, K_THINK_END,
+    encode_chat_with_cache, encode_messages, parse_completion, split_thinking_fallback, ChatMsg,
+    EncodeOpts, ReasoningEffort, RenderTokenCache, ThinkingMode, ToolBlockScanState, ToolCall,
+    ToolDef, K_EOS_STR, K_THINK_END, RENDER_TOKEN_CACHE_CAP,
 };
 use aff_core::SamplerConfig;
 use aff_draft::{reply_reserve_within, BudgetHook, ThinkingBudget};
@@ -54,6 +55,19 @@ fn env_bool_default_on(k: &str) -> bool {
     match std::env::var(k) {
         Ok(v) if !v.is_empty() && v == "0" => false,
         _ => true,
+    }
+}
+
+fn encode_chat_tokens(
+    cache: Option<&RenderTokenCache>,
+    tok: &aff_tokenizer::Tokenizer,
+    msgs: &[ChatMsg<'_>],
+    eo: &EncodeOpts,
+) -> Vec<u32> {
+    if let Some(c) = cache {
+        encode_chat_with_cache(c, msgs, eo, |seg| tok.encode(seg, false))
+    } else {
+        tok.encode(&encode_messages(msgs, eo), false)
     }
 }
 
@@ -270,6 +284,9 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
         .ok()
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(0);
+    let render_cache = Arc::new(RenderTokenCache::new(RENDER_TOKEN_CACHE_CAP));
+    let render_cache_pre = Arc::clone(&render_cache);
+    let render_cache_gen = Arc::clone(&render_cache);
 
     let srv_ctx = ServerContext {
         status: "ok".into(),
@@ -373,12 +390,11 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
                             rt_pre.args.default_effort,
                         );
                         let raw_mode = rt_pre.args.raw_completions && req.raw_prompt;
-                        let prompt = if raw_mode {
-                            req.prompt.clone()
+                        let ids = if raw_mode {
+                            tok.encode(&req.prompt, false)
                         } else {
-                            encode_messages(&msgs, &eo)
+                            encode_chat_tokens(Some(&render_cache_pre), tok, &msgs, &eo)
                         };
-                        let ids = tok.encode(&prompt, false);
                         let max_kv = rt_pre.args.max_kv_positions;
                         if (ids.len() as u64) + 32 >= max_kv {
                             return format!(
@@ -419,7 +435,8 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
     srv.set_context(srv_ctx);
 
     let rt_gen = Arc::clone(&rt);
-    let gen: GenerateFn = Arc::new(move |req, sink, slot| handle_request(&rt_gen, req, sink, slot));
+    let gen: GenerateFn =
+        Arc::new(move |req, sink, slot| handle_request(&rt_gen, &render_cache_gen, req, sink, slot));
 
     if let Err(e) = srv.start(&rt.args.host, rt.args.port, gen) {
         aff_ui::log::err(&format!("server: {e}\n"));
@@ -489,6 +506,7 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
 
 fn handle_request(
     rt: &Arc<EngineRuntime>,
+    render_cache: &RenderTokenCache,
     req: &CompletionRequest,
     sink: &mut dyn FnMut(&str, Delta, bool) -> bool,
     slot: u32,
@@ -603,21 +621,18 @@ fn handle_request(
     let use_preencoded = req_image_b64.is_empty() && req.has_preencoded_ids;
     let mut owned_ids = if use_preencoded {
         Vec::new()
-    } else {
-        let prompt = if raw_mode {
-            req.prompt.clone()
-        } else {
-            encode_messages(&msgs, &eo)
-        };
-        if let Some(ref tok) = rt.tok {
-            if tok.vocab_size() > 0 {
-                tok.encode(&prompt, false)
+    } else if let Some(ref tok) = rt.tok {
+        if tok.vocab_size() > 0 {
+            if raw_mode {
+                tok.encode(&req.prompt, false)
             } else {
-                vec![1]
+                encode_chat_tokens(Some(render_cache), tok, &msgs, &eo)
             }
         } else {
             vec![1]
         }
+    } else {
+        vec![1]
     };
 
     let mut pv_start = 0u32;
@@ -1808,5 +1823,129 @@ mod tests {
             Some(v) => std::env::set_var("AFF_PCACHE_DEFER_CKPT", v),
             None => std::env::remove_var("AFF_PCACHE_DEFER_CKPT"),
         }
+    }
+
+    #[test]
+    fn render_token_cache_matches_uncached_bit_for_bit() {
+        // Minimal byte-level BPE tokenizer containing DeepSeek special role/thinking/DSML tokens.
+        let mut vocab_entries = Vec::new();
+        let mut cps = [-1i32; 256];
+        let mut n = 0i32;
+        for b in 0..256 {
+            if (33..=126).contains(&b) || (161..=172).contains(&b) || (174..=255).contains(&b) {
+                cps[b] = b as i32;
+            }
+        }
+        for b in 0..256 {
+            if cps[b] < 0 {
+                cps[b] = 256 + n;
+                n += 1;
+            }
+            let s = char::from_u32(cps[b] as u32).unwrap().to_string();
+            vocab_entries.push((s, b));
+        }
+        let sp = &vocab_entries[b' ' as usize].0.clone();
+        let merges = [
+            ("h", "e"),
+            ("he", "l"),
+            ("hel", "l"),
+            ("hell", "o"),
+            (sp.as_str(), "w"),
+            (&format!("{sp}w"), "o"),
+            (&format!("{sp}wo"), "r"),
+            (&format!("{sp}wor"), "l"),
+            (&format!("{sp}worl"), "d"),
+            ("t", "h"),
+            ("th", "e"),
+        ];
+        let mut next_id = 256usize;
+        for (a, b) in merges {
+            vocab_entries.push((format!("{a}{b}"), next_id));
+            next_id += 1;
+        }
+        let vocab_json: String = vocab_entries
+            .iter()
+            .map(|(k, id)| format!("      \"{}\": {id}", k.replace('\\', "\\\\").replace('"', "\\\"")))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let merges_json: String = merges
+            .iter()
+            .map(|(a, b)| {
+                let p = format!("{a} {b}");
+                format!("      \"{}\"", p.replace('\\', "\\\\").replace('"', "\\\""))
+            })
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let added = [
+            (1000, "<｜begin▁of▁sentence｜>"),
+            (1001, "<｜end▁of▁sentence｜>"),
+            (1002, "<｜User｜>"),
+            (1003, "<｜Assistant｜>"),
+            (1004, "<｜System｜>"),
+            (1005, "<think>"),
+            (1006, "</think>"),
+            (1007, "<｜latest_reminder｜>"),
+            (1008, "｜DSML｜"),
+        ];
+        let added_json: String = added
+            .iter()
+            .map(|(id, c)| format!("    {{\"id\": {id}, \"content\": \"{c}\", \"special\": true}}"))
+            .collect::<Vec<_>>()
+            .join(",\n");
+        let tok_json = format!(
+            "{{\n  \"model\": {{\n    \"vocab\": {{\n{vocab_json}\n    }},\n    \"merges\": [\n{merges_json}\n    ]\n  }},\n  \"added_tokens\": [\n{added_json}\n  ]\n}}\n"
+        );
+        let tok = aff_tokenizer::Tokenizer::load_str(&tok_json).unwrap();
+
+        let long_sys = "hello world the ".repeat(45);
+        let mut sys = ChatMsg::new("system", long_sys.as_str());
+        sys.tools.push(ToolDef::borrowed(
+            r#"{"name":"lookup","description":"Look up symbols","parameters":{"type":"object"}}"#,
+            "",
+            "",
+        ));
+        let mut msgs = vec![
+            sys,
+            ChatMsg::new("user", "hello world ".repeat(55)),
+            ChatMsg {
+                role: Cow::Borrowed("assistant"),
+                reasoning_content: Cow::Owned("the hello world ".repeat(50)),
+                content: Cow::Owned("answer hello world ".repeat(50)),
+                tool_calls: vec![ToolCall::borrowed("c1", "lookup", r#"{"q":"hello"}"#, "")],
+                ..Default::default()
+            },
+            ChatMsg::new("tool", "tool result hello world ".repeat(50)),
+            ChatMsg::new("user", "follow up question"),
+        ];
+
+        let cache = RenderTokenCache::new(RENDER_TOKEN_CACHE_CAP);
+        for &v41 in &[false, true] {
+            for &drop_thinking in &[false, true] {
+                let eo = EncodeOpts {
+                    v41,
+                    drop_thinking,
+                    thinking_mode: ThinkingMode::Thinking,
+                    reasoning_effort: ReasoningEffort::High,
+                    add_bos: true,
+                    effort_budget: 90,
+                    suppress_final_think: false,
+                };
+                let uncached = encode_chat_tokens(None, &tok, &msgs, &eo);
+                let cached_1 = encode_chat_tokens(Some(&cache), &tok, &msgs, &eo);
+                let cached_2 = encode_chat_tokens(Some(&cache), &tok, &msgs, &eo);
+                assert_eq!(cached_1, uncached);
+                assert_eq!(cached_2, uncached);
+            }
+        }
+        assert!(!cache.is_empty());
+
+        // Appending a new turn preserves bit-for-bit equality while reusing cached spans.
+        msgs.push(ChatMsg::new("assistant", "more output ".repeat(50)));
+        msgs.push(ChatMsg::new("user", "next turn"));
+        let eo = EncodeOpts::default();
+        assert_eq!(
+            encode_chat_tokens(Some(&cache), &tok, &msgs, &eo),
+            encode_chat_tokens(None, &tok, &msgs, &eo)
+        );
     }
 }

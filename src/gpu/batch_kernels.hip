@@ -314,10 +314,11 @@ __global__ __launch_bounds__(256) void splitk_reduce_kernel(
 
 // One workspace a device, grown on demand. Only ever used by shapes too narrow to fill the card,
 // so it stays small: the hyper-connection control GEMM is 24 rows and 16 splits is 393 KB.
-// Reserve a fixed 4 KiB header at offset 0 for zeroed arrival counters (`splitk_buf_with_ctr`)
-// so counters stay at a fixed address across workspace size changes with zero per-call hipMemsetAsync.
+// Reserve a fixed header at offset 0 for zeroed arrival counters (`splitk_buf_with_ctr`):
+// [0..kSplitCtrFloats) split-K tile counters; [kSplitCtrFloats..+4) HCN fused `(cnt, epoch)` bar.
 constexpr uint32_t kSplitCtrFloats = 1024u;
-constexpr uint32_t kMaxSplitKStreams = 4u;
+constexpr uint32_t kSplitHdrFloats = kSplitCtrFloats + 4u;
+constexpr uint32_t kMaxSplitKStreams = 8u;
 struct SplitKWs { hipStream_t stream = nullptr; float* p = nullptr; size_t n = 0; bool bound = false; };
 SplitKWs g_skws[kMaxGpuDevices][kMaxSplitKStreams];
 std::atomic<uint64_t> g_skws_epoch{0};
@@ -366,26 +367,32 @@ SplitKWs* select_splitk_slot(int dev, hipStream_t st) {
   return &slots[0];
 }
 
-float* splitk_buf_with_ctr(size_t need, unsigned int** ctr_out, hipStream_t st = nullptr) {
-  SplitKWs* wp = nullptr;
-  int dev = -1;
+SplitKWs* find_splitk_slot(hipStream_t st) {
   if (st != nullptr) {
-    for (int d = 0; d < kMaxGpuDevices && !wp; ++d) {
+    for (int d = 0; d < kMaxGpuDevices; ++d) {
       for (uint32_t i = 0; i < kMaxSplitKStreams; ++i) {
-        if (g_skws[d][i].bound && g_skws[d][i].stream == st) {
-          wp = &g_skws[d][i];
-          dev = d;
-          break;
-        }
+        if (g_skws[d][i].bound && g_skws[d][i].stream == st) return &g_skws[d][i];
       }
     }
+    return nullptr;
   }
+  int dev = -1;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxGpuDevices) return nullptr;
+  for (uint32_t i = 0; i < kMaxSplitKStreams; ++i) {
+    if (g_skws[dev][i].bound && g_skws[dev][i].stream == nullptr) return &g_skws[dev][i];
+  }
+  return nullptr;
+}
+
+float* splitk_buf_with_ctr(size_t need, unsigned int** ctr_out, hipStream_t st = nullptr) {
+  SplitKWs* wp = find_splitk_slot(st);
   if (!wp) {
+    int dev = -1;
     if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxGpuDevices) return nullptr;
     wp = select_splitk_slot(dev, st);
   }
   SplitKWs& w = *wp;
-  const size_t total_need = (size_t)kSplitCtrFloats + need;
+  const size_t total_need = (size_t)kSplitHdrFloats + need;
   if (w.n < total_need) {
     if (w.p) {
       (void)hipFree(w.p);
@@ -397,8 +404,8 @@ float* splitk_buf_with_ctr(size_t need, unsigned int** ctr_out, hipStream_t st =
     // Zero the counter header on the caller's stream when supplied so preallocation does not
     // materialize an extra hardware queue on the legacy default stream.
     const hipError_t zero_err =
-        st ? hipMemsetAsync(w.p, 0, (size_t)kSplitCtrFloats * sizeof(uint32_t), st)
-           : hipMemset(w.p, 0, (size_t)kSplitCtrFloats * sizeof(uint32_t));
+        st ? hipMemsetAsync(w.p, 0, (size_t)kSplitHdrFloats * sizeof(uint32_t), st)
+           : hipMemset(w.p, 0, (size_t)kSplitHdrFloats * sizeof(uint32_t));
     const hipError_t sync_err = st ? hipStreamSynchronize(st) : hipDeviceSynchronize();
     if (zero_err != hipSuccess || sync_err != hipSuccess) {
       (void)hipFree(w.p);
@@ -409,7 +416,21 @@ float* splitk_buf_with_ctr(size_t need, unsigned int** ctr_out, hipStream_t st =
     w.n = total_need;
   }
   if (ctr_out) *ctr_out = (unsigned int*)w.p;
-  return w.p + kSplitCtrFloats;
+  return w.p + kSplitHdrFloats;
+}
+
+inline uint32_t* hcn_v41_barrier_ptr(hipStream_t st) {
+  hipStreamCaptureStatus cap_st = hipStreamCaptureStatusNone;
+  if (st != nullptr && hipStreamIsCapturing(st, &cap_st) == hipSuccess &&
+      cap_st != hipStreamCaptureStatusNone) {
+    SplitKWs* const wp = find_splitk_slot(st);
+    return (wp && wp->p && wp->n >= kSplitHdrFloats)
+               ? (reinterpret_cast<uint32_t*>(wp->p) + kSplitCtrFloats)
+               : nullptr;
+  }
+  unsigned int* ctr = nullptr;
+  if (!splitk_buf_with_ctr(0u, &ctr, st) || !ctr) return nullptr;
+  return reinterpret_cast<uint32_t*>(ctr) + kSplitCtrFloats;
 }
 
 float* splitk_buf(size_t need, hipStream_t st = nullptr) {
@@ -4400,19 +4421,19 @@ __device__ __forceinline__ void hcn_block_sum_fast(float* __restrict__ s,
   }
 }
 
-// Joint single-barrier wave-butterfly reduction for two [NB] Kahan vectors.
+// Joint single-barrier wave-butterfly reduction for two [NB] vectors (values or Kahan totals).
 // Writes slot 0 into s[0..NB-1] and slot 1 into s[NB..2*NB-1].
 template <uint32_t NB>
-__device__ __forceinline__ void hcn_block_sum2_fast(float* __restrict__ s,
-                                                    aff::wmma::KahanF32* acc0,
-                                                    aff::wmma::KahanF32* acc1, uint32_t tid) {
+__device__ __forceinline__ void hcn_block_sum2_fast_vecs(float* __restrict__ s,
+                                                         const float* v0_in,
+                                                         const float* v1_in, uint32_t tid) {
   constexpr uint32_t kWaves = kHcnThreads >> 5;
   constexpr uint32_t kHalf = NB * kWaves;
   float v0[NB], v1[NB];
 #pragma unroll
   for (uint32_t b = 0; b < NB; ++b) {
-    v0[b] = aff::wave_reduce_add_dpp(acc0[b].total());
-    v1[b] = aff::wave_reduce_add_dpp(acc1[b].total());
+    v0[b] = aff::wave_reduce_add_dpp(v0_in[b]);
+    v1[b] = aff::wave_reduce_add_dpp(v1_in[b]);
   }
   if ((tid & 31u) == 0u) {
     const uint32_t w = tid >> 5;
@@ -4433,6 +4454,19 @@ __device__ __forceinline__ void hcn_block_sum2_fast(float* __restrict__ s,
     s[tid] = t0.total();
     s[NB + tid] = t1.total();
   }
+}
+
+template <uint32_t NB>
+__device__ __forceinline__ void hcn_block_sum2_fast(float* __restrict__ s,
+                                                    aff::wmma::KahanF32* acc0,
+                                                    aff::wmma::KahanF32* acc1, uint32_t tid) {
+  float a0[NB], a1[NB];
+#pragma unroll
+  for (uint32_t b = 0; b < NB; ++b) {
+    a0[b] = acc0[b].total();
+    a1[b] = acc1[b].total();
+  }
+  hcn_block_sum2_fast_vecs<NB>(s, a0, a1, tid);
 }
 
 // One dim-major row of NB bf16, as NB floats in registers. The cast to uint4 is what makes it a
@@ -5017,67 +5051,30 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_v41_collapse_sq_kernel(
   }
 }
 
-// V4.1 narrow RMSNorm + FP8 quantisation + single-block Sinkhorn gate writeback (`blockIdx.x == 0`).
-// Blocks 1..N-1 never run the 20-iter Sinkhorn chain, and in block 0 only warp 0 runs it after q8.
-template <uint32_t NB, uint32_t NH, bool Fast = false>
-#ifdef __HIP_DEVICE_COMPILE__
-__attribute__((amdgpu_waves_per_eu((NB == 16u && NH == 4u) ? 16 : 1,
-                                   (NB == 16u && NH == 4u) ? 16 : 16)))
-#endif
-__global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
-    const float* __restrict__ cur, const float* __restrict__ part_cur,
+template <uint32_t NB, uint32_t NH, bool Fast>
+__device__ __forceinline__ void hcn_v41_emit_norm_q8_gates(
+    const float* v, float* __restrict__ norm, uint8_t* __restrict__ q8, float* __restrict__ qs,
     const float* __restrict__ part_hc, const float* __restrict__ mix,
     const float* __restrict__ scale, const float* __restrict__ base,
     float* __restrict__ pre_out, float* __restrict__ post_out, float* __restrict__ comb_out,
-    const float* __restrict__ nw, float* __restrict__ norm, uint8_t* __restrict__ q8,
-    float* __restrict__ qs, uint32_t n_embd, uint64_t hc_dim, uint32_t n_part, uint32_t iters,
-    float hc_eps, float rms_eps, uint32_t live = NB) {
-  __shared__ float s_inv[NB];
-  __shared__ float s_wmax[2][4][NB];
-  __shared__ float s_inv_sc[2][NB];
-  const uint32_t tid = threadIdx.x;
-  if (tid < NB) {
-    float tot = 0.0f;
-    if constexpr (Fast) {
-      aff::wmma::KahanF32 kt;
-      for (uint32_t c = 0; c < n_part; ++c) kt.add(part_cur[(size_t)c * NB + tid]);
-      tot = kt.total();
-    } else {
-      for (uint32_t c = 0; c < n_part; ++c) tot += part_cur[(size_t)c * NB + tid];
-    }
-    s_inv[tid] = rsqrtf(tot / (float)n_embd + rms_eps);
-  }
-  aff::lds_barrier();
-
-  const uint32_t d = blockIdx.x * kHcnThreads + tid;
-  float v[NB];
+    float (*s_wmax)[4][NB], float (*s_inv_sc)[NB], uint32_t n_embd, uint64_t hc_dim,
+    uint32_t n_part, uint32_t iters, float hc_eps, float rms_eps, uint32_t live, uint32_t tid,
+    uint32_t d) {
   if (d < n_embd) {
-    const float w = nw ? nw[d] : 1.0f;
     if constexpr (NB == 16u) {
-      if ((((uintptr_t)cur | (uintptr_t)norm) & 15u) == 0u) {
+      if ((((uintptr_t)norm) & 15u) == 0u) {
 #pragma unroll
         for (uint32_t q = 0; q < 4u; ++q) {
-          const float4 cv = *(const float4*)(cur + (size_t)d * NB + q * 4u);
-          v[q * 4u + 0u] = cv.x * s_inv[q * 4u + 0u] * w;
-          v[q * 4u + 1u] = cv.y * s_inv[q * 4u + 1u] * w;
-          v[q * 4u + 2u] = cv.z * s_inv[q * 4u + 2u] * w;
-          v[q * 4u + 3u] = cv.w * s_inv[q * 4u + 3u] * w;
           *(float4*)(norm + (size_t)d * NB + q * 4u) =
               make_float4(v[q * 4u + 0u], v[q * 4u + 1u], v[q * 4u + 2u], v[q * 4u + 3u]);
         }
       } else {
 #pragma unroll
-        for (uint32_t b = 0; b < NB; ++b) {
-          v[b] = cur[(size_t)d * NB + b] * s_inv[b] * w;
-          norm[(size_t)d * NB + b] = v[b];
-        }
+        for (uint32_t b = 0; b < NB; ++b) norm[(size_t)d * NB + b] = v[b];
       }
     } else {
 #pragma unroll
-      for (uint32_t b = 0; b < NB; ++b) {
-        v[b] = cur[(size_t)d * NB + b] * s_inv[b] * w;
-        norm[(size_t)d * NB + b] = v[b];
-      }
+      for (uint32_t b = 0; b < NB; ++b) norm[(size_t)d * NB + b] = v[b];
     }
   }
   if (q8) {
@@ -5161,6 +5158,249 @@ __global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
 #pragma unroll
     for (uint32_t i = 0; i < NH * NH; ++i) comb_out[(size_t)i * NB + tid] = comb[i];
   }
+}
+
+// V4.1 narrow RMSNorm + FP8 quantisation + single-block Sinkhorn gate writeback (`blockIdx.x == 0`).
+// Blocks 1..N-1 never run the 20-iter Sinkhorn chain, and in block 0 only warp 0 runs it after q8.
+template <uint32_t NB, uint32_t NH, bool Fast = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((NB == 16u && NH == 4u) ? 16 : 1,
+                                   (NB == 16u && NH == 4u) ? 16 : 16)))
+#endif
+__global__ __launch_bounds__(kHcnThreads) void hcn_norm_v41_kernel(
+    const float* __restrict__ cur, const float* __restrict__ part_cur,
+    const float* __restrict__ part_hc, const float* __restrict__ mix,
+    const float* __restrict__ scale, const float* __restrict__ base,
+    float* __restrict__ pre_out, float* __restrict__ post_out, float* __restrict__ comb_out,
+    const float* __restrict__ nw, float* __restrict__ norm, uint8_t* __restrict__ q8,
+    float* __restrict__ qs, uint32_t n_embd, uint64_t hc_dim, uint32_t n_part, uint32_t iters,
+    float hc_eps, float rms_eps, uint32_t live = NB) {
+  __shared__ float s_inv[NB];
+  __shared__ float s_wmax[2][4][NB];
+  __shared__ float s_inv_sc[2][NB];
+  const uint32_t tid = threadIdx.x;
+  if (tid < NB) {
+    float tot = 0.0f;
+    if constexpr (Fast) {
+      aff::wmma::KahanF32 kt;
+      for (uint32_t c = 0; c < n_part; ++c) kt.add(part_cur[(size_t)c * NB + tid]);
+      tot = kt.total();
+    } else {
+      for (uint32_t c = 0; c < n_part; ++c) tot += part_cur[(size_t)c * NB + tid];
+    }
+    s_inv[tid] = rsqrtf(tot / (float)n_embd + rms_eps);
+  }
+  aff::lds_barrier();
+
+  const uint32_t d = blockIdx.x * kHcnThreads + tid;
+  float v[NB];
+  if (d < n_embd) {
+    const float w = nw ? nw[d] : 1.0f;
+    if constexpr (NB == 16u) {
+      if ((((uintptr_t)cur | (uintptr_t)norm) & 15u) == 0u) {
+#pragma unroll
+        for (uint32_t q = 0; q < 4u; ++q) {
+          const float4 cv = *(const float4*)(cur + (size_t)d * NB + q * 4u);
+          v[q * 4u + 0u] = cv.x * s_inv[q * 4u + 0u] * w;
+          v[q * 4u + 1u] = cv.y * s_inv[q * 4u + 1u] * w;
+          v[q * 4u + 2u] = cv.z * s_inv[q * 4u + 2u] * w;
+          v[q * 4u + 3u] = cv.w * s_inv[q * 4u + 3u] * w;
+        }
+      } else {
+#pragma unroll
+        for (uint32_t b = 0; b < NB; ++b) v[b] = cur[(size_t)d * NB + b] * s_inv[b] * w;
+      }
+    } else {
+#pragma unroll
+      for (uint32_t b = 0; b < NB; ++b) v[b] = cur[(size_t)d * NB + b] * s_inv[b] * w;
+    }
+  }
+  hcn_v41_emit_norm_q8_gates<NB, NH, Fast>(v, norm, q8, qs, part_hc, mix, scale, base, pre_out,
+                                           post_out, comb_out, s_wmax, s_inv_sc, n_embd, hc_dim,
+                                           n_part, iters, hc_eps, rms_eps, live, tid, d);
+}
+
+// Co-resident single-launch V4.1 collapse + norm + FP8 quantisation + Sinkhorn gates when nblk <= 32.
+// Keeps `o[NB]` in registers across a self-resetting `(cnt, epoch)` GPU barrier so `cur` is never
+// re-read from HBM, while still writing `cur` for downstream residual/DSpark consumers.
+template <uint32_t NB, uint32_t NH, bool Fast = true>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((Fast && NB == 16u && NH <= 4u) ? 8 : 1,
+                                   (Fast && NB == 16u && NH <= 4u) ? 12 : 16)))
+#endif
+__global__ __launch_bounds__(kHcnThreads) void hcn_v41_collapse_norm_fused_kernel(
+    const uint16_t* __restrict__ hc, const float* __restrict__ pre_in,
+    const float* __restrict__ mix, const float* __restrict__ scale,
+    const float* __restrict__ base, float* __restrict__ pre_out,
+    float* __restrict__ post_out, float* __restrict__ comb_out, float* __restrict__ cur,
+    float* __restrict__ part_hc, float* __restrict__ part_cur, const float* __restrict__ nw,
+    float* __restrict__ norm, uint8_t* __restrict__ q8, float* __restrict__ qs,
+    uint32_t* __restrict__ hcn_bar, uint32_t n_embd, uint64_t hc_dim, uint32_t iters,
+    float hc_eps, float rms_eps, uint32_t live = NB) {
+  constexpr uint32_t kLds = Fast ? (2u * NB * (kHcnThreads >> 5)) : (NB * kHcnThreads);
+  __shared__ union {
+    float s_red[kLds];
+    struct {
+      float s_inv[NB];
+      float s_wmax[2][4][NB];
+      float s_inv_sc[2][NB];
+    } p2;
+  } u;
+  __shared__ float s_pre[NB * NH];
+  __shared__ uint32_t s_ep;
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t n_part = gridDim.x;
+  // Snapshot epoch BEFORE entering the arrival barrier so a fast final block cannot wrap it first.
+  if (tid == 0u) {
+    s_ep = __hip_atomic_load(&hcn_bar[1], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+  }
+  if (tid < NB) {
+#pragma unroll
+    for (uint32_t h = 0; h < NH; ++h) s_pre[h * NB + tid] = pre_in[(size_t)h * NB + tid];
+  }
+  aff::lds_barrier();
+
+  const uint32_t d = blockIdx.x * kHcnThreads + tid;
+  float o[NB] = {};
+  const bool vec_cur = (NB == 16u) && (((uintptr_t)cur & 15u) == 0u);
+  if constexpr (Fast) {
+    aff::wmma::KahanF32 acc_hc[NB];
+    if (d < n_embd) {
+      auto step_h = [&](uint32_t h) __attribute__((always_inline)) {
+        float v[NB];
+        hcn_row<NB>(hc + ((size_t)h * n_embd + d) * NB, v);
+#pragma unroll
+        for (uint32_t b = 0; b < NB; ++b) {
+          o[b] += v[b] * s_pre[h * NB + b];
+          acc_hc[b].add(v[b] * v[b]);
+        }
+      };
+#pragma nounroll
+      for (uint32_t h = 0; h < NH; ++h) step_h(h);
+      if constexpr (NB == 16u) {
+        if (vec_cur) {
+#pragma unroll
+          for (uint32_t q = 0; q < 4u; ++q) {
+            *(float4*)(cur + (size_t)d * NB + q * 4u) =
+                make_float4(o[q * 4u], o[q * 4u + 1u], o[q * 4u + 2u], o[q * 4u + 3u]);
+          }
+        } else {
+#pragma unroll
+          for (uint32_t b = 0; b < NB; ++b) cur[(size_t)d * NB + b] = o[b];
+        }
+      } else {
+#pragma unroll
+        for (uint32_t b = 0; b < NB; ++b) cur[(size_t)d * NB + b] = o[b];
+      }
+    }
+    float cur_sq[NB], hc_sq[NB];
+#pragma unroll
+    for (uint32_t b = 0; b < NB; ++b) {
+      cur_sq[b] = o[b] * o[b];
+      hc_sq[b] = acc_hc[b].total();
+    }
+    hcn_block_sum2_fast_vecs<NB>(u.s_red, cur_sq, hc_sq, tid);
+    if (tid < NB) {
+      part_cur[(size_t)blockIdx.x * NB + tid] = u.s_red[tid];
+      part_hc[(size_t)blockIdx.x * NB + tid] = u.s_red[NB + tid];
+    }
+  } else {
+    float acc_hc[NB] = {};
+    if (d < n_embd) {
+      auto step_h = [&](uint32_t h) __attribute__((always_inline)) {
+        float v[NB];
+        hcn_row<NB>(hc + ((size_t)h * n_embd + d) * NB, v);
+#pragma unroll
+        for (uint32_t b = 0; b < NB; ++b) {
+          o[b] += v[b] * s_pre[h * NB + b];
+          acc_hc[b] += v[b] * v[b];
+        }
+      };
+#pragma nounroll
+      for (uint32_t h = 0; h < NH; ++h) step_h(h);
+      if constexpr (NB == 16u) {
+        if (vec_cur) {
+#pragma unroll
+          for (uint32_t q = 0; q < 4u; ++q) {
+            *(float4*)(cur + (size_t)d * NB + q * 4u) =
+                make_float4(o[q * 4u], o[q * 4u + 1u], o[q * 4u + 2u], o[q * 4u + 3u]);
+          }
+        } else {
+#pragma unroll
+          for (uint32_t b = 0; b < NB; ++b) cur[(size_t)d * NB + b] = o[b];
+        }
+      } else {
+#pragma unroll
+        for (uint32_t b = 0; b < NB; ++b) cur[(size_t)d * NB + b] = o[b];
+      }
+    }
+    float cur_sq[NB];
+#pragma unroll
+    for (uint32_t b = 0; b < NB; ++b) cur_sq[b] = o[b] * o[b];
+    hcn_block_sum<NB>(u.s_red, cur_sq, tid);
+    if (tid < NB) part_cur[(size_t)blockIdx.x * NB + tid] = u.s_red[tid * kHcnThreads];
+    aff::lds_barrier();
+    hcn_block_sum<NB>(u.s_red, acc_hc, tid);
+    if (tid < NB) part_hc[(size_t)blockIdx.x * NB + tid] = u.s_red[tid * kHcnThreads];
+  }
+
+  // Drain all waves' global stores (`cur`, `part_cur`, `part_hc`) before signaling device barrier.
+#ifdef __HIP_DEVICE_COMPILE__
+  asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+  __threadfence();
+#endif
+  aff::lds_barrier();
+  if (tid == 0u) {
+    const uint32_t prev = __hip_atomic_fetch_add(&hcn_bar[0], 1u, __ATOMIC_RELEASE,
+                                                 __HIP_MEMORY_SCOPE_AGENT);
+    if (prev + 1u == n_part) {
+      __hip_atomic_store(&hcn_bar[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+#ifdef __HIP_DEVICE_COMPILE__
+      asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#else
+      __threadfence();
+#endif
+      __hip_atomic_fetch_add(&hcn_bar[1], 1u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+    } else {
+      const uint32_t target = s_ep + 1u;
+      while (__hip_atomic_load(&hcn_bar[1], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) !=
+             target) {
+#ifdef __HIP_DEVICE_COMPILE__
+        __builtin_amdgcn_s_sleep(1);
+#endif
+      }
+    }
+  }
+  aff::lds_barrier();
+#ifdef __HIP_DEVICE_COMPILE__
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+#else
+  __threadfence();
+#endif
+
+  if (tid < NB) {
+    float tot = 0.0f;
+    if constexpr (Fast) {
+      aff::wmma::KahanF32 kt;
+      for (uint32_t c = 0; c < n_part; ++c) kt.add(part_cur[(size_t)c * NB + tid]);
+      tot = kt.total();
+    } else {
+      for (uint32_t c = 0; c < n_part; ++c) tot += part_cur[(size_t)c * NB + tid];
+    }
+    u.p2.s_inv[tid] = rsqrtf(tot / (float)n_embd + rms_eps);
+  }
+  aff::lds_barrier();
+
+  if (d < n_embd) {
+    const float w = nw ? nw[d] : 1.0f;
+#pragma unroll
+    for (uint32_t b = 0; b < NB; ++b) o[b] = o[b] * u.p2.s_inv[b] * w;
+  }
+  hcn_v41_emit_norm_q8_gates<NB, NH, Fast>(o, norm, q8, qs, part_hc, mix, scale, base, pre_out,
+                                           post_out, comb_out, u.p2.s_wmax, u.p2.s_inv_sc, n_embd,
+                                           hc_dim, n_part, iters, hc_eps, rms_eps, live, tid, d);
 }
 
 // The same kernel with `hc` read once instead of once per destination. At n_hc=4 the loop above
@@ -5543,7 +5783,7 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_kernel(
     const uint32_t* __restrict__ ids, const float* __restrict__ logits,
     unsigned long long* __restrict__ best, uint32_t rows, uint32_t row0, uint32_t w2_row0,
     uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
-    uint32_t first_id = 0u, int use_first_id = 0) {
+    uint32_t first_id = 0u, int use_first_id = 0, int overwrite_best = 0) {
   __shared__ float s_e[kMarkovRankMax];
   __shared__ unsigned long long s_best;
   // Step `col`'s input token is step `col-1`'s winner, and it is read HERE rather than passed as a
@@ -5569,7 +5809,10 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_kernel(
   }
   if (!lane && wave_best) atomicMax(&s_best, (unsigned long long)wave_best);
   aff::lds_barrier();
-  if (!threadIdx.x && s_best) atomicMax(best, s_best);
+  if (!threadIdx.x) {
+    if (overwrite_best) *best = s_best;
+    else if (s_best) atomicMax(best, s_best);
+  }
 }
 
 // The two cards' packed keys combined into step `col`'s winner, which is step `col+1`'s input.
@@ -5605,7 +5848,7 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_fp8_g128_kernel(
     const uint16_t* __restrict__ w2_scales, const uint32_t* __restrict__ ids,
     const float* __restrict__ logits, unsigned long long* __restrict__ best, uint32_t rows,
     uint32_t row0, uint32_t rank, uint32_t col, uint32_t l_rs, uint32_t l_cs,
-    uint32_t first_id = 0u, int use_first_id = 0) {
+    uint32_t first_id = 0u, int use_first_id = 0, int overwrite_best = 0) {
   __shared__ float s_e[kMarkovRankMax];
   __shared__ unsigned long long s_best;
   const uint32_t token = use_first_id ? first_id : ids[col];
@@ -5631,7 +5874,10 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_fp8_g128_kernel(
   }
   if (!lane && wave_best) atomicMax(&s_best, (unsigned long long)wave_best);
   aff::lds_barrier();
-  if (!threadIdx.x && s_best) atomicMax(best, s_best);
+  if (!threadIdx.x) {
+    if (overwrite_best) *best = s_best;
+    else if (s_best) atomicMax(best, s_best);
+  }
 }
 
 __global__ __launch_bounds__(kMarkovThr) void markov_w2_norm_bf16_kernel(
@@ -5702,7 +5948,7 @@ __device__ __forceinline__ void markov_step_pruned_body(
     const uint32_t* __restrict__ ids, const float* __restrict__ logits,
     const float* __restrict__ amx, unsigned long long* __restrict__ best, uint32_t rows,
     uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
-    DotFn&& dot_fn, uint32_t first_id = 0u, int use_first_id = 0) {
+    DotFn&& dot_fn, uint32_t first_id = 0u, int use_first_id = 0, int overwrite_best = 0) {
   constexpr uint32_t kWaves = kMarkovThr / kWave;
   __shared__ float s_e[kMarkovRankMax];
   __shared__ float s_ew[kWaves];
@@ -5777,7 +6023,10 @@ __device__ __forceinline__ void markov_step_pruned_body(
   }
   if (!lane && wave_best) atomicMax(&s_best, (unsigned long long)wave_best);
   aff::lds_barrier();
-  if (!tid && s_best) atomicMax(best, s_best);
+  if (!tid) {
+    if (overwrite_best) *best = s_best;
+    else if (s_best) atomicMax(best, s_best);
+  }
 }
 
 template <int CACHE_MODE = 1>
@@ -5787,12 +6036,12 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_pruned_kernel(
     const float* __restrict__ logits, const float* __restrict__ amx,
     unsigned long long* __restrict__ best, uint32_t rows, uint32_t row0, uint32_t rank,
     uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
-    uint32_t first_id = 0u, int use_first_id = 0) {
+    uint32_t first_id = 0u, int use_first_id = 0, int overwrite_best = 0) {
   const aff::gfx12_rsrc_t rsrc_w2 = aff::make_gfx12_rsrc(w2);
   markov_step_pruned_body(w1, w2_norm, ids, logits, amx, best, rows, row0, rank, nb, col, l_rs,
                           l_cs, [&](const float* s_e, uint32_t r, uint32_t lane) {
                             return markov_bf16_dot_wave<CACHE_MODE>(w2, rsrc_w2, s_e, r, rank, lane);
-                          }, first_id, use_first_id);
+                          }, first_id, use_first_id, overwrite_best);
 }
 
 template <int CACHE_MODE = 1>
@@ -5802,7 +6051,7 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_pruned_fp8_g128_kernel
     const uint32_t* __restrict__ ids, const float* __restrict__ logits,
     const float* __restrict__ amx, unsigned long long* __restrict__ best, uint32_t rows,
     uint32_t row0, uint32_t rank, uint32_t nb, uint32_t col, uint32_t l_rs, uint32_t l_cs,
-    uint32_t first_id = 0u, int use_first_id = 0) {
+    uint32_t first_id = 0u, int use_first_id = 0, int overwrite_best = 0) {
   const aff::gfx12_rsrc_t rsrc_w2 = aff::make_gfx12_rsrc(w2_fp8);
   const aff::gfx12_rsrc_t rsrc_sc = aff::make_gfx12_rsrc(w2_scales);
   const uint32_t sc_cols = rank >> 7;
@@ -5811,7 +6060,7 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_pruned_fp8_g128_kernel
                             return markov_fp8_g128_dot_wave<CACHE_MODE>(w2_fp8, w2_scales, rsrc_w2,
                                                                         rsrc_sc, s_e, r, rank,
                                                                         sc_cols, lane);
-                          }, first_id, use_first_id);
+                          }, first_id, use_first_id, overwrite_best);
 }
 
 __device__ __forceinline__ void copy_w1_row_wave(const uint16_t* __restrict__ w1,
@@ -5922,20 +6171,27 @@ __global__ __launch_bounds__(kNarrowTok) void batch_head_combine_kernel(
 
 } // namespace
 
-// Every launch here is checked with its own shape attached. A bare AFF_HIP_CHECK(hipGetLastError())
-// after a launch names the FILE and LINE and nothing else, and "invalid resource handle" at a line
-// number is indistinguishable from a sticky error left by an earlier kernel.
-#define AFF_BLAUNCH(kern, grid, block, lds, st, ...)                                            \
-  do {                                                                                          \
-    const dim3 aff_g_ = (grid), aff_b_ = (block);                                               \
-    hipLaunchKernelGGL(kern, aff_g_, aff_b_, (lds), (st), __VA_ARGS__);                          \
-    const hipError_t aff_e_ = hipGetLastError();                                                \
-    if (aff_e_ != hipSuccess) {                                                                 \
-      aff::ui::fatal("%s: grid(%u,%u,%u) block(%u,%u,%u) lds=%zu -> %s\n", #kern,          \
-                   aff_g_.x, aff_g_.y, aff_g_.z, aff_b_.x, aff_b_.y, aff_b_.z, (size_t)(lds),   \
-                   hipGetErrorString(aff_e_));                                                  \
-      std::abort();                                                                             \
-    }                                                                                           \
+inline bool batch_debug_hip_launch_enabled() {
+  return AFF_CACHED_ENV_BOOL(batch_debug_hip_launch, [] {
+    const char* s = std::getenv("AFF_DEBUG_HIP_LAUNCH");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+}
+
+// Every launch here is checked with its own shape attached when AFF_DEBUG_HIP_LAUNCH=1.
+#define AFF_BLAUNCH(kern, grid, block, lds, st, ...)                                               \
+  do {                                                                                             \
+    const dim3 aff_g_ = (grid), aff_b_ = (block);                                                  \
+    hipLaunchKernelGGL(kern, aff_g_, aff_b_, (lds), (st), __VA_ARGS__);                             \
+    if (aff::batch_debug_hip_launch_enabled()) {                                                   \
+      const hipError_t aff_e_ = hipGetLastError();                                                 \
+      if (aff_e_ != hipSuccess) {                                                                  \
+        aff::ui::fatal("%s: grid(%u,%u,%u) block(%u,%u,%u) lds=%zu -> %s\n", #kern,                \
+                       aff_g_.x, aff_g_.y, aff_g_.z, aff_b_.x, aff_b_.y, aff_b_.z, (size_t)(lds),  \
+                       hipGetErrorString(aff_e_));                                                 \
+        std::abort();                                                                              \
+      }                                                                                            \
+    }                                                                                              \
   } while (0)
 
 // ---- launchers --------------------------------------------------------------------------------
@@ -7588,9 +7844,51 @@ void batch_hc_fused_narrow_hip(const uint16_t* hc, const float* mix, const float
     const char* s = std::getenv("AFF_V41_HC_FUSED");
     return !s || !*s || std::strcmp(s, "0") != 0;
   }());
+  const bool v41_single_launch = AFF_CACHED_ENV_BOOL(hcn_v41_single_launch, []() {
+    const char* s = std::getenv("AFF_HCN_V41_SINGLE_LAUNCH");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+  auto coresident_ok = [&](uint32_t req_blk) -> bool {
+    int dev = -1;
+    if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= kMaxGpuDevices) return false;
+    static std::atomic<int> mp_cnt[kMaxGpuDevices];
+    int m = mp_cnt[dev].load(std::memory_order_relaxed);
+    if (m == 0) {
+      int attr = 0;
+      m = (hipDeviceGetAttribute(&attr, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+           attr > 0)
+              ? attr
+              : -1;
+      mp_cnt[dev].store(m, std::memory_order_relaxed);
+    }
+    return m >= (int)req_blk;
+  };
   const uint32_t live_nb = std::min(live, NB);
   if (has_control && pre_in && v41_hc_fused) {
     const uint32_t v41_part = std::min<uint32_t>(kHcnChunks, nblk);
+    uint32_t* const hcn_bar =
+        (v41_single_launch && nblk <= kHcnChunks && n_hc <= 4u && coresident_ok(nblk))
+            ? hcn_v41_barrier_ptr(st)
+            : nullptr;
+    if (hcn_bar) {
+#define AFF_HCN_V41_SINGLE(NH, FAST)                                                               \
+  AFF_BLAUNCH((hcn_v41_collapse_norm_fused_kernel<NB, NH, FAST>), dim3(nblk), t, 0, st, hc,        \
+              pre_in, mix, scale, base, pre, post, comb, cur, part, part2, nw, norm, q8, qs,       \
+              hcn_bar, n_embd, (uint64_t)n_embd * NH, iters, hc_eps, rms_eps, live_nb)
+      if (fast) {
+        if (n_hc == 1)      { AFF_HCN_V41_SINGLE(1, true); }
+        else if (n_hc == 2) { AFF_HCN_V41_SINGLE(2, true); }
+        else if (n_hc == 4) { AFF_HCN_V41_SINGLE(4, true); }
+        else { aff::ui::fatal("batch_hc_fused_narrow: n_hc=%u\n", n_hc); std::abort(); }
+      } else {
+        if (n_hc == 1)      { AFF_HCN_V41_SINGLE(1, false); }
+        else if (n_hc == 2) { AFF_HCN_V41_SINGLE(2, false); }
+        else if (n_hc == 4) { AFF_HCN_V41_SINGLE(4, false); }
+        else { aff::ui::fatal("batch_hc_fused_narrow: n_hc=%u\n", n_hc); std::abort(); }
+      }
+#undef AFF_HCN_V41_SINGLE
+      return;
+    }
 #define AFF_HCN_V41(NH, FAST)                                                                     \
   do {                                                                                            \
     AFF_BLAUNCH((hcn_v41_collapse_sq_kernel<NB, NH, FAST>), dim3(v41_part), t, 0, st, hc, pre_in, \
@@ -8372,16 +8670,17 @@ void markov_step_first_hip(const uint16_t* w1, const uint16_t* w2, const uint32_
   const uint32_t l_cs = logits_token_major ? rows : 1u;
   const uint32_t w2_row0 = w2_sharded ? 0u : row0;
   // The grid-wide maximum lands here; it has to start at "nothing", which is 0 because markov_key
-  // maps every finite logit to a strictly positive key.
+  // maps every finite logit to a strictly positive key. Single-block launches overwrite directly.
   auto* b64 = (unsigned long long*)best;
-  if (reset_best) {
-    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
-  }
   constexpr uint32_t kWaves = kMarkovThr / kWave;
   const uint32_t max_blk = (rows + kWaves - 1u) / kWaves;
   const dim3 m_grid(markov_persist_enabled()
                         ? aff::safe_grid_blocks(std::min<uint32_t>(512u, max_blk), kWaves)
                         : max_blk);
+  const int overwrite_best = (reset_best && m_grid.x == 1u) ? 1 : 0;
+  if (reset_best && m_grid.x > 1u) {
+    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
+  }
   const bool nt_load = aff::dense_nt_load_enabled();
   const int cache_mode =
       nt_load ? 1
@@ -8392,15 +8691,15 @@ void markov_step_first_hip(const uint16_t* w1, const uint16_t* w2, const uint32_
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_kernel<2>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1, w2,
                 ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs, first_id,
-                use_first_id);
+                use_first_id, overwrite_best);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_kernel<1>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1, w2,
                 ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs, first_id,
-                use_first_id);
+                use_first_id, overwrite_best);
   } else {
     AFF_BLAUNCH(markov_step_kernel<0>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
                 w2, ids, logits, b64, rows, row0, w2_row0, rank, nb, col, l_rs, l_cs, first_id,
-                use_first_id);
+                use_first_id, overwrite_best);
   }
 }
 
@@ -8424,14 +8723,15 @@ void markov_step_fp8_g128_first_hip(const uint16_t* w1, const uint8_t* w2_fp8,
   const uint32_t l_rs = logits_token_major ? 1u : nb;
   const uint32_t l_cs = logits_token_major ? rows : 1u;
   auto* b64 = (unsigned long long*)best;
-  if (reset_best) {
-    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
-  }
   constexpr uint32_t kWaves = kMarkovThr / kWave;
   const uint32_t max_blk = (rows + kWaves - 1u) / kWaves;
   const dim3 m_grid(markov_persist_enabled()
                         ? aff::safe_grid_blocks(std::min<uint32_t>(512u, max_blk), kWaves)
                         : max_blk);
+  const int overwrite_best = (reset_best && m_grid.x == 1u) ? 1 : 0;
+  if (reset_best && m_grid.x > 1u) {
+    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
+  }
   const bool nt_load = aff::dense_nt_load_enabled();
   const int cache_mode =
       nt_load ? 1
@@ -8439,15 +8739,15 @@ void markov_step_fp8_g128_first_hip(const uint16_t* w1, const uint8_t* w2_fp8,
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_fp8_g128_kernel<2>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, ids, logits, b64, rows, row0, rank,
-                col, l_rs, l_cs, first_id, use_first_id);
+                col, l_rs, l_cs, first_id, use_first_id, overwrite_best);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_fp8_g128_kernel<1>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, ids, logits, b64, rows, row0, rank,
-                col, l_rs, l_cs, first_id, use_first_id);
+                col, l_rs, l_cs, first_id, use_first_id, overwrite_best);
   } else {
     AFF_BLAUNCH(markov_step_fp8_g128_kernel<0>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, ids, logits, b64, rows, row0, rank,
-                col, l_rs, l_cs, first_id, use_first_id);
+                col, l_rs, l_cs, first_id, use_first_id, overwrite_best);
   }
 }
 
@@ -8487,14 +8787,15 @@ void markov_step_pruned_first_hip(const uint16_t* w1, const uint16_t* w2, const 
   const uint32_t l_rs = logits_token_major ? 1u : nb;
   const uint32_t l_cs = logits_token_major ? rows : 1u;
   auto* b64 = (unsigned long long*)best;
-  if (reset_best) {
-    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
-  }
   constexpr uint32_t kWaves = kMarkovThr / kWave;
   const uint32_t max_blk = (rows + kWaves * 32u - 1u) / (kWaves * 32u);
   const dim3 m_grid(markov_persist_enabled()
                         ? aff::safe_grid_blocks(std::min<uint32_t>(512u, max_blk), kWaves)
                         : max_blk);
+  const int overwrite_best = (reset_best && m_grid.x == 1u) ? 1 : 0;
+  if (reset_best && m_grid.x > 1u) {
+    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
+  }
   const bool nt_load = aff::dense_nt_load_enabled();
   const int cache_mode =
       nt_load ? 1
@@ -8505,15 +8806,15 @@ void markov_step_pruned_first_hip(const uint16_t* w1, const uint16_t* w2, const 
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_pruned_kernel<2>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
                 w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs,
-                first_id, use_first_id);
+                first_id, use_first_id, overwrite_best);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_pruned_kernel<1>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
                 w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs,
-                first_id, use_first_id);
+                first_id, use_first_id, overwrite_best);
   } else {
     AFF_BLAUNCH(markov_step_pruned_kernel<0>, m_grid, dim3(kMarkovThr), 0, (hipStream_t)stream, w1,
                 w2, w2_norm, ids, logits, amx, b64, rows, row0, rank, nb, col, l_rs, l_cs,
-                first_id, use_first_id);
+                first_id, use_first_id, overwrite_best);
   }
 }
 
@@ -8539,14 +8840,15 @@ void markov_step_pruned_fp8_g128_first_hip(const uint16_t* w1, const uint8_t* w2
   const uint32_t l_rs = logits_token_major ? 1u : nb;
   const uint32_t l_cs = logits_token_major ? rows : 1u;
   auto* b64 = (unsigned long long*)best;
-  if (reset_best) {
-    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
-  }
   constexpr uint32_t kWaves = kMarkovThr / kWave;
   const uint32_t max_blk = (rows + kWaves * 32u - 1u) / (kWaves * 32u);
   const dim3 m_grid(markov_persist_enabled()
                         ? aff::safe_grid_blocks(std::min<uint32_t>(512u, max_blk), kWaves)
                         : max_blk);
+  const int overwrite_best = (reset_best && m_grid.x == 1u) ? 1 : 0;
+  if (reset_best && m_grid.x > 1u) {
+    AFF_HIP_CHECK(hipMemsetAsync(b64, 0, sizeof(unsigned long long), (hipStream_t)stream));
+  }
   const bool nt_load = aff::dense_nt_load_enabled();
   const int cache_mode =
       nt_load ? 1
@@ -8554,15 +8856,15 @@ void markov_step_pruned_fp8_g128_first_hip(const uint16_t* w1, const uint8_t* w2
   if (cache_mode == 2) {
     AFF_BLAUNCH(markov_step_pruned_fp8_g128_kernel<2>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, w2_norm, ids, logits, amx, b64, rows,
-                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id);
+                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id, overwrite_best);
   } else if (cache_mode == 1) {
     AFF_BLAUNCH(markov_step_pruned_fp8_g128_kernel<1>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, w2_norm, ids, logits, amx, b64, rows,
-                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id);
+                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id, overwrite_best);
   } else {
     AFF_BLAUNCH(markov_step_pruned_fp8_g128_kernel<0>, m_grid, dim3(kMarkovThr), 0,
                 (hipStream_t)stream, w1, w2_fp8, w2_scales, w2_norm, ids, logits, amx, b64, rows,
-                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id);
+                row0, rank, nb, col, l_rs, l_cs, first_id, use_first_id, overwrite_best);
   }
 }
 
@@ -8982,6 +9284,169 @@ inline bool lmhead_nt_enabled() {
   }());
 }
 
+inline bool lmhead_staged_wmma_enabled() {
+  return AFF_CACHED_ENV_BOOL(lmhead_staged_wmma, [] {
+    const char* v = std::getenv("AFF_LMHEAD_STAGED_WMMA");
+    return !v || !*v || !(v[0] == '0' && v[1] == '\0');
+  }());
+}
+
+inline uint32_t lmhead_bf16_wmma_min_t() {
+  return AFF_CACHED_ENV_U32(lmhead_bf16_wmma_min_t, []() -> uint32_t {
+    const char* v = std::getenv("AFF_LMHEAD_BF16_WMMA_MIN_T");
+    if (!v || !*v) return 4u;
+    const int t = std::atoi(v);
+    return (t <= 0) ? 0u : (uint32_t)t;
+  }());
+}
+
+// E4M3 finite code has 3 mantissa bits and exponent [-9..+8], so its f32 bits have zeroes in the
+// low 16 bits; v_cvt_pk_f32_fp8 + v_perm_b32 yields bit-exact BF16x2 with zero rounding error.
+__device__ __forceinline__ uint2 lmhead_e4m3_4_to_bf16x2(uint32_t pk) {
+  const aff::aff_f32x2 d01 = aff::e4m3_decode_pk<false>(pk);
+  const aff::aff_f32x2 d23 = aff::e4m3_decode_pk<true>(pk);
+  const float x0 = d01.x, x1 = d01.y, x2 = d23.x, x3 = d23.y;
+#ifdef __HIP_DEVICE_COMPILE__
+  const uint32_t r0 =
+      __builtin_amdgcn_perm(__float_as_uint(x1), __float_as_uint(x0), 0x07060302u);
+  const uint32_t r1 =
+      __builtin_amdgcn_perm(__float_as_uint(x3), __float_as_uint(x2), 0x07060302u);
+  return make_uint2(r0, r1);
+#else
+  return make_uint2(wmma::bf16x2_rne(x0, x1), wmma::bf16x2_rne(x2, x3));
+#endif
+}
+
+template <bool NT_LOAD, bool OUT_BF16 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(8, 12)))
+#endif
+__global__ __launch_bounds__(256) void lmhead_fp8_g128_bf16_wmma_kernel(
+    const uint8_t* __restrict__ fp8_data, const uint16_t* __restrict__ fp8_scales_bf16,
+    Fp8G128XPtrs xp, void* __restrict__ y, uint32_t rows, uint32_t cols, uint32_t T,
+    uint32_t y_stride, int out_token_major) {
+  // 64 rows x 136 B (8,704 B, bytes 128..131 hold weight scale) + 16 x 128 BF16 XOR-swizzled
+  // (4,096 B) = 12,800 B total LDS -> 5 CTAs/WGP (10 waves/EU).
+  alignas(16) __shared__ uint8_t s_w[64][136];
+  alignas(16) __shared__ uint16_t s_x[16][128];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t fc = wmma::frag_c(lane);
+  const uint32_t hlf = lane >> 4;
+  const uint32_t qt = tid >> 4;
+  const uint32_t qsub = tid & 15u;
+  const uint32_t wave_n = wave & 3u;
+  const uint32_t wave_k = wave >> 2;
+  const uint32_t n_groups = cols >> 7;
+  const uint32_t tm_stride = y_stride ? y_stride : rows;
+
+  const uint32_t sr0 = tid >> 3;
+  const uint32_t sk0 = (tid & 7u) * 16u;
+  const uint32_t sr1 = 32u + sr0;
+  const uint32_t sk1 = sk0;
+
+  for (uint32_t block_row = blockIdx.x * 64u; block_row < rows; block_row += gridDim.x * 64u) {
+    const uint32_t gr0 = block_row + sr0;
+    const uint32_t gr1 = block_row + sr1;
+    const uint8_t* const wptr0 = (gr0 < rows) ? (fp8_data + (size_t)gr0 * cols + sk0) : nullptr;
+    const uint8_t* const wptr1 = (gr1 < rows) ? (fp8_data + (size_t)gr1 * cols + sk1) : nullptr;
+    const uint32_t grs = block_row + tid;
+    const uint16_t* const sc_ptr =
+        (tid < 64u && grs < rows) ? (fp8_scales_bf16 + (size_t)grs * n_groups) : nullptr;
+
+    wmma::f8v acc = wmma::acc_zero();
+
+    for (uint32_t g = 0u; g < n_groups; ++g) {
+      const uint4 v0 =
+          wptr0 ? aff::load_uint4_nt<NT_LOAD>(wptr0 + (size_t)g * 128u) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 v1 =
+          wptr1 ? aff::load_uint4_nt<NT_LOAD>(wptr1 + (size_t)g * 128u) : make_uint4(0u, 0u, 0u, 0u);
+      const float sw_pref = sc_ptr ? wmma::bf16_to_f32(aff::load_nt<NT_LOAD>(&sc_ptr[g])) : 0.0f;
+
+      uint4 x_bf4 = make_uint4(0u, 0u, 0u, 0u);
+      if (qt < T) {
+        const float* const xsrc = xp.p[qt] + (size_t)g * 128u + qsub * 8u;
+        const float4 a = *(const float4*)(xsrc);
+        const float4 b = *(const float4*)(xsrc + 4u);
+        x_bf4.x = wmma::bf16x2_rne(a.x, a.y);
+        x_bf4.y = wmma::bf16x2_rne(a.z, a.w);
+        x_bf4.z = wmma::bf16x2_rne(b.x, b.y);
+        x_bf4.w = wmma::bf16x2_rne(b.z, b.w);
+      }
+
+      aff::lds_barrier();
+      *(uint2*)(&s_w[sr0][sk0]) = make_uint2(v0.x, v0.y);
+      *(uint2*)(&s_w[sr0][sk0 + 8u]) = make_uint2(v0.z, v0.w);
+      *(uint2*)(&s_w[sr1][sk1]) = make_uint2(v1.x, v1.y);
+      *(uint2*)(&s_w[sr1][sk1 + 8u]) = make_uint2(v1.z, v1.w);
+      if (tid < 64u) *(float*)(&s_w[tid][128u]) = sw_pref;
+      *(uint4*)(&s_x[qt][(qsub ^ (qt & 7u)) << 3]) = x_bf4;
+      aff::lds_barrier();
+
+      wmma::f8v grp = wmma::acc_zero();
+      const uint32_t wr0 = wave_n * 16u;
+      const uint32_t k0_base = wave_k * 64u + hlf * 8u;
+      const uint32_t k8_base = k0_base >> 3;
+#pragma unroll
+      for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t k_off = k0_base + s * 16u;
+        const uint2 w8 = *(const uint2*)(&s_w[wr0 + fc][k_off]);
+        const uint2 b01 = lmhead_e4m3_4_to_bf16x2(w8.x);
+        const uint2 b23 = lmhead_e4m3_4_to_bf16x2(w8.y);
+        const aff::aff_u32x4 au{b01.x, b01.y, b23.x, b23.y};
+        const wmma::s8v af = __builtin_bit_cast(wmma::s8v, au);
+
+        const uint32_t k8 = k8_base + s * 2u;
+        const uint4 xv = *(const uint4*)(&s_x[fc][(k8 ^ (fc & 7u)) << 3]);
+        const aff::aff_u32x4 bu{xv.x, xv.y, xv.z, xv.w};
+        const wmma::s8v bf = __builtin_bit_cast(wmma::s8v, bu);
+        grp = wmma::mma_bf16(af, bf, grp);
+      }
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        const float sw = *(const float*)(&s_w[wr0 + hlf * 8u + j][128u]);
+        acc[j] = fmaf(grp[j], sw, acc[j]);
+      }
+    }
+
+    aff::lds_barrier();
+    float* const s_red = reinterpret_cast<float*>(&s_w[0][0]);
+    if (wave_k == 1u) {
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        s_red[(wave_n * 8u + j) * 32u + lane] = acc[j];
+      }
+    }
+    aff::lds_barrier();
+
+    if (wave_k == 0u && fc < T) {
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        const float sum = acc[j] + s_red[(wave_n * 8u + j) * 32u + lane];
+        const uint32_t r = block_row + wave_n * 16u + hlf * 8u + j;
+        if (r < rows) {
+          if constexpr (OUT_BF16) {
+            uint16_t* const yb = static_cast<uint16_t*>(y);
+            const uint16_t bv = wmma::f32_to_bf16(sum);
+            if (out_token_major)
+              yb[(size_t)fc * tm_stride + r] = bv;
+            else
+              yb[(size_t)r * y_stride + fc] = bv;
+          } else {
+            float* const yf = static_cast<float*>(y);
+            if (out_token_major)
+              yf[(size_t)fc * tm_stride + r] = sum;
+            else
+              yf[(size_t)r * y_stride + fc] = sum;
+          }
+        }
+      }
+    }
+  }
+}
+
 template <bool OUT_BF16>
 static bool matvec_fp8_g128_multix_impl(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
                                         const float* const* x_ptrs, void* y, uint32_t rows,
@@ -8991,9 +9456,29 @@ static bool matvec_fp8_g128_multix_impl(const uint8_t* fp8_data, const uint16_t*
       T > 16u)
     return false;
   Fp8G128XPtrs xp{};
+  bool aligned16 = (((uintptr_t)fp8_data & 15u) == 0u);
   for (uint32_t t = 0; t < T; ++t) {
     if (!x_ptrs[t]) return false;
     xp.p[t] = x_ptrs[t];
+    if (((uintptr_t)xp.p[t] & 15u) != 0u) aligned16 = false;
+  }
+  const uint32_t bf16_min_t = lmhead_bf16_wmma_min_t();
+  if (aligned16 && bf16_min_t > 0u && T >= bf16_min_t) {
+    const uint32_t blocks = aff::safe_grid_blocks(
+        std::min<uint32_t>(2048u, (rows + 63u) / 64u), 8u);
+    const bool nt_load = aff::dense_nt_load_enabled() ||
+                         (((uint64_t)rows * cols > (48ull << 20)) && lmhead_nt_enabled());
+    const int tm = out_token_major ? 1 : 0;
+    if (nt_load) {
+      AFF_BLAUNCH((lmhead_fp8_g128_bf16_wmma_kernel<true, OUT_BF16>), dim3(blocks), dim3(256u), 0,
+                  (hipStream_t)stream, fp8_data, fp8_scales_bf16, xp, y, rows, cols, T, y_stride,
+                  tm);
+    } else {
+      AFF_BLAUNCH((lmhead_fp8_g128_bf16_wmma_kernel<false, OUT_BF16>), dim3(blocks), dim3(256u), 0,
+                  (hipStream_t)stream, fp8_data, fp8_scales_bf16, xp, y, rows, cols, T, y_stride,
+                  tm);
+    }
+    return true;
   }
   const uint32_t blocks = aff::safe_grid_blocks(
       std::min<uint32_t>(2048u, (rows + kFp8G128Waves - 1u) / kFp8G128Waves), kFp8G128Waves);
@@ -9184,6 +9669,152 @@ __global__ __launch_bounds__(256) void lmhead_fp8_g128_wmma_kernel(
   }
 }
 
+template <bool NT_LOAD, bool OUT_BF16 = false>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu(8, 12)))
+#endif
+__global__ __launch_bounds__(256) void lmhead_fp8_g128_staged_wmma_kernel(
+    const uint8_t* __restrict__ fp8_data, const uint16_t* __restrict__ fp8_scales_bf16,
+    const float* __restrict__ x_tm, void* __restrict__ y, uint32_t rows, uint32_t cols,
+    uint32_t nt, uint32_t y_stride, int out_token_major) {
+  // 64 rows x 136 B (8,704 B) + 16 tokens x 136 B (2,176 B) = 10,880 B total LDS -> 6 CTAs/WGP.
+  // Bytes 128..131 of each row hold its pre-decoded scale; s_w doubles as K-split reduction buffer.
+  alignas(16) __shared__ uint8_t s_w[64][136];
+  alignas(16) __shared__ uint8_t s_x[16][136];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t fc = wmma::frag_c(lane);
+  const uint32_t hlf = lane >> 4;
+  const uint32_t qt = tid >> 4;
+  const uint32_t qsub = tid & 15u;
+  const uint32_t wave_n = wave & 3u;
+  const uint32_t wave_k = wave >> 2;
+  const uint32_t n_groups = cols >> 7;
+  const uint32_t tm_stride = y_stride ? y_stride : rows;
+
+  const uint32_t sr0 = tid >> 3;
+  const uint32_t sk0 = (tid & 7u) * 16u;
+  const uint32_t sr1 = 32u + sr0;
+  const uint32_t sk1 = sk0;
+
+  for (uint32_t block_row = blockIdx.x * 64u; block_row < rows; block_row += gridDim.x * 64u) {
+    const uint32_t gr0 = block_row + sr0;
+    const uint32_t gr1 = block_row + sr1;
+    const uint8_t* const wptr0 = (gr0 < rows) ? (fp8_data + (size_t)gr0 * cols + sk0) : nullptr;
+    const uint8_t* const wptr1 = (gr1 < rows) ? (fp8_data + (size_t)gr1 * cols + sk1) : nullptr;
+    const uint32_t grs = block_row + tid;
+    const uint16_t* const sc_ptr =
+        (tid < 64u && grs < rows) ? (fp8_scales_bf16 + (size_t)grs * n_groups) : nullptr;
+
+    wmma::f8v acc = wmma::acc_zero();
+
+    for (uint32_t g = 0u; g < n_groups; ++g) {
+      const uint4 v0 =
+          wptr0 ? aff::load_uint4_nt<NT_LOAD>(wptr0 + (size_t)g * 128u) : make_uint4(0u, 0u, 0u, 0u);
+      const uint4 v1 =
+          wptr1 ? aff::load_uint4_nt<NT_LOAD>(wptr1 + (size_t)g * 128u) : make_uint4(0u, 0u, 0u, 0u);
+      const float sw_pref = sc_ptr ? wmma::bf16_to_f32(aff::load_nt<NT_LOAD>(&sc_ptr[g])) : 0.0f;
+
+      float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+      if (qt < nt) {
+        const float* const xsrc = x_tm + (size_t)qt * cols + (size_t)g * 128u + qsub * 8u;
+        a = *(const float4*)(xsrc);
+        b = *(const float4*)(xsrc + 4u);
+      }
+      float amax = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+      amax = fmaxf(amax, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+      amax = fmaxf(amax, aff::dpp_xor_lane<8u>(amax));
+      amax = fmaxf(amax, aff::dpp_xor_lane<4u>(amax));
+      amax = fmaxf(amax, aff::dpp_xor_lane<2u>(amax));
+      amax = fmaxf(amax, aff::dpp_xor_lane<1u>(amax));
+      const float xs_pref = (amax > 0.0f) ? (amax * (1.0f / 448.0f)) : 0.0f;
+      const float inv = (xs_pref > 0.0f) ? (1.0f / xs_pref) : 0.0f;
+      int p0 = 0, p1 = 0;
+      if (qt < nt) {
+        const float v_0 = fminf(448.0f, fmaxf(-448.0f, a.x * inv));
+        const float v_1 = fminf(448.0f, fmaxf(-448.0f, a.y * inv));
+        const float v_2 = fminf(448.0f, fmaxf(-448.0f, a.z * inv));
+        const float v_3 = fminf(448.0f, fmaxf(-448.0f, a.w * inv));
+        const float v_4 = fminf(448.0f, fmaxf(-448.0f, b.x * inv));
+        const float v_5 = fminf(448.0f, fmaxf(-448.0f, b.y * inv));
+        const float v_6 = fminf(448.0f, fmaxf(-448.0f, b.z * inv));
+        const float v_7 = fminf(448.0f, fmaxf(-448.0f, b.w * inv));
+        p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v_0, v_1, p0, false);
+        p0 = __builtin_amdgcn_cvt_pk_fp8_f32(v_2, v_3, p0, true);
+        p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v_4, v_5, p1, false);
+        p1 = __builtin_amdgcn_cvt_pk_fp8_f32(v_6, v_7, p1, true);
+      }
+
+      aff::lds_barrier();
+      *(uint2*)(&s_w[sr0][sk0]) = make_uint2(v0.x, v0.y);
+      *(uint2*)(&s_w[sr0][sk0 + 8u]) = make_uint2(v0.z, v0.w);
+      *(uint2*)(&s_w[sr1][sk1]) = make_uint2(v1.x, v1.y);
+      *(uint2*)(&s_w[sr1][sk1 + 8u]) = make_uint2(v1.z, v1.w);
+      if (tid < 64u) *(float*)(&s_w[tid][128u]) = sw_pref;
+      *(uint2*)(&s_x[qt][qsub * 8u]) = make_uint2((uint32_t)p0, (uint32_t)p1);
+      if (qsub == 0u) *(float*)(&s_x[qt][128u]) = xs_pref;
+      aff::lds_barrier();
+
+      wmma::f8v grp = wmma::acc_zero();
+      const uint32_t wr0 = wave_n * 16u;
+      const uint32_t k0_base = wave_k * 64u + hlf * 8u;
+#pragma unroll
+      for (uint32_t s = 0u; s < 4u; ++s) {
+        const uint32_t k_off = k0_base + s * 16u;
+        const uint2 aw = *(const uint2*)(&s_w[wr0 + fc][k_off]);
+        const uint2 bx = *(const uint2*)(&s_x[fc][k_off]);
+        wmma::i2v af, bf;
+        af[0] = (int)aw.x; af[1] = (int)aw.y;
+        bf[0] = (int)bx.x; bf[1] = (int)bx.y;
+        grp = wmma::mma_fp8(af, bf, grp);
+      }
+      const float xs = *(const float*)(&s_x[fc][128u]);
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        const float sw = *(const float*)(&s_w[wr0 + hlf * 8u + j][128u]);
+        acc[j] = fmaf(grp[j], sw * xs, acc[j]);
+      }
+    }
+
+    aff::lds_barrier();
+    float* const s_red = reinterpret_cast<float*>(&s_w[0][0]);
+    if (wave_k == 1u) {
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        s_red[(wave_n * 8u + j) * 32u + lane] = acc[j];
+      }
+    }
+    aff::lds_barrier();
+
+    if (wave_k == 0u && fc < nt) {
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        const float sum = acc[j] + s_red[(wave_n * 8u + j) * 32u + lane];
+        const uint32_t r = block_row + wave_n * 16u + hlf * 8u + j;
+        if (r < rows) {
+          if constexpr (OUT_BF16) {
+            uint16_t* const yb = static_cast<uint16_t*>(y);
+            const uint16_t bv = wmma::f32_to_bf16(sum);
+            if (out_token_major)
+              yb[(size_t)fc * tm_stride + r] = bv;
+            else
+              yb[(size_t)r * y_stride + fc] = bv;
+          } else {
+            float* const yf = static_cast<float*>(y);
+            if (out_token_major)
+              yf[(size_t)fc * tm_stride + r] = sum;
+            else
+              yf[(size_t)r * y_stride + fc] = sum;
+          }
+        }
+      }
+    }
+  }
+}
+
 template <bool OUT_BF16>
 static bool lmhead_fp8_g128_wmma_impl(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
                                       const float* x_tm, void* y, uint32_t rows, uint32_t cols,
@@ -9192,10 +9823,27 @@ static bool lmhead_fp8_g128_wmma_impl(const uint8_t* fp8_data, const uint16_t* f
   if (!fp8_data || !fp8_scales_bf16 || !x_tm || !y || !rows || (cols % 128u) != 0u || !nt ||
       nt > 16u)
     return false;
-  const uint32_t blocks = aff::safe_grid_blocks(
-      std::min<uint32_t>(2048u, (rows + 127u) / 128u), 8u);
   const bool nt_load = aff::dense_nt_load_enabled() ||
                        (((uint64_t)rows * cols > (48ull << 20)) && lmhead_nt_enabled());
+  const bool use_staged = lmhead_staged_wmma_enabled() &&
+                          (((uintptr_t)fp8_data & 15u) == 0u) &&
+                          (((uintptr_t)x_tm & 15u) == 0u);
+  if (use_staged) {
+    const uint32_t blocks = aff::safe_grid_blocks(
+        std::min<uint32_t>(2048u, (rows + 63u) / 64u), 8u);
+    if (nt_load) {
+      AFF_BLAUNCH((lmhead_fp8_g128_staged_wmma_kernel<true, OUT_BF16>), dim3(blocks), dim3(256u),
+                  0, (hipStream_t)stream, fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,
+                  out_col_stride, out_token_major);
+    } else {
+      AFF_BLAUNCH((lmhead_fp8_g128_staged_wmma_kernel<false, OUT_BF16>), dim3(blocks), dim3(256u),
+                  0, (hipStream_t)stream, fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,
+                  out_col_stride, out_token_major);
+    }
+    return true;
+  }
+  const uint32_t blocks = aff::safe_grid_blocks(
+      std::min<uint32_t>(2048u, (rows + 127u) / 128u), 8u);
   if (nt_load) {
     AFF_BLAUNCH((lmhead_fp8_g128_wmma_kernel<true, OUT_BF16>), dim3(blocks), dim3(256u), 0,
                 (hipStream_t)stream, fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,

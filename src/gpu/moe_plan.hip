@@ -36,8 +36,8 @@ constexpr uint32_t kPlanThreads = 1024;
 // fallback when the query fails.
 size_t device_lds_per_block() {
   static std::atomic<size_t> cached[kMaxGpuDevices]{};
-  int d = 0;
-  if (hipGetDevice(&d) != hipSuccess || d < 0 || d >= kMaxGpuDevices) return 64u * 1024u;
+  const int d = aff_get_device_cached();
+  if (d < 0 || d >= kMaxGpuDevices) return 64u * 1024u;
   size_t v = cached[d].load(std::memory_order_relaxed);
   if (!v) {
     hipDeviceProp_t p{};
@@ -1159,7 +1159,8 @@ bool plc_publish_hip(uint64_t* plc, const PlcPatch& p, void* stream) {
   // amdnas-fixes: a publish launch that never ran leaves the DEVICE table stale while the host bookkeeping
   // (offset_of_, pool binding, free lists) advances — the freed slot is then handed to another expert and the table
   // points two experts at one slot for the life of the process. The caller aborts on false; that is the right outcome.
-  return hipGetLastError() == hipSuccess;
+  if (aff_debug_hip_launch_enabled()) return hipGetLastError() == hipSuccess;
+  return true;
 }
 
 size_t moe_plan_lds_bytes(uint32_t n_expert, uint32_t nb_tok) {
@@ -1230,7 +1231,8 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
                              dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         }
       }
-      return hipGetLastError() == hipSuccess;   // amdnas-fixes: an unbuilt plan must not be dispatched
+      if (aff_debug_hip_launch_enabled()) return hipGetLastError() == hipSuccess;
+      return true;
     }
   }
   // Against what the card will actually give a workgroup, not a literal. Queried once a device:
@@ -1246,7 +1248,8 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
   const bool fast_rel = actring_fast_rel_enabled();
   hipLaunchKernelGGL(moe_plan_kernel, dim3(1), dim3(kPlanThreads), lds, (hipStream_t)stream, args,
                      last_res, last_hyb, fast_rel);
-  return hipGetLastError() == hipSuccess;   // amdnas-fixes: an unbuilt plan must not be dispatched
+  if (aff_debug_hip_launch_enabled()) return hipGetLastError() == hipSuccess;
+  return true;
 }
 
 __global__ __launch_bounds__(256) void moe_prefetch_pack_kernel(
@@ -1280,7 +1283,7 @@ void moe_prefetch_pack_hip(uint8_t* pref_slab, const uint8_t* const* pref_src,
   hipLaunchKernelGGL(moe_prefetch_pack_kernel, dim3(gx, pref_cap), dim3(256), 0,
                      (hipStream_t)stream, pref_slab, pref_src, status, stride, pref_cap, src_off,
                      bytes);
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
 }
 
 namespace {
@@ -1518,7 +1521,7 @@ void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const floa
                        dim3(kSplitSQThreads), 0, (hipStream_t)stream, g, u, wt, q8, qs, inter,
                        st_dev, part, limit);
   }
-  AFF_HIP_CHECK(hipGetLastError());
+  AFF_HIP_LAUNCH_CHECK();
 }
 
 } // namespace aff

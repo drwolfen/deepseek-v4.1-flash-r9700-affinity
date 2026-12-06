@@ -798,6 +798,10 @@ private:
   void*    smp_h_ctrl_ = nullptr;
   void*    smp_h_out_ = nullptr;
   uint32_t smp_cap_ = 0;
+  bool     smp_uva_mapped_ = false;
+  bool     smp_uva_owns_alloc_ = false;
+  void     release_sampler_staging();
+  bool     ensure_router_biases_uploaded();
   bool     batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_embd, uint32_t n,
                                    const float* x, const uint32_t* pen_all, uint32_t n_pen,
                                    float repeat_penalty, const uint32_t* dry_all, uint32_t n_dry,

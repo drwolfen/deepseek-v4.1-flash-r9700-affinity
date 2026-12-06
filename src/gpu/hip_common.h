@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -57,6 +58,211 @@ inline bool hip_try(hipError_t e, const char* what, std::string* err) {
   if (e == hipSuccess) return true;
   if (err) *err = std::string(what) + ": " + hipGetErrorString(e);
   return false;
+}
+
+// Test-safe runtime env-cache freeze control. Unit tests mutate AFF_* env vars via
+// setenv/unsetenv at runtime while env_cache_frozen() is false; the production binary calls
+// set_env_cache_frozen(true) after startup so subsequent lookups are a single relaxed load.
+inline std::atomic<bool>& env_cache_freeze_state() {
+  static std::atomic<bool> frozen{false};
+  return frozen;
+}
+inline bool env_cache_frozen() {
+  return env_cache_freeze_state().load(std::memory_order_relaxed);
+}
+inline void set_env_cache_frozen(bool on) {
+  env_cache_freeze_state().store(on, std::memory_order_release);
+}
+
+template <typename Fn>
+inline bool cached_env_bool(std::atomic<int>& slot, Fn&& eval) {
+  if (!env_cache_frozen()) return eval();
+  int v = slot.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = eval() ? 1 : 0;
+    slot.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+inline bool cached_env_bool(std::atomic<int>& slot, bool /*def*/, bool (*eval)()) {
+  if (!env_cache_frozen()) return eval();
+  int v = slot.load(std::memory_order_relaxed);
+  if (v < 0) {
+    v = eval() ? 1 : 0;
+    slot.store(v, std::memory_order_relaxed);
+  }
+  return v != 0;
+}
+
+template <typename Fn>
+inline uint32_t cached_env_u32(std::atomic<uint64_t>& slot, Fn&& eval) {
+  if (!env_cache_frozen()) return static_cast<uint32_t>(eval());
+  uint64_t v = slot.load(std::memory_order_relaxed);
+  if (v == ~uint64_t{0}) {
+    const uint32_t val = static_cast<uint32_t>(eval());
+    v = static_cast<uint64_t>(val);
+    slot.store(v, std::memory_order_relaxed);
+  }
+  return static_cast<uint32_t>(v);
+}
+
+template <typename Fn>
+inline size_t cached_env_size(std::atomic<bool>& init, std::atomic<size_t>& slot, Fn&& eval) {
+  if (!env_cache_frozen()) return eval();
+  if (!init.load(std::memory_order_acquire)) {
+    const size_t val = eval();
+    slot.store(val, std::memory_order_relaxed);
+    init.store(true, std::memory_order_release);
+    return val;
+  }
+  return slot.load(std::memory_order_relaxed);
+}
+
+#define AFF_CACHED_ENV_BOOL(name, expr)                                                          \
+  ([&]() -> bool {                                                                               \
+    static std::atomic<int> aff_env_##name##_{-1};                                               \
+    return ::aff::cached_env_bool(aff_env_##name##_, [&]() -> bool { return (expr); });          \
+  }())
+
+#define AFF_CACHED_ENV_U32(name, expr)                                                           \
+  ([&]() -> uint32_t {                                                                           \
+    static std::atomic<uint64_t> aff_env_##name##_{~uint64_t{0}};                                \
+    return ::aff::cached_env_u32(aff_env_##name##_, [&]() -> uint32_t { return (expr); });       \
+  }())
+
+#define AFF_CACHED_ENV_SIZE(name, expr)                                                          \
+  ([&]() -> size_t {                                                                             \
+    static std::atomic<bool> aff_env_init_##name##_{false};                                      \
+    static std::atomic<size_t> aff_env_val_##name##_{0u};                                        \
+    return ::aff::cached_env_size(aff_env_init_##name##_, aff_env_val_##name##_,                 \
+                                  [&]() -> size_t { return (expr); });                           \
+  }())
+
+// Single shared per-thread cached HIP device slot defined in vmem.hip (aff_gpu) so all
+// translation units and linked binaries share one TLS instance.
+int& aff_tls_dev_slot() noexcept;
+
+inline bool aff_fast_hip_dispatch_enabled() {
+  return AFF_CACHED_ENV_BOOL(aff_fast_hip_dispatch, [] {
+    const char* s = std::getenv("AFF_FAST_HIP_DISPATCH");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+inline bool aff_debug_hip_launch_enabled() {
+  return AFF_CACHED_ENV_BOOL(aff_debug_hip_launch, [] {
+    const char* s = std::getenv("AFF_DEBUG_HIP_LAUNCH");
+    return s && *s && !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+inline bool aff_direct_signal_drain_enabled() {
+  return AFF_CACHED_ENV_BOOL(aff_direct_signal_drain, [] {
+    const char* s = std::getenv("AFF_DIRECT_SIGNAL_DRAIN");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+inline bool aff_fast_memset_p2p_enabled() {
+  return AFF_CACHED_ENV_BOOL(aff_fast_memset_p2p, [] {
+    const char* s = std::getenv("AFF_FAST_MEMSET_P2P");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+inline bool aff_stage_kick_enabled() {
+  return AFF_CACHED_ENV_BOOL(aff_stage_kick, [] {
+    const char* s = std::getenv("AFF_STAGE_KICK");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+inline hipError_t aff_set_device_force(int d) {
+  const hipError_t err = hipSetDevice(d);
+  aff_tls_dev_slot() = (err == hipSuccess && d >= 0) ? d : -1;
+  return err;
+}
+
+inline hipError_t aff_set_device(int d) {
+  int& slot = aff_tls_dev_slot();
+  if (d >= 0 && aff_fast_hip_dispatch_enabled() && slot == d) {
+    return hipSuccess;
+  }
+  const hipError_t err = hipSetDevice(d);
+  slot = (err == hipSuccess && d >= 0) ? d : -1;
+  return err;
+}
+
+inline int aff_get_device_cached() {
+  int& slot = aff_tls_dev_slot();
+  if (aff_fast_hip_dispatch_enabled() && slot >= 0) {
+    return slot;
+  }
+  int d = -1;
+  if (hipGetDevice(&d) == hipSuccess && d >= 0) {
+    if (aff_fast_hip_dispatch_enabled()) slot = d;
+    return d;
+  }
+  return -1;
+}
+
+inline void aff_invalidate_tls_device() noexcept { aff_tls_dev_slot() = -1; }
+
+struct HipDeviceGuard {
+  int prev = -1;
+  bool restore_on_exit = false;
+  HipDeviceGuard() {
+    if (hipGetDevice(&prev) == hipSuccess && prev >= 0) {
+      aff_tls_dev_slot() = prev;
+      restore_on_exit = true;
+    }
+  }
+  explicit HipDeviceGuard(int dev) {
+    if (hipGetDevice(&prev) == hipSuccess && prev >= 0) {
+      aff_tls_dev_slot() = prev;
+      if (dev >= 0 && dev != prev && aff_set_device_force(dev) == hipSuccess) {
+        restore_on_exit = true;
+      }
+    } else if (dev >= 0) {
+      (void)aff_set_device_force(dev);
+    }
+  }
+  ~HipDeviceGuard() {
+    if (restore_on_exit && prev >= 0) (void)aff_set_device_force(prev);
+  }
+  HipDeviceGuard(const HipDeviceGuard&) = delete;
+  HipDeviceGuard& operator=(const HipDeviceGuard&) = delete;
+};
+
+#define AFF_HIP_LAUNCH_CHECK()                                                                   \
+  do {                                                                                           \
+    if (::aff::aff_debug_hip_launch_enabled()) {                                                 \
+      AFF_HIP_CHECK(hipGetLastError());                                                          \
+    }                                                                                            \
+  } while (0)
+
+// Sentinel value stored in RouteDev::ready when P2P BAR store + finegrained flag sync replaces
+// hipMemcpyPeerAsync + hipEventRecord/hipStreamWaitEvent.
+inline void* p2p_route_done_token() noexcept {
+  static uint8_t tok = 0;
+  return &tok;
+}
+
+inline bool p2p_peer_access_ok(int src_dev, int dst_dev) {
+  if (src_dev < 0 || dst_dev < 0) return false;
+  if (src_dev == dst_dev) return true;
+  if (src_dev < kMaxGpuDevices && dst_dev < kMaxGpuDevices) {
+    static std::atomic<int> cache[kMaxGpuDevices][kMaxGpuDevices]{};
+    const int cached = cache[src_dev][dst_dev].load(std::memory_order_relaxed);
+    if (cached != 0) return cached > 0;
+    int can = 0;
+    const bool ok = (hipDeviceCanAccessPeer(&can, src_dev, dst_dev) == hipSuccess && can != 0);
+    cache[src_dev][dst_dev].store(ok ? 1 : -1, std::memory_order_relaxed);
+    return ok;
+  }
+  int can = 0;
+  return hipDeviceCanAccessPeer(&can, src_dev, dst_dev) == hipSuccess && can != 0;
 }
 
 inline constexpr int kWave = 32;   // RDNA4 wave32; checked against the device, never inferred
@@ -142,7 +348,7 @@ inline void report_rejected_devices() {
 inline bool hip_select_device(int which = 0) {
   const std::vector<int> d = gfx12_devices();
   if ((size_t)which >= d.size()) return false;
-  return hipSetDevice(d[which]) == hipSuccess;
+  return aff_set_device(d[which]) == hipSuccess;
 }
 
 struct DeviceInfo {
@@ -164,10 +370,8 @@ inline bool hip_device_info(int i, DeviceInfo* out, std::string* err) {
   out->arch = p.gcnArchName;
   out->cus = (int)device_cus(i);
   out->lds_per_block = (int)p.sharedMemPerBlock;
-  int prev = 0;
-  const bool have_prev = hipGetDevice(&prev) == hipSuccess;
-  if (hipSetDevice(i) == hipSuccess) (void)hipMemGetInfo(&out->vram_free, &out->vram_total);
-  if (have_prev) (void)hipSetDevice(prev);
+  HipDeviceGuard dg;
+  if (aff_set_device_force(i) == hipSuccess) (void)hipMemGetInfo(&out->vram_free, &out->vram_total);
   return true;
 }
 
@@ -198,15 +402,13 @@ inline bool read_sysfs_u64(const std::string& path, uint64_t* out) {
 
 inline bool hip_free_vram_checked(int dev, uint64_t* free_bytes, uint64_t* total_bytes) {
   if (!free_bytes || !total_bytes) return false;
-  int prev = 0;
-  const bool have_prev = hipGetDevice(&prev) == hipSuccess;
-  if (hipSetDevice(dev) != hipSuccess) return false;
+  HipDeviceGuard dg;
+  if (aff_set_device_force(dev) != hipSuccess) return false;
   size_t fb = 0, tb = 0;
   const bool hip_ok = hipMemGetInfo(&fb, &tb) == hipSuccess;
   char bus[32] = {0};
   const bool named = hipDeviceGetPCIBusId(bus, (int)sizeof(bus), dev) == hipSuccess && bus[0];
   if (!hip_ok) {
-    if (have_prev) (void)hipSetDevice(prev);
     return false;
   }
   uint64_t sys_total = 0, sys_used = 0, freeb = fb, totalb = tb;
@@ -219,7 +421,6 @@ inline bool hip_free_vram_checked(int dev, uint64_t* free_bytes, uint64_t* total
       if (totalb == 0 || sys_total == totalb) totalb = sys_total;
     }
   }
-  if (have_prev) (void)hipSetDevice(prev);
   *free_bytes = freeb;
   *total_bytes = totalb;
   return true;
@@ -570,84 +771,8 @@ __device__ __forceinline__ void store_nt(T* p, T v) {
 }
 #endif
 
-// Test-safe runtime env-cache freeze control. Unit tests mutate AFF_* env vars via
-// setenv/unsetenv at runtime while env_cache_frozen() is false; the production binary calls
-// set_env_cache_frozen(true) after startup so subsequent lookups are a single relaxed load.
-inline std::atomic<bool>& env_cache_freeze_state() {
-  static std::atomic<bool> frozen{false};
-  return frozen;
-}
-inline bool env_cache_frozen() {
-  return env_cache_freeze_state().load(std::memory_order_relaxed);
-}
-inline void set_env_cache_frozen(bool on) {
-  env_cache_freeze_state().store(on, std::memory_order_release);
-}
-
-template <typename Fn>
-inline bool cached_env_bool(std::atomic<int>& slot, Fn&& eval) {
-  if (!env_cache_frozen()) return eval();
-  int v = slot.load(std::memory_order_relaxed);
-  if (v < 0) {
-    v = eval() ? 1 : 0;
-    slot.store(v, std::memory_order_relaxed);
-  }
-  return v != 0;
-}
-
-inline bool cached_env_bool(std::atomic<int>& slot, bool /*def*/, bool (*eval)()) {
-  if (!env_cache_frozen()) return eval();
-  int v = slot.load(std::memory_order_relaxed);
-  if (v < 0) {
-    v = eval() ? 1 : 0;
-    slot.store(v, std::memory_order_relaxed);
-  }
-  return v != 0;
-}
-
-template <typename Fn>
-inline uint32_t cached_env_u32(std::atomic<uint64_t>& slot, Fn&& eval) {
-  if (!env_cache_frozen()) return static_cast<uint32_t>(eval());
-  uint64_t v = slot.load(std::memory_order_relaxed);
-  if (v == ~uint64_t{0}) {
-    const uint32_t val = static_cast<uint32_t>(eval());
-    v = static_cast<uint64_t>(val);
-    slot.store(v, std::memory_order_relaxed);
-  }
-  return static_cast<uint32_t>(v);
-}
-
-template <typename Fn>
-inline size_t cached_env_size(std::atomic<bool>& init, std::atomic<size_t>& slot, Fn&& eval) {
-  if (!env_cache_frozen()) return eval();
-  if (!init.load(std::memory_order_acquire)) {
-    const size_t val = eval();
-    slot.store(val, std::memory_order_relaxed);
-    init.store(true, std::memory_order_release);
-    return val;
-  }
-  return slot.load(std::memory_order_relaxed);
-}
-
-#define AFF_CACHED_ENV_BOOL(name, expr)                                                          \
-  ([&]() -> bool {                                                                               \
-    static std::atomic<int> aff_env_##name##_{-1};                                               \
-    return ::aff::cached_env_bool(aff_env_##name##_, [&]() -> bool { return (expr); });          \
-  }())
-
-#define AFF_CACHED_ENV_U32(name, expr)                                                           \
-  ([&]() -> uint32_t {                                                                           \
-    static std::atomic<uint64_t> aff_env_##name##_{~uint64_t{0}};                                \
-    return ::aff::cached_env_u32(aff_env_##name##_, [&]() -> uint32_t { return (expr); });       \
-  }())
-
-#define AFF_CACHED_ENV_SIZE(name, expr)                                                          \
-  ([&]() -> size_t {                                                                             \
-    static std::atomic<bool> aff_env_init_##name##_{false};                                      \
-    static std::atomic<size_t> aff_env_val_##name##_{0u};                                        \
-    return ::aff::cached_env_size(aff_env_init_##name##_, aff_env_val_##name##_,                 \
-                                  [&]() -> size_t { return (expr); });                           \
-  }())
+// Test-safe runtime env-cache freeze control lives near the top of this header so
+// fast dispatch helpers and AFF_HIP_LAUNCH_CHECK are available throughout hip_common.h.
 
 // Host-cached gate for non-temporal loads on dense/GEMV decode weight/scale streams (default OFF
 // to preserve gfx1201 64 MiB MALL + 8 MiB L2 reuse; opt-in with `AFF_DENSE_NT_LOAD=1`).
@@ -736,7 +861,7 @@ inline hipError_t hip_memcpy_d2h_pinchunk_async(void* dst, const void* src, size
 inline hipError_t aff_hipMalloc_dbg(void** p, size_t n, const char* file, int line) {
   const hipError_t e = ::hipMalloc(p, n);
   static const bool trace = std::getenv("AFF_MALLOC_TRACE") != nullptr;
-  int dev = -1; (void)hipGetDevice(&dev);
+  const int dev = aff::aff_get_device_cached();
   if (e != hipSuccess) {
     size_t fb = 0, tb = 0; (void)hipMemGetInfo(&fb, &tb);
     aff::ui::err("HIPMALLOC-FAIL %s:%d dev %d bytes %zu (%.1f MiB) free %.1f MiB: %s\n", file, line, dev, n,

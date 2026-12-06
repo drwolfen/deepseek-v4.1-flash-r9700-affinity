@@ -1,6 +1,6 @@
 //! 8-entry LRU LCP suffix session pool with persistent background worker + SuffixGate.
 
-use crate::sam::{AffSam, AffSamProposal};
+use crate::sam::{AffSam, AffSamProposal, DigitVocabTable};
 use crossbeam_channel::{bounded, Sender};
 use parking_lot::{Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,6 +40,7 @@ struct PoolState {
     count: usize,
     tick: u64,
     stats: SuffixPoolStats,
+    digit_vocab: Option<Arc<DigitVocabTable>>,
 }
 
 impl PoolState {
@@ -49,6 +50,7 @@ impl PoolState {
             count: 0,
             tick: 0,
             stats: SuffixPoolStats::default(),
+            digit_vocab: None,
         }
     }
 }
@@ -190,6 +192,20 @@ impl SuffixSessionPool {
         })
     }
 
+    pub fn set_digit_vocab(&self, table: Arc<DigitVocabTable>) {
+        let mut st = self.state.lock();
+        st.digit_vocab = Some(Arc::clone(&table));
+        for e in &mut st.entries {
+            if !e.in_use {
+                e.sam.set_digit_vocab(Some(Arc::clone(&table)));
+            }
+        }
+    }
+
+    pub fn has_digit_vocab(&self) -> bool {
+        self.state.lock().digit_vocab.is_some()
+    }
+
     fn ensure_worker(&self) -> &Sender<WorkerTask> {
         self.worker_tx.get_or_init(|| {
             let (tx, rx) = bounded::<WorkerTask>(64);
@@ -212,9 +228,11 @@ impl SuffixSessionPool {
         let mut need_reset = false;
         let mut taken_sam: Option<AffSam> = None;
         let mut prev_filled = 0usize;
+        let pool_digit_vocab: Option<Arc<DigitVocabTable>>;
 
         {
             let mut st = self.state.lock();
+            pool_digit_vocab = st.digit_vocab.clone();
             let mut best_lru_use = 0u64;
             let mut lru_idx: Option<usize> = None;
             let mut min_use = u64::MAX;
@@ -276,6 +294,7 @@ impl SuffixSessionPool {
 
         let Some(slot) = chosen else {
             let mut eph = AffSam::new();
+            eph.set_digit_vocab(pool_digit_vocab);
             eph.push_slice(seq);
             return SuffixLease {
                 pool: None,
@@ -286,6 +305,9 @@ impl SuffixSessionPool {
         };
 
         let mut sam = taken_sam.unwrap_or_default();
+        if pool_digit_vocab.is_some() && !sam.has_digit_vocab() {
+            sam.set_digit_vocab(pool_digit_vocab);
+        }
         if need_reset || best_lcp == 0 {
             sam.clear();
             sam.push_slice(seq);
@@ -539,6 +561,41 @@ mod tests {
             let v = vec![500_000 + s as u32 * 100; 64];
             let l = pool.acquire(&v, 1);
             assert_eq!(l.sam().len(), 64);
+            held.push(l);
+        }
+        drop(held);
+    }
+
+    #[test]
+    fn test_pool_propagates_digit_vocab_to_leased_and_ephemeral_sam() {
+        let pool = SuffixSessionPool::new();
+        assert!(!pool.has_digit_vocab());
+        let l0 = pool.acquire(&[1, 2, 3, 4], 1);
+        assert!(!l0.sam().has_digit_vocab());
+        l0.release(&[1, 2, 3, 4]);
+
+        let dv = Arc::new(DigitVocabTable::from_vocab(
+            32,
+            |id| match id {
+                18..=27 => (id - 18).to_string().into_bytes(),
+                _ => Vec::new(),
+            },
+            |s| {
+                if s.len() == 1 {
+                    vec![18 + (s.as_bytes()[0] - b'0') as u32]
+                } else {
+                    Vec::new()
+                }
+            },
+        ));
+        pool.set_digit_vocab(dv);
+        assert!(pool.has_digit_vocab());
+
+        let mut held = Vec::new();
+        for s in 0..=POOL_CAPACITY {
+            let v = vec![19, 14, 20, 14, 21, 14 + s as u32];
+            let l = pool.acquire(&v, 1);
+            assert!(l.sam().has_digit_vocab());
             held.push(l);
         }
         drop(held);

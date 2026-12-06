@@ -24,7 +24,7 @@ use aff_cli::runtime::{
 };
 use aff_cli::server_mode::run_server;
 use aff_core::{init_process_cpuset, pin_thread_numa0, quant_info_u32, K_SPEC_TOK};
-use aff_draft::SuffixSessionPool;
+use aff_draft::{sam_progression_enabled, DigitVocabTable, SuffixSessionPool};
 use aff_engine::model::env_bool_default_on;
 use aff_engine::{
     launch_suffix_acquire, new_spec_ema_buckets, spec_decode, verify_gpu_ops_layout, BatchOps,
@@ -1369,6 +1369,17 @@ fn main() -> ExitCode {
         dry_exempt_lut,
         kv_autogrow_started: AtomicBool::new(kv_autogrow_started),
     });
+
+    if sam_progression_enabled() {
+        if let Some(ref tok) = rt.tok {
+            let dv = DigitVocabTable::from_vocab(
+                tok.vocab_size(),
+                |id| tok.decode_one(id),
+                |s| tok.encode(s, false),
+            );
+            rt.suffix_pool.set_digit_vocab(Arc::new(dv));
+        }
+    }
 
     rt.publish_run(0, 0, 0, 0, 0.0, 0.0, 0.0);
     dash.stage(Stage::Ready, "loaded", -1.0);

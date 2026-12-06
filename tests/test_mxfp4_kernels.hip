@@ -1449,6 +1449,192 @@ int test_mxfp4_ps_direct_b_and_z_outer(int dev) {
   return 0;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Test 6: AFF_MXFP4_DEINTERLEAVE=1 vs 0 bit-exact parity (NT={1,2,4,8}, BF16/F32, TP=2 shard)
+// ------------------------------------------------------------------------------------------------
+int test_mxfp4_deinterleave_parity(int dev) {
+  CHECK_HIP(hipSetDevice(dev));
+
+  auto save_env = [](const char* k) -> std::pair<bool, std::string> {
+    const char* v = std::getenv(k);
+    return v ? std::make_pair(true, std::string(v)) : std::make_pair(false, std::string{});
+  };
+  struct EnvGuard {
+    bool prev_cg;
+    uint32_t prev_rc;
+    std::pair<bool, std::string> di, db, zo, v2, ch, pm;
+    ~EnvGuard() {
+      aff::expert_set_plane_layout_colgroup(prev_cg);
+      aff::expert_set_recon_tiles(prev_rc);
+      aff::expert_set_mxfp4_preshuffle(-1);
+      auto put = [](const char* k, const std::pair<bool, std::string>& s) {
+        if (s.first) ::setenv(k, s.second.c_str(), 1);
+        else ::unsetenv(k);
+      };
+      put("AFF_MXFP4_DEINTERLEAVE", di);
+      put("AFF_MXFP4_PS_DIRECT_B", db);
+      put("AFF_MOE_GU_Z_OUTER", zo);
+      put("AFF_EXPERT_DECODE_V2", v2);
+      put("AFF_GFX12_CACHE_HINTS", ch);
+      put("AFF_POOLED_MALL_MULTI", pm);
+    }
+  } guard{
+      aff::expert_planes_are_colgroup_major(),
+      aff::expert_recon_tiles(),
+      save_env("AFF_MXFP4_DEINTERLEAVE"),
+      save_env("AFF_MXFP4_PS_DIRECT_B"),
+      save_env("AFF_MOE_GU_Z_OUTER"),
+      save_env("AFF_EXPERT_DECODE_V2"),
+      save_env("AFF_GFX12_CACHE_HINTS"),
+      save_env("AFF_POOLED_MALL_MULTI"),
+  };
+
+  aff::expert_set_plane_layout_colgroup(true);
+  aff::expert_set_mxfp4_preshuffle(1);
+  aff::expert_set_recon_tiles(0u);
+  ::setenv("AFF_EXPERT_DECODE_V2", "1", 1);
+  ::setenv("AFF_GFX12_CACHE_HINTS", "1", 1);
+  ::setenv("AFF_POOLED_MALL_MULTI", "1", 1);
+
+  struct Shape { uint32_t rows, cols; };
+  const Shape shapes[] = {{144u, 1152u}, {256u, 5120u}};
+  const uint32_t nt_list[] = {1u, 5u, 17u, 65u};  // NT=1, 2, 4, 8 buckets
+  constexpr uint32_t max_nt = 80u;
+  constexpr uint32_t chunk_tok = 96u;
+  const float wscale = 0.625f;
+
+  for (const Shape& sh : shapes) {
+    const uint32_t rows = sh.rows, cols = sh.cols, sc_cols = cols / 128u;
+    const aff::ExpertGeometry geom{cols, rows, aff::AFF_MXFP4, aff::AFF_MXFP4, aff::AFF_MXFP4};
+    aff::AffLayerDesc L{};
+    L.stride = aff::compute_expert_layout(geom, L.gate, L.up, L.down);
+    CHECK(L.stride > 0u, "compute_expert_layout failed for %ux%u", rows, cols);
+
+    std::vector<uint8_t> raw(L.stride, 0u);
+    pack_synthetic_mxfp4(rows, cols, 31u, raw.data() + L.gate.data_off, raw.data() + L.gate.scale_off);
+    pack_synthetic_mxfp4(rows, cols, 67u, raw.data() + L.up.data_off, raw.data() + L.up.scale_off);
+    pack_synthetic_mxfp4(cols, rows, 89u, raw.data() + L.down.data_off, raw.data() + L.down.scale_off);
+
+    std::vector<uint8_t> scratch, tr_def = raw, tr_on = raw, tr_off = raw;
+    ::unsetenv("AFF_MXFP4_DEINTERLEAVE");
+    aff::expert_transpose_planes_host(tr_def.data(), L, scratch, 1u);
+    ::setenv("AFF_MXFP4_DEINTERLEAVE", "1", 1);
+    aff::expert_transpose_planes_host(tr_on.data(), L, scratch, 1u);
+    ::setenv("AFF_MXFP4_DEINTERLEAVE", "0", 1);
+    aff::expert_transpose_planes_host(tr_off.data(), L, scratch, 1u);
+    CHECK(std::memcmp(tr_def.data(), tr_on.data(), L.stride) == 0,
+          "AFF_MXFP4_DEINTERLEAVE default must match =1");
+    CHECK(std::memcmp(tr_on.data(), tr_off.data(), L.stride) != 0,
+          "AFF_MXFP4_DEINTERLEAVE=1 must transform preshuffled nibbles");
+
+    std::vector<uint8_t> h_x8((size_t)chunk_tok * cols);
+    std::vector<float> h_xs((size_t)chunk_tok * sc_cols);
+    for (uint32_t t = 0; t < chunk_tok; ++t) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        const uint32_t sign = ((t * 5u + c * 11u) & 1u) << 7;
+        const uint32_t ex = 3u + ((t * 7u + c * 3u) % 8u);
+        const uint32_t mn = (t * 3u + c * 5u) & 7u;
+        h_x8[(size_t)t * cols + c] = static_cast<uint8_t>(sign | (ex << 3) | mn);
+      }
+      for (uint32_t kb = 0; kb < sc_cols; ++kb) {
+        h_xs[(size_t)t * sc_cols + kb] = 0.25f + 0.125f * static_cast<float>((t * 3u + kb * 7u) % 8u);
+      }
+    }
+    std::vector<uint32_t> h_tok(max_nt);
+    for (uint32_t i = 0; i < max_nt; ++i) h_tok[i] = (i * 13u + 1u) % chunk_tok;
+
+    uint8_t *d_slab_off = nullptr, *d_slab_on = nullptr, *d_x8 = nullptr;
+    float *d_xs = nullptr, *d_yg = nullptr, *d_yu = nullptr;
+    uint32_t* d_tok = nullptr;
+    aff::ExpertTile *d_tg = nullptr, *d_tu = nullptr;
+    const size_t y_bytes_max = (size_t)rows * max_nt * sizeof(float);
+    CHECK_HIP(hipMalloc(&d_slab_off, L.stride));
+    CHECK_HIP(hipMalloc(&d_slab_on, L.stride));
+    CHECK_HIP(hipMalloc(&d_x8, h_x8.size()));
+    CHECK_HIP(hipMalloc(&d_xs, h_xs.size() * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_tok, h_tok.size() * sizeof(uint32_t)));
+    CHECK_HIP(hipMalloc(&d_yg, y_bytes_max));
+    CHECK_HIP(hipMalloc(&d_yu, y_bytes_max));
+    CHECK_HIP(hipMalloc(&d_tg, sizeof(aff::ExpertTile)));
+    CHECK_HIP(hipMalloc(&d_tu, sizeof(aff::ExpertTile)));
+    CHECK_HIP(hipMemcpy(d_slab_off, tr_off.data(), L.stride, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_slab_on, tr_on.data(), L.stride, hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_x8, h_x8.data(), h_x8.size(), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_xs, h_xs.data(), h_xs.size() * sizeof(float), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_tok, h_tok.data(), h_tok.size() * sizeof(uint32_t), hipMemcpyHostToDevice));
+
+    std::vector<uint8_t> ref_g(y_bytes_max), ref_u(y_bytes_max), got_g(y_bytes_max), got_u(y_bytes_max);
+    for (uint32_t nt : nt_list) {
+      for (bool y_bf16 : {false, true}) {
+        const size_t y_bytes = (size_t)rows * nt * (y_bf16 ? sizeof(uint16_t) : sizeof(float));
+        for (int db : {0, 1}) {
+          if (db && nt > 16u) continue;
+          ::setenv("AFF_MXFP4_PS_DIRECT_B", db ? "1" : "0", 1);
+          ::setenv("AFF_MOE_GU_Z_OUTER", db ? "1" : "0", 1);
+          auto run_mode = [&](int deint, const uint8_t* slab, std::vector<uint8_t>& og,
+                              std::vector<uint8_t>& ou) -> int {
+            ::setenv("AFF_MXFP4_DEINTERLEAVE", deint ? "1" : "0", 1);
+            aff::ExpertTile hg{slab + L.gate.data_off, slab + L.gate.scale_off, nullptr, d_tok,
+                               d_yg, nt, nt};
+            aff::ExpertTile hu{slab + L.up.data_off, slab + L.up.scale_off, nullptr, d_tok,
+                               d_yu, nt, nt};
+            CHECK_HIP(hipMemset(d_yg, 0x3C, y_bytes));
+            CHECK_HIP(hipMemset(d_yu, 0xC3, y_bytes));
+            CHECK_HIP(hipMemcpy(d_tg, &hg, sizeof(hg), hipMemcpyHostToDevice));
+            CHECK_HIP(hipMemcpy(d_tu, &hu, sizeof(hu), hipMemcpyHostToDevice));
+            aff::expert_gemm_wmma_hip(d_tg, 1u, nt, d_x8, d_xs, nullptr, rows, cols, wscale,
+                                      nullptr, y_bf16, false, d_tu, aff::AFF_MXFP4);
+            CHECK_HIP(hipDeviceSynchronize());
+            CHECK_HIP(hipGetLastError());
+            CHECK_HIP(hipMemcpy(og.data(), d_yg, y_bytes, hipMemcpyDeviceToHost));
+            CHECK_HIP(hipMemcpy(ou.data(), d_yu, y_bytes, hipMemcpyDeviceToHost));
+            return 0;
+          };
+          if (run_mode(0, d_slab_off, ref_g, ref_u) != 0) return 1;
+          if (run_mode(1, d_slab_on, got_g, got_u) != 0) return 1;
+          CHECK(std::memcmp(ref_g.data(), got_g.data(), y_bytes) == 0,
+                "DEINTERLEAVE=1 vs 0 gate mismatch rows=%u cols=%u nt=%u bf16=%d db=%d",
+                rows, cols, nt, y_bf16 ? 1 : 0, db);
+          CHECK(std::memcmp(ref_u.data(), got_u.data(), y_bytes) == 0,
+                "DEINTERLEAVE=1 vs 0 up mismatch rows=%u cols=%u nt=%u bf16=%d db=%d",
+                rows, cols, nt, y_bf16 ? 1 : 0, db);
+        }
+      }
+    }
+
+    for (void* p : {(void*)d_slab_off, (void*)d_slab_on, (void*)d_x8, (void*)d_xs, (void*)d_tok,
+                    (void*)d_yg, (void*)d_yu, (void*)d_tg, (void*)d_tu})
+      (void)hipFree(p);
+  }
+
+  // Also verify expert_shard_check_host under both AFF_MXFP4_DEINTERLEAVE=0 and =1.
+  {
+    constexpr uint32_t hidden = 512u, inter = 2304u;
+    const aff::ExpertGeometry geom{hidden, inter, aff::AFF_MXFP4, aff::AFF_MXFP4, aff::AFF_MXFP4};
+    aff::AffLayerDesc L{};
+    L.stride = aff::compute_expert_layout(geom, L.gate, L.up, L.down);
+    aff::ExpertShardLayout S{};
+    CHECK(aff::expert_shard_layout(L, 2u, &S), "TP2 shard layout failed");
+    std::vector<uint8_t> raw(L.stride, 0u), scratch;
+    pack_synthetic_mxfp4(inter, hidden, 11u, raw.data() + L.gate.data_off, raw.data() + L.gate.scale_off);
+    pack_synthetic_mxfp4(inter, hidden, 29u, raw.data() + L.up.data_off, raw.data() + L.up.scale_off);
+    pack_synthetic_mxfp4(hidden, inter, 47u, raw.data() + L.down.data_off, raw.data() + L.down.scale_off);
+    for (int deint : {0, 1}) {
+      ::setenv("AFF_MXFP4_DEINTERLEAVE", deint ? "1" : "0", 1);
+      std::vector<uint8_t> tr = raw, sh(S.stride);
+      aff::expert_transpose_planes_host(tr.data(), L, scratch, 2u);
+      for (uint32_t part = 0; part < 2u; ++part) {
+        aff::expert_shard_host(tr.data(), L, S, 2u, part, sh.data());
+        CHECK(aff::expert_shard_check_host(raw.data(), L, S, 2u, part, sh.data()) == 0u,
+              "expert_shard_check_host failed deint=%d part=%u", deint, part);
+      }
+    }
+  }
+
+  std::printf("PASS: mxfp4_deinterleave_parity (NT=1,2,4,8 bf16/f32 direct_b memcmp==0 + TP2 shard check)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -1471,6 +1657,7 @@ int main() {
   if (test_mxfp4_moe_plan_and_multitile(devs[0]) != 0) return 1;
   if (test_mxfp4_preshuffle_bit_exact(devs[0]) != 0) return 1;
   if (test_mxfp4_ps_direct_b_and_z_outer(devs[0]) != 0) return 1;
+  if (test_mxfp4_deinterleave_parity(devs[0]) != 0) return 1;
   std::printf("PASS: test_mxfp4_kernels\n");
   return 0;
 }

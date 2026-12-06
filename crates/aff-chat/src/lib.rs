@@ -5,9 +5,11 @@ pub mod json;
 pub mod parse;
 
 pub use encode::{
-    encode_messages, ChatMsg, EncodeOpts, ReasoningEffort, ThinkingMode, ToolCall, ToolDef, K_BOS,
-    K_DSML, K_EOS_STR, K_REMINDER, K_SYSTEM, K_THINK_END, K_THINK_START, K_TOOL_CALLS_OPEN,
-    K_TOOL_CALLS_OPEN_V41, K_USER, K_ASSISTANT,
+    encode_chat_with_cache, encode_messages, encode_messages_segments,
+    render_token_cache_enabled, ChatMsg, EncodeOpts, PromptSegment, ReasoningEffort,
+    RenderTokenCache, ThinkingMode, ToolCall, ToolDef, K_ASSISTANT, K_BOS, K_DSML, K_EOS_STR,
+    K_REMINDER, K_SYSTEM, K_THINK_END, K_THINK_START, K_TOOL_CALLS_OPEN, K_TOOL_CALLS_OPEN_V41,
+    K_USER, RENDER_TOKEN_CACHE_CAP, RENDER_TOKEN_CACHE_MIN_BYTES,
 };
 pub use parse::{
     parse_completion, repair_bare_dsml, split_thinking_fallback, tool_block_close_end,
@@ -169,5 +171,97 @@ mod tests {
         assert!(pm_ab.ok, "abandoned err: {}", pm_ab.error);
         assert_eq!(pm_ab.tool_calls.len(), 1);
         assert_eq!(pm_ab.tool_calls[0].name, "real");
+    }
+
+    #[test]
+    fn test_segments_parity_and_render_token_cache_lru() {
+        let mut msgs = Vec::new();
+        let long_sys = "System instructions. ".repeat(40);
+        let mut sys = ChatMsg::new("system", long_sys.as_str());
+        sys.tools.push(ToolDef::borrowed(
+            r#"{"name":"search","description":"Search files","parameters":{"type":"object"}}"#,
+            "",
+            "",
+        ));
+        msgs.push(sys);
+        for i in 0..18 {
+            let user_text = format!("User turn {i}: {}", "x ".repeat(300));
+            msgs.push(ChatMsg::new("user", user_text));
+            let mut asst = ChatMsg {
+                role: Cow::Borrowed("assistant"),
+                reasoning_content: Cow::Owned(format!("Thinking {i}: {}", "r ".repeat(300))),
+                content: Cow::Owned(format!("Answer {i}: {}", "a ".repeat(300))),
+                ..Default::default()
+            };
+            if i % 3 == 0 {
+                asst.tool_calls.push(ToolCall::borrowed(
+                    "call_1",
+                    "search",
+                    r#"{"q":"foo"}"#,
+                    "",
+                ));
+            }
+            msgs.push(asst);
+            if i % 3 == 0 {
+                msgs.push(ChatMsg::new("tool", "tool output ".repeat(60)));
+            }
+        }
+        msgs.push(ChatMsg::new("latest_reminder", "Remember constraints."));
+        msgs.push(ChatMsg::new("user", "Final question"));
+
+        for &v41 in &[false, true] {
+            for &add_bos in &[false, true] {
+                for &drop_thinking in &[false, true] {
+                    for &tm in &[ThinkingMode::Thinking, ThinkingMode::Chat] {
+                        let opts = EncodeOpts {
+                            thinking_mode: tm,
+                            reasoning_effort: ReasoningEffort::High,
+                            drop_thinking,
+                            add_bos,
+                            v41,
+                            effort_budget: 80,
+                            suppress_final_think: true,
+                        };
+                        let flat = encode_messages(&msgs, &opts);
+                        let segs = encode_messages_segments(&msgs, &opts);
+                        let joined: String = segs.iter().map(|s| s.text.as_str()).collect();
+                        assert_eq!(joined, flat);
+                        assert!(segs.iter().any(|s| s.cacheable && s.text.len() >= 512));
+                    }
+                }
+            }
+        }
+
+        // Verify LRU eviction at 256 entries and exact content verification.
+        let cache = RenderTokenCache::new(RENDER_TOKEN_CACHE_CAP);
+        for i in 0..300u32 {
+            let s = format!("entry-{i:04}-{}", "z".repeat(520));
+            cache.insert(&s, std::sync::Arc::from(vec![i; 4]));
+        }
+        assert_eq!(cache.len(), RENDER_TOKEN_CACHE_CAP);
+        assert!(cache.get(&format!("entry-{:04}-{}", 0, "z".repeat(520))).is_none());
+        assert!(cache
+            .get(&format!("entry-{:04}-{}", 299, "z".repeat(520)))
+            .is_some());
+
+        // Verify encode_chat_with_cache hits cache on repeated long segments.
+        let mut calls = 0usize;
+        let opts = EncodeOpts::default();
+        let mock_tok = |s: &str| -> Vec<u32> { s.as_bytes().iter().map(|&b| b as u32).collect() };
+        let r1 = encode_chat_with_cache(&cache, &msgs, &opts, |s| {
+            calls += 1;
+            mock_tok(s)
+        });
+        let first_calls = calls;
+        assert!(first_calls > 1);
+        let r2 = encode_chat_with_cache(&cache, &msgs, &opts, |s| {
+            calls += 1;
+            mock_tok(s)
+        });
+        let second_calls = calls - first_calls;
+        assert_eq!(r1, r2);
+        assert_eq!(r1, mock_tok(&encode_messages(&msgs, &opts)));
+        // Second call hits cache for all cacheable >=512B spans, leaving only uncached plain runs.
+        assert!(second_calls < first_calls);
     }
 }

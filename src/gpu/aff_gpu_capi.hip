@@ -1122,15 +1122,9 @@ bool aff_gpu_free_vram_checked(int32_t dev, uint64_t* free_bytes, uint64_t* tota
 bool aff_gpu_pci_bus_id(int32_t dev, char* buf, size_t cap) {
   if (!buf || cap == 0u) return false;
   buf[0] = '\0';
-  int prev = 0;
-  const bool have_prev = (hipGetDevice(&prev) == hipSuccess);
-  if (hipSetDevice(dev) != hipSuccess) {
-    if (have_prev) (void)hipSetDevice(prev);
-    return false;
-  }
-  const bool ok = (hipDeviceGetPCIBusId(buf, static_cast<int>(cap), dev) == hipSuccess) && buf[0];
-  if (have_prev) (void)hipSetDevice(prev);
-  return ok;
+  aff::HipDeviceGuard dg;
+  if (aff::aff_set_device(dev) != hipSuccess) return false;
+  return (hipDeviceGetPCIBusId(buf, static_cast<int>(cap), dev) == hipSuccess) && buf[0];
 }
 
 size_t aff_gpu_vram_sample(AffVramSample* out, size_t cap) {

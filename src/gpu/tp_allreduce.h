@@ -45,7 +45,8 @@ namespace aff {
 //   Exact — f32 across the wire.
 //   Fp8   — block-scaled e4m3, ~3.9x fewer bytes (1 B/elem + one f32 scale per 128).
 //   Coded — lossless 12.125-bit exponent-delta coded bf16 (TP2 only; raw 16-bit fallback).
-//   Auto  — Fp8 (or Coded when AFF_TP_AR_CODED=1 at TP2) above kTpFp8MinBytes, Exact below.
+//   Wht6  — orthonormal 64-elem WHT + 6-bit symmetric pack + bf16 scale (6.25 bits/elem, TP2).
+//   Auto  — Wht6 (>=256 KiB, %64, TP2), Coded (if AFF_TP_AR_CODED=1), or Fp8 above threshold, Exact below.
 //
 // Small exchanges are LATENCY-bound — the time barely moves with size against a fixed floor — so
 // shrinking the payload has almost nothing to shrink. FP8 pays from `kTpFp8MinBytes` up and
@@ -53,7 +54,7 @@ namespace aff {
 //
 // The decode-path exchange is below it, so Auto leaves it Exact. FP8 is for prefill and for any
 // batch above one.
-enum class TpReduce { Exact, Fp8, Coded, Auto };
+enum class TpReduce { Exact, Fp8, Coded, Auto, Wht6 };
 constexpr size_t kTpFp8MinBytes = 128 * 1024;
 constexpr int kTpFp8Group = 128;            // elements sharing one f32 scale
 constexpr int kTpCodedGroup = 64;           // elements sharing one bf16 exponent base

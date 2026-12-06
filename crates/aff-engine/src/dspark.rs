@@ -24,6 +24,28 @@ fn dspark_preload_enabled() -> bool {
     *ON.get_or_init(|| env_bool_default_off("AFF_DSPARK_PRELOAD"))
 }
 
+fn draft_conf_stop_enabled_str(raw: Option<&str>) -> bool {
+    let Some(s) = raw.map(str::trim) else {
+        return false;
+    };
+    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off")
+    {
+        return false;
+    }
+    if let Ok(v) = s.parse::<f32>() {
+        return v > 0.0;
+    }
+    true
+}
+
+fn draft_conf_stop_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let val = std::env::var("AFF_DRAFT_CONF_STOP").ok();
+        draft_conf_stop_enabled_str(val.as_deref())
+    })
+}
+
 impl Model {
     pub fn dspark_seed(&self, n: u32, pos0: u32) -> bool {
         let d = &self.dspark;
@@ -568,7 +590,8 @@ impl Model {
             }
         }
 
-        if self.dspark_conf_on && d.confidence_gpu >= 0 && self.bops.draft_head_conf.is_some() {
+        let want_conf = self.dspark_conf_on || draft_conf_stop_enabled();
+        if want_conf && d.confidence_gpu >= 0 && self.bops.draft_head_conf.is_some() {
             sc.dspark_conf.clear();
             sc.dspark_conf.resize(b_sz as usize, 0.0);
             let mut conf_ok = false;
@@ -619,7 +642,7 @@ impl Model {
             if prof_on {
                 pt.record(&mut self.prof.lock().draft_head);
             }
-            if self.dspark_conf_on && d.confidence_gpu >= 0 && self.bops.draft_confidence.is_some()
+            if want_conf && d.confidence_gpu >= 0 && self.bops.draft_confidence.is_some()
             {
                 sc.dspark_conf.clear();
                 sc.dspark_conf.resize(b_sz as usize, 0.0);
@@ -686,5 +709,24 @@ impl Model {
         }
 
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_conf_stop_env_parsing_defaults_off() {
+        if std::env::var_os("AFF_DRAFT_CONF_STOP").is_none() {
+            assert!(!draft_conf_stop_enabled());
+        }
+        assert!(!draft_conf_stop_enabled_str(None));
+        assert!(!draft_conf_stop_enabled_str(Some("")));
+        assert!(!draft_conf_stop_enabled_str(Some("0")));
+        assert!(!draft_conf_stop_enabled_str(Some("0.0")));
+        assert!(!draft_conf_stop_enabled_str(Some("false")));
+        assert!(draft_conf_stop_enabled_str(Some("1")));
+        assert!(draft_conf_stop_enabled_str(Some("0.06")));
     }
 }

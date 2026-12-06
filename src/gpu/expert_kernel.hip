@@ -1196,6 +1196,33 @@ __device__ __forceinline__ void mxfp4_unpack_8(uint32_t w, uint32_t& q0, uint32_
 #endif
 }
 
+// Deinterleaved MXFP4 unpack: each byte holds (low=n_k, high=n_{k+4}) so two v_perm_b32 ops
+// directly produce q0=[n3,n2,n1,n0] and q1=[n7,n6,n5,n4] without re-interleave permutes.
+__device__ __forceinline__ void mxfp4_unpack_8_deinterleaved(uint32_t w, uint32_t& q0,
+                                                             uint32_t& q1) {
+#ifdef __HIP_DEVICE_COMPILE__
+  const uint32_t sel_lo = w & 0x07070707u;
+  const uint32_t sgn_lo = (w & 0x08080808u) << 4;
+  q0 = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, sel_lo) | sgn_lo;
+  const uint32_t sel_hi = (w >> 4) & 0x07070707u;
+  const uint32_t sgn_hi = w & 0x80808080u;
+  q1 = __builtin_amdgcn_perm(0x4C484440u, 0x3C383000u, sel_hi) | sgn_hi;
+#else
+  static constexpr uint8_t kFp4ToE4M3[16] = {
+    0x00, 0x30, 0x38, 0x3C, 0x40, 0x44, 0x48, 0x4C,
+    0x80, 0xB0, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC
+  };
+  q0 = (uint32_t)kFp4ToE4M3[w & 0xFu] |
+       ((uint32_t)kFp4ToE4M3[(w >> 8) & 0xFu] << 8) |
+       ((uint32_t)kFp4ToE4M3[(w >> 16) & 0xFu] << 16) |
+       ((uint32_t)kFp4ToE4M3[(w >> 24) & 0xFu] << 24);
+  q1 = (uint32_t)kFp4ToE4M3[(w >> 4) & 0xFu] |
+       ((uint32_t)kFp4ToE4M3[(w >> 12) & 0xFu] << 8) |
+       ((uint32_t)kFp4ToE4M3[(w >> 20) & 0xFu] << 16) |
+       ((uint32_t)kFp4ToE4M3[(w >> 28) & 0xFu] << 24);
+#endif
+}
+
 template <uint32_t NT, uint32_t MT, bool TR = true, bool BUF_V2 = false>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_min_waves<NT, MT>()),
@@ -1592,7 +1619,7 @@ constexpr int expert_gemm_mxfp4_ps_max_waves() {
   return 16;
 }
 
-template <uint32_t NT, uint32_t MT, bool BUF_V2, bool DIRECT_B>
+template <uint32_t NT, uint32_t MT, bool BUF_V2, bool DIRECT_B, bool DEINTERLEAVE = true>
 __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
@@ -1744,10 +1771,14 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
 #pragma unroll
     for (uint32_t i = 0; i < MT; ++i) {
       uint32_t q0, q1;
-      mxfp4_unpack_8(pa[i].d.x, q0, q1);
+      auto unpack = [&](uint32_t w, uint32_t& o0, uint32_t& o1) {
+        if constexpr (DEINTERLEAVE) mxfp4_unpack_8_deinterleaved(w, o0, o1);
+        else                      mxfp4_unpack_8(w, o0, o1);
+      };
+      unpack(pa[i].d.x, q0, q1);
       af[i][0][0] = (int)q0;
       af[i][0][1] = (int)q1;
-      mxfp4_unpack_8(pa[i].d.y, q0, q1);
+      unpack(pa[i].d.y, q0, q1);
       af[i][1][0] = (int)q0;
       af[i][1][1] = (int)q1;
     }
@@ -1832,7 +1863,7 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
                                             rows, yld, y_bf16, y_slot_major);
 }
 
-template <uint32_t NT, uint32_t MT, bool BUF_V2 = false>
+template <uint32_t NT, uint32_t MT, bool BUF_V2 = false, bool DEINTERLEAVE = true>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<NT, MT>()),
                                    (expert_gemm_mxfp4_ps_max_waves<NT, MT>()))))
@@ -1846,12 +1877,12 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
   constexpr uint32_t kBSz = NT * 16u * 32u;
   alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
   __shared__ uint32_t s_tok[NT * 16u];
-  expert_gemm_mxfp4_ps_wmma_body<NT, MT, BUF_V2, false>(
+  expert_gemm_mxfp4_ps_wmma_body<NT, MT, BUF_V2, false, DEINTERLEAVE>(
       tiles, x8, xs, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
       s_b_all, s_tok);
 }
 
-template <uint32_t MT, bool BUF_V2 = false>
+template <uint32_t MT, bool BUF_V2 = false, bool DEINTERLEAVE = true>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<1u, MT>()),
                                    (expert_gemm_mxfp4_ps_max_waves<1u, MT>()))))
@@ -1862,7 +1893,7 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_direct_b_wmma_
     const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u,
     uint32_t z_outer = 0u) {
   // Zero LDS (0 B) and zero lds_barrier() calls for NT=1 decode.
-  expert_gemm_mxfp4_ps_wmma_body<1u, MT, BUF_V2, true>(
+  expert_gemm_mxfp4_ps_wmma_body<1u, MT, BUF_V2, true, DEINTERLEAVE>(
       tiles, x8, xs, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
       nullptr, nullptr);
 }
@@ -4804,6 +4835,13 @@ bool expert_mxfp4_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant
          (rows % (16ull * (uint64_t)row_parts) == 0ull);
 }
 
+static bool expert_mxfp4_deinterleave_enabled() {
+  return AFF_CACHED_ENV_BOOL(mxfp4_deinterleave, [] {
+    const char* s = std::getenv("AFF_MXFP4_DEINTERLEAVE");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
 static int g_q2_preshuffle_mode = -1;
 
 bool expert_q2_preshuffle_enabled() {
@@ -4922,6 +4960,20 @@ void colgroup_transpose_plane_host(const uint8_t* src_codes, const uint8_t* src_
     }
 }
 
+// Repack 4 consecutive MXFP4 nibble-packed bytes b0..b3 (nibbles n0..n7) so each output byte
+// pairs (low=n_k, high=n_{k+4}), allowing 2-op v_perm_b32 unpack on device.
+inline uint32_t mxfp4_deinterleave_u32(const uint8_t* p) {
+  const uint32_t b0 = p[0];
+  const uint32_t b1 = p[1];
+  const uint32_t b2 = p[2];
+  const uint32_t b3 = p[3];
+  const uint32_t d0 = (b0 & 0x0Fu) | ((b2 & 0x0Fu) << 4);
+  const uint32_t d1 = ((b0 >> 4) & 0x0Fu) | (b2 & 0xF0u);
+  const uint32_t d2 = (b1 & 0x0Fu) | ((b3 & 0x0Fu) << 4);
+  const uint32_t d3 = ((b1 >> 4) & 0x0Fu) | (b3 & 0xF0u);
+  return d0 | (d1 << 8) | (d2 << 16) | (d3 << 24);
+}
+
 void mxfp4_preshuffle_plane_host(const uint8_t* src_data, const uint8_t* src_scales,
                                  uint8_t* dst_data, uint8_t* dst_scales,
                                  uint32_t rows, uint32_t cols) {
@@ -4929,6 +4981,7 @@ void mxfp4_preshuffle_plane_host(const uint8_t* src_data, const uint8_t* src_sca
   const uint32_t rt_cnt = rows / 16u;
   const size_t cbr = cols / 2u;
   const size_t fbr = cols / 32u;
+  const bool deint = expert_mxfp4_deinterleave_enabled();
   for (uint32_t g = 0; g < ng; ++g) {
     for (uint32_t rt = 0; rt < rt_cnt; ++rt) {
       for (uint32_t h32 = 0; h32 < 2u; ++h32) {
@@ -4941,8 +4994,17 @@ void mxfp4_preshuffle_plane_host(const uint8_t* src_data, const uint8_t* src_sca
           const uint32_t r = rt * 16u + m_lane;
           const uint8_t* const sp =
               src_data + (size_t)r * cbr + (size_t)g * 32u + (size_t)h32 * 16u;
-          std::memcpy(out_d + (size_t)lane * 8u, sp + (size_t)h * 4u, 4u);
-          std::memcpy(out_d + (size_t)lane * 8u + 4u, sp + 8u + (size_t)h * 4u, 4u);
+          const uint8_t* const p0 = sp + (size_t)h * 4u;
+          const uint8_t* const p1 = sp + 8u + (size_t)h * 4u;
+          if (deint) {
+            const uint32_t d0 = mxfp4_deinterleave_u32(p0);
+            const uint32_t d1 = mxfp4_deinterleave_u32(p1);
+            std::memcpy(out_d + (size_t)lane * 8u, &d0, 4u);
+            std::memcpy(out_d + (size_t)lane * 8u + 4u, &d1, 4u);
+          } else {
+            std::memcpy(out_d + (size_t)lane * 8u, p0, 4u);
+            std::memcpy(out_d + (size_t)lane * 8u + 4u, p1, 4u);
+          }
           if (h == 0u) {
             out_s[m_lane] = src_scales[(size_t)r * fbr + (size_t)g * 2u + h32];
           }
@@ -5117,6 +5179,7 @@ size_t expert_shard_check_host(const uint8_t* raw, const AffLayerDesc& L,
     const uint32_t grp0 = (i == 2) ? part * ngs : 0;
     if (expert_mxfp4_plane_preshuffled(rs, S.cols[i], ms[i]->quant, 1u)) {
       const uint32_t rt_cnt = rs / 16u;
+      const bool deint = expert_mxfp4_deinterleave_enabled();
       for (uint32_t g = 0; g < ngs; ++g) {
         const uint32_t g_orig = grp0 + g;
         for (uint32_t rt = 0; rt < rt_cnt; ++rt) {
@@ -5130,8 +5193,17 @@ size_t expert_shard_check_host(const uint8_t* raw, const AffLayerDesc& L,
               const uint32_t r_orig = row0 + rt * 16u + m_lane;
               const uint8_t* const ec = raw + ms[i]->data_off + (size_t)r_orig * pg.cbr +
                                         (size_t)g_orig * 32u + (size_t)h32 * 16u;
-              if (std::memcmp(ec + (size_t)h * 4u, ac_blk + (size_t)lane * 8u, 4u)) ++bad;
-              if (std::memcmp(ec + 8u + (size_t)h * 4u, ac_blk + (size_t)lane * 8u + 4u, 4u)) ++bad;
+              const uint8_t* const p0 = ec + (size_t)h * 4u;
+              const uint8_t* const p1 = ec + 8u + (size_t)h * 4u;
+              if (deint) {
+                const uint32_t d0 = mxfp4_deinterleave_u32(p0);
+                const uint32_t d1 = mxfp4_deinterleave_u32(p1);
+                if (std::memcmp(&d0, ac_blk + (size_t)lane * 8u, 4u)) ++bad;
+                if (std::memcmp(&d1, ac_blk + (size_t)lane * 8u + 4u, 4u)) ++bad;
+              } else {
+                if (std::memcmp(p0, ac_blk + (size_t)lane * 8u, 4u)) ++bad;
+                if (std::memcmp(p1, ac_blk + (size_t)lane * 8u + 4u, 4u)) ++bad;
+              }
               if (h == 0u) {
                 const uint8_t* const ef = raw + ms[i]->scale_off + (size_t)r_orig * pg.fbr +
                                           (size_t)g_orig * 2u + h32;
@@ -5274,6 +5346,7 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
                       ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
   const bool ps_direct_b = expert_mxfp4_ps_direct_b_enabled();
+  const bool ps_deint = expert_mxfp4_deinterleave_enabled();
   const bool gu_z_outer = moe_gu_z_outer_enabled();
   for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
     const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
@@ -5286,29 +5359,34 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
         (use_z_outer ? kExpertGemmZOuterFlag : 0u) |
         (y_slot_major ? kExpertGemmSlotMajorFlag : 0u);
     if (ps) {
-#define AFF_MXPS1(NTV, MTV, V2V)                                                                   \
+#define AFF_MXPS2(NTV, MTV, V2V, DIV)                                                              \
   do {                                                                                             \
     if constexpr ((NTV) == 1u) {                                                                   \
       if (ps_direct_b) {                                                                           \
-        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_direct_b_wmma_kernel<MTV, V2V>),                  \
+        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_direct_b_wmma_kernel<MTV, V2V, DIV>),             \
                            dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
                            dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,     \
                            rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
                            z_outer_arg);                                                           \
       } else {                                                                                     \
-        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V>),                      \
+        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV>),                 \
                            dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
                            dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,     \
                            rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
                            z_outer_arg);                                                           \
       }                                                                                            \
     } else {                                                                                       \
-      hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V>),                        \
+      hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV>),                   \
                          dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),     \
                          dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,       \
                          rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg); \
     }                                                                                              \
     AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_MXPS1(NTV, MTV, V2V)                                                                   \
+  do {                                                                                             \
+    if (ps_deint) AFF_MXPS2(NTV, MTV, V2V, true);                                                  \
+    else          AFF_MXPS2(NTV, MTV, V2V, false);                                                 \
   } while (0)
 #define AFF_MXPS(NTV, MTV)                                                                         \
   do {                                                                                             \
@@ -5321,6 +5399,7 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
       else AFF_MXPS(8, 1);
 #undef AFF_MXPS
 #undef AFF_MXPS1
+#undef AFF_MXPS2
       continue;
     }
 #define AFF_MX1(NTV, MTV, TRV, V2V)                                                               \

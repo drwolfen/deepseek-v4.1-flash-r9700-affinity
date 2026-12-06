@@ -2428,28 +2428,73 @@ int main() {
       assert(hipMemcpy(&b_fp8_noclear, d_best_fp8, 8u, hipMemcpyDeviceToHost) == hipSuccess);
       assert(b_fp8_noclear == b_fp8);
     }
+
+    // Verify single-block (m_grid.x == 1) reset_best=true overwrites stale high bits without memset.
+    {
+      const uint32_t rows_sb = 256u, col_sb = 0u;
+      assert(hipMemset(d_best_bf, 0xFF, 8u) == hipSuccess);
+      assert(hipMemset(d_best_fp8, 0xFF, 8u) == hipSuccess);
+      markov_step_hip(d_w1, d_w2, d_ids, d_ltm, d_best_bf, rows_sb, row0, rank, nb, col_sb,
+                      nullptr, 1, true, 1);
+      markov_step_fp8_g128_hip(d_w1, d_w2_fp8, d_w2_sc, d_ids, d_ltm, d_best_fp8, rows_sb, row0,
+                               rank, nb, col_sb, nullptr, 1, true);
+      assert(hipDeviceSynchronize() == hipSuccess);
+      uint64_t b_bf_sb = 0, b_fp8_sb = 0;
+      assert(hipMemcpy(&b_bf_sb, d_best_bf, 8u, hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(&b_fp8_sb, d_best_fp8, 8u, hipMemcpyDeviceToHost) == hipSuccess);
+      const uint32_t id_bf_sb = ~(uint32_t)(b_bf_sb & 0xffffffffu);
+      const uint32_t id_fp8_sb = ~(uint32_t)(b_fp8_sb & 0xffffffffu);
+      assert(id_bf_sb >= row0 && id_bf_sb < row0 + rows_sb);
+      const uint32_t tok_sb = h_ids[col_sb];
+      float best_v_sb = -1e30f;
+      uint32_t best_r_sb = 0u;
+      for (uint32_t r = 0; r < rows_sb; ++r) {
+        double acc = 0.0;
+        for (uint32_t c = 0; c < rank; ++c) {
+          const float s = bf16_to_f32_cpu(h_sc[(size_t)r * (rank >> 7) + (c >> 7)]);
+          acc += (double)bf16_to_f32_cpu(h_w1[(size_t)tok_sb * rank + c]) *
+                 (double)(e4m3_to_f32_cpu(h_fp8[(size_t)r * rank + c]) * s);
+        }
+        const float tot = h_logits_dm[(size_t)r * nb + col_sb] + (float)acc;
+        if (tot > best_v_sb) { best_v_sb = tot; best_r_sb = row0 + r; }
+      }
+      assert(id_fp8_sb == best_r_sb);
+    }
+
     for (void* p : {(void*)d_w1, (void*)d_w2, (void*)d_w2_fp8, (void*)d_w2_sc, (void*)d_ldm,
                     (void*)d_ltm, (void*)d_ids, (void*)d_best_bf, (void*)d_best_fp8})
       (void)hipFree(p);
     std::printf("PASS: W2-1 markov_step_fp8_g128_hip + w2_sharded + reset_best parity\n");
   }
 
-  // 16. W2-4: matvec_fp8_g128_multix_hip T=9, 13, 16 parity vs T<=8 chunked
+  // 16. W2-4: matvec_fp8_g128_multix_hip T=9, 13, 16 scalar parity (MIN_T=0) + BF16 WMMA (MIN_T=4)
   {
+    const char* prev_min_t = std::getenv("AFF_LMHEAD_BF16_WMMA_MIN_T");
+    struct MinTEnvGuard {
+      bool had;
+      std::string val;
+      ~MinTEnvGuard() {
+        if (had) ::setenv("AFF_LMHEAD_BF16_WMMA_MIN_T", val.c_str(), 1);
+        else ::unsetenv("AFF_LMHEAD_BF16_WMMA_MIN_T");
+      }
+    } min_t_guard{prev_min_t != nullptr, prev_min_t ? std::string(prev_min_t) : std::string{}};
+
     const uint32_t rows = 512u, cols = 512u;
+    const size_t out_cap = (size_t)(rows + 32u) * 16u;
     std::vector<uint16_t> h_wbf16((size_t)rows * cols);
     for (size_t i = 0; i < h_wbf16.size(); ++i)
       h_wbf16[i] = f32_to_bf16_cpu(std::sin((float)(i % 389u) * 0.043f) * 1.9f);
     uint16_t* d_wbf16 = nullptr;
     uint8_t* d_fp8 = nullptr;
-    uint16_t* d_sc = nullptr;
+    uint16_t *d_sc = nullptr, *d_y_bf16 = nullptr;
     float *d_x = nullptr, *d_y_ref = nullptr, *d_y_got = nullptr;
     assert(hipMalloc(&d_wbf16, h_wbf16.size() * 2u) == hipSuccess);
     assert(hipMalloc(&d_fp8, (size_t)rows * cols) == hipSuccess);
     assert(hipMalloc(&d_sc, (size_t)rows * (cols >> 7) * 2u) == hipSuccess);
     assert(hipMalloc(&d_x, (size_t)16u * cols * 4u) == hipSuccess);
-    assert(hipMalloc(&d_y_ref, (size_t)rows * 16u * 4u) == hipSuccess);
-    assert(hipMalloc(&d_y_got, (size_t)rows * 16u * 4u) == hipSuccess);
+    assert(hipMalloc(&d_y_ref, out_cap * 4u) == hipSuccess);
+    assert(hipMalloc(&d_y_got, out_cap * 4u) == hipSuccess);
+    assert(hipMalloc(&d_y_bf16, out_cap * 2u) == hipSuccess);
     assert(hipMemcpy(d_wbf16, h_wbf16.data(), h_wbf16.size() * 2u, hipMemcpyHostToDevice) == hipSuccess);
     quantize_bf16_to_fp8_g128_hip(d_wbf16, d_fp8, d_sc, rows, cols, 0u, nullptr);
 
@@ -2458,6 +2503,7 @@ int main() {
       h_x[i] = std::cos((float)(i % 277u) * 0.029f) * 1.4f;
     assert(hipMemcpy(d_x, h_x.data(), h_x.size() * 4u, hipMemcpyHostToDevice) == hipSuccess);
 
+    ::setenv("AFF_LMHEAD_BF16_WMMA_MIN_T", "0", 1);
     for (uint32_t T : {9u, 13u, 16u}) {
       for (int tm : {0, 1}) {
         const uint32_t out_ld = tm ? rows : 16u;
@@ -2481,9 +2527,90 @@ int main() {
         assert(max_diff < 1e-5f);
       }
     }
-    for (void* p : {(void*)d_wbf16, (void*)d_fp8, (void*)d_sc, (void*)d_x, (void*)d_y_ref, (void*)d_y_got})
+
+    // Verify AFF_LMHEAD_BF16_WMMA_MIN_T=4 default vs scalar ref across T={1,3,4,6,9,13,16}, F32+BF16.
+    for (uint32_t rows_sub : {300u, rows}) {
+      for (uint32_t T : {1u, 3u, 4u, 6u, 9u, 13u, 16u}) {
+        for (int tm : {0, 1}) {
+          const uint32_t out_ld = tm ? (rows_sub + 32u) : 16u;
+          const size_t active_elems = tm ? ((size_t)T * out_ld) : ((size_t)rows_sub * out_ld);
+          ::setenv("AFF_LMHEAD_BF16_WMMA_MIN_T", "0", 1);
+          assert(hipMemset(d_y_ref, 0x5A, active_elems * 4u) == hipSuccess);
+          assert(matvec_fp8_g128_multix_hip(d_fp8, d_sc, d_x, d_y_ref, rows_sub, cols, T, out_ld, tm, nullptr));
+
+          ::unsetenv("AFF_LMHEAD_BF16_WMMA_MIN_T");
+          assert(hipMemset(d_y_got, 0x5A, active_elems * 4u) == hipSuccess);
+          assert(hipMemset(d_y_bf16, 0x5A, active_elems * 2u) == hipSuccess);
+          assert(matvec_fp8_g128_multix_hip(d_fp8, d_sc, d_x, d_y_got, rows_sub, cols, T, out_ld, tm, nullptr));
+          assert(matvec_fp8_g128_multix_bf16_hip(d_fp8, d_sc, d_x, d_y_bf16, rows_sub, cols, T, out_ld, tm, nullptr));
+          assert(hipDeviceSynchronize() == hipSuccess);
+
+          std::vector<float> y_ref(active_elems), y_got(active_elems);
+          std::vector<uint16_t> y_bf(active_elems);
+          assert(hipMemcpy(y_ref.data(), d_y_ref, active_elems * 4u, hipMemcpyDeviceToHost) == hipSuccess);
+          assert(hipMemcpy(y_got.data(), d_y_got, active_elems * 4u, hipMemcpyDeviceToHost) == hipSuccess);
+          assert(hipMemcpy(y_bf.data(), d_y_bf16, active_elems * 2u, hipMemcpyDeviceToHost) == hipSuccess);
+
+          if (T < 4u) {
+            assert(std::memcmp(y_ref.data(), y_got.data(), active_elems * 4u) == 0);
+            for (uint32_t t = 0; t < T; ++t) {
+              for (uint32_t r = 0; r < rows_sub; ++r) {
+                const size_t idx = tm ? ((size_t)t * out_ld + r) : ((size_t)r * out_ld + t);
+                const float rf = bf16_to_f32_cpu(f32_to_bf16_cpu(y_ref[idx]));
+                const float bf = bf16_to_f32_cpu(y_bf[idx]);
+                assert(std::fabs(bf - rf) <= 1e-3f + 1.5e-2f * std::fabs(rf));
+              }
+            }
+          } else {
+            for (uint32_t t = 0; t < T; ++t) {
+              double dot = 0.0, nr = 0.0, ng = 0.0, e2_f = 0.0, e2_b = 0.0, nb2 = 0.0;
+              for (uint32_t r = 0; r < rows_sub; ++r) {
+                const size_t idx = tm ? ((size_t)t * out_ld + r) : ((size_t)r * out_ld + t);
+                const double rv = y_ref[idx];
+                const double gv = y_got[idx];
+                const double bv = bf16_to_f32_cpu(y_bf[idx]);
+                assert(std::isfinite(gv) && std::isfinite(bv));
+                dot += rv * gv;
+                nr += rv * rv;
+                ng += gv * gv;
+                nb2 += bv * bv;
+                e2_f += (gv - rv) * (gv - rv);
+                e2_b += (bv - rv) * (bv - rv);
+              }
+              const double cos_f = dot / std::sqrt(nr * ng + 1e-30);
+              const double rel_f = std::sqrt(e2_f / (nr + 1e-30));
+              const double rel_b = std::sqrt(e2_b / (nr + 1e-30));
+              assert(cos_f >= 0.9999 && rel_f <= 0.01 && rel_b <= 0.015 && nb2 > 0.0);
+            }
+          }
+          // Check padded slots were not overwritten by WMMA tiles.
+          if (tm) {
+            for (uint32_t t = 0; t < T; ++t) {
+              for (uint32_t r = rows_sub; r < out_ld; ++r) {
+                uint32_t sentinel32 = 0;
+                std::memcpy(&sentinel32, &y_got[(size_t)t * out_ld + r], 4u);
+                assert(sentinel32 == 0x5A5A5A5Au);
+                assert(y_bf[(size_t)t * out_ld + r] == 0x5A5Au);
+              }
+            }
+          } else {
+            for (uint32_t r = 0; r < rows_sub; ++r) {
+              for (uint32_t t = T; t < out_ld; ++t) {
+                uint32_t sentinel32 = 0;
+                std::memcpy(&sentinel32, &y_got[(size_t)r * out_ld + t], 4u);
+                assert(sentinel32 == 0x5A5A5A5Au);
+                assert(y_bf[(size_t)r * out_ld + t] == 0x5A5Au);
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (void* p : {(void*)d_wbf16, (void*)d_fp8, (void*)d_sc, (void*)d_x, (void*)d_y_ref,
+                    (void*)d_y_got, (void*)d_y_bf16})
       (void)hipFree(p);
-    std::printf("PASS: W2-4 matvec_fp8_g128_multix_hip T=9,13,16 parity\n");
+    std::printf("PASS: W2-4 matvec_fp8_g128_multix_hip scalar MIN_T=0 + BF16 WMMA MIN_T=4 parity\n");
   }
 
   // 17. W2-9: batch_head_rope_q8_tr_hip + flash_kernel direct E4M3 Q path vs BF16 Q path
