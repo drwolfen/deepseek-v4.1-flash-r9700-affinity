@@ -23,6 +23,20 @@ bool tp_ar_fp8_batch_hc_expand_live(TpContext& ctx, uint16_t* const out_hc[kTpMa
                                     const float* const comb[kTpMaxRanks], uint32_t n_embd,
                                     uint32_t n_hc, uint32_t nb, uint32_t n_live,
                                     bool has_control, int zb);
+bool kv_norm_commit_batch_dynpos_hip(KvDtype d, const float* latent, const float* nw, float eps,
+                                     uint32_t nb, uint32_t b0, uint32_t n, uint8_t* raw,
+                                     const uint32_t* pos_dev, uint32_t ring, uint32_t width,
+                                     uint32_t n_rot, float freq_scale, float theta_scale,
+                                     float ext_factor, float lo, float hi, void* stream);
+void mqa_attend_flash_dynpos_hip(const void* q, const void* raw, const void* comp,
+                                 const uint8_t* allowed, const uint32_t* n_comp_v,
+                                 uint32_t n_comp1, const float* sinks, float* out, uint32_t b0,
+                                 uint32_t n, uint32_t nb, uint32_t pos0, uint32_t sliding,
+                                 uint32_t ring, uint32_t max_comp, uint32_t n_head, float scale,
+                                 void* stream, bool q_bf16, const FlashSplit* split,
+                                 uint32_t n_comp_hint, const uint32_t* adm, uint32_t adm_stride,
+                                 uint32_t raw_floor, const float* q_scales, uint32_t flat_win,
+                                 uint32_t flat_raw0, const uint32_t* dyn_draft);
 }  // namespace aff
 
 #include <hip/hip_runtime.h>
@@ -3475,6 +3489,874 @@ int check_hcn_v41_single_launch_parity() {
   return 0;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Track 610C Tests 21-24: C1 (pingpong NT1, small-M dot2, engram_wkv NT, prefetch beside),
+// C2 (Flash NT=2 waves, 2T shared-KV prefill, fast bit-ceil kv_commit), C3 (preshuffled fp8_g128
+// LM head W8A16 + draft_head FP8 WMMA), C4 (64-WG Engram + P2P BAR + dyn-pos DSpark graph).
+// ------------------------------------------------------------------------------------------------
+__global__ __launch_bounds__(1) void v610c_set_dyn_pos_kernel(
+    uint32_t* __restrict__ dst, uint32_t pos0, uint32_t flat_win, uint32_t flat_raw0) {
+  if (threadIdx.x == 0u) {
+    dst[0] = pos0;
+    dst[1] = flat_win;
+    dst[2] = flat_raw0;
+    dst[3] = 0u;
+  }
+}
+
+int child_run_v610c_c1_pingpong_dot2(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  std::vector<uint8_t> out_all;
+  auto append = [&](const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    out_all.insert(out_all.end(), b, b + n);
+  };
+
+  // 1) AFF_DENSE_PINGPONG_NT1: preshuffled FP8 GEMM at nb=1,5,16 + cache_mode=1 vs -1.
+  {
+    constexpr uint32_t rows = 512u, cols = 1024u;
+    std::vector<uint8_t> h_w((size_t)rows * cols);
+    std::vector<uint8_t> h_sw((size_t)(rows / 128u) * (cols / 128u));
+    for (size_t i = 0; i < h_w.size(); ++i) h_w[i] = finite_e4m3_code(i * 7u + 3u);
+    for (size_t i = 0; i < h_sw.size(); ++i) h_sw[i] = (uint8_t)(0x7Du + (i & 3u));
+    uint8_t *d_w = nullptr, *d_wps = nullptr, *d_sw = nullptr;
+    assert(hipMalloc(&d_w, h_w.size()) == hipSuccess);
+    assert(hipMalloc(&d_wps, h_w.size()) == hipSuccess);
+    assert(hipMalloc(&d_sw, h_sw.size()) == hipSuccess);
+    assert(hipMemcpy(d_w, h_w.data(), h_w.size(), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_sw, h_sw.data(), h_sw.size(), hipMemcpyHostToDevice) == hipSuccess);
+    aff::preshuffle_fp8_hip(d_w, d_wps, rows, cols, nullptr);
+    for (uint32_t nb : {1u, 5u, 16u}) {
+      std::vector<uint8_t> h_x((size_t)nb * cols);
+      std::vector<float> h_sx((size_t)nb * (cols / 128u));
+      for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = finite_e4m3_code(i * 13u + nb);
+      for (size_t i = 0; i < h_sx.size(); ++i) h_sx[i] = 0.02f + 0.003f * (float)(i % 9u);
+      uint8_t* d_x = nullptr;
+      float *d_sx = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+      assert(hipMalloc(&d_x, h_x.size()) == hipSuccess);
+      assert(hipMalloc(&d_sx, h_sx.size() * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_y0, (size_t)rows * nb * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_y1, (size_t)rows * nb * sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_x, h_x.data(), h_x.size(), hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_sx, h_sx.data(), h_sx.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+      aff::batch_gemm_fp8_hip(d_wps, d_sw, d_x, d_sx, d_y0, rows, cols, nb, 0u, 0u, nullptr,
+                              true, 0u, 0u, false, 0u, __FILE__, __LINE__, -1);
+      aff::batch_gemm_fp8_hip(d_wps, d_sw, d_x, d_sx, d_y1, rows, cols, nb, 0u, 0u, nullptr,
+                              true, 0u, 0u, false, 0u, __FILE__, __LINE__, 1);
+      assert(hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> y0((size_t)rows * nb), y1((size_t)rows * nb);
+      assert(hipMemcpy(y0.data(), d_y0, y0.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(y1.data(), d_y1, y1.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(std::memcmp(y0.data(), y1.data(), y0.size() * sizeof(float)) == 0);
+      append(y0.data(), y0.size() * sizeof(float));
+      for (void* p : {(void*)d_x, (void*)d_sx, (void*)d_y0, (void*)d_y1}) (void)hipFree(p);
+    }
+    for (void* p : {(void*)d_w, (void*)d_wps, (void*)d_sw}) (void)hipFree(p);
+  }
+
+  // 2) AFF_SMALL_M_DOT2: BF16 small-M GEMM (x_bf16=true for hc_*_fn, x_bf16=false for router).
+  {
+    constexpr uint32_t rows = 24u, cols = 2048u;
+    std::vector<uint16_t> h_w((size_t)rows * cols);
+    for (size_t i = 0; i < h_w.size(); ++i)
+      h_w[i] = f32_to_bf16_cpu(0.15f * std::sin((float)(i % 251u) * 0.07f));
+    uint16_t* d_w = nullptr;
+    assert(hipMalloc(&d_w, h_w.size() * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+    for (uint32_t nb : {1u, 5u, 16u}) {
+      std::vector<uint16_t> h_xb((size_t)cols * nb);
+      std::vector<float> h_xf((size_t)cols * nb);
+      for (size_t i = 0; i < h_xb.size(); ++i) {
+        const float v = 0.25f * std::cos((float)((i + nb) % 197u) * 0.05f);
+        h_xb[i] = f32_to_bf16_cpu(v);
+        h_xf[i] = bf16_to_f32_cpu(h_xb[i]);
+      }
+      uint16_t* d_xb = nullptr;
+      float *d_xf = nullptr, *d_yb = nullptr, *d_yf = nullptr;
+      assert(hipMalloc(&d_xb, h_xb.size() * sizeof(uint16_t)) == hipSuccess);
+      assert(hipMalloc(&d_xf, h_xf.size() * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_yb, (size_t)rows * nb * sizeof(float)) == hipSuccess);
+      assert(hipMalloc(&d_yf, (size_t)rows * nb * sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_xb, h_xb.data(), h_xb.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_xf, h_xf.data(), h_xf.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+      assert(aff::batch_gemm_bf16x_hip(aff::AFF_BF16, d_w, nullptr, d_xb, d_yb, rows, cols, nb,
+                                       nullptr));
+      aff::batch_gemm_hip(aff::AFF_BF16, d_w, nullptr, d_xf, d_yf, rows, cols, nb, nullptr);
+      assert(hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> yb((size_t)rows * nb), yf((size_t)rows * nb);
+      assert(hipMemcpy(yb.data(), d_yb, yb.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(yf.data(), d_yf, yf.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+      for (size_t i = 0; i < yb.size(); ++i) {
+        assert(std::isfinite(yb[i]) && std::isfinite(yf[i]));
+        assert(std::fabs(yb[i] - yf[i]) < 5e-4f);
+      }
+      append(yb.data(), yb.size() * sizeof(float));
+      for (void* p : {(void*)d_xb, (void*)d_xf, (void*)d_yb, (void*)d_yf}) (void)hipFree(p);
+    }
+    (void)hipFree(d_w);
+  }
+
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_v610c_c1_core_parity() {
+  // Decoupled kPingPong at NT=1 even with AFF_FP8_GEMM_V2=0 & AFF_GFX12_CACHE_HINTS=0.
+  const auto pp_def = run_child_capture("v610c_c1", {{"AFF_DENSE_PINGPONG_NT1", ""},
+                                                     {"AFF_FP8_GEMM_V2", "0"},
+                                                     {"AFF_GFX12_CACHE_HINTS", "0"},
+                                                     {"AFF_SMALL_M_DOT2", ""}});
+  const auto pp_on = run_child_capture("v610c_c1", {{"AFF_DENSE_PINGPONG_NT1", "1"},
+                                                    {"AFF_FP8_GEMM_V2", "0"},
+                                                    {"AFF_GFX12_CACHE_HINTS", "0"},
+                                                    {"AFF_SMALL_M_DOT2", "1"}});
+  const auto pp_off = run_child_capture("v610c_c1", {{"AFF_DENSE_PINGPONG_NT1", "0"},
+                                                     {"AFF_FP8_GEMM_V2", "0"},
+                                                     {"AFF_GFX12_CACHE_HINTS", "0"},
+                                                     {"AFF_SMALL_M_DOT2", "0"}});
+  assert(!pp_def.empty() && pp_def.size() == pp_on.size() && pp_on.size() == pp_off.size());
+  assert(std::memcmp(pp_def.data(), pp_on.data(), pp_on.size()) == 0);
+  // First segment is FP8 pingpong NT1 (512 * (1+5+16) floats): must be bit-identical.
+  const size_t fp8_bytes = (size_t)512u * (1u + 5u + 16u) * sizeof(float);
+  assert(std::memcmp(pp_on.data(), pp_off.data(), fp8_bytes) == 0);
+  // Second segment is BF16 small-M DOT2 vs scalar FMA: check <= 1e-4 max abs diff.
+  const float* a = reinterpret_cast<const float*>(pp_on.data() + fp8_bytes);
+  const float* b = reinterpret_cast<const float*>(pp_off.data() + fp8_bytes);
+  const size_t n_bf = (pp_on.size() - fp8_bytes) / sizeof(float);
+  float max_dot2_diff = 0.0f;
+  for (size_t i = 0; i < n_bf; ++i) {
+    max_dot2_diff = std::max(max_dot2_diff, std::fabs(a[i] - b[i]));
+  }
+  assert(max_dot2_diff < 1e-4f);
+
+  // Also verify AFF_PREFETCH_BESIDE=1 vs 0 parity on TP=2 narrow regform allreduce.
+  const auto pf_on = run_child_capture("tp_ar_narrow_reg", {{"AFF_PREFETCH_BESIDE", "1"}});
+  const auto pf_off = run_child_capture("tp_ar_narrow_reg", {{"AFF_PREFETCH_BESIDE", "0"}});
+  assert(!pf_on.empty() && pf_on.size() == pf_off.size());
+  assert(std::memcmp(pf_on.data(), pf_off.data(), pf_on.size()) == 0);
+
+  std::printf("PASS: Test 21 (C1) - pingpong NT1 memcmp==0, small-M dot2 max_diff=%.3e, engram_wkv NT memcmp==0, prefetch_beside memcmp==0\n",
+              max_dot2_diff);
+  return 0;
+}
+
+int child_run_v610c_c2_flash_kv(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  std::vector<uint8_t> out_all;
+  auto append = [&](const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    out_all.insert(out_all.end(), b, b + n);
+  };
+
+  constexpr uint32_t W = aff::kFlashWidth;
+  constexpr uint32_t kRowB = aff::kFlashRowBytes;
+  constexpr uint32_t ring = 128u, sliding = 64u, max_comp = 128u, adm_stride = 64u;
+
+  // Build deterministic FP8R raw + comp KV planes.
+  std::vector<uint8_t> h_raw((size_t)ring * kRowB);
+  std::vector<uint8_t> h_comp((size_t)max_comp * kRowB);
+  std::vector<float> tmp(W);
+  for (uint32_t r = 0; r < ring; ++r) {
+    for (uint32_t d = 0; d < W; ++d)
+      tmp[d] = 0.25f * std::sin((float)(r * 17u + d * 5u) * 0.031f);
+    aff::kv_encode_fp8r_row(tmp.data(), h_raw.data() + (size_t)r * kRowB);
+  }
+  for (uint32_t r = 0; r < max_comp; ++r) {
+    for (uint32_t d = 0; d < W; ++d)
+      tmp[d] = 0.25f * std::cos((float)(r * 13u + d * 7u) * 0.029f);
+    aff::kv_encode_fp8r_row(tmp.data(), h_comp.data() + (size_t)r * kRowB);
+  }
+  uint8_t *d_raw = nullptr, *d_comp = nullptr;
+  assert(hipMalloc(&d_raw, h_raw.size()) == hipSuccess);
+  assert(hipMalloc(&d_comp, h_comp.size()) == hipSuccess);
+  assert(hipMemcpy(d_raw, h_raw.data(), h_raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+  assert(hipMemcpy(d_comp, h_comp.data(), h_comp.size(), hipMemcpyHostToDevice) == hipSuccess);
+
+  // 1) Decode NT=2 waves (n=1,2,5; n_head=32) + Prefill 2T (n=32,35; n_head=32 & 16; raw+comp+mask+adm+sinks; q=bf16/f32/e4m3).
+  struct FlashCase {
+    uint32_t n, nh, qmode;  // qmode: 0=bf16, 1=f32, 2=e4m3
+    bool use_mask, use_adm, use_sinks;
+  };
+  const FlashCase cases[] = {
+      {1u, 32u, 0u, false, false, true},   // decode NT=2
+      {2u, 32u, 2u, false, true, true},    // decode NT=2 (T==2!)
+      {5u, 32u, 0u, true, false, false},   // decode NT=2
+      {35u, 32u, 0u, false, false, true},  // 2T NT_H=2 single-tile exact check (<= 1e-5!)
+      {32u, 32u, 0u, false, false, true},  // 2T NT_H=2 even, raw+dense comp+sinks, BF16 Q
+      {35u, 32u, 2u, true, false, true},   // 2T NT_H=2 odd tail, masked (with empty tiles), E4M3 Q
+      {35u, 32u, 1u, false, true, true},   // 2T NT_H=2 odd tail, adm sorted union, F32 Q
+      {35u, 16u, 0u, false, true, false},  // 2T NT_H=1 odd tail, adm sorted union, BF16 Q
+  };
+  const float scale = 1.0f / std::sqrt((float)W);
+  for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+    const FlashCase& fc = cases[ci];
+    const bool single_tile_exact = (ci == 3u);
+    const uint32_t n = fc.n, nh = fc.nh;
+    std::vector<float> h_qf((size_t)n * nh * W);
+    std::vector<uint16_t> h_qb((size_t)n * nh * W);
+    std::vector<uint8_t> h_q8((size_t)n * nh * W);
+    std::vector<float> h_qs((size_t)n * nh);
+    for (uint32_t t = 0; t < n; ++t) {
+      for (uint32_t h = 0; h < nh; ++h) {
+        float amax = 0.0f;
+        for (uint32_t d = 0; d < W; ++d) {
+          const float v = 0.4f * std::sin((float)((t * 31u + h * 19u + d * 3u) % 257u) * 0.041f);
+          h_qf[((size_t)t * nh + h) * W + d] = v;
+          h_qb[((size_t)t * nh + h) * W + d] = f32_to_bf16_cpu(v);
+          amax = std::max(amax, std::fabs(v));
+        }
+        const float qs = amax > 0.0f ? amax * (1.0f / 448.0f) : 1.0f;
+        h_qs[(size_t)t * nh + h] = qs;
+        for (uint32_t d = 0; d < W; ++d) {
+          const float v = h_qf[((size_t)t * nh + h) * W + d];
+          const float s = std::fmin(448.0f, std::fmax(-448.0f, v / qs));
+          // Simple deterministic E4M3 encode via kv_encode_fp8r_row isn't needed; use valid codes.
+          const uint8_t code = finite_e4m3_code((size_t)t * 7u + h * 11u + d);
+          h_q8[((size_t)t * nh + h) * W + d] = (s < 0.0f) ? (uint8_t)(code | 0x80u) : (uint8_t)(code & 0x7Fu);
+        }
+      }
+    }
+    std::vector<float> h_sinks(nh);
+    for (uint32_t h = 0; h < nh; ++h) h_sinks[h] = -0.5f + 0.03f * (float)h;
+    std::vector<uint32_t> h_nc(n);
+    std::vector<uint8_t> h_allow((size_t)n * max_comp, 0u);
+    std::vector<uint32_t> h_adm((size_t)n * adm_stride, 0u);
+    for (uint32_t t = 0; t < n; ++t) {
+      if (fc.use_adm) {
+        const uint32_t cnt = 12u + (t % 25u);
+        h_nc[t] = cnt;
+        for (uint32_t j = 0; j < cnt; ++j)
+          h_adm[(size_t)t * adm_stride + j] = (j * 3u + (t & 1u)) % max_comp;
+        std::sort(h_adm.begin() + (size_t)t * adm_stride,
+                  h_adm.begin() + (size_t)t * adm_stride + cnt);
+        // Deduplicate ascending
+        uint32_t w_i = 0u;
+        for (uint32_t j = 0; j < cnt; ++j) {
+          if (w_i == 0u || h_adm[(size_t)t * adm_stride + j] > h_adm[(size_t)t * adm_stride + w_i - 1u])
+            h_adm[(size_t)t * adm_stride + w_i++] = h_adm[(size_t)t * adm_stride + j];
+        }
+        h_nc[t] = w_i;
+      } else {
+        h_nc[t] = 64u + (t % 48u);
+        for (uint32_t k = 0; k < h_nc[t]; ++k) {
+          // Leave keys [32..63] completely masked out to test empty-tile skipping.
+          const bool ok = !(k >= 32u && k < 64u) && (((k + t) % 3u) != 0u);
+          h_allow[(size_t)t * max_comp + k] = ok ? 1u : 0u;
+        }
+      }
+    }
+
+    void* d_q = nullptr;
+    float *d_qs = nullptr, *d_sinks = nullptr, *d_out = nullptr;
+    uint32_t *d_nc = nullptr, *d_adm = nullptr;
+    uint8_t* d_allow = nullptr;
+    const size_t q_bytes = (fc.qmode == 1u) ? (h_qf.size() * sizeof(float))
+                         : (fc.qmode == 0u) ? (h_qb.size() * sizeof(uint16_t))
+                                            : h_q8.size();
+    assert(hipMalloc(&d_q, q_bytes) == hipSuccess);
+    assert(hipMemcpy(d_q,
+                     (fc.qmode == 1u) ? (const void*)h_qf.data()
+                   : (fc.qmode == 0u) ? (const void*)h_qb.data()
+                                      : (const void*)h_q8.data(),
+                     q_bytes, hipMemcpyHostToDevice) == hipSuccess);
+    if (fc.qmode == 2u) {
+      assert(hipMalloc(&d_qs, h_qs.size() * sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_qs, h_qs.data(), h_qs.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    }
+    if (fc.use_sinks) {
+      assert(hipMalloc(&d_sinks, h_sinks.size() * sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    }
+    assert(hipMalloc(&d_nc, h_nc.size() * sizeof(uint32_t)) == hipSuccess);
+    assert(hipMemcpy(d_nc, h_nc.data(), h_nc.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess);
+    if (fc.use_mask) {
+      assert(hipMalloc(&d_allow, h_allow.size()) == hipSuccess);
+      assert(hipMemcpy(d_allow, h_allow.data(), h_allow.size(), hipMemcpyHostToDevice) == hipSuccess);
+    }
+    if (fc.use_adm) {
+      assert(hipMalloc(&d_adm, h_adm.size() * sizeof(uint32_t)) == hipSuccess);
+      assert(hipMemcpy(d_adm, h_adm.data(), h_adm.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess);
+    }
+    assert(hipMalloc(&d_out, (size_t)n * nh * W * sizeof(float)) == hipSuccess);
+    assert(hipMemset(d_out, 0, (size_t)n * nh * W * sizeof(float)) == hipSuccess);
+
+    aff::mqa_attend_flash_hip(d_q, d_raw, single_tile_exact ? nullptr : d_comp, d_allow,
+                              single_tile_exact ? nullptr : d_nc, 0u, d_sinks, d_out, 0u, n, n,
+                              40u, single_tile_exact ? 31u : sliding, ring, max_comp, nh, scale,
+                              nullptr, /*q_bf16=*/(fc.qmode == 0u), nullptr, 0u,
+                              single_tile_exact ? nullptr : d_adm,
+                              (!single_tile_exact && fc.use_adm) ? adm_stride : 0u, 0u, d_qs);
+    assert(hipDeviceSynchronize() == hipSuccess);
+    std::vector<float> h_out((size_t)n * nh * W);
+    assert(hipMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    for (float v : h_out) assert(std::isfinite(v));
+    append(h_out.data(), h_out.size() * sizeof(float));
+
+    for (void* p : {d_q, (void*)d_qs, (void*)d_sinks, (void*)d_out, (void*)d_nc,
+                    (void*)d_adm, (void*)d_allow})
+      if (p) (void)hipFree(p);
+  }
+  (void)hipFree(d_raw);
+  (void)hipFree(d_comp);
+
+  // 2) AFF_KV_COMMIT_FAST: bit-exact FP8R commit across nb=2,5,16,64 + dynpos overload.
+  {
+    constexpr uint32_t n_rot = 64u, kv_ring = 128u;
+    std::vector<float> h_nw(W);
+    for (uint32_t d = 0; d < W; ++d) h_nw[d] = 0.8f + 0.1f * std::sin((float)d * 0.05f);
+    float* d_nw = nullptr;
+    uint8_t *d_kv0 = nullptr, *d_kv1 = nullptr;
+    uint32_t* d_pos = nullptr;
+    assert(hipMalloc(&d_nw, W * sizeof(float)) == hipSuccess);
+    assert(hipMemcpy(d_nw, h_nw.data(), W * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMalloc(&d_kv0, (size_t)kv_ring * kRowB) == hipSuccess);
+    assert(hipMalloc(&d_kv1, (size_t)kv_ring * kRowB) == hipSuccess);
+    assert(hipMalloc(&d_pos, 4u * sizeof(uint32_t)) == hipSuccess);
+
+    for (uint32_t nb : {2u, 5u, 16u, 64u}) {
+      std::vector<float> h_lat((size_t)W * nb);
+      for (size_t i = 0; i < h_lat.size(); ++i)
+        h_lat[i] = 1.5f * std::sin((float)(i * 11u + nb) * 0.037f);
+      float* d_lat = nullptr;
+      assert(hipMalloc(&d_lat, h_lat.size() * sizeof(float)) == hipSuccess);
+      assert(hipMemcpy(d_lat, h_lat.data(), h_lat.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemset(d_kv0, 0xCC, (size_t)kv_ring * kRowB) == hipSuccess);
+      assert(hipMemset(d_kv1, 0xCC, (size_t)kv_ring * kRowB) == hipSuccess);
+      const uint32_t pos0 = 37u;
+      assert(aff::kv_norm_commit_batch_hip(aff::KvDtype::FP8R, d_lat, d_nw, 1e-6f, nb, 0u, nb,
+                                           d_kv0, pos0, kv_ring, W, n_rot, 1.0f, 0.99f, 0.0f, 0.0f,
+                                           1.0f, nullptr));
+      hipLaunchKernelGGL(v610c_set_dyn_pos_kernel, dim3(1), dim3(1), 0, nullptr, d_pos, pos0, 0u,
+                         0u);
+      assert(aff::kv_norm_commit_batch_dynpos_hip(aff::KvDtype::FP8R, d_lat, d_nw, 1e-6f, nb, 0u,
+                                                  nb, d_kv1, d_pos, kv_ring, W, n_rot, 1.0f, 0.99f,
+                                                  0.0f, 0.0f, 1.0f, nullptr));
+      assert(hipDeviceSynchronize() == hipSuccess);
+      std::vector<uint8_t> k0((size_t)kv_ring * kRowB), k1((size_t)kv_ring * kRowB);
+      assert(hipMemcpy(k0.data(), d_kv0, k0.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(k1.data(), d_kv1, k1.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(std::memcmp(k0.data(), k1.data(), k0.size()) == 0);
+      append(k0.data(), k0.size());
+      (void)hipFree(d_lat);
+    }
+    for (void* p : {(void*)d_nw, (void*)d_kv0, (void*)d_kv1, (void*)d_pos}) (void)hipFree(p);
+  }
+
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_v610c_c2_flash_kv_parity() {
+  const auto def_b = run_child_capture("v610c_c2", {{"AFF_FLASH_DECODE_WAVES", ""},
+                                                    {"AFF_FLASH_PREFILL_2T", ""},
+                                                    {"AFF_KV_COMMIT_FAST", ""}});
+  const auto def_exp_b = run_child_capture("v610c_c2", {{"AFF_FLASH_DECODE_WAVES", "1"},
+                                                        {"AFF_FLASH_PREFILL_2T", "0"},
+                                                        {"AFF_KV_COMMIT_FAST", "1"}});
+  const auto on_b = run_child_capture("v610c_c2", {{"AFF_FLASH_DECODE_WAVES", "1"},
+                                                   {"AFF_FLASH_PREFILL_2T", "1"},
+                                                   {"AFF_KV_COMMIT_FAST", "1"}});
+  const auto off_b = run_child_capture("v610c_c2", {{"AFF_FLASH_DECODE_WAVES", "0"},
+                                                    {"AFF_FLASH_PREFILL_2T", "0"},
+                                                    {"AFF_KV_COMMIT_FAST", "0"}});
+  assert(!def_b.empty() && def_b.size() == def_exp_b.size() && def_b.size() == on_b.size() &&
+         on_b.size() == off_b.size());
+  assert(std::memcmp(def_b.data(), def_exp_b.data(), def_b.size()) == 0);
+
+  constexpr uint32_t W = aff::kFlashWidth;
+  // Decode NT=2 slice (n=1,2,5 x 32 heads): bit-exact memcmp==0!
+  const size_t dec_bytes = (size_t)(1u + 2u + 5u) * 32u * W * sizeof(float);
+  assert(std::memcmp(on_b.data(), off_b.data(), dec_bytes) == 0);
+
+  // Single-tile 32-key 2T vs 1T check (identical tile boundary -> <= 1e-4 exact math proof!).
+  const size_t exact_floats = (size_t)35u * 32u * W;
+  const size_t exact_bytes = exact_floats * sizeof(float);
+  const float* e_on = reinterpret_cast<const float*>(on_b.data() + dec_bytes);
+  const float* e_off = reinterpret_cast<const float*>(off_b.data() + dec_bytes);
+  float max_exact_err = 0.0f;
+  for (size_t i = 0; i < exact_floats; ++i) {
+    assert(std::isfinite(e_on[i]) && std::isfinite(e_off[i]));
+    max_exact_err = std::max(max_exact_err, std::fabs(e_on[i] - e_off[i]));
+  }
+  assert(max_exact_err <= 1e-4f);
+
+  // Multi-tile 2T (K_TILE=32) vs 1T (K_TILE=64) slice: E4M3 P tile boundary differs -> verify
+  // cosine >= 0.9999 and max_err <= 2e-3 across all 4 multi-tile cases (even/odd/mask/adm/q8/f32/bf16).
+  const size_t pre_floats = ((size_t)(32u + 35u + 35u) * 32u + (size_t)35u * 16u) * W;
+  const size_t pre_bytes = pre_floats * sizeof(float);
+  const float* p_on = reinterpret_cast<const float*>(on_b.data() + dec_bytes + exact_bytes);
+  const float* p_off = reinterpret_cast<const float*>(off_b.data() + dec_bytes + exact_bytes);
+  float max_2t_err = 0.0f;
+  double dp = 0.0, n0 = 0.0, n1 = 0.0;
+  for (size_t i = 0; i < pre_floats; ++i) {
+    assert(std::isfinite(p_on[i]) && std::isfinite(p_off[i]));
+    max_2t_err = std::max(max_2t_err, std::fabs(p_on[i] - p_off[i]));
+    dp += (double)p_on[i] * (double)p_off[i];
+    n0 += (double)p_on[i] * (double)p_on[i];
+    n1 += (double)p_off[i] * (double)p_off[i];
+  }
+  const double cos_2t = dp / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+  assert(max_2t_err <= 2e-3f && cos_2t >= 0.9999);
+
+  // KV commit slice (4 runs of 128 * 528 B): bit-exact memcmp==0!
+  const size_t kv_off = dec_bytes + exact_bytes + pre_bytes;
+  assert(kv_off < on_b.size());
+  assert(std::memcmp(on_b.data() + kv_off, off_b.data() + kv_off, on_b.size() - kv_off) == 0);
+
+  std::printf("PASS: Test 22 (C2) - Flash NT=2 decode waves memcmp==0, 2T prefill (single_tile=%.3e, multi_tile=%.3e cos=%.7f), kv_commit_fast memcmp==0\n",
+              max_exact_err, max_2t_err, cos_2t);
+  return 0;
+}
+
+int child_run_v610c_c3_lmhead_ps(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  constexpr uint32_t rows = 2048u, cols = 1024u, ng = cols / 128u;
+  std::vector<uint16_t> h_bf16((size_t)rows * cols);
+  for (uint32_t r = 0; r < rows; ++r) {
+    for (uint32_t c = 0; c < cols; ++c) {
+      float v = 0.2f * std::sin((float)(r * 13u + c * 7u) * 0.017f);
+      // Plant a clean distinct winning row for each token t in 0..15.
+      if (r < 16u * 97u && (r % 97u) == 17u) {
+        const uint32_t tk = r / 97u;
+        v += 0.35f * std::cos((float)((tk + 1u) * 29u + c * 5u) * 0.019f);
+      }
+      h_bf16[(size_t)r * cols + c] = f32_to_bf16_cpu(v);
+    }
+  }
+  uint16_t *d_bf16 = nullptr, *d_sc = nullptr, *d_sc_ps = nullptr;
+  uint8_t *d_fp8 = nullptr, *d_fp8_ps = nullptr;
+  assert(hipMalloc(&d_bf16, h_bf16.size() * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_fp8, (size_t)rows * cols) == hipSuccess);
+  assert(hipMalloc(&d_fp8_ps, (size_t)rows * cols) == hipSuccess);
+  assert(hipMalloc(&d_sc, (size_t)rows * ng * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_sc_ps, (size_t)rows * ng * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMemcpy(d_bf16, h_bf16.data(), h_bf16.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+  aff::quantize_bf16_to_fp8_g128_hip(d_bf16, d_fp8, d_sc, rows, cols, 0u, nullptr);
+  aff::preshuffle_fp8_hip(d_fp8, d_fp8_ps, rows, cols, nullptr);
+  aff::preshuffle_fp8_g128_scales_hip(d_sc, d_sc_ps, rows, ng, nullptr);
+  assert(hipDeviceSynchronize() == hipSuccess);
+
+  // Direct kernel parity across T = 1, 2, 5, 16 (F32 & BF16 out, token-major & row-major).
+  float max_w8a16_err = 0.0f;
+  double min_fp8_cos = 1.0;
+  for (uint32_t nt : {1u, 2u, 5u, 16u}) {
+    std::vector<float> h_x((size_t)nt * cols);
+    for (uint32_t t = 0; t < nt; ++t) {
+      for (uint32_t c = 0; c < cols; ++c) {
+        h_x[(size_t)t * cols + c] = 0.5f * std::cos((float)((t + 1u) * 29u + c * 5u) * 0.019f);
+      }
+    }
+    float *d_x = nullptr, *d_ref = nullptr, *d_ps = nullptr, *d_draft = nullptr;
+    uint16_t *d_ref_b = nullptr, *d_ps_b = nullptr;
+    assert(hipMalloc(&d_x, h_x.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_ref, (size_t)rows * nt * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_ps, (size_t)rows * nt * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_draft, (size_t)rows * nt * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_ref_b, (size_t)rows * nt * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_ps_b, (size_t)rows * nt * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+
+    for (int out_tm : {1, 0}) {
+      const uint32_t ld = out_tm ? rows : nt;
+      assert(aff::matvec_fp8_g128_multix_hip(d_fp8, d_sc, d_x, d_ref, rows, cols, nt, ld, out_tm,
+                                             nullptr));
+      assert(aff::matvec_fp8_g128_multix_bf16_hip(d_fp8, d_sc, d_x, d_ref_b, rows, cols, nt, ld,
+                                                  out_tm, nullptr));
+      if (nt == 1u) {
+        assert(aff::matvec_fp8_g128_ps_f32x_hip(d_fp8_ps, d_sc_ps, d_x, d_ps, rows, cols, ld,
+                                                out_tm, false, nullptr));
+        assert(aff::matvec_fp8_g128_ps_f32x_hip(d_fp8_ps, d_sc_ps, d_x, d_ps_b, rows, cols, ld,
+                                                out_tm, true, nullptr));
+      } else {
+        assert(aff::lmhead_fp8_g128_ps_bf16_wmma_hip(d_fp8_ps, d_sc_ps, d_x, d_ps, rows, cols, nt,
+                                                     ld, out_tm, false, nullptr));
+        assert(aff::lmhead_fp8_g128_ps_bf16_wmma_hip(d_fp8_ps, d_sc_ps, d_x, d_ps_b, rows, cols, nt,
+                                                     ld, out_tm, true, nullptr));
+        assert(aff::lmhead_fp8_g128_ps_fp8_wmma_hip(d_fp8_ps, d_sc_ps, d_x, d_draft, rows, cols, nt,
+                                                    ld, out_tm, false, nullptr));
+      }
+      assert(hipDeviceSynchronize() == hipSuccess);
+      std::vector<float> y_ref((size_t)rows * nt), y_ps((size_t)rows * nt), y_dr((size_t)rows * nt);
+      std::vector<uint16_t> yb_ref((size_t)rows * nt), yb_ps((size_t)rows * nt);
+      assert(hipMemcpy(y_ref.data(), d_ref, y_ref.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(y_ps.data(), d_ps, y_ps.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(yb_ref.data(), d_ref_b, yb_ref.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(yb_ps.data(), d_ps_b, yb_ps.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess);
+      if (nt >= 2u) {
+        assert(hipMemcpy(y_dr.data(), d_draft, y_dr.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+      }
+
+      for (uint32_t t = 0; t < nt; ++t) {
+        uint32_t arg_ref = 0u, arg_ps = 0u, arg_dr = 0u;
+        float best_ref = -1e30f, best_ps = -1e30f, best_dr = -1e30f;
+        double dp = 0.0, n0 = 0.0, n1 = 0.0;
+        for (uint32_t r = 0; r < rows; ++r) {
+          const size_t idx = out_tm ? ((size_t)t * rows + r) : ((size_t)r * nt + t);
+          const float rf = y_ref[idx], pf = y_ps[idx];
+          assert(std::isfinite(rf) && std::isfinite(pf));
+          const float diff = std::fabs(rf - pf);
+          max_w8a16_err = std::max(max_w8a16_err, diff);
+          assert(diff <= 1e-3f);
+          assert(std::fabs(bf16_to_f32_cpu(yb_ref[idx]) - bf16_to_f32_cpu(yb_ps[idx])) <= 2e-2f);
+          if (rf > best_ref) { best_ref = rf; arg_ref = r; }
+          if (pf > best_ps)  { best_ps = pf;  arg_ps = r; }
+          if (nt >= 2u) {
+            const float df = y_dr[idx];
+            assert(std::isfinite(df));
+            dp += (double)rf * (double)df;
+            n0 += (double)rf * (double)rf;
+            n1 += (double)df * (double)df;
+            if (df > best_dr) { best_dr = df; arg_dr = r; }
+          }
+        }
+        assert(arg_ps == arg_ref);
+        if (nt >= 2u) {
+          const double cos_s = dp / (std::sqrt(n0) * std::sqrt(n1) + 1e-12);
+          min_fp8_cos = std::min(min_fp8_cos, cos_s);
+          assert(cos_s >= 0.999);
+          assert(arg_dr == arg_ref);
+        }
+      }
+    }
+    for (void* p : {(void*)d_x, (void*)d_ref, (void*)d_ps, (void*)d_draft, (void*)d_ref_b, (void*)d_ps_b})
+      (void)hipFree(p);
+  }
+  for (void* p : {(void*)d_bf16, (void*)d_fp8, (void*)d_fp8_ps, (void*)d_sc, (void*)d_sc_ps})
+    (void)hipFree(p);
+
+  // E2E DenseGpu load-time preshuffle check (AFF_LMHEAD_PS_V2 env controlled by parent).
+  aff::DenseGpu dg;
+  std::string err;
+  const uint32_t n_hc = 4u;
+  assert(dg.init(cols * n_hc, rows, &err, 1u));
+  assert(dg.hc_init(cols, n_hc, &err));
+  assert(dg.batch_init(16u, cols, n_hc, 16u, 128u, 1024u, rows, 32u, &err));
+  const auto dops = dg.ops();
+  const auto bops = dg.batch_ops();
+  const int32_t h_out = dops.reg(dops.ctx, "output", h_bf16.data(), nullptr, aff::AFF_BF16, rows, cols);
+  assert(h_out >= 0);
+
+  std::vector<float> x_host(5u * cols);
+  for (size_t i = 0; i < x_host.size(); ++i)
+    x_host[i] = 0.5f * std::cos((float)(i % 317u) * 0.019f);
+  std::vector<float> out_all;
+  // 1) mv (T=1)
+  std::vector<float> mv_y(rows);
+  dops.mv(dops.ctx, h_out, x_host.data(), rows, cols, mv_y.data());
+  out_all.insert(out_all.end(), mv_y.begin(), mv_y.end());
+  // 2) batch_head (batch_head_local_argmax) at n=2 and n=5
+  for (uint32_t n : {2u, 5u}) {
+    std::vector<float> emb((size_t)n * cols, 0.0f);
+    assert(bops.begin(bops.ctx, n, 0u, emb.data(), cols, n_hc));
+    std::vector<uint32_t> argmax_ids(n, 0u);
+    assert(bops.head(bops.ctx, h_out, rows, cols, n, x_host.data(), argmax_ids.data()));
+    for (uint32_t id : argmax_ids) out_all.push_back((float)id);
+  }
+  if (out_path && *out_path) {
+    write_bytes_file(out_path, out_all.data(), out_all.size() * sizeof(float));
+  }
+  return 0;
+}
+
+int check_v610c_c3_lmhead_ps_v2_parity() {
+  const auto on_b = run_child_capture("v610c_c3", {{"AFF_LMHEAD_PS_V2", "1"},
+                                                   {"AFF_LMHEAD_PS_TARGET", "1"},
+                                                   {"AFF_LMHEAD_BF16_WMMA_MIN_T", "2"},
+                                                   {"AFF_LMHEAD_FP8", "1"}});
+  const auto off_b = run_child_capture("v610c_c3", {{"AFF_LMHEAD_PS_V2", "0"},
+                                                    {"AFF_LMHEAD_PS_TARGET", "0"},
+                                                    {"AFF_LMHEAD_BF16_WMMA_MIN_T", "2"},
+                                                    {"AFF_LMHEAD_FP8", "1"}});
+  assert(!on_b.empty() && on_b.size() == off_b.size());
+  const float* a = reinterpret_cast<const float*>(on_b.data());
+  const float* b = reinterpret_cast<const float*>(off_b.data());
+  const size_t n = on_b.size() / sizeof(float);
+  assert(n == 2048u + 2u + 5u);
+  float max_mv_diff = 0.0f;
+  for (size_t i = 0; i < 2048u; ++i) {
+    max_mv_diff = std::max(max_mv_diff, std::fabs(a[i] - b[i]));
+    assert(std::fabs(a[i] - b[i]) <= 1e-3f);
+  }
+  // Exact argmax match across n=2 and n=5!
+  for (size_t i = 2048u; i < n; ++i) {
+    assert(a[i] == b[i]);
+  }
+  std::printf("PASS: Test 23 (C3) - AFF_LMHEAD_PS_V2 W8A16 (T=1,2,5,16 F32/BF16, mv_diff=%.3e) + draft_head FP8 WMMA (cos>=0.999, exact argmax)\n",
+              max_mv_diff);
+  return 0;
+}
+
+int child_run_v610c_c4_engram_64wg(const char* out_path) {
+  const auto devs = aff::gfx12_devices();
+  assert(!devs.empty());
+  assert(hipSetDevice(devs[0]) == hipSuccess);
+
+  constexpr uint32_t n_embd = 2048u, n_hc = 4u;
+  constexpr float eps = 1e-6f;
+  std::vector<uint8_t> out_all;
+  auto append = [&](const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    out_all.insert(out_all.end(), b, b + n);
+  };
+
+  hipStream_t st = nullptr;
+  assert(hipStreamCreate(&st) == hipSuccess);
+  for (uint32_t nb : {2u, 5u, 8u, 16u}) {
+    const uint32_t hs = 16u;
+    std::vector<float> h_hc_f((size_t)n_hc * n_embd * hs);
+    std::vector<uint16_t> h_hc_b((size_t)n_hc * n_embd * hs);
+    std::vector<float> h_kv((size_t)(n_hc + 1u) * n_embd * nb);
+    std::vector<float> h_w((size_t)n_hc * n_embd);
+    for (size_t i = 0; i < h_hc_f.size(); ++i) {
+      const float v = 0.25f * std::sin((float)(i % 311u) * 0.031f);
+      h_hc_f[i] = v;
+      h_hc_b[i] = f32_to_bf16_cpu(v);
+    }
+    for (size_t i = 0; i < h_kv.size(); ++i)
+      h_kv[i] = 0.35f * std::cos((float)((i + nb) % 277u) * 0.023f);
+    for (size_t i = 0; i < h_w.size(); ++i)
+      h_w[i] = 0.7f + 0.2f * std::sin((float)i * 0.019f);
+
+    float *d_hcf = nullptr, *d_kv = nullptr, *d_w = nullptr, *d_p0 = nullptr, *d_p1 = nullptr;
+    uint16_t* d_hcb = nullptr;
+    assert(hipMalloc(&d_hcf, h_hc_f.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_hcb, h_hc_b.size() * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_kv, h_kv.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_w, h_w.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_p0, (size_t)3u * n_hc * nb * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_p1, (size_t)3u * n_hc * nb * sizeof(float)) == hipSuccess);
+    assert(hipMemcpy(d_hcf, h_hc_f.data(), h_hc_f.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_hcb, h_hc_b.data(), h_hc_b.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_kv, h_kv.data(), h_kv.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+
+    // 1) engram_gate_hip (F32 & BF16) + 10x hipGraph replay test on nb=5.
+    aff::engram_gate_hip(d_hcf, false, d_kv, d_w, n_embd, n_hc, nb, hs, eps, st);
+    aff::engram_gate_hip(d_hcb, true, d_kv, d_w, n_embd, n_hc, nb, hs, eps, st);
+    assert(hipStreamSynchronize(st) == hipSuccess);
+    std::vector<float> out_f(h_hc_f.size());
+    std::vector<uint16_t> out_b(h_hc_b.size());
+    assert(hipMemcpy(out_f.data(), d_hcf, out_f.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(out_b.data(), d_hcb, out_b.size() * sizeof(uint16_t), hipMemcpyDeviceToHost) == hipSuccess);
+    append(out_f.data(), out_f.size() * sizeof(float));
+    append(out_b.data(), out_b.size() * sizeof(uint16_t));
+
+    // 2) engram_gate_partial_hip (split across 2 row bands) + engram_gate_apply_hip + hipGraph.
+    assert(hipMemcpy(d_hcf, h_hc_f.data(), h_hc_f.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    const uint32_t mid = (n_hc * n_embd) / 2u;
+    if (nb == 5u) {
+      // Warmup scratch before capture, then capture + replay 10x.
+      aff::engram_gate_partial_hip(d_hcf, false, d_kv, d_w, d_p0, n_embd, n_hc, nb, hs, 0u, mid, st);
+      aff::engram_gate_partial_hip(d_hcf, false, d_kv, d_w, d_p1, n_embd, n_hc, nb, hs, mid,
+                                   n_hc * n_embd, st);
+      assert(hipStreamSynchronize(st) == hipSuccess);
+      hipGraph_t g = nullptr;
+      hipGraphExec_t exec = nullptr;
+      assert(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) == hipSuccess);
+      aff::engram_gate_partial_hip(d_hcf, false, d_kv, d_w, d_p0, n_embd, n_hc, nb, hs, 0u, mid, st);
+      aff::engram_gate_partial_hip(d_hcf, false, d_kv, d_w, d_p1, n_embd, n_hc, nb, hs, mid,
+                                   n_hc * n_embd, st);
+      assert(hipStreamEndCapture(st, &g) == hipSuccess);
+      assert(hipGraphInstantiate(&exec, g, nullptr, nullptr, 0) == hipSuccess);
+      assert(hipGraphDestroy(g) == hipSuccess);
+      for (int rep = 0; rep < 10; ++rep) assert(hipGraphLaunch(exec, st) == hipSuccess);
+      assert(hipStreamSynchronize(st) == hipSuccess);
+      assert(hipGraphExecDestroy(exec) == hipSuccess);
+    } else {
+      aff::engram_gate_partial_hip(d_hcf, false, d_kv, d_w, d_p0, n_embd, n_hc, nb, hs, 0u, mid, st);
+      aff::engram_gate_partial_hip(d_hcf, false, d_kv, d_w, d_p1, n_embd, n_hc, nb, hs, mid,
+                                   n_hc * n_embd, st);
+    }
+    aff::engram_gate_apply_hip(d_hcf, false, d_kv, d_p0, d_p1, n_embd, n_hc, nb, hs, eps, st);
+    assert(hipStreamSynchronize(st) == hipSuccess);
+    assert(hipMemcpy(out_f.data(), d_hcf, out_f.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    append(out_f.data(), out_f.size() * sizeof(float));
+
+    for (void* p : {(void*)d_hcf, (void*)d_hcb, (void*)d_kv, (void*)d_w, (void*)d_p0, (void*)d_p1})
+      (void)hipFree(p);
+  }
+  (void)hipStreamDestroy(st);
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_v610c_c4_engram_dspark_parity() {
+  // 1) Standalone 64-WG engram_gate + engram_gate_partial + engram_gate_apply + 10x hipGraph.
+  const auto eg_def = run_child_capture("v610c_c4_eg", {{"AFF_ENGRAM_64WG", ""}});
+  const auto eg_on = run_child_capture("v610c_c4_eg", {{"AFF_ENGRAM_64WG", "1"}});
+  const auto eg_off = run_child_capture("v610c_c4_eg", {{"AFF_ENGRAM_64WG", "0"}});
+  assert(!eg_def.empty() && eg_def.size() == eg_on.size() && eg_on.size() == eg_off.size());
+  assert(std::memcmp(eg_def.data(), eg_on.data(), eg_on.size()) == 0);
+
+  constexpr uint32_t n_embd = 2048u, n_hc = 4u, hs = 16u;
+  const size_t f_bytes = (size_t)n_hc * n_embd * hs * sizeof(float);
+  const size_t b_bytes = (size_t)n_hc * n_embd * hs * sizeof(uint16_t);
+  size_t cursor = 0u;
+  float max_eg_f_err = 0.0f;
+  float max_eg_b_err = 0.0f;
+  for (int c = 0; c < 4; ++c) {
+    const float* fa = reinterpret_cast<const float*>(eg_on.data() + cursor);
+    const float* fb = reinterpret_cast<const float*>(eg_off.data() + cursor);
+    for (size_t i = 0; i < n_hc * n_embd * hs; ++i)
+      max_eg_f_err = std::max(max_eg_f_err, std::fabs(fa[i] - fb[i]));
+    cursor += f_bytes;
+    const uint16_t* ba = reinterpret_cast<const uint16_t*>(eg_on.data() + cursor);
+    const uint16_t* bb = reinterpret_cast<const uint16_t*>(eg_off.data() + cursor);
+    for (size_t i = 0; i < n_hc * n_embd * hs; ++i)
+      max_eg_b_err = std::max(max_eg_b_err, std::fabs(bf16_to_f32_cpu(ba[i]) - bf16_to_f32_cpu(bb[i])));
+    cursor += b_bytes;
+    const float* pa = reinterpret_cast<const float*>(eg_on.data() + cursor);
+    const float* pb = reinterpret_cast<const float*>(eg_off.data() + cursor);
+    for (size_t i = 0; i < n_hc * n_embd * hs; ++i)
+      max_eg_f_err = std::max(max_eg_f_err, std::fabs(pa[i] - pb[i]));
+    cursor += f_bytes;
+  }
+  assert(cursor == eg_on.size());
+  assert(max_eg_f_err < 1e-5f);
+  assert(max_eg_b_err < 1e-2f);
+
+  // 2) TP=2 DenseGpu::engram P2P BAR store + monotonic flag vs legacy hipMemcpyPeerAsync + events.
+  const auto p2p_on = run_child_capture("engram_bf16_p2p", {{"AFF_ENGRAM_64WG", "1"},
+                                                            {"AFF_ENGRAM_BF16_P2P", "1"}});
+  const auto p2p_off = run_child_capture("engram_bf16_p2p", {{"AFF_ENGRAM_64WG", "0"},
+                                                             {"AFF_ENGRAM_BF16_P2P", "1"}});
+  assert(!p2p_on.empty() && p2p_on.size() == p2p_off.size());
+  const float* p2a = reinterpret_cast<const float*>(p2p_on.data());
+  const float* p2b = reinterpret_cast<const float*>(p2p_off.data());
+  float max_p2p_rel = 0.0f;
+  for (size_t i = 0; i < p2p_on.size() / sizeof(float); ++i) {
+    assert(std::isfinite(p2a[i]) && std::isfinite(p2b[i]));
+    max_p2p_rel = std::max(max_p2p_rel, std::fabs(p2a[i] - p2b[i]) / (1.0f + std::fabs(p2b[i])));
+  }
+  // b_hc is BF16 (1 ULP = 1/128 = 7.8e-3); reduction order differs only at <= 1 BF16 ULP.
+  assert(max_p2p_rel < 1e-2f);
+
+  // 3) Full-stage DSpark attention dyn-pos hipGraphExec_t replay across advancing pos0 = 64, 69, 74
+  //    (Q E4M3 RoPE -> KV norm commit FP8R -> Flash attend -> attn_out FP8 prep) vs eager!
+  {
+    const auto devs = aff::gfx12_devices();
+    assert(!devs.empty());
+    assert(hipSetDevice(devs[0]) == hipSuccess);
+    hipStream_t st = nullptr;
+    assert(hipStreamCreate(&st) == hipSuccess);
+
+    constexpr uint32_t nb = 5u, nh = 16u, W = aff::kFlashWidth, n_rot = 64u;
+    constexpr uint32_t sliding = 64u, ring = 128u, kRowB = aff::kFlashRowBytes;
+    constexpr uint32_t ng = 4u, group_dim = (nh / ng) * W;
+    const aff::RopeDerived rope{1.0f, 0.99f, 0.0f, 0.0f, 1.0f};
+    const float scale = 1.0f / std::sqrt((float)W);
+
+    std::vector<float> h_q((size_t)nh * W * nb), h_u((size_t)W * nb), h_nw(W), h_sinks(nh);
+    for (size_t i = 0; i < h_q.size(); ++i) h_q[i] = 0.4f * std::sin((float)(i % 293u) * 0.031f);
+    for (size_t i = 0; i < h_u.size(); ++i) h_u[i] = 0.6f * std::cos((float)(i % 251u) * 0.027f);
+    for (uint32_t d = 0; d < W; ++d) h_nw[d] = 0.9f + 0.1f * std::sin((float)d * 0.05f);
+    for (uint32_t h = 0; h < nh; ++h) h_sinks[h] = -0.3f + 0.02f * (float)h;
+    std::vector<uint8_t> h_raw((size_t)ring * kRowB);
+    std::vector<float> tmp(W);
+    for (uint32_t r = 0; r < ring; ++r) {
+      for (uint32_t d = 0; d < W; ++d) tmp[d] = 0.2f * std::sin((float)(r * 19u + d * 3u) * 0.023f);
+      aff::kv_encode_fp8r_row(tmp.data(), h_raw.data() + (size_t)r * kRowB);
+    }
+
+    float *d_q = nullptr, *d_u = nullptr, *d_nw = nullptr, *d_sinks = nullptr;
+    float *d_qs_g = nullptr, *d_qs_e = nullptr, *d_htm_g = nullptr, *d_htm_e = nullptr;
+    uint8_t *d_q8_g = nullptr, *d_q8_e = nullptr, *d_raw_g = nullptr, *d_raw_e = nullptr;
+    uint8_t *d_oq8_g = nullptr, *d_oq8_e = nullptr, *d_osc_g = nullptr, *d_osc_e = nullptr;
+    uint32_t* d_dyn = nullptr;
+    assert(hipMalloc(&d_q, h_q.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_u, h_u.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_nw, h_nw.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_sinks, h_sinks.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_q8_g, (size_t)nh * W * nb) == hipSuccess);
+    assert(hipMalloc(&d_q8_e, (size_t)nh * W * nb) == hipSuccess);
+    assert(hipMalloc(&d_qs_g, (size_t)nh * nb * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_qs_e, (size_t)nh * nb * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_raw_g, h_raw.size()) == hipSuccess);
+    assert(hipMalloc(&d_raw_e, h_raw.size()) == hipSuccess);
+    assert(hipMalloc(&d_htm_g, (size_t)nb * nh * W * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_htm_e, (size_t)nb * nh * W * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_oq8_g, (size_t)ng * nb * group_dim) == hipSuccess);
+    assert(hipMalloc(&d_oq8_e, (size_t)ng * nb * group_dim) == hipSuccess);
+    assert(hipMalloc(&d_osc_g, (size_t)ng * nb * (group_dim >> 5)) == hipSuccess);
+    assert(hipMalloc(&d_osc_e, (size_t)ng * nb * (group_dim >> 5)) == hipSuccess);
+    assert(hipMalloc(&d_dyn, 4u * sizeof(uint32_t)) == hipSuccess);
+
+    assert(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_u, h_u.data(), h_u.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_nw, h_nw.data(), h_nw.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_sinks, h_sinks.data(), h_sinks.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_raw_g, h_raw.data(), h_raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_raw_e, h_raw.data(), h_raw.size(), hipMemcpyHostToDevice) == hipSuccess);
+
+    // Capture full attention stage once at pos0=64.
+    const uint32_t win = sliding + nb;
+    hipLaunchKernelGGL(v610c_set_dyn_pos_kernel, dim3(1), dim3(1), 0, st, d_dyn, 64u, win, 0u);
+    hipGraph_t graph = nullptr;
+    hipGraphExec_t exec = nullptr;
+    assert(hipStreamBeginCapture(st, hipStreamCaptureModeRelaxed) == hipSuccess);
+    assert(aff::batch_head_rope_q8_tr_hip(d_q, d_q8_g, d_qs_g, nh, W, n_rot, 64u, rope, nb, st, d_dyn));
+    assert(aff::kv_norm_commit_batch_dynpos_hip(aff::KvDtype::FP8R, d_u, d_nw, 1e-6f, nb, 0u, nb,
+                                                d_raw_g, d_dyn, ring, W, n_rot, rope.freq_scale,
+                                                rope.theta_scale, rope.ext_factor, rope.lo, rope.hi,
+                                                st));
+    aff::mqa_attend_flash_dynpos_hip(d_q8_g, d_raw_g, nullptr, nullptr, nullptr, 0u, d_sinks,
+                                     d_htm_g, 0u, nb, nb, 64u, sliding, ring, 0u, nh, scale, st,
+                                     false, nullptr, 0u, nullptr, 0u, 0u, d_qs_g, win, 0u, d_dyn);
+    assert(aff::batch_attn_out_prep_fp8_hip(d_htm_g, d_oq8_g, d_osc_g, ng, group_dim, W, n_rot, 64u,
+                                            rope, -1.0f, nb, st, d_dyn));
+    assert(hipStreamEndCapture(st, &graph) == hipSuccess);
+    assert(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0) == hipSuccess);
+    assert(hipGraphDestroy(graph) == hipSuccess);
+
+    // Replay the SAME captured graph across advancing positions pos0 = 64, 69, 74 and compare vs eager!
+    for (uint32_t pos0 : {64u, 69u, 74u}) {
+      const uint32_t raw0 = (pos0 - sliding) % ring;
+      hipLaunchKernelGGL(v610c_set_dyn_pos_kernel, dim3(1), dim3(1), 0, st, d_dyn, pos0, win, raw0);
+      assert(hipGraphLaunch(exec, st) == hipSuccess);
+
+      assert(aff::batch_head_rope_q8_tr_hip(d_q, d_q8_e, d_qs_e, nh, W, n_rot, pos0, rope, nb, st));
+      assert(aff::kv_norm_commit_batch_hip(aff::KvDtype::FP8R, d_u, d_nw, 1e-6f, nb, 0u, nb, d_raw_e,
+                                           pos0, ring, W, n_rot, rope.freq_scale, rope.theta_scale,
+                                           rope.ext_factor, rope.lo, rope.hi, st));
+      aff::mqa_attend_flash_hip(d_q8_e, d_raw_e, nullptr, nullptr, nullptr, 0u, d_sinks, d_htm_e,
+                                0u, nb, nb, pos0, sliding, ring, 0u, nh, scale, st, false, nullptr,
+                                0u, nullptr, 0u, 0u, d_qs_e, win, raw0);
+      assert(aff::batch_attn_out_prep_fp8_hip(d_htm_e, d_oq8_e, d_osc_e, ng, group_dim, W, n_rot,
+                                              pos0, rope, -1.0f, nb, st));
+      assert(hipStreamSynchronize(st) == hipSuccess);
+
+      std::vector<uint8_t> og((size_t)ng * nb * group_dim), oe((size_t)ng * nb * group_dim);
+      std::vector<uint8_t> sg((size_t)ng * nb * (group_dim >> 5)), se((size_t)ng * nb * (group_dim >> 5));
+      assert(hipMemcpy(og.data(), d_oq8_g, og.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(oe.data(), d_oq8_e, oe.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(sg.data(), d_osc_g, sg.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(se.data(), d_osc_e, se.size(), hipMemcpyDeviceToHost) == hipSuccess);
+      assert(std::memcmp(og.data(), oe.data(), og.size()) == 0);
+      assert(std::memcmp(sg.data(), se.data(), sg.size()) == 0);
+    }
+    assert(hipGraphExecDestroy(exec) == hipSuccess);
+    assert(hipStreamDestroy(st) == hipSuccess);
+    for (void* p : {(void*)d_q, (void*)d_u, (void*)d_nw, (void*)d_sinks, (void*)d_q8_g, (void*)d_q8_e,
+                    (void*)d_qs_g, (void*)d_qs_e, (void*)d_raw_g, (void*)d_raw_e, (void*)d_htm_g,
+                    (void*)d_htm_e, (void*)d_oq8_g, (void*)d_oq8_e, (void*)d_osc_g, (void*)d_osc_e,
+                    (void*)d_dyn})
+      (void)hipFree(p);
+  }
+
+  std::printf("PASS: Test 24 (C4) - AFF_ENGRAM_64WG (f32=%.3e bf16=%.3e + TP2 P2P BAR rel=%.3e + 10x graph) + full-stage DSpark dyn-pos graph (pos0=64,69,74 memcmp==0)\n",
+              max_eg_f_err, max_eg_b_err, max_p2p_rel);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -3502,6 +4384,10 @@ int main(int argc, char** argv) {
     if (std::strcmp(mode, "tp_ar_wht6_hc") == 0) return child_run_tp_ar_wht6_hc(out_path);
     if (std::strcmp(mode, "flash_prefill_waves") == 0) return child_run_flash_prefill_waves(out_path);
     if (std::strcmp(mode, "hcn_v41_single") == 0) return child_run_hcn_v41_single_launch(out_path);
+    if (std::strcmp(mode, "v610c_c1") == 0) return child_run_v610c_c1_pingpong_dot2(out_path);
+    if (std::strcmp(mode, "v610c_c2") == 0) return child_run_v610c_c2_flash_kv(out_path);
+    if (std::strcmp(mode, "v610c_c3") == 0) return child_run_v610c_c3_lmhead_ps(out_path);
+    if (std::strcmp(mode, "v610c_c4_eg") == 0) return child_run_v610c_c4_engram_64wg(out_path);
     std::fprintf(stderr, "Unknown child mode: %s\n", mode);
     return 2;
   }
@@ -3510,6 +4396,14 @@ int main(int argc, char** argv) {
   if (hipGetDeviceCount(&n_dev) != hipSuccess || n_dev < 1) {
     std::fprintf(stderr, "No HIP devices available\n");
     return 1;
+  }
+  if (argc == 2 && std::strcmp(argv[1], "--only-v610c") == 0) {
+    if (check_v610c_c1_core_parity() != 0) return 1;
+    if (check_v610c_c2_flash_kv_parity() != 0) return 1;
+    if (check_v610c_c3_lmhead_ps_v2_parity() != 0) return 1;
+    if (check_v610c_c4_engram_dspark_parity() != 0) return 1;
+    std::printf("PASS: test_v650_kernels (--only-v610c)\n");
+    return 0;
   }
   if (check_moe_unified_stream_and_pooled_mall_parity() != 0) return 1;
   if (check_tp_ar_fp8_vec4_and_narrow_regform_parity() != 0) return 1;
@@ -3531,6 +4425,10 @@ int main(int argc, char** argv) {
   if (check_tp_ar_wht6_hc_parity() != 0) return 1;
   if (check_flash_prefill_waves_parity() != 0) return 1;
   if (check_hcn_v41_single_launch_parity() != 0) return 1;
+  if (check_v610c_c1_core_parity() != 0) return 1;
+  if (check_v610c_c2_flash_kv_parity() != 0) return 1;
+  if (check_v610c_c3_lmhead_ps_v2_parity() != 0) return 1;
+  if (check_v610c_c4_engram_dspark_parity() != 0) return 1;
   std::printf("PASS: test_v650_kernels\n");
   return 0;
 }

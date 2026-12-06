@@ -665,7 +665,8 @@ __device__ __forceinline__ void gemm_fp8_body(
   constexpr int kCacheMode = (NT == 1u) ? CACHE_MODE : 0;
   constexpr bool kNtLoad = (kCacheMode == 1);
   constexpr bool kBufV2 = (kCacheMode == 2);
-  constexpr bool kPingPong = PS && (((NT == 1u) && kBufV2) || (PingPongPrefill && (NT == 8u)));
+  constexpr bool kPingPong =
+      PS && (((NT == 1u) && (kBufV2 || PingPongPrefill)) || (PingPongPrefill && (NT == 8u)));
   constexpr uint32_t kMWaves = (MTW == 2u) ? 4u : MW;
   constexpr uint32_t kNWaves = (MTW == 2u) ? 2u : 1u;
   constexpr uint32_t kMWTiles = MTW;
@@ -2567,12 +2568,27 @@ __global__ __launch_bounds__(kWThreads) void batch_gemm_multi_kernel(
       ck ? total : 0u, tile_id);
 }
 
+// Packed hardware BF16x2 dot-product accumulate (`v_dot2_f32_bf16` on gfx1201, VOPD dual-issuable).
+__device__ __forceinline__ float dot2_bf16_u32(uint32_t a, uint32_t b, float acc) {
+#if defined(__HIP_DEVICE_COMPILE__) && __has_builtin(__builtin_amdgcn_fdot2_f32_bf16)
+  using s2v = short __attribute__((ext_vector_type(2)));
+  return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(s2v, a),
+                                         __builtin_bit_cast(s2v, b), acc, false);
+#else
+  acc = fmaf(wmma::bf16_to_f32((uint16_t)(a & 0xFFFFu)),
+             wmma::bf16_to_f32((uint16_t)(b & 0xFFFFu)), acc);
+  acc = fmaf(wmma::bf16_to_f32((uint16_t)(a >> 16)),
+             wmma::bf16_to_f32((uint16_t)(b >> 16)), acc);
+  return acc;
+#endif
+}
+
 // Wave32 small-M (rows <= 384), narrow-N (active nb <= 16) BF16 -> F32 GEMM.
 // Each wave owns one output row, loading 8 BF16 weights per lane across kTileK=256 and
 // reducing across 32 lanes via DPP without WMMA row/wave padding or LDS B-tile staging.
 // When nb < ld (live-token narrowing), stages/computes [0..nb) from stride-ld Xp and zeros
 // trailing [nb..ld) columns of Y / FinalY.
-template <uint32_t MAX_T, bool XB, bool NT_LOAD, uint32_t WAVES>
+template <uint32_t MAX_T, bool XB, bool NT_LOAD, uint32_t WAVES, bool DOT2 = false>
 __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
     const void* __restrict__ Wp, const void* __restrict__ Xp, float* __restrict__ Y,
     float* __restrict__ FinalY, unsigned int* __restrict__ Ctr, uint32_t rows, uint32_t cols,
@@ -2699,56 +2715,90 @@ __global__ __launch_bounds__(WAVES * kWave) void batch_gemm_bf16_small_m_kernel(
     aff::lds_barrier();
 
     if (row_ok) {
-      float wf[8];
-      if (w_vec8 && full8) {
-        wf[0] = wmma::bf16_to_f32((uint16_t)(w4.x & 0xFFFFu));
-        wf[1] = wmma::bf16_to_f32((uint16_t)(w4.x >> 16));
-        wf[2] = wmma::bf16_to_f32((uint16_t)(w4.y & 0xFFFFu));
-        wf[3] = wmma::bf16_to_f32((uint16_t)(w4.y >> 16));
-        wf[4] = wmma::bf16_to_f32((uint16_t)(w4.z & 0xFFFFu));
-        wf[5] = wmma::bf16_to_f32((uint16_t)(w4.z >> 16));
-        wf[6] = wmma::bf16_to_f32((uint16_t)(w4.w & 0xFFFFu));
-        wf[7] = wmma::bf16_to_f32((uint16_t)(w4.w >> 16));
-      } else {
-#pragma unroll
-        for (uint32_t j = 0u; j < 8u; ++j) wf[j] = wmma::bf16_to_f32(wtail[j]);
-      }
-
-      if (c + 8u <= cols) {
-#pragma unroll
-        for (uint32_t t = 0u; t < MAX_T; ++t) {
-          if (t >= nb) break;
-          if constexpr (XB) {
-            const uint4 x4 = *(const uint4*)(&s_x[t][kc]);
-            acc[t] = fmaf(wf[0], wmma::bf16_to_f32((uint16_t)(x4.x & 0xFFFFu)), acc[t]);
-            acc[t] = fmaf(wf[1], wmma::bf16_to_f32((uint16_t)(x4.x >> 16)), acc[t]);
-            acc[t] = fmaf(wf[2], wmma::bf16_to_f32((uint16_t)(x4.y & 0xFFFFu)), acc[t]);
-            acc[t] = fmaf(wf[3], wmma::bf16_to_f32((uint16_t)(x4.y >> 16)), acc[t]);
-            acc[t] = fmaf(wf[4], wmma::bf16_to_f32((uint16_t)(x4.z & 0xFFFFu)), acc[t]);
-            acc[t] = fmaf(wf[5], wmma::bf16_to_f32((uint16_t)(x4.z >> 16)), acc[t]);
-            acc[t] = fmaf(wf[6], wmma::bf16_to_f32((uint16_t)(x4.w & 0xFFFFu)), acc[t]);
-            acc[t] = fmaf(wf[7], wmma::bf16_to_f32((uint16_t)(x4.w >> 16)), acc[t]);
+      if constexpr (XB && DOT2) {
+        if (c + 8u <= cols) {
+          uint4 wp;
+          if (w_vec8) {
+            wp = w4;
           } else {
-            const float4 x0 = *(const float4*)(&s_x[t][kc]);
-            const float4 x1 = *(const float4*)(&s_x[t][kc + 4u]);
-            acc[t] = fmaf(wf[0], x0.x, acc[t]);
-            acc[t] = fmaf(wf[1], x0.y, acc[t]);
-            acc[t] = fmaf(wf[2], x0.z, acc[t]);
-            acc[t] = fmaf(wf[3], x0.w, acc[t]);
-            acc[t] = fmaf(wf[4], x1.x, acc[t]);
-            acc[t] = fmaf(wf[5], x1.y, acc[t]);
-            acc[t] = fmaf(wf[6], x1.z, acc[t]);
-            acc[t] = fmaf(wf[7], x1.w, acc[t]);
+            wp = make_uint4((uint32_t)wtail[0] | ((uint32_t)wtail[1] << 16),
+                            (uint32_t)wtail[2] | ((uint32_t)wtail[3] << 16),
+                            (uint32_t)wtail[4] | ((uint32_t)wtail[5] << 16),
+                            (uint32_t)wtail[6] | ((uint32_t)wtail[7] << 16));
+          }
+#pragma unroll
+          for (uint32_t t = 0u; t < MAX_T; ++t) {
+            if (t >= nb) break;
+            const uint4 x4 = *(const uint4*)(&s_x[t][kc]);
+            acc[t] = dot2_bf16_u32(wp.x, x4.x, acc[t]);
+            acc[t] = dot2_bf16_u32(wp.y, x4.y, acc[t]);
+            acc[t] = dot2_bf16_u32(wp.z, x4.z, acc[t]);
+            acc[t] = dot2_bf16_u32(wp.w, x4.w, acc[t]);
+          }
+        } else if (c < cols) {
+          const uint32_t valid_j = cols - c;
+#pragma unroll
+          for (uint32_t t = 0u; t < MAX_T; ++t) {
+            if (t >= nb) break;
+            for (uint32_t j = 0u; j < valid_j; ++j) {
+              acc[t] = fmaf(wmma::bf16_to_f32(wtail[j]),
+                            wmma::bf16_to_f32((uint16_t)s_x[t][kc + j]), acc[t]);
+            }
           }
         }
-      } else if (c < cols) {
-        const uint32_t valid_j = cols - c;
+      } else {
+        float wf[8];
+        if (w_vec8 && full8) {
+          wf[0] = wmma::bf16_to_f32((uint16_t)(w4.x & 0xFFFFu));
+          wf[1] = wmma::bf16_to_f32((uint16_t)(w4.x >> 16));
+          wf[2] = wmma::bf16_to_f32((uint16_t)(w4.y & 0xFFFFu));
+          wf[3] = wmma::bf16_to_f32((uint16_t)(w4.y >> 16));
+          wf[4] = wmma::bf16_to_f32((uint16_t)(w4.z & 0xFFFFu));
+          wf[5] = wmma::bf16_to_f32((uint16_t)(w4.z >> 16));
+          wf[6] = wmma::bf16_to_f32((uint16_t)(w4.w & 0xFFFFu));
+          wf[7] = wmma::bf16_to_f32((uint16_t)(w4.w >> 16));
+        } else {
 #pragma unroll
-        for (uint32_t t = 0u; t < MAX_T; ++t) {
-          if (t >= nb) break;
-          for (uint32_t j = 0u; j < valid_j; ++j) {
-            const float xv = XB ? wmma::bf16_to_f32((uint16_t)s_x[t][kc + j]) : (float)s_x[t][kc + j];
-            acc[t] = fmaf(wf[j], xv, acc[t]);
+          for (uint32_t j = 0u; j < 8u; ++j) wf[j] = wmma::bf16_to_f32(wtail[j]);
+        }
+
+        if (c + 8u <= cols) {
+#pragma unroll
+          for (uint32_t t = 0u; t < MAX_T; ++t) {
+            if (t >= nb) break;
+            if constexpr (XB) {
+              const uint4 x4 = *(const uint4*)(&s_x[t][kc]);
+              acc[t] = fmaf(wf[0], wmma::bf16_to_f32((uint16_t)(x4.x & 0xFFFFu)), acc[t]);
+              acc[t] = fmaf(wf[1], wmma::bf16_to_f32((uint16_t)(x4.x >> 16)), acc[t]);
+              acc[t] = fmaf(wf[2], wmma::bf16_to_f32((uint16_t)(x4.y & 0xFFFFu)), acc[t]);
+              acc[t] = fmaf(wf[3], wmma::bf16_to_f32((uint16_t)(x4.y >> 16)), acc[t]);
+              acc[t] = fmaf(wf[4], wmma::bf16_to_f32((uint16_t)(x4.z & 0xFFFFu)), acc[t]);
+              acc[t] = fmaf(wf[5], wmma::bf16_to_f32((uint16_t)(x4.z >> 16)), acc[t]);
+              acc[t] = fmaf(wf[6], wmma::bf16_to_f32((uint16_t)(x4.w & 0xFFFFu)), acc[t]);
+              acc[t] = fmaf(wf[7], wmma::bf16_to_f32((uint16_t)(x4.w >> 16)), acc[t]);
+            } else {
+              const float4 x0 = *(const float4*)(&s_x[t][kc]);
+              const float4 x1 = *(const float4*)(&s_x[t][kc + 4u]);
+              acc[t] = fmaf(wf[0], x0.x, acc[t]);
+              acc[t] = fmaf(wf[1], x0.y, acc[t]);
+              acc[t] = fmaf(wf[2], x0.z, acc[t]);
+              acc[t] = fmaf(wf[3], x0.w, acc[t]);
+              acc[t] = fmaf(wf[4], x1.x, acc[t]);
+              acc[t] = fmaf(wf[5], x1.y, acc[t]);
+              acc[t] = fmaf(wf[6], x1.z, acc[t]);
+              acc[t] = fmaf(wf[7], x1.w, acc[t]);
+            }
+          }
+        } else if (c < cols) {
+          const uint32_t valid_j = cols - c;
+#pragma unroll
+          for (uint32_t t = 0u; t < MAX_T; ++t) {
+            if (t >= nb) break;
+            for (uint32_t j = 0u; j < valid_j; ++j) {
+              const float xv =
+                  XB ? wmma::bf16_to_f32((uint16_t)s_x[t][kc + j]) : (float)s_x[t][kc + j];
+              acc[t] = fmaf(wf[j], xv, acc[t]);
+            }
           }
         }
       }
@@ -3687,8 +3737,10 @@ template <bool O_QDQ, uint32_t kTokTile = kTrTile, uint32_t kTileRows = kTrRows,
 __global__ __launch_bounds__(kTrTile * kTileRows) void batch_attn_out_prep_kernel(
     const float* __restrict__ src, uint16_t* __restrict__ dst, uint32_t n_head, uint32_t head_dim,
     uint32_t n_rot, uint32_t pos0, uint32_t nb, float freq_scale, float theta_scale,
-    float ext_factor, float lo, float hi, float sin_sign) {
+    float ext_factor, float lo, float hi, float sin_sign,
+    const uint32_t* __restrict__ pos_dev = nullptr) {
   __shared__ uint16_t tile[kTokTile][kTrTile + 2];
+  const uint32_t eff_pos0 = pos_dev ? pos_dev[0] : pos0;
   const uint32_t bx = blockIdx.x * kTrTile;
   const uint32_t by = blockIdx.y * kTokTile;
   const uint32_t tx = threadIdx.x, ty = threadIdx.y;
@@ -3715,7 +3767,7 @@ __global__ __launch_bounds__(kTrTile * kTileRows) void batch_attn_out_prep_kerne
       const uint32_t b = by + tr;
       if (b < nb) {
         float c, sn;
-        rope_cs_pre(k0 + p, theta_pow, pos0 + b, freq_scale, ext_factor, lo, hi, sin_sign, &c,
+        rope_cs_pre(k0 + p, theta_pow, eff_pos0 + b, freq_scale, ext_factor, lo, hi, sin_sign, &c,
                     &sn);
         const float x0 = wmma::bf16_to_f32(tile[tr][2u * p]);
         const float x1 = wmma::bf16_to_f32(tile[tr][2u * p + 1u]);
@@ -3810,8 +3862,9 @@ __global__ __launch_bounds__(kTrTile * kTileRows) void batch_attn_out_prep_fp8_k
             c = cos_t[cs_idx];
             sn = -sin_t[cs_idx];
           } else {
-            rope_cs_pre(k0 + p, theta_pow, pos0 + b, freq_scale, ext_factor, lo, hi, sin_sign, &c,
-                        &sn);
+            const uint32_t eff_pos0 = pos ? pos[0] : pos0;
+            rope_cs_pre(k0 + p, theta_pow, eff_pos0 + b, freq_scale, ext_factor, lo, hi, sin_sign,
+                        &c, &sn);
           }
           const float x0 = wmma::bf16_to_f32(tile[tr][2u * p]);
           const float x1 = wmma::bf16_to_f32(tile[tr][2u * p + 1u]);
@@ -3954,8 +4007,10 @@ template <bool QRMS, uint32_t kTokTile = kQTr, uint32_t kTileRows = kQTrRows>
 __global__ __launch_bounds__(kTokTile * kTileRows) void batch_head_scale_rope_tr_kernel(
     const float* __restrict__ src, uint16_t* __restrict__ dst, const float* __restrict__ inv,
     uint32_t n, uint32_t nb, uint32_t head_dim, uint32_t n_rot, uint32_t pos0, float freq_scale,
-    float theta_scale, float ext_factor, float lo, float hi) {
+    float theta_scale, float ext_factor, float lo, float hi,
+    const uint32_t* __restrict__ pos_dev = nullptr) {
   __shared__ float tile[kQTr][kTokTile + 1];
+  const uint32_t eff_pos0 = pos_dev ? pos_dev[0] : pos0;
   const uint32_t bx = blockIdx.x * kTokTile, by = blockIdx.y * kQTr; // bx over tokens, by over dims
   const uint32_t tx = threadIdx.x, ty = threadIdx.y;
   const uint32_t b = bx + tx;
@@ -3969,7 +4024,7 @@ __global__ __launch_bounds__(kTokTile * kTileRows) void batch_head_scale_rope_tr
     const uint32_t k0 = (dh - (head_dim - n_rot)) / 2;         // this tile's first pair index
     for (uint32_t p = ty; p < kQTr / 2; p += kTileRows) {
       float c, sn;
-      rope_cs(k0 + p, pos0 + b, freq_scale, theta_scale, ext_factor, lo, hi, 1.0f, &c, &sn);
+      rope_cs(k0 + p, eff_pos0 + b, freq_scale, theta_scale, ext_factor, lo, hi, 1.0f, &c, &sn);
       const float x0 = tile[2 * p][tx], x1 = tile[2 * p + 1][tx];
       tile[2 * p][tx]     = x0 * c - x1 * sn;
       tile[2 * p + 1][tx] = x0 * sn + x1 * c;
@@ -3997,12 +4052,14 @@ __global__ __launch_bounds__(kTokTile * kTileRows) void batch_head_scale_rope_tr
 __global__ __launch_bounds__(256) void batch_head_rope_q8_tr_kernel(
     const float* __restrict__ x, uint8_t* __restrict__ dst_q8, float* __restrict__ dst_qs,
     uint32_t n_head, uint32_t n_rot, uint32_t pos0, float freq_scale, float theta_scale,
-    float ext_factor, float lo, float hi, uint32_t nb) {
+    float ext_factor, float lo, float hi, uint32_t nb,
+    const uint32_t* __restrict__ pos_dev = nullptr) {
   constexpr uint32_t kHD = 512u;
   constexpr uint32_t kTileTok = 8u;
   constexpr uint32_t kTileLd = 516u;
   __shared__ __align__(16) float s_tile[kTileTok][kTileLd];
 
+  const uint32_t eff_pos0 = pos_dev ? pos_dev[0] : pos0;
   const uint32_t tid = threadIdx.x;
   const uint32_t bx = blockIdx.x * kTileTok;
   const uint32_t h = blockIdx.y;
@@ -4022,7 +4079,7 @@ __global__ __launch_bounds__(256) void batch_head_rope_q8_tr_kernel(
   if (tok < nb) {
     for (uint32_t p = ty; p < (n_rot >> 1); p += 32u) {
       float c, sn;
-      rope_cs(p, pos0 + tok, freq_scale, theta_scale, ext_factor, lo, hi, 1.0f, &c, &sn);
+      rope_cs(p, eff_pos0 + tok, freq_scale, theta_scale, ext_factor, lo, hi, 1.0f, &c, &sn);
       const float x0 = s_tile[tx][ro + 2u * p];
       const float x1 = s_tile[tx][ro + 2u * p + 1u];
       s_tile[tx][ro + 2u * p]      = x0 * c - x1 * sn;
@@ -6353,24 +6410,32 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
     const int w_vec8 = ((((uintptr_t)W & 15u) == 0u) && ((cols & 7u) == 0u)) ? 1 : 0;
     const int x_vec16 = (((uintptr_t)X & 15u) == 0u) ? 1 : 0;
     const bool nt_load = aff::dense_nt_load_enabled();
-#define AFF_SM_BF16_L(MT_, XB_, NTL_, WV_)                                                         \
-  AFF_BLAUNCH((batch_gemm_bf16_small_m_kernel<MT_, XB_, NTL_, WV_>), grid, thr, 0, st, W, X, dst,  \
-              final_y, ctr_buf, rows, cols, n_act, nb, x_off, w_row_off, ck, ws_rows, nact_fd,     \
-              ld_fd, qtok_fd, w_vec8, x_vec16)
-#define AFF_SM_BF16_WV(MT_, XB_, NTL_)                                                             \
+    const bool use_dot2 = x_bf16 && AFF_CACHED_ENV_BOOL(small_m_dot2, []() {
+      const char* s = std::getenv("AFF_SMALL_M_DOT2");
+      return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+    }());
+#define AFF_SM_BF16_L(MT_, XB_, NTL_, WV_, D2_)                                                    \
+  AFF_BLAUNCH((batch_gemm_bf16_small_m_kernel<MT_, XB_, NTL_, WV_, D2_>), grid, thr, 0, st, W, X,  \
+              dst, final_y, ctr_buf, rows, cols, n_act, nb, x_off, w_row_off, ck, ws_rows,         \
+              nact_fd, ld_fd, qtok_fd, w_vec8, x_vec16)
+#define AFF_SM_BF16_WV(MT_, XB_, NTL_, D2_)                                                        \
   do {                                                                                             \
-    if (waves == 4u) AFF_SM_BF16_L(MT_, XB_, NTL_, 4u);                                            \
-    else             AFF_SM_BF16_L(MT_, XB_, NTL_, 2u);                                            \
+    if (waves == 4u) AFF_SM_BF16_L(MT_, XB_, NTL_, 4u, D2_);                                       \
+    else             AFF_SM_BF16_L(MT_, XB_, NTL_, 2u, D2_);                                       \
   } while (0)
-#define AFF_SM_BF16_NTL(MT_, XB_)                                                                  \
+#define AFF_SM_BF16_NTL(MT_, XB_, D2_)                                                             \
   do {                                                                                             \
-    if (nt_load) AFF_SM_BF16_WV(MT_, XB_, true);                                                   \
-    else         AFF_SM_BF16_WV(MT_, XB_, false);                                                  \
+    if (nt_load) AFF_SM_BF16_WV(MT_, XB_, true, D2_);                                              \
+    else         AFF_SM_BF16_WV(MT_, XB_, false, D2_);                                             \
   } while (0)
 #define AFF_SM_BF16_XB(MT_)                                                                        \
   do {                                                                                             \
-    if (x_bf16) AFF_SM_BF16_NTL(MT_, true);                                                        \
-    else        AFF_SM_BF16_NTL(MT_, false);                                                       \
+    if (x_bf16) {                                                                                  \
+      if (use_dot2) AFF_SM_BF16_NTL(MT_, true, true);                                              \
+      else          AFF_SM_BF16_NTL(MT_, true, false);                                             \
+    } else {                                                                                       \
+      AFF_SM_BF16_NTL(MT_, false, false);                                                          \
+    }                                                                                              \
   } while (0)
     if (n_act <= 1u)      AFF_SM_BF16_XB(1u);
     else if (n_act <= 2u) AFF_SM_BF16_XB(2u);
@@ -6698,6 +6763,13 @@ inline bool aff_gemm_prefill_pp_enabled() {
   }());
 }
 
+inline bool dense_pingpong_nt1_enabled() {
+  return AFF_CACHED_ENV_BOOL(dense_pingpong_nt1, []() {
+    const char* s = std::getenv("AFF_DENSE_PINGPONG_NT1");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
 inline bool fp8_split_inline_enabled() {
   static const bool on = [] {
     const char* s = std::getenv("AFF_FP8_SPLIT_INLINE");
@@ -6813,6 +6885,7 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
   float* const final_y0 = ksplit > 1 ? jobs[0].y : nullptr;
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
   const bool prefill_pp = !narrow && preshuffled && aff_gemm_prefill_pp_enabled();
+  const bool pp_nt1 = narrow && preshuffled && dense_pingpong_nt1_enabled();
   const int cache_mode = narrow
       ? (aff::dense_nt_load_enabled()
              ? 1
@@ -6839,9 +6912,23 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
               sx_ld, ck, total)
 #define AFF_F8M(f, ps, mw_, fk_)                                                                   \
   do {                                                                                             \
-    if (cache_mode == 2)      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 2, 1u, false);                      \
-    else if (cache_mode == 1) AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 1, 1u, false);                      \
-    else                      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 0, 1u, false);                      \
+    if (cache_mode == 2) {                                                                         \
+      AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 2, 1u, false);                                              \
+    } else if (cache_mode == 1) {                                                                  \
+      if constexpr (ps) {                                                                          \
+        if (pp_nt1) AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 1, 1u, true);                                 \
+        else        AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 1, 1u, false);                                \
+      } else {                                                                                     \
+        AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 1, 1u, false);                                            \
+      }                                                                                            \
+    } else {                                                                                       \
+      if constexpr (ps) {                                                                          \
+        if (pp_nt1) AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 0, 1u, true);                                 \
+        else        AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 0, 1u, false);                                \
+      } else {                                                                                     \
+        AFF_F8M_MTW(f, ps, 1u, mw_, fk_, 0, 1u, false);                                            \
+      }                                                                                            \
+    }                                                                                              \
   } while (0)
 #define AFF_F8M_FK(f, ps, mw_)                                                                     \
   do {                                                                                             \
@@ -6882,8 +6969,8 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
 void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, const float* Sx,
                         float* Y, uint32_t rows, uint32_t cols, uint32_t nb, uint32_t x_off,
                         uint32_t w_row_off, void* stream, bool preshuffled, uint32_t x_ld,
-                        uint32_t sx_ld, bool accum, uint32_t mw, const char* aff_file,
-                        uint32_t aff_line) {
+                        uint32_t sx_ld, bool accum, uint32_t mw,
+                        const char* aff_file, uint32_t aff_line, int cache_mode_override) {
   if (gemm_profiling()) gemm_tally(AFF_FP8_E4M3, rows, cols, nb, false, aff_file, aff_line);
   const uint32_t sc_cols = (uint32_t)((cols + 127) / 128);
   if (!x_ld) x_ld = cols;
@@ -6946,9 +7033,13 @@ void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, c
   if (narrow && (cols % kFKNarrow) != 0) { aff::ui::fatal("batch_gemm_fp8: cols=%u is not a multiple of %u\n", cols, kFKNarrow); std::abort(); }
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
   const bool prefill_pp = !narrow && preshuffled && aff_gemm_prefill_pp_enabled();
+  const bool pp_nt1 = narrow && preshuffled && dense_pingpong_nt1_enabled();
   const bool v2_ok = narrow && fp8_gemm_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
                      ((uint64_t)(w_row_off + rows) * cols <= 0xffffff00ull);
-  const int cache_mode = narrow ? (aff::dense_nt_load_enabled() ? 1 : (v2_ok ? 2 : 0)) : 0;
+  const int cache_mode = narrow
+      ? ((cache_mode_override >= 0) ? cache_mode_override
+                                    : (aff::dense_nt_load_enabled() ? 1 : (v2_ok ? 2 : 0)))
+      : 0;
   const uint32_t group_m = gemm_swizzle_group_m();
   const bool x_align16 = ((reinterpret_cast<uintptr_t>(X) & 15u) == 0u) &&
                          ((x_ld & 15u) == 0u) && ((x_off & 15u) == 0u);
@@ -6973,9 +7064,23 @@ void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, c
               rows, cols, nb, sc_cols, x_off, w_row_off, x_ld, sx_ld, accum ? 1 : 0, ck, group_m)
 #define AFF_GEMM_F8(f, ps, nt_, mw_, fk_)                                                          \
   do {                                                                                             \
-    if (cache_mode == 2)      AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 2, false);                 \
-    else if (cache_mode == 1) AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 1, false);                 \
-    else                      AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 0, false);                 \
+    if (cache_mode == 2) {                                                                         \
+      AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 2, false);                                         \
+    } else if (cache_mode == 1) {                                                                  \
+      if constexpr (ps) {                                                                          \
+        if (pp_nt1) AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 1, true);                            \
+        else        AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 1, false);                           \
+      } else {                                                                                     \
+        AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 1, false);                                       \
+      }                                                                                            \
+    } else {                                                                                       \
+      if constexpr (ps) {                                                                          \
+        if (pp_nt1) AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 0, true);                            \
+        else        AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 0, false);                           \
+      } else {                                                                                     \
+        AFF_GEMM_F8_MTW(f, ps, nt_, mw_, fk_, 1u, 0, false);                                       \
+      }                                                                                            \
+    }                                                                                              \
   } while (0)
 #define AFF_GEMM_F8_FK(f, ps, nt_, mw_)                                                           \
   do {                                                                                            \
@@ -7283,7 +7388,7 @@ bool batch_gemm_fp8_grouped_b32_q8_hip(const uint8_t* W, const uint8_t* Ws, cons
 void batch_gemm_fp8_b32_hip(const uint8_t* W, const uint8_t* S, const uint8_t* X, const uint8_t* Sx,
                             float* Y, uint32_t rows, uint32_t cols, uint32_t nb,
                             uint32_t w_row_off, uint32_t x_ld, uint32_t sx_ld, void* stream,
-                            bool preshuffled) {
+                            bool preshuffled, int cache_mode) {
   if (!rows || !cols || !nb) return;
   if ((cols % 64u) != 0u) {
     aff::ui::fatal("batch_gemm_fp8_b32: cols=%u is not a multiple of 64\n", cols);
@@ -7362,7 +7467,7 @@ void batch_gemm_fp8_b32_hip(const uint8_t* W, const uint8_t* S, const uint8_t* X
                     ((w_row_off % 128u) == 0u) && ((sx_ld % f32_folds) == 0u) &&
                     (((uintptr_t)Sx & (size_t)(f32_folds - 1u)) == 0u);
   const bool prefill_4x2 = !narrow && fp8_prefill_4x2_enabled();
-  const bool nt_load = narrow && aff::dense_nt_load_enabled();
+  const bool nt_load = narrow && ((cache_mode >= 0) ? (cache_mode == 1) : aff::dense_nt_load_enabled());
   const uint32_t group_m = gemm_swizzle_group_m();
   const bool direct_b = narrow && preshuffled && !nt_load && fp8_direct_b_enabled();
   if (direct_b) {
@@ -7488,7 +7593,7 @@ void batch_rms_norm_rope_hip(const float* x, const float* w, float* out, uint32_
 
 bool batch_head_rope_q8_tr_hip(const float* x, uint8_t* dst_q8, float* dst_qs, uint32_t n_head,
                                uint32_t head_dim, uint32_t n_rot, uint32_t pos0, RopeDerived r,
-                               uint32_t nb, void* stream) {
+                               uint32_t nb, void* stream, const uint32_t* pos_dev) {
   if (!x || !dst_q8 || !dst_qs || !n_head || !nb || head_dim != 512u || (n_rot % 64u) != 0u ||
       n_rot > head_dim)
     return false;
@@ -7496,13 +7601,14 @@ bool batch_head_rope_q8_tr_hip(const float* x, uint8_t* dst_q8, float* dst_qs, u
   const dim3 grid((nb + kTileTok - 1u) / kTileTok, n_head);
   AFF_BLAUNCH(batch_head_rope_q8_tr_kernel, grid, dim3(256u), 0, (hipStream_t)stream, x, dst_q8,
               dst_qs, n_head, n_rot, pos0, r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi,
-              nb);
+              nb, pos_dev);
   return true;
 }
 
 bool batch_head_rms_rope_tr_hip(const float* x, uint16_t* dst, float* inv, uint32_t n_head,
                                 uint32_t head_dim, uint32_t n_rot, uint32_t pos0, RopeDerived r,
-                                float eps, uint32_t nb, void* stream, bool qrms) {
+                                float eps, uint32_t nb, void* stream, bool qrms,
+                                const uint32_t* pos_dev) {
   // Both are alignment facts about the model, not tuning: violate either and the tile would have to
   // straddle a head boundary or a rope boundary, and the kernel would be silently wrong for the
   // rows that straddle. Refuse instead — the caller returns false and model.cpp aborts loudly,
@@ -7519,11 +7625,11 @@ bool batch_head_rms_rope_tr_hip(const float* x, uint16_t* dst, float* inv, uint3
     if (narrow_tr) {
       AFF_BLAUNCH((batch_head_scale_rope_tr_kernel<false, 16u, 8u>), grid, blk, 0,
                   (hipStream_t)stream, x, dst, nullptr, n, nb, head_dim, n_rot, pos0,
-                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi);
+                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, pos_dev);
     } else {
       AFF_BLAUNCH((batch_head_scale_rope_tr_kernel<false>), grid, blk, 0, (hipStream_t)stream, x,
                   dst, nullptr, n, nb, head_dim, n_rot, pos0, r.freq_scale, r.theta_scale,
-                  r.ext_factor, r.lo, r.hi);
+                  r.ext_factor, r.lo, r.hi, pos_dev);
     }
     return true;
   }
@@ -7544,11 +7650,11 @@ bool batch_head_rms_rope_tr_hip(const float* x, uint16_t* dst, float* inv, uint3
   if (narrow_tr) {
     AFF_BLAUNCH((batch_head_scale_rope_tr_kernel<true, 16u, 8u>), grid, blk, 0,
                 (hipStream_t)stream, x, dst, inv, n, nb, head_dim, n_rot, pos0, r.freq_scale,
-                r.theta_scale, r.ext_factor, r.lo, r.hi);
+                r.theta_scale, r.ext_factor, r.lo, r.hi, pos_dev);
   } else {
     AFF_BLAUNCH((batch_head_scale_rope_tr_kernel<true>), grid, blk, 0, (hipStream_t)stream, x, dst,
                 inv, n, nb, head_dim, n_rot, pos0, r.freq_scale, r.theta_scale, r.ext_factor,
-                r.lo, r.hi);
+                r.lo, r.hi, pos_dev);
   }
   return true;
 }
@@ -7604,7 +7710,7 @@ void o_fp8_qdq_f32_hip(float* x, uint32_t n_blocks32, void* stream) {
 
 bool batch_attn_out_prep_hip(const float* src, uint16_t* dst, uint32_t n_head, uint32_t head_dim,
                              uint32_t n_rot, uint32_t pos0, RopeDerived r, float sin_sign,
-                             uint32_t nb, bool o_qdq, void* stream) {
+                             uint32_t nb, bool o_qdq, void* stream, const uint32_t* pos_dev) {
   if (!nb || !n_head || !head_dim) return true;
   if (head_dim % kTrTile != 0u || n_rot % kTrTile != 0u || n_rot > head_dim) return false;
   if (o_qdq && (head_dim % 32u) != 0u) return false;
@@ -7617,16 +7723,16 @@ bool batch_attn_out_prep_hip(const float* src, uint16_t* dst, uint32_t n_head, u
       if (hw) {
         AFF_BLAUNCH((batch_attn_out_prep_kernel<true, 16u, 4u, true>), grid, blk, 0,
                     (hipStream_t)stream, src, dst, n_head, head_dim, n_rot, pos0, nb,
-                    r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign);
+                    r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, pos_dev);
       } else {
         AFF_BLAUNCH((batch_attn_out_prep_kernel<true, 16u, 4u, false>), grid, blk, 0,
                     (hipStream_t)stream, src, dst, n_head, head_dim, n_rot, pos0, nb,
-                    r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign);
+                    r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, pos_dev);
       }
     } else {
       AFF_BLAUNCH((batch_attn_out_prep_kernel<false, 16u, 4u, true>), grid, blk, 0,
                   (hipStream_t)stream, src, dst, n_head, head_dim, n_rot, pos0, nb,
-                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign);
+                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, pos_dev);
     }
     return true;
   }
@@ -7636,16 +7742,16 @@ bool batch_attn_out_prep_hip(const float* src, uint16_t* dst, uint32_t n_head, u
     if (hw) {
       AFF_BLAUNCH((batch_attn_out_prep_kernel<true, kTrTile, kTrRows, true>), grid, blk, 0,
                   (hipStream_t)stream, src, dst, n_head, head_dim, n_rot, pos0, nb,
-                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign);
+                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, pos_dev);
     } else {
       AFF_BLAUNCH((batch_attn_out_prep_kernel<true, kTrTile, kTrRows, false>), grid, blk, 0,
                   (hipStream_t)stream, src, dst, n_head, head_dim, n_rot, pos0, nb,
-                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign);
+                  r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, pos_dev);
     }
   } else {
     AFF_BLAUNCH((batch_attn_out_prep_kernel<false, kTrTile, kTrRows, true>), grid, blk, 0,
                 (hipStream_t)stream, src, dst, n_head, head_dim, n_rot, pos0, nb,
-                r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign);
+                r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, pos_dev);
   }
   return true;
 }
@@ -7695,7 +7801,7 @@ bool batch_attn_out_prep_fp8_hip(const float* src, uint8_t* dst_q8, uint8_t* dst
 bool batch_attn_out_prep_fp8_hip(const float* src, uint8_t* dst_q8, uint8_t* dst_sc,
                                  uint32_t ng, uint32_t group_dim, uint32_t head_dim,
                                  uint32_t rope_dim, uint32_t pos0, RopeDerived r, float sin_sign,
-                                 uint32_t nb, void* stream) {
+                                 uint32_t nb, void* stream, const uint32_t* pos_dev) {
   if (!nb || !ng || !group_dim || !head_dim) return true;
   if (!src || !dst_q8 || !dst_sc || (group_dim % 32u) != 0u) return false;
   if (rope_dim > 0u) {
@@ -7711,11 +7817,11 @@ bool batch_attn_out_prep_fp8_hip(const float* src, uint8_t* dst_q8, uint8_t* dst
     const dim3 blk(kTrTile, 4u);
     if (hw) {
       AFF_BLAUNCH((batch_attn_out_prep_fp8_kernel<false, 16u, 4u, true>), grid, blk, 0, st, src,
-                  dst_q8, dst_sc, nullptr, nullptr, nullptr, ng, group_dim, head_dim, rope_dim,
+                  dst_q8, dst_sc, nullptr, nullptr, pos_dev, ng, group_dim, head_dim, rope_dim,
                   pos0, r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, nb);
     } else {
       AFF_BLAUNCH((batch_attn_out_prep_fp8_kernel<false, 16u, 4u, false>), grid, blk, 0, st, src,
-                  dst_q8, dst_sc, nullptr, nullptr, nullptr, ng, group_dim, head_dim, rope_dim,
+                  dst_q8, dst_sc, nullptr, nullptr, pos_dev, ng, group_dim, head_dim, rope_dim,
                   pos0, r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, nb);
     }
     return true;
@@ -7724,11 +7830,11 @@ bool batch_attn_out_prep_fp8_hip(const float* src, uint8_t* dst_q8, uint8_t* dst
   const dim3 blk(kTrTile, kTrRows);
   if (hw) {
     AFF_BLAUNCH((batch_attn_out_prep_fp8_kernel<false, kTrTile, kTrRows, true>), grid, blk, 0, st,
-                src, dst_q8, dst_sc, nullptr, nullptr, nullptr, ng, group_dim, head_dim, rope_dim,
+                src, dst_q8, dst_sc, nullptr, nullptr, pos_dev, ng, group_dim, head_dim, rope_dim,
                 pos0, r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, nb);
   } else {
     AFF_BLAUNCH((batch_attn_out_prep_fp8_kernel<false, kTrTile, kTrRows, false>), grid, blk, 0, st,
-                src, dst_q8, dst_sc, nullptr, nullptr, nullptr, ng, group_dim, head_dim, rope_dim,
+                src, dst_q8, dst_sc, nullptr, nullptr, pos_dev, ng, group_dim, head_dim, rope_dim,
                 pos0, r.freq_scale, r.theta_scale, r.ext_factor, r.lo, r.hi, sin_sign, nb);
   }
   return true;
@@ -9300,6 +9406,8 @@ inline uint32_t lmhead_bf16_wmma_min_t() {
   }());
 }
 
+uint32_t lmhead_bf16_wmma_min_t_hip() { return lmhead_bf16_wmma_min_t(); }
+
 // E4M3 finite code has 3 mantissa bits and exponent [-9..+8], so its f32 bits have zeroes in the
 // low 16 bits; v_cvt_pk_f32_fp8 + v_perm_b32 yields bit-exact BF16x2 with zero rounding error.
 __device__ __forceinline__ uint2 lmhead_e4m3_4_to_bf16x2(uint32_t pk) {
@@ -9490,30 +9598,36 @@ static bool matvec_fp8_g128_multix_impl(const uint8_t* fp8_data, const uint16_t*
               : ((aff::gfx12_cache_hints_enabled() && bytes <= 0xffffff00ull)
                      ? (bytes > (64ull << 20) ? 3 : 2)
                      : ((bytes > (48ull << 20) && lmhead_nt_enabled()) ? 1 : 0));
+  const uint32_t tm_stride = y_stride ? y_stride : rows;
+  for (uint32_t t0 = 0u; t0 < T; t0 += 8u) {
+    const uint32_t chunk = std::min<uint32_t>(8u, T - t0);
+    Fp8G128XPtrs xpc{};
+    for (uint32_t i = 0u; i < chunk; ++i) xpc.p[i] = xp.p[t0 + i];
+    const size_t y_off = out_token_major ? ((size_t)t0 * tm_stride) : (size_t)t0;
+    void* const y_sub = OUT_BF16 ? static_cast<void*>(static_cast<uint16_t*>(y) + y_off)
+                                 : static_cast<void*>(static_cast<float*>(y) + y_off);
 #define AFF_FP8_G128_MX(NT_, CM_)                                                                  \
   case NT_:                                                                                        \
     AFF_BLAUNCH((matvec_fp8_g128_multix_kernel<NT_, CM_, OUT_BF16>), dim3(blocks),                 \
-                dim3(kFp8G128Threads), 0, (hipStream_t)stream, fp8_data, fp8_scales_bf16, xp, y,   \
-                rows, cols, y_stride, tm);                                                         \
+                dim3(kFp8G128Threads), 0, (hipStream_t)stream, fp8_data, fp8_scales_bf16, xpc,     \
+                y_sub, rows, cols, y_stride, tm);                                                  \
     break
 #define AFF_FP8_G128_DISPATCH(CM_)                                                                 \
   do {                                                                                             \
-    switch (T) {                                                                                   \
+    switch (chunk) {                                                                               \
       AFF_FP8_G128_MX(1, CM_);  AFF_FP8_G128_MX(2, CM_);  AFF_FP8_G128_MX(3, CM_);                 \
       AFF_FP8_G128_MX(4, CM_);  AFF_FP8_G128_MX(5, CM_);  AFF_FP8_G128_MX(6, CM_);                 \
-      AFF_FP8_G128_MX(7, CM_);  AFF_FP8_G128_MX(8, CM_);  AFF_FP8_G128_MX(9, CM_);                 \
-      AFF_FP8_G128_MX(10, CM_); AFF_FP8_G128_MX(11, CM_); AFF_FP8_G128_MX(12, CM_);                \
-      AFF_FP8_G128_MX(13, CM_); AFF_FP8_G128_MX(14, CM_); AFF_FP8_G128_MX(15, CM_);                \
-      AFF_FP8_G128_MX(16, CM_);                                                                    \
+      AFF_FP8_G128_MX(7, CM_);  AFF_FP8_G128_MX(8, CM_);                                           \
       default: return false;                                                                       \
     }                                                                                              \
   } while (0)
-  if (cache_mode == 3)      AFF_FP8_G128_DISPATCH(3);
-  else if (cache_mode == 2) AFF_FP8_G128_DISPATCH(2);
-  else if (cache_mode == 1) AFF_FP8_G128_DISPATCH(1);
-  else                      AFF_FP8_G128_DISPATCH(0);
+    if (cache_mode == 3)      AFF_FP8_G128_DISPATCH(3);
+    else if (cache_mode == 2) AFF_FP8_G128_DISPATCH(2);
+    else if (cache_mode == 1) AFF_FP8_G128_DISPATCH(1);
+    else                      AFF_FP8_G128_DISPATCH(0);
 #undef AFF_FP8_G128_DISPATCH
 #undef AFF_FP8_G128_MX
+  }
   return true;
 }
 
@@ -9870,6 +9984,459 @@ bool lmhead_fp8_g128_wmma_bf16_hip(const uint8_t* fp8_data, const uint16_t* fp8_
                                    void* stream) {
   return lmhead_fp8_g128_wmma_impl<true>(fp8_data, fp8_scales_bf16, x_tm, y, rows, cols, nt,
                                          out_col_stride, out_token_major, stream);
+}
+
+// ---- Track 610C (C3): Load-time preshuffled fp8_g128 LM head + pre-converted X ------------------
+
+__global__ __launch_bounds__(256) void preshuffle_fp8_g128_scales_kernel(
+    const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, uint32_t rows,
+    uint32_t n_groups) {
+  const uint64_t total = (uint64_t)rows * n_groups;
+  const uint64_t idx = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= total) return;
+  const uint32_t r = (uint32_t)(idx / n_groups);
+  const uint32_t g = (uint32_t)(idx % n_groups);
+  const uint32_t rt = r >> 4;
+  const uint32_t rl = r & 15u;
+  dst[((size_t)rt * n_groups + g) * 16u + rl] = src[idx];
+}
+
+void preshuffle_fp8_g128_scales_hip(const uint16_t* src, uint16_t* dst, uint32_t rows,
+                                    uint32_t n_groups, void* stream) {
+  if (!src || !dst || !rows || !n_groups || (rows % 16u) != 0u) return;
+  const uint64_t total = (uint64_t)rows * n_groups;
+  const uint32_t blocks = (uint32_t)((total + 255ull) / 256ull);
+  AFF_BLAUNCH(preshuffle_fp8_g128_scales_kernel, dim3(blocks), dim3(256u), 0, (hipStream_t)stream,
+              src, dst, rows, n_groups);
+}
+
+namespace {
+
+struct LmheadXScratch {
+  void* ptr = nullptr;
+  size_t bytes = 0;
+};
+static LmheadXScratch g_lmhead_x_scratch[aff::kMaxGpuDevices];
+
+static void* lmhead_x_scratch_buf(size_t need_bytes, hipStream_t st) {
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess || dev < 0 || dev >= aff::kMaxGpuDevices) return nullptr;
+  LmheadXScratch& s = g_lmhead_x_scratch[dev];
+  if (s.ptr && s.bytes >= need_bytes) return s.ptr;
+  hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+  if (st && hipStreamIsCapturing(st, &cs) == hipSuccess && cs != hipStreamCaptureStatusNone) {
+    return nullptr;
+  }
+  const size_t alloc_b = std::max<size_t>(need_bytes, 256u * 1024u);
+  if (s.ptr) {
+    (void)hipDeviceSynchronize();
+    (void)hipFree(s.ptr);
+    s.ptr = nullptr;
+    s.bytes = 0;
+  }
+  if (hipMalloc(&s.ptr, alloc_b) != hipSuccess || !s.ptr) {
+    s.ptr = nullptr;
+    s.bytes = 0;
+    return nullptr;
+  }
+  s.bytes = alloc_b;
+  return s.ptr;
+}
+
+// Pre-convert x_tm [T][cols] F32 -> WMMA-native [ktiles][32][8] BF16 ONCE before the vocab GEMM.
+__global__ __launch_bounds__(256) void lmhead_prep_x_bf16_ps_kernel(
+    const float* __restrict__ x_tm, uint16_t* __restrict__ x_bf16_ps, uint32_t cols, uint32_t T) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t kt = blockIdx.x * 8u + wave;
+  const uint32_t ktiles = cols >> 4;
+  if (kt >= ktiles) return;
+  const uint32_t fc = wmma::frag_c(lane);
+  const uint32_t hlf = lane >> 4;
+  uint4 x_bf4 = make_uint4(0u, 0u, 0u, 0u);
+  if (fc < T) {
+    const float* const xsrc = x_tm + (size_t)fc * cols + (size_t)kt * 16u + hlf * 8u;
+    const float4 a = *(const float4*)(xsrc);
+    const float4 b = *(const float4*)(xsrc + 4u);
+    x_bf4.x = wmma::bf16x2_rne(a.x, a.y);
+    x_bf4.y = wmma::bf16x2_rne(a.z, a.w);
+    x_bf4.z = wmma::bf16x2_rne(b.x, b.y);
+    x_bf4.w = wmma::bf16x2_rne(b.z, b.w);
+  }
+  *(uint4*)(x_bf16_ps + ((size_t)kt * 32u + lane) * 8u) = x_bf4;
+}
+
+// Pre-quantize x_tm [T][cols] F32 -> WMMA-native [ng][8][32][8] E4M3 + [ng][16] F32 scales ONCE.
+__global__ __launch_bounds__(256) void lmhead_prep_x_fp8_ps_kernel(
+    const float* __restrict__ x_tm, uint8_t* __restrict__ x_q8_ps, float* __restrict__ x_qs,
+    uint32_t cols, uint32_t T) {
+  const uint32_t g = blockIdx.x;
+  const uint32_t tid = threadIdx.x;
+  const uint32_t qt = tid >> 4;
+  const uint32_t qsub = tid & 15u;
+  float4 a = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  float4 b = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+  if (qt < T) {
+    const float* const xsrc = x_tm + (size_t)qt * cols + (size_t)g * 128u + qsub * 8u;
+    a = *(const float4*)(xsrc);
+    b = *(const float4*)(xsrc + 4u);
+  }
+  float amax = fmaxf(fmaxf(fabsf(a.x), fabsf(a.y)), fmaxf(fabsf(a.z), fabsf(a.w)));
+  amax = fmaxf(amax, fmaxf(fmaxf(fabsf(b.x), fabsf(b.y)), fmaxf(fabsf(b.z), fabsf(b.w))));
+  amax = fmaxf(amax, aff::dpp_xor_lane<8u>(amax));
+  amax = fmaxf(amax, aff::dpp_xor_lane<4u>(amax));
+  amax = fmaxf(amax, aff::dpp_xor_lane<2u>(amax));
+  amax = fmaxf(amax, aff::dpp_xor_lane<1u>(amax));
+  const float xs = (amax > 0.0f) ? (amax * (1.0f / 448.0f)) : 0.0f;
+  const float inv = (xs > 0.0f) ? (1.0f / xs) : 0.0f;
+  if (qsub == 0u) x_qs[(size_t)g * 16u + qt] = xs;
+  int p0 = 0, p1 = 0;
+  if (qt < T) {
+    p0 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(448.0f, fmaxf(-448.0f, a.x * inv)),
+                                         fminf(448.0f, fmaxf(-448.0f, a.y * inv)), p0, false);
+    p0 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(448.0f, fmaxf(-448.0f, a.z * inv)),
+                                         fminf(448.0f, fmaxf(-448.0f, a.w * inv)), p0, true);
+    p1 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(448.0f, fmaxf(-448.0f, b.x * inv)),
+                                         fminf(448.0f, fmaxf(-448.0f, b.y * inv)), p1, false);
+    p1 = __builtin_amdgcn_cvt_pk_fp8_f32(fminf(448.0f, fmaxf(-448.0f, b.z * inv)),
+                                         fminf(448.0f, fmaxf(-448.0f, b.w * inv)), p1, true);
+  }
+  const uint32_t s = qsub >> 1;
+  const uint32_t hlf = qsub & 1u;
+  const uint32_t lane_out = (hlf << 4) | qt;
+  *(uint2*)(x_q8_ps + (((size_t)g * 8u + s) * 32u + lane_out) * 8u) =
+      make_uint2((uint32_t)p0, (uint32_t)p1);
+}
+
+// Target LM head: preshuffled exact W8A16 WMMA (zero s_w LDS, zero lds_barrier()!).
+template <bool NT_LOAD, bool OUT_BF16 = false>
+__global__ __launch_bounds__(256) void lmhead_fp8_g128_ps_bf16_wmma_kernel(
+    const uint8_t* __restrict__ fp8_ps, const uint16_t* __restrict__ sc_ps,
+    const uint16_t* __restrict__ x_bf16_ps, void* __restrict__ y, uint32_t rows, uint32_t cols,
+    uint32_t T, uint32_t y_stride, int out_token_major) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t fc = wmma::frag_c(lane);
+  const uint32_t hlf = lane >> 4;
+  const uint32_t n_groups = cols >> 7;
+  const uint32_t ktiles = cols >> 4;
+  const uint32_t rt_cnt = rows >> 4;
+  const uint32_t tm_stride = y_stride ? y_stride : rows;
+
+  for (uint32_t rt = blockIdx.x * 8u + wave; rt < rt_cnt; rt += gridDim.x * 8u) {
+    const uint8_t* const w_rt = fp8_ps + (size_t)rt * ktiles * 256u + (size_t)lane * 8u;
+    const uint16_t* const sc_rt = sc_ps + (size_t)rt * n_groups * 16u + hlf * 8u;
+    wmma::f8v acc = wmma::acc_zero();
+
+    uint2 w_cur = aff::load_uint2_nt<NT_LOAD>(w_rt);
+    for (uint32_t g = 0u; g < n_groups; ++g) {
+      const uint4 sw4 = aff::load_uint4_nt<NT_LOAD>(sc_rt + (size_t)g * 16u);
+      wmma::f8v grp = wmma::acc_zero();
+#pragma unroll
+      for (uint32_t s = 0u; s < 8u; ++s) {
+        const uint32_t kt = g * 8u + s;
+        const uint2 w_use = w_cur;
+        if (kt + 1u < ktiles) {
+          w_cur = aff::load_uint2_nt<NT_LOAD>(w_rt + (size_t)(kt + 1u) * 256u);
+        }
+        const uint2 b01 = lmhead_e4m3_4_to_bf16x2(w_use.x);
+        const uint2 b23 = lmhead_e4m3_4_to_bf16x2(w_use.y);
+        const aff::aff_u32x4 au{b01.x, b01.y, b23.x, b23.y};
+        const wmma::s8v af = __builtin_bit_cast(wmma::s8v, au);
+
+        const uint4 xv = *(const uint4*)(x_bf16_ps + ((size_t)kt * 32u + lane) * 8u);
+        const aff::aff_u32x4 bu{xv.x, xv.y, xv.z, xv.w};
+        const wmma::s8v bf = __builtin_bit_cast(wmma::s8v, bu);
+        grp = wmma::mma_bf16(af, bf, grp);
+      }
+      const uint16_t sw_h[8] = {
+          (uint16_t)(sw4.x & 0xFFFFu), (uint16_t)(sw4.x >> 16),
+          (uint16_t)(sw4.y & 0xFFFFu), (uint16_t)(sw4.y >> 16),
+          (uint16_t)(sw4.z & 0xFFFFu), (uint16_t)(sw4.z >> 16),
+          (uint16_t)(sw4.w & 0xFFFFu), (uint16_t)(sw4.w >> 16),
+      };
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        acc[j] = fmaf(grp[j], wmma::bf16_to_f32(sw_h[j]), acc[j]);
+      }
+    }
+
+    if (fc < T) {
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t r = rt * 16u + hlf * 8u + j;
+        if constexpr (OUT_BF16) {
+          uint16_t* const yb = static_cast<uint16_t*>(y);
+          const uint16_t bv = wmma::f32_to_bf16(acc[j]);
+          if (out_token_major) yb[(size_t)fc * tm_stride + r] = bv;
+          else                 yb[(size_t)r * y_stride + fc] = bv;
+        } else {
+          float* const yf = static_cast<float*>(y);
+          if (out_token_major) yf[(size_t)fc * tm_stride + r] = acc[j];
+          else                 yf[(size_t)r * y_stride + fc] = acc[j];
+        }
+      }
+    }
+  }
+}
+
+// DSpark draft_head: preshuffled FP8 WMMA (2x hardware rate, zero s_w LDS, zero lds_barrier()!).
+template <bool NT_LOAD, bool OUT_BF16 = false>
+__global__ __launch_bounds__(256) void lmhead_fp8_g128_ps_fp8_wmma_kernel(
+    const uint8_t* __restrict__ fp8_ps, const uint16_t* __restrict__ sc_ps,
+    const uint8_t* __restrict__ x_q8_ps, const float* __restrict__ x_qs, void* __restrict__ y,
+    uint32_t rows, uint32_t cols, uint32_t T, uint32_t y_stride, int out_token_major) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t fc = wmma::frag_c(lane);
+  const uint32_t hlf = lane >> 4;
+  const uint32_t n_groups = cols >> 7;
+  const uint32_t ktiles = cols >> 4;
+  const uint32_t rt_cnt = rows >> 4;
+  const uint32_t tm_stride = y_stride ? y_stride : rows;
+
+  for (uint32_t rt = blockIdx.x * 8u + wave; rt < rt_cnt; rt += gridDim.x * 8u) {
+    const uint8_t* const w_rt = fp8_ps + (size_t)rt * ktiles * 256u + (size_t)lane * 8u;
+    const uint16_t* const sc_rt = sc_ps + (size_t)rt * n_groups * 16u + hlf * 8u;
+    wmma::f8v acc = wmma::acc_zero();
+
+    uint2 w_cur = aff::load_uint2_nt<NT_LOAD>(w_rt);
+    for (uint32_t g = 0u; g < n_groups; ++g) {
+      const uint4 sw4 = aff::load_uint4_nt<NT_LOAD>(sc_rt + (size_t)g * 16u);
+      const float xs = x_qs[(size_t)g * 16u + fc];
+      wmma::f8v grp = wmma::acc_zero();
+#pragma unroll
+      for (uint32_t s = 0u; s < 8u; ++s) {
+        const uint32_t kt = g * 8u + s;
+        const uint2 w_use = w_cur;
+        if (kt + 1u < ktiles) {
+          w_cur = aff::load_uint2_nt<NT_LOAD>(w_rt + (size_t)(kt + 1u) * 256u);
+        }
+        const uint2 bx = *(const uint2*)(x_q8_ps + ((size_t)kt * 32u + lane) * 8u);
+        wmma::i2v af, bf;
+        af[0] = (int)w_use.x; af[1] = (int)w_use.y;
+        bf[0] = (int)bx.x;    bf[1] = (int)bx.y;
+        grp = wmma::mma_fp8(af, bf, grp);
+      }
+      const uint16_t sw_h[8] = {
+          (uint16_t)(sw4.x & 0xFFFFu), (uint16_t)(sw4.x >> 16),
+          (uint16_t)(sw4.y & 0xFFFFu), (uint16_t)(sw4.y >> 16),
+          (uint16_t)(sw4.z & 0xFFFFu), (uint16_t)(sw4.z >> 16),
+          (uint16_t)(sw4.w & 0xFFFFu), (uint16_t)(sw4.w >> 16),
+      };
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        acc[j] = fmaf(grp[j], wmma::bf16_to_f32(sw_h[j]) * xs, acc[j]);
+      }
+    }
+
+    if (fc < T) {
+#pragma unroll
+      for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t r = rt * 16u + hlf * 8u + j;
+        if constexpr (OUT_BF16) {
+          uint16_t* const yb = static_cast<uint16_t*>(y);
+          const uint16_t bv = wmma::f32_to_bf16(acc[j]);
+          if (out_token_major) yb[(size_t)fc * tm_stride + r] = bv;
+          else                 yb[(size_t)r * y_stride + fc] = bv;
+        } else {
+          float* const yf = static_cast<float*>(y);
+          if (out_token_major) yf[(size_t)fc * tm_stride + r] = acc[j];
+          else                 yf[(size_t)r * y_stride + fc] = acc[j];
+        }
+      }
+    }
+  }
+}
+
+// Target T==1 exact F32-X matvec over preshuffled fp8_g128 (zero LDS, 256-B coalesced).
+template <bool NT_LOAD, bool OUT_BF16 = false>
+__global__ __launch_bounds__(256) void matvec_fp8_g128_ps_f32x_kernel(
+    const uint8_t* __restrict__ fp8_ps, const uint16_t* __restrict__ sc_ps,
+    const float* __restrict__ x, void* __restrict__ y, uint32_t rows, uint32_t cols,
+    uint32_t y_stride, int out_token_major) {
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t fc = lane & 15u;
+  const uint32_t hlf = lane >> 4;
+  const uint32_t n_groups = cols >> 7;
+  const uint32_t ktiles = cols >> 4;
+  const uint32_t rt_cnt = rows >> 4;
+  const uint32_t tm_stride = y_stride ? y_stride : rows;
+
+  for (uint32_t rt = blockIdx.x * 8u + wave; rt < rt_cnt; rt += gridDim.x * 8u) {
+    const uint8_t* const w_rt = fp8_ps + (size_t)rt * ktiles * 256u + (size_t)lane * 8u;
+    const uint16_t* const sc_rt = sc_ps + (size_t)rt * n_groups * 16u + fc;
+    float acc = 0.0f;
+    for (uint32_t g = 0u; g < n_groups; ++g) {
+      const float sw = wmma::bf16_to_f32(aff::load_nt<NT_LOAD>(&sc_rt[(size_t)g * 16u]));
+      float gacc = 0.0f;
+#pragma unroll
+      for (uint32_t s = 0u; s < 8u; ++s) {
+        const uint32_t kt = g * 8u + s;
+        const uint2 w8 = aff::load_uint2_nt<NT_LOAD>(w_rt + (size_t)kt * 256u);
+        const float* const xp = x + (size_t)kt * 16u + hlf * 8u;
+        const float4 x0 = *(const float4*)(xp);
+        const float4 x1 = *(const float4*)(xp + 4u);
+        const aff::aff_f32x2 d01 = aff::e4m3_decode_pk<false>(w8.x);
+        const aff::aff_f32x2 d23 = aff::e4m3_decode_pk<true>(w8.x);
+        const aff::aff_f32x2 d45 = aff::e4m3_decode_pk<false>(w8.y);
+        const aff::aff_f32x2 d67 = aff::e4m3_decode_pk<true>(w8.y);
+        gacc = fmaf(d01.x, x0.x, gacc);
+        gacc = fmaf(d01.y, x0.y, gacc);
+        gacc = fmaf(d23.x, x0.z, gacc);
+        gacc = fmaf(d23.y, x0.w, gacc);
+        gacc = fmaf(d45.x, x1.x, gacc);
+        gacc = fmaf(d45.y, x1.y, gacc);
+        gacc = fmaf(d67.x, x1.z, gacc);
+        gacc = fmaf(d67.y, x1.w, gacc);
+      }
+      acc = fmaf(gacc, sw, acc);
+    }
+    acc += aff::dpp_xor_lane<16u>(acc);
+    if (hlf == 0u) {
+      const uint32_t r = rt * 16u + fc;
+      if constexpr (OUT_BF16) {
+        uint16_t* const yb = static_cast<uint16_t*>(y);
+        const uint16_t bv = wmma::f32_to_bf16(acc);
+        if (out_token_major) yb[r] = bv;
+        else                 yb[(size_t)r * y_stride] = bv;
+      } else {
+        float* const yf = static_cast<float*>(y);
+        if (out_token_major) yf[r] = acc;
+        else                 yf[(size_t)r * y_stride] = acc;
+      }
+      (void)tm_stride;
+    }
+  }
+}
+
+}  // namespace
+
+bool lmhead_fp8_g128_ps_bf16_wmma_hip(const uint8_t* fp8_ps, const uint16_t* sc_ps,
+                                      const float* x_tm, void* y, uint32_t rows, uint32_t cols,
+                                      uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                                      bool out_bf16, void* stream) {
+  if (!fp8_ps || !sc_ps || !x_tm || !y || !rows || (rows % 16u) != 0u || (cols % 128u) != 0u ||
+      !nt || nt > 16u)
+    return false;
+  if (((uintptr_t)fp8_ps & 15u) != 0u || ((uintptr_t)sc_ps & 15u) != 0u ||
+      ((uintptr_t)x_tm & 15u) != 0u)
+    return false;
+  hipStream_t st = (hipStream_t)stream;
+  const size_t x_bytes = (size_t)cols * 16u * sizeof(uint16_t);
+  uint16_t* const x_bf16_ps = static_cast<uint16_t*>(lmhead_x_scratch_buf(x_bytes, st));
+  if (!x_bf16_ps) return false;
+  const uint32_t ktiles = cols >> 4;
+  AFF_BLAUNCH(lmhead_prep_x_bf16_ps_kernel, dim3((ktiles + 7u) / 8u), dim3(256u), 0, st, x_tm,
+              x_bf16_ps, cols, nt);
+  const uint32_t blocks = aff::safe_grid_blocks(
+      std::min<uint32_t>(2048u, (rows + 127u) / 128u), 8u);
+  const bool nt_load = aff::dense_nt_load_enabled() ||
+                       (((uint64_t)rows * cols > (48ull << 20)) && lmhead_nt_enabled());
+  if (out_bf16) {
+    if (nt_load) {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_bf16_wmma_kernel<true, true>), dim3(blocks), dim3(256u), 0,
+                  st, fp8_ps, sc_ps, x_bf16_ps, y, rows, cols, nt, out_col_stride, out_token_major);
+    } else {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_bf16_wmma_kernel<false, true>), dim3(blocks), dim3(256u), 0,
+                  st, fp8_ps, sc_ps, x_bf16_ps, y, rows, cols, nt, out_col_stride, out_token_major);
+    }
+  } else {
+    if (nt_load) {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_bf16_wmma_kernel<true, false>), dim3(blocks), dim3(256u), 0,
+                  st, fp8_ps, sc_ps, x_bf16_ps, y, rows, cols, nt, out_col_stride, out_token_major);
+    } else {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_bf16_wmma_kernel<false, false>), dim3(blocks), dim3(256u), 0,
+                  st, fp8_ps, sc_ps, x_bf16_ps, y, rows, cols, nt, out_col_stride, out_token_major);
+    }
+  }
+  return true;
+}
+
+bool lmhead_fp8_g128_ps_fp8_wmma_hip(const uint8_t* fp8_ps, const uint16_t* sc_ps,
+                                     const float* x_tm, void* y, uint32_t rows, uint32_t cols,
+                                     uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                                     bool out_bf16, void* stream) {
+  if (!fp8_ps || !sc_ps || !x_tm || !y || !rows || (rows % 16u) != 0u || (cols % 128u) != 0u ||
+      !nt || nt > 16u)
+    return false;
+  if (((uintptr_t)fp8_ps & 15u) != 0u || ((uintptr_t)sc_ps & 15u) != 0u ||
+      ((uintptr_t)x_tm & 15u) != 0u)
+    return false;
+  hipStream_t st = (hipStream_t)stream;
+  const uint32_t n_groups = cols >> 7;
+  const size_t q8_bytes = ((size_t)cols * 16u + 255u) & ~size_t(255u);
+  const size_t qs_bytes = (size_t)n_groups * 16u * sizeof(float);
+  uint8_t* const scratch = static_cast<uint8_t*>(lmhead_x_scratch_buf(q8_bytes + qs_bytes, st));
+  if (!scratch) return false;
+  uint8_t* const x_q8_ps = scratch;
+  float* const x_qs = reinterpret_cast<float*>(scratch + q8_bytes);
+  AFF_BLAUNCH(lmhead_prep_x_fp8_ps_kernel, dim3(n_groups), dim3(256u), 0, st, x_tm, x_q8_ps, x_qs,
+              cols, nt);
+  const uint32_t blocks = aff::safe_grid_blocks(
+      std::min<uint32_t>(2048u, (rows + 127u) / 128u), 8u);
+  const bool nt_load = aff::dense_nt_load_enabled() ||
+                       (((uint64_t)rows * cols > (48ull << 20)) && lmhead_nt_enabled());
+  if (out_bf16) {
+    if (nt_load) {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_fp8_wmma_kernel<true, true>), dim3(blocks), dim3(256u), 0, st,
+                  fp8_ps, sc_ps, x_q8_ps, x_qs, y, rows, cols, nt, out_col_stride, out_token_major);
+    } else {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_fp8_wmma_kernel<false, true>), dim3(blocks), dim3(256u), 0,
+                  st, fp8_ps, sc_ps, x_q8_ps, x_qs, y, rows, cols, nt, out_col_stride,
+                  out_token_major);
+    }
+  } else {
+    if (nt_load) {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_fp8_wmma_kernel<true, false>), dim3(blocks), dim3(256u), 0,
+                  st, fp8_ps, sc_ps, x_q8_ps, x_qs, y, rows, cols, nt, out_col_stride,
+                  out_token_major);
+    } else {
+      AFF_BLAUNCH((lmhead_fp8_g128_ps_fp8_wmma_kernel<false, false>), dim3(blocks), dim3(256u), 0,
+                  st, fp8_ps, sc_ps, x_q8_ps, x_qs, y, rows, cols, nt, out_col_stride,
+                  out_token_major);
+    }
+  }
+  return true;
+}
+
+bool matvec_fp8_g128_ps_f32x_hip(const uint8_t* fp8_ps, const uint16_t* sc_ps,
+                                 const float* x_tm, void* y, uint32_t rows, uint32_t cols,
+                                 uint32_t out_col_stride, int out_token_major, bool out_bf16,
+                                 void* stream) {
+  if (!fp8_ps || !sc_ps || !x_tm || !y || !rows || (rows % 16u) != 0u || (cols % 128u) != 0u)
+    return false;
+  if (((uintptr_t)fp8_ps & 15u) != 0u || ((uintptr_t)sc_ps & 15u) != 0u ||
+      ((uintptr_t)x_tm & 15u) != 0u)
+    return false;
+  hipStream_t st = (hipStream_t)stream;
+  const uint32_t blocks = aff::safe_grid_blocks(
+      std::min<uint32_t>(2048u, (rows + 127u) / 128u), 8u);
+  const bool nt_load = aff::dense_nt_load_enabled() ||
+                       (((uint64_t)rows * cols > (48ull << 20)) && lmhead_nt_enabled());
+  if (out_bf16) {
+    if (nt_load) {
+      AFF_BLAUNCH((matvec_fp8_g128_ps_f32x_kernel<true, true>), dim3(blocks), dim3(256u), 0, st,
+                  fp8_ps, sc_ps, x_tm, y, rows, cols, out_col_stride, out_token_major);
+    } else {
+      AFF_BLAUNCH((matvec_fp8_g128_ps_f32x_kernel<false, true>), dim3(blocks), dim3(256u), 0, st,
+                  fp8_ps, sc_ps, x_tm, y, rows, cols, out_col_stride, out_token_major);
+    }
+  } else {
+    if (nt_load) {
+      AFF_BLAUNCH((matvec_fp8_g128_ps_f32x_kernel<true, false>), dim3(blocks), dim3(256u), 0, st,
+                  fp8_ps, sc_ps, x_tm, y, rows, cols, out_col_stride, out_token_major);
+    } else {
+      AFF_BLAUNCH((matvec_fp8_g128_ps_f32x_kernel<false, false>), dim3(blocks), dim3(256u), 0, st,
+                  fp8_ps, sc_ps, x_tm, y, rows, cols, out_col_stride, out_token_major);
+    }
+  }
+  return true;
 }
 
 void build_bf16x12_esc_host(const uint16_t* bf16_rows, uint32_t nrows, uint32_t cols,

@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -37,6 +38,11 @@ namespace {
 template <class T>
 __device__ __forceinline__ const AFF_GLOBAL T* as_global(const T* p) {
   return (const AFF_GLOBAL T*)p;
+}
+
+template <class T>
+__device__ __forceinline__ AFF_GLOBAL T* as_global_mut(T* p) {
+  return (AFF_GLOBAL T*)p;
 }
 
 // address_space(4) is CONSTANT; on AMDGPU it shares the flat aperture with global, so the cast is
@@ -95,6 +101,17 @@ __device__ __forceinline__ uint32_t wave_uniform(uint32_t v) {
 #else
   return v;
 #endif
+}
+
+// 128-column-aligned Split-K=4 column slice bounds [c_beg, c_end) for slice `sk` in 0..3.
+__device__ __forceinline__ void splitk_col_range(uint32_t cols, uint32_t sk,
+                                                 uint32_t& c_beg, uint32_t& c_end) {
+  const uint32_t n_kb = cols >> 7;
+  const uint32_t kb_per = (n_kb + 3u) >> 2;
+  const uint32_t kb0 = sk * kb_per;
+  const uint32_t kb1 = kb0 + kb_per;
+  c_beg = (kb0 < n_kb ? kb0 : n_kb) << 7;
+  c_end = (kb1 < n_kb ? kb1 : n_kb) << 7;
 }
 
 // Work decomposition: one wave per output row, each lane owning a contiguous run of 16-weight
@@ -430,15 +447,22 @@ __device__ __forceinline__ void expert_wmma_store_epilogue(
     }
 }
 
-template <uint32_t NT, uint32_t MT, uint32_t FMT, bool TR, bool BUF_V2, bool DIRECT_B>
+template <uint32_t NT, uint32_t MT, uint32_t FMT, bool TR, bool BUF_V2, bool DIRECT_B,
+          bool HALFTR_DEDUP = kHalfTrDedup, bool LOWM_BCAST = false, bool SPLITK = false>
 __device__ __forceinline__ void expert_gemm_wmma_body(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, const float* __restrict__ cb,
     float wscale, uint32_t rows, uint32_t cols, int y_bf16,
     const ExpertTile* __restrict__ tiles2, uint32_t allow_cache_pooled,
     uint32_t z_outer, uint32_t* s_lut, uint8_t* s_a_all,
-    [[maybe_unused]] uint8_t* s_b_all, [[maybe_unused]] uint32_t* s_tok) {
+    [[maybe_unused]] uint8_t* s_b_all, [[maybe_unused]] uint32_t* s_tok,
+    [[maybe_unused]] float* splitk_partial = nullptr,
+    [[maybe_unused]] uint32_t splitk_stride_t = 0u) {
   static_assert(!DIRECT_B || NT == 1u, "Q2 DIRECT_B requires NT == 1");
+  static_assert(!LOWM_BCAST || (NT == 1u && MT == 1u && !DIRECT_B && FMT == kFmtQuad2S && TR),
+                "Q2 LOWM_BCAST requires NT=1, MT=1, !DIRECT_B, kFmtQuad2S, TR");
+  static_assert(!SPLITK || (NT == 1u && MT == 1u && !DIRECT_B && FMT == kFmtQuad2S && TR),
+                "Q2 SPLITK requires NT=1, MT=1, !DIRECT_B, kFmtQuad2S, TR");
   constexpr uint32_t kEM = kEWaves * MT * 16u;     // weight rows a block owns
   // Threads that cooperate on ONE row of the weight, and how many 16-column blocks each decodes.
   // At MT=2 the block owns 128 rows and there is one thread per row decoding all four; at MT=1 it
@@ -446,11 +470,15 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
   constexpr uint32_t kETPR = kEThreads / kEM;
   constexpr uint32_t kEBPT = (kEK / 16u) / kETPR;
   static_assert(kEThreads % kEM == 0u && (kEK / 16u) % kETPR == 0u, "A staging does not divide");
-  const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
-  const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
-  const ExpertTile tile = z_outer_on
-      ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
-      : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]);
+  [[maybe_unused]] const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
+  [[maybe_unused]] const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
+  [[maybe_unused]] const uint32_t sk = SPLITK ? (blockIdx.z & 3u) : 0u;
+  [[maybe_unused]] const uint32_t sk_mat = SPLITK ? (blockIdx.z >> 2) : 0u;
+  const ExpertTile tile = SPLITK
+      ? ((tiles2 && sk_mat) ? tiles2[blockIdx.y] : tiles[blockIdx.y])
+      : (z_outer_on
+             ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
+             : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]));
   // AN EMPTY TILE IS A PAD, AND IT COSTS A RETURN.
   //
   // The grid's y/z extent is the number of tiles, which is a fact about ROUTING — how many distinct
@@ -621,7 +649,7 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
         }
       } else if constexpr (kHalfTR) {
         const size_t g = (size_t)(c0 / kEK) * rows + row;
-        if constexpr (kHalfTrDedup) {
+        if constexpr (HALFTR_DEDUP) {
           if (sblk == 0u) {
             if constexpr (BUF_V2) {
               const uint32_t goff = (uint32_t)(g * (kEK / 16u * 5u));
@@ -690,7 +718,7 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
       uint32_t kht_w0 = p.w0;
       uint32_t kht_f24 = p.f01 | (p.f2 << 16);
       if constexpr (kHalfTR) {
-        if constexpr (kHalfTrDedup) {
+        if constexpr (HALFTR_DEDUP) {
           const uint32_t w0_partner = aff::dpp_xor_lane<1u>(p.w2);
           if (sblk != 0u) kht_w0 = w0_partner;
         }
@@ -871,11 +899,21 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
   };
 
   // The LUT is read by `stage`, so it has to be complete before the first call; the loop's own
-  // barrier comes too late to cover it. When DIRECT_B is enabled, this single barrier covers
-  // `s_lut` for the entire dispatch and `s_a` stays strictly wave-private.
+  // barrier comes too late to cover it. When DIRECT_B or LOWM_BCAST (nt <= 2) is active, this
+  // single barrier covers `s_lut` for the entire dispatch and `s_a` stays strictly wave-private.
+  uint32_t c_beg = 0u, c_end = cols;
+  if constexpr (SPLITK) {
+    splitk_col_range(cols, sk, c_beg, c_end);
+  }
+  constexpr bool kCanLowM = LOWM_BCAST && (NT == 1u) && (MT == 1u) && !DIRECT_B;
+  const bool use_lowm = kCanLowM && (nt <= 2u);
   aff::lds_barrier();
-  stage_a(0, 0);
-  if constexpr (!DIRECT_B) stage_b(0, 0);
+  if (c_beg < c_end) {
+    stage_a(0, c_beg);
+    if constexpr (!DIRECT_B) {
+      if (!use_lowm) stage_b(0, c_beg);
+    }
+  }
 
   // One 128-column block an iteration, two staged buffers, hand-unrolled. The point is not the
   // branch: it puts the activation-scale fold at a static point, so `raw` is dead at the top of
@@ -1014,11 +1052,73 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
 
   // Under kSingleA the A stage moves to after the mma_half that reads it. That is legal without a
   // cross-wave barrier only because s_a is wave-private (see the declarations); s_b keeps its
-  // position when !DIRECT_B. When DIRECT_B is true, `wave_lds_barrier()` orders intra-wave LDS
-  // writes and reads on `s_a` without stalling any other wave in the workgroup.
-  for (uint32_t c0 = 0; c0 < cols; c0 += 128) {
+  // position when !DIRECT_B. When DIRECT_B or LOWM_BCAST (nt <= 2) is active, `wave_lds_barrier()`
+  // orders intra-wave LDS writes and reads on `s_a` without stalling any other wave in the CTA.
+  if constexpr (kCanLowM) {
+    if (use_lowm) {
+      // GL2-coherent per-lane global loads on active token lanes (tok0 < nt <= 2): avoids
+      // non-coherent scalar cache (`K$`) hazards on mutable `x8`/`xs`/`tok` across concurrent
+      // `st` + `hyb` streams sharing 256 B cache lines, while skipping all `s_b` LDS traffic.
+      const uint32_t lowm_tid = live_t ? (tok ? as_global(tok)[tok0] : tok0) : 0u;
+      const AFF_GLOBAL uint8_t* const x8_lowm = as_global(x8) + (size_t)lowm_tid * cols;
+      auto mma_half_lowm = [&](uint32_t buf, float xs_v, uint32_t c_half) {
+        const uint8_t* const s_a = s_a_all + (size_t)(kSingleA ? 0u : buf) * kASz;
+        wmma::f8v acc;
+#pragma unroll
+        for (uint32_t ks = 0u; ks < kEK; ks += wmma::kK) {
+          const wmma::i2v af = load_efrag_mx(s_a, wave * 16u, ks, lane);
+          wmma::i2v bf;
+          if (live_t) {
+            const aff::aff_u32x2 v =
+                *(const AFF_GLOBAL aff::aff_u32x2*)(x8_lowm + c_half + ks + k0_half);
+            bf[0] = (int)v[0];
+            bf[1] = (int)v[1];
+          } else {
+            bf[0] = 0;
+            bf[1] = 0;
+          }
+          acc = wmma::mma_fp8(af, bf, ks == 0u ? zero8 : acc);
+        }
+#pragma unroll
+        for (uint32_t q = 0u; q < 8u; ++q) {
+          out[0][0][q] = __builtin_fmaf(acc[q], xs_v, out[0][0][q]);
+        }
+      };
+      for (uint32_t c0 = c_beg; c0 < c_end; c0 += 128u) {
+        if (c0 + 128u < c_end) {
+          const uint32_t w_row = m0 + wave_uniform(wave) * (kEM / 4u);
+          if (w_row < rows) {
+            const size_t gn = (size_t)((c0 + 128u) / kEK) * rows + w_row;
+            constexpr uint32_t kWavePrefBytes = (kEM / 4u) * (kEK / 16u * 5u);
+            constexpr int cl = (int)((kWavePrefBytes + 63u) >> 6);
+            s_prefetch_data_u(data + gn * (kEK / 16u * 5u), cl > 31 ? 31 : (cl > 0 ? cl : 1));
+          }
+        }
+        wave_lds_barrier();
+        const uint32_t kb = c0 >> 7;
+        const float xs_v = live_t ? xrow[0][kb] : 0.0f;
+        PrefA p1{};
+        if (c0 + kEK < c_end) p1 = load_a_regs(c0 + kEK);
+        mma_half_lowm(0u, xs_v, c0);
+        if (c0 + kEK < c_end) {
+          wave_lds_barrier();
+          decode_store_a(1, c0 + kEK, p1);
+          wave_lds_barrier();
+          PrefA p0{};
+          if (c0 + 128u < c_end) p0 = load_a_regs(c0 + 128u);
+          mma_half_lowm(1u, xs_v, c0 + kEK);
+          if (c0 + 128u < c_end) {
+            wave_lds_barrier();
+            decode_store_a(0, c0 + 128u, p0);
+          }
+        }
+      }
+    }
+  }
+  if (!use_lowm) {
+  for (uint32_t c0 = c_beg; c0 < c_end; c0 += 128) {
     if constexpr (TR) {
-      if (c0 + 128 < cols) {
+      if (c0 + 128 < c_end) {
         const uint32_t w_row = m0 + wave_uniform(wave) * (kEM / 4u);
         if (w_row < rows) {
           const size_t gn = (size_t)((c0 + 128u) / kEK) * rows + w_row;
@@ -1039,7 +1139,7 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
       for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = xrow[j][kb];
     }
     PrefA p1{};
-    if (c0 + kEK < cols) {
+    if (c0 + kEK < c_end) {
       if constexpr (kPrefA) p1 = load_a_regs(c0 + kEK);
       else if constexpr (!kSingleA) stage_a(1, c0 + kEK);
       if constexpr (!DIRECT_B) stage_b(1, c0 + kEK);
@@ -1047,7 +1147,7 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
     mma_half(0, /*init=*/true, xs_cur, c0);
     // A tail half-block only happens if `cols` is not a multiple of 128, which no shipped shape is
     // — `sc_cols = cols >> 7` above already assumes it. The guard is a guard, not a path.
-    if (c0 + kEK < cols) {
+    if (c0 + kEK < c_end) {
       if constexpr (kPrefA) {
         if constexpr (DIRECT_B && kSingleA) wave_lds_barrier();
         decode_store_a(1, c0 + kEK, p1);
@@ -1058,19 +1158,19 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
       if constexpr (DIRECT_B) wave_lds_barrier();
       else                    aff::lds_barrier();
       PrefA p0{};
-      if (c0 + 128 < cols) {
+      if (c0 + 128 < c_end) {
         if constexpr (kPrefA) p0 = load_a_regs(c0 + 128);
         else if constexpr (!kSingleA) stage_a(0, c0 + 128);
         if constexpr (!DIRECT_B) stage_b(0, c0 + 128);
       }
       mma_half(1, /*init=*/false, xs_cur, c0 + kEK);
       if constexpr (kPrefA) {
-        if (c0 + 128 < cols) {
+        if (c0 + 128 < c_end) {
           if constexpr (DIRECT_B && kSingleA) wave_lds_barrier();
           decode_store_a(0, c0 + 128, p0);
         }
       } else if constexpr (kSingleA) {
-        if (c0 + 128 < cols) {
+        if (c0 + 128 < c_end) {
           if constexpr (DIRECT_B) wave_lds_barrier();
           stage_a(0, c0 + 128);
         }
@@ -1094,13 +1194,37 @@ __device__ __forceinline__ void expert_gemm_wmma_body(
       }
     }
   }
+  }
+
+  if constexpr (SPLITK) {
+    const uint32_t nt_eff = (nt < splitk_stride_t) ? nt : splitk_stride_t;
+    const uint32_t r0 = m0 + wave * 16u + (lane >> 4) * 8u;
+    if (tok0 < nt_eff && r0 < rows) {
+      const size_t slice_elems = (size_t)splitk_stride_t * rows;
+      const size_t base = ((size_t)sk_mat * gridDim.y + blockIdx.y) * 4u * slice_elems +
+                          (size_t)sk * slice_elems + (size_t)tok0 * rows;
+      if (r0 + 8u <= rows && ((rows & 3u) == 0u)) {
+        *(AFF_GLOBAL float4*)(as_global_mut(splitk_partial) + base + r0 + 0u) =
+            make_float4(out[0][0][0], out[0][0][1], out[0][0][2], out[0][0][3]);
+        *(AFF_GLOBAL float4*)(as_global_mut(splitk_partial) + base + r0 + 4u) =
+            make_float4(out[0][0][4], out[0][0][5], out[0][0][6], out[0][0][7]);
+      } else {
+#pragma unroll
+        for (uint32_t q = 0u; q < 8u; ++q) {
+          if (r0 + q < rows) as_global_mut(splitk_partial)[base + r0 + q] = out[0][0][q];
+        }
+      }
+    }
+    return;
+  }
 
   // The row rscale is constant along K, so it lands here and nowhere in the loop.
   expert_wmma_store_epilogue<NT, MT, true>(out, y, rscales, wscale, m0, wave, lane, tok0, nt, rows,
                                            yld, y_bf16, y_slot_major);
 }
 
-template <uint32_t NT, uint32_t MT, uint32_t FMT = kFmtPair16, bool TR = false, bool BUF_V2 = false>
+template <uint32_t NT, uint32_t MT, uint32_t FMT = kFmtPair16, bool TR = false, bool BUF_V2 = false,
+          bool HALFTR_DEDUP = kHalfTrDedup, bool LOWM_BCAST = false>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_min_waves<NT, MT, FMT, TR>()),
                                    (expert_gemm_max_waves<NT, MT, FMT, TR>()))))
@@ -1119,12 +1243,13 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_kernel(
   alignas(16) __shared__ uint8_t s_a_all[(kSingleA ? 1u : 2u) * kASz];
   alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
   __shared__ uint32_t s_tok[NT * 16u];
-  expert_gemm_wmma_body<NT, MT, FMT, TR, BUF_V2, false>(
+  expert_gemm_wmma_body<NT, MT, FMT, TR, BUF_V2, false, HALFTR_DEDUP, LOWM_BCAST, false>(
       tiles, x8, xs, cb, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
       s_lut, s_a_all, s_b_all, s_tok);
 }
 
-template <uint32_t MT, uint32_t FMT = kFmtPair16, bool TR = false, bool BUF_V2 = false>
+template <uint32_t MT, uint32_t FMT = kFmtPair16, bool TR = false, bool BUF_V2 = false,
+          bool HALFTR_DEDUP = kHalfTrDedup>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_min_waves<1u, MT, FMT, TR>()),
                                    (expert_gemm_max_waves<1u, MT, FMT, TR>()))))
@@ -1141,9 +1266,71 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_direct_b_kernel(
   constexpr bool kSingleA = expert_gemm_is_single_a<1u, MT, FMT, true>();
   __shared__ uint32_t s_lut[kLutW];
   alignas(16) __shared__ uint8_t s_a_all[(kSingleA ? 1u : 2u) * kASz];
-  expert_gemm_wmma_body<1u, MT, FMT, TR, BUF_V2, true>(
+  expert_gemm_wmma_body<1u, MT, FMT, TR, BUF_V2, true, HALFTR_DEDUP, false, false>(
       tiles, x8, xs, cb, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
       s_lut, s_a_all, nullptr, nullptr);
+}
+
+template <bool BUF_V2, bool HALFTR_DEDUP>
+__global__ __launch_bounds__(kEThreads) void expert_gemm_wmma_splitk_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, const float* __restrict__ cb,
+    uint32_t rows, uint32_t cols, const ExpertTile* __restrict__ tiles2,
+    uint32_t allow_cache_pooled, float* __restrict__ splitk_partial,
+    uint32_t splitk_stride_t) {
+  constexpr uint32_t kEM = kEWaves * 16u;
+  constexpr uint32_t kLutW = fmt_variants(kFmtQuad2S) * 1024u;
+  constexpr uint32_t kASz = kEM * kEMxPitch, kBSz = 16u * kEMxPitch;
+  constexpr bool kSingleA = expert_gemm_is_single_a<1u, 1u, kFmtQuad2S, false>();
+  __shared__ uint32_t s_lut[kLutW];
+  alignas(16) __shared__ uint8_t s_a_all[(kSingleA ? 1u : 2u) * kASz];
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[16u];
+  expert_gemm_wmma_body<1u, 1u, kFmtQuad2S, true, BUF_V2, false, HALFTR_DEDUP, true, true>(
+      tiles, x8, xs, cb, 1.0f, rows, cols, 0, tiles2, allow_cache_pooled, 0u,
+      s_lut, s_a_all, s_b_all, s_tok, splitk_partial, splitk_stride_t);
+}
+
+template <bool HasRscales>
+__global__ __launch_bounds__(128) void expert_splitk_reduce_epilogue_kernel(
+    const float* __restrict__ partial, const ExpertTile* __restrict__ tiles,
+    const ExpertTile* __restrict__ tiles2, float wscale, uint32_t rows,
+    uint32_t stride_t, int y_bf16, bool y_slot_major) {
+  const uint32_t row = blockIdx.x * 128u + threadIdx.x;
+  if (row >= rows) return;
+  const uint32_t tile_idx = blockIdx.y;
+  const uint32_t mat = blockIdx.z;
+  const ExpertTile tile = (mat && tiles2) ? tiles2[tile_idx] : tiles[tile_idx];
+  const uint32_t nt = tile.nt;
+  if (!nt) return;
+  const uint32_t nt_eff = (nt < stride_t) ? nt : stride_t;
+  const uint32_t clean_ld = tile.ld & 0x7fffffffu;
+  const uint32_t yld = clean_ld ? clean_ld : nt;
+  float rs = wscale;
+  if constexpr (HasRscales) {
+    if (tile.rscales) {
+      rs = bf16_to_f32_dev(aff::load_nt<true>(&as_global(tile.rscales)[row])) * wscale;
+    }
+  }
+  const size_t slice_elems = (size_t)stride_t * rows;
+  const size_t tile_base = ((size_t)mat * gridDim.y + tile_idx) * 4u * slice_elems;
+  const AFF_GLOBAL float* const p0 = as_global(partial) + tile_base + 0u * slice_elems + row;
+  const AFF_GLOBAL float* const p1 = as_global(partial) + tile_base + 1u * slice_elems + row;
+  const AFF_GLOBAL float* const p2 = as_global(partial) + tile_base + 2u * slice_elems + row;
+  const AFF_GLOBAL float* const p3 = as_global(partial) + tile_base + 3u * slice_elems + row;
+  void* const y = tile.y;
+  for (uint32_t t = 0u; t < nt_eff; ++t) {
+    const size_t toff = (size_t)t * rows;
+    const float sum = ((p0[toff] + p1[toff]) + p2[toff]) + p3[toff];
+    const float v = sum * rs;
+    if (y_slot_major) {
+      if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)t * rows + row] = f32_to_bf16_dev(v);
+      else        ((AFF_GLOBAL float*)y)[(size_t)t * rows + row] = v;
+    } else {
+      if (y_bf16) ((AFF_GLOBAL uint16_t*)y)[(size_t)row * yld + t] = f32_to_bf16_dev(v);
+      else        ((AFF_GLOBAL float*)y)[(size_t)row * yld + t] = v;
+    }
+  }
 }
 
 template <uint32_t NT, uint32_t MT>
@@ -1619,19 +1806,30 @@ constexpr int expert_gemm_mxfp4_ps_max_waves() {
   return 16;
 }
 
-template <uint32_t NT, uint32_t MT, bool BUF_V2, bool DIRECT_B, bool DEINTERLEAVE = true>
+template <uint32_t NT, uint32_t MT, bool BUF_V2, bool DIRECT_B, bool DEINTERLEAVE = true,
+          bool PS_V2 = true, bool LOWM_BCAST = false, bool SPLITK = false>
 __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
     const ExpertTile* __restrict__ tiles2, uint32_t allow_cache_pooled, uint32_t z_outer,
-    [[maybe_unused]] uint8_t* s_b_all, [[maybe_unused]] uint32_t* s_tok) {
+    [[maybe_unused]] uint8_t* s_b_all, [[maybe_unused]] uint32_t* s_tok,
+    [[maybe_unused]] float* splitk_partial = nullptr,
+    [[maybe_unused]] uint32_t splitk_stride_t = 0u) {
   static_assert(!DIRECT_B || NT == 1u, "MXFP4 PS DIRECT_B requires NT == 1");
+  static_assert(!LOWM_BCAST || (NT == 1u && MT == 1u && !DIRECT_B),
+                "MXFP4 PS LOWM_BCAST requires NT=1, MT=1, !DIRECT_B");
+  static_assert(!SPLITK || (NT == 1u && MT == 1u && !DIRECT_B),
+                "MXFP4 PS SPLITK requires NT=1, MT=1, !DIRECT_B");
   constexpr uint32_t kEM = kEWaves * MT * 16u;
-  const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
-  const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
-  const ExpertTile tile = z_outer_on
-      ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
-      : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]);
+  [[maybe_unused]] const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
+  [[maybe_unused]] const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
+  [[maybe_unused]] const uint32_t sk = SPLITK ? (blockIdx.z & 3u) : 0u;
+  [[maybe_unused]] const uint32_t sk_mat = SPLITK ? (blockIdx.z >> 2) : 0u;
+  const ExpertTile tile = SPLITK
+      ? ((tiles2 && sk_mat) ? tiles2[blockIdx.y] : tiles[blockIdx.y])
+      : (z_outer_on
+             ? ((tiles2 && blockIdx.y) ? tiles2[blockIdx.z] : tiles[blockIdx.z])
+             : ((tiles2 && blockIdx.z) ? tiles2[blockIdx.y] : tiles[blockIdx.y]));
   if (!tile.nt || !rows || !cols) return;
   const uint8_t* __restrict__ data = tile.data;
   const uint8_t* __restrict__ fields = tile.fields;
@@ -1659,9 +1857,14 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
   const AFF_GLOBAL float* const xs_row0 =
       DIRECT_B ? (as_global(xs) + (size_t)tok_idx_0 * sc_cols) : nullptr;
 
+  constexpr bool kCanLowM = PS_V2 && LOWM_BCAST && (NT == 1u) && (MT == 1u) && !DIRECT_B;
+  const bool use_lowm = kCanLowM && (nt <= 2u);
+
   if constexpr (!DIRECT_B) {
-    for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
-      s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+    if (!use_lowm) {
+      for (uint32_t sn = tid; sn < NT * 16u; sn += kEThreads) {
+        s_tok[sn] = (sn < nt) ? (tok ? as_global(tok)[sn] : sn) : 0u;
+      }
     }
   }
 
@@ -1675,68 +1878,36 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
   constexpr bool kCompactLoop = (NT >= 8u);
   [[maybe_unused]] uint32_t xrow_off[kCacheXRow ? NT : 1u];
   if constexpr (kCacheXRow) {
+    if (!use_lowm) {
 #pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) {
-      const uint32_t t = tok0 + j * 16u;
-      xrow_off[j] = (t < nt) ? (tok ? as_global(tok)[t] : t) * sc_cols : 0u;
+      for (uint32_t j = 0; j < NT; ++j) {
+        const uint32_t t = tok0 + j * 16u;
+        xrow_off[j] = (t < nt) ? (tok ? as_global(tok)[t] : t) * sc_cols : 0u;
+      }
     }
   }
 
   const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
   const aff::gfx12_rsrc_t rsrc_d = aff::make_gfx12_rsrc(data);
-  const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
+  [[maybe_unused]] const aff::gfx12_rsrc_t rsrc_f = aff::make_gfx12_rsrc(fields);
 
-  struct PrefPsA {
-    uint2 d;
-    uint2 sc;
-  };
-
-  auto load_a_regs_mode = [&](uint32_t c32, PrefPsA (&pa)[MT], auto cache_tag) {
-    constexpr bool kCachePooled = decltype(cache_tag)::value;
-    constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
-    constexpr int kThFields = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNtHt;
-    const uint32_t g = c32 >> 6;
-    const uint32_t h32 = (c32 >> 5) & 1u;
-#pragma unroll
-    for (uint32_t i = 0; i < MT; ++i) {
-      const uint32_t rt = wave_rt0 + i;
-      if (rt < rt_cnt) {
-        const size_t blk = ((size_t)g * rt_cnt + rt) * 2u + h32;
-        if constexpr (BUF_V2) {
-          const uint32_t doff = (uint32_t)(blk * 256u + (size_t)lane * 8u);
-          const uint32_t foff = (uint32_t)(blk * 16u + (size_t)(lane >> 4) * 8u);
-          pa[i].d = aff::buf_load_u32x2<kThData>(rsrc_d, doff);
-          pa[i].sc = aff::buf_load_u32x2<kThFields>(rsrc_f, foff);
-        } else {
-          const size_t doff = blk * 256u + (size_t)lane * 8u;
-          const size_t foff = blk * 16u + (size_t)(lane >> 4) * 8u;
-          pa[i].d = aff::load_uint2_nt<!kCachePooled>(as_global(data + doff));
-          pa[i].sc = aff::load_uint2_nt<!kCachePooled>(as_global(fields + foff));
-        }
-      } else {
-        pa[i].d = make_uint2(0u, 0u);
-        pa[i].sc = make_uint2(0u, 0u);
-      }
-    }
-  };
-
-  auto load_a_regs = [&](uint32_t c32, PrefPsA (&pa)[MT]) {
-    if (cp_u) load_a_regs_mode(c32, pa, std::true_type{});
-    else      load_a_regs_mode(c32, pa, std::false_type{});
-  };
+  uint32_t c_beg = 0u, c_end = cols;
+  if constexpr (SPLITK) {
+    splitk_col_range(cols, sk, c_beg, c_end);
+  }
 
   [[maybe_unused]] auto stage_b = [&](uint32_t buf, uint32_t c32) {
     if constexpr (!DIRECT_B) {
       uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
       auto copy_b16 = [&](uint32_t idx) {
-        const uint32_t sn = idx >> 1, sk = (idx & 1u) * 16u;
+        const uint32_t sn = idx >> 1, sk_off = (idx & 1u) * 16u;
         uint4 v = make_uint4(0u, 0u, 0u, 0u);
         if (sn < nt) {
-          const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c32 + sk);
+          const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c32 + sk_off);
           v = *(const AFF_GLOBAL uint4*)p;
         }
-        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 0u)) = make_uint2(v.x, v.y);
-        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk + 8u)) = make_uint2(v.z, v.w);
+        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk_off + 0u)) = make_uint2(v.x, v.y);
+        *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk_off + 8u)) = make_uint2(v.z, v.w);
       };
       if constexpr (kCompactLoop) {
 #pragma unroll 1
@@ -1748,122 +1919,416 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
   };
 
   const wmma::f8v zero8 = wmma::acc_zero();
-  auto mma_step = [&](uint32_t buf, [[maybe_unused]] uint32_t c32, uint32_t kb,
-                      const PrefPsA (&pa)[MT],
-                      const float (&xs_cur)[(DIRECT_B || kCacheXRow) ? NT : 1u]) {
-    wmma::i2v bf_direct[DIRECT_B ? 2u : 1u];
-    if constexpr (DIRECT_B) {
-      if (live_t) {
-        const aff::aff_u32x2 v0 =
-            *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + k0_half);
-        const aff::aff_u32x2 v1 =
-            *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + 16u + k0_half);
-        bf_direct[0][0] = (int)v0[0]; bf_direct[0][1] = (int)v0[1];
-        bf_direct[1][0] = (int)v1[0]; bf_direct[1][1] = (int)v1[1];
-      } else {
-        bf_direct[0][0] = 0; bf_direct[0][1] = 0;
-        bf_direct[1][0] = 0; bf_direct[1][1] = 0;
-      }
-    }
-    [[maybe_unused]] const uint8_t* const s_b =
-        DIRECT_B ? nullptr : (s_b_all + (size_t)buf * kBSz);
-    wmma::i2v af[MT][2];
-#pragma unroll
-    for (uint32_t i = 0; i < MT; ++i) {
-      uint32_t q0, q1;
-      auto unpack = [&](uint32_t w, uint32_t& o0, uint32_t& o1) {
-        if constexpr (DEINTERLEAVE) mxfp4_unpack_8_deinterleaved(w, o0, o1);
-        else                      mxfp4_unpack_8(w, o0, o1);
-      };
-      unpack(pa[i].d.x, q0, q1);
-      af[i][0][0] = (int)q0;
-      af[i][0][1] = (int)q1;
-      unpack(pa[i].d.y, q0, q1);
-      af[i][1][0] = (int)q0;
-      af[i][1][1] = (int)q1;
-    }
-    // Always unroll j (kJG = 1) so out[MT][NT] stays register-resident with zero scratch.
-    // Chain each j iteration through an empty SGPR+memory fence so LLVM finishes the FMA fold
-    // (freeing acc[MT] and bf) before starting the next j's LDS/WMMA chain.
-    [[maybe_unused]] uint32_t seq_sgpr = 0u;
-#pragma unroll
-    for (uint32_t j = 0; j < NT; ++j) {
-      float xsv;
-      if constexpr (DIRECT_B) {
-        xsv = xs_cur[0];
-      } else if constexpr (kCacheXRow) {
-        xsv = xs_cur[j];
-      } else {
-        const uint32_t t = tok0 + j * 16u;
-        xsv = (t < nt) ? as_global(xs)[(size_t)s_tok[t] * sc_cols + kb] : 0.0f;
-      }
-      wmma::f8v acc[MT];
-#pragma unroll
-      for (uint32_t kk = 0; kk < 2u; ++kk) {
-        const wmma::i2v bf = DIRECT_B ? bf_direct[kk]
-                                      : load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
-#pragma unroll
-        for (uint32_t i = 0; i < MT; ++i) {
-          acc[i] = wmma::mma_fp8(af[i][kk], bf, kk == 0u ? zero8 : acc[i]);
-        }
-      }
+
+  if constexpr (PS_V2) {
+    // Track 610B B2: wave-uniform scalar s_load_b128 for 16B fields, hoisted e8m0_to_f32
+    // outside j=0..NT-1, and 2-stage h32 prefetch (pa0, pa1, pa2).
+    const AFF_CONST uint8_t* const fields_const =
+        as_const((const uint8_t*)uniform_ptr(fields));
+    struct PrefPsAV2 {
+      uint2 d;
+      aff::aff_u32x4 sc4;
+    };
+
+    auto load_a_regs_v2_mode = [&](uint32_t c32, PrefPsAV2 (&pa)[MT], auto cache_tag) {
+      constexpr bool kCachePooled = decltype(cache_tag)::value;
+      constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+      const uint32_t g = wave_uniform(c32 >> 6);
+      const uint32_t h32 = wave_uniform((c32 >> 5) & 1u);
 #pragma unroll
       for (uint32_t i = 0; i < MT; ++i) {
-        const uint2 sc2 = pa[i].sc;
-#pragma unroll
-        for (uint32_t q = 0; q < 8u; ++q) {
-          const uint32_t w4 = (q < 4u) ? sc2.x : sc2.y;
-          const uint32_t e = (w4 >> ((q & 3u) * 8u)) & 0xFFu;
-          const float ws = e8m0_to_f32(e);
-          const float s = ws * xsv;
-          out[i][j][q] = __builtin_fmaf(acc[i][q], s, out[i][j][q]);
-        }
-      }
-      if constexpr (NT >= 2u) {
-        if constexpr (MT == 1u) {
-          asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]) : "memory");
+        const uint32_t rt = wave_rt0 + i;
+        if (rt < rt_cnt) {
+          const size_t blk = ((size_t)g * rt_cnt + rt) * 2u + h32;
+          if constexpr (BUF_V2) {
+            const uint32_t doff = (uint32_t)(blk * 256u + (size_t)lane * 8u);
+            pa[i].d = aff::buf_load_u32x2<kThData>(rsrc_d, doff);
+          } else {
+            const size_t doff = blk * 256u + (size_t)lane * 8u;
+            pa[i].d = aff::load_uint2_nt<!kCachePooled>(as_global(data + doff));
+          }
+          pa[i].sc4 = *(const AFF_CONST aff::aff_u32x4*)(fields_const + blk * 16u);
         } else {
-          asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]), "v"(out[1][j]) : "memory");
+          pa[i].d = make_uint2(0u, 0u);
+          pa[i].sc4 = aff::aff_u32x4{0u, 0u, 0u, 0u};
+        }
+      }
+    };
+
+    auto load_a_regs_v2 = [&](uint32_t c32, PrefPsAV2 (&pa)[MT]) {
+      if (cp_u) load_a_regs_v2_mode(c32, pa, std::true_type{});
+      else      load_a_regs_v2_mode(c32, pa, std::false_type{});
+    };
+
+    auto mma_step_v2_core = [&](uint32_t buf, [[maybe_unused]] uint32_t c32, uint32_t kb,
+                                const PrefPsAV2 (&pa)[MT],
+                                const float (&xs_cur)[(DIRECT_B || kCacheXRow) ? NT : 1u],
+                                bool lowm_mode,
+                                [[maybe_unused]] const AFF_GLOBAL uint8_t* x8_lowm) {
+      wmma::i2v bf_imm[(DIRECT_B || kCanLowM) ? 2u : 1u];
+      if constexpr (DIRECT_B) {
+        if (live_t) {
+          const aff::aff_u32x2 v0 =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + k0_half);
+          const aff::aff_u32x2 v1 =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + 16u + k0_half);
+          bf_imm[0][0] = (int)v0[0]; bf_imm[0][1] = (int)v0[1];
+          bf_imm[1][0] = (int)v1[0]; bf_imm[1][1] = (int)v1[1];
+        } else {
+          bf_imm[0][0] = 0; bf_imm[0][1] = 0;
+          bf_imm[1][0] = 0; bf_imm[1][1] = 0;
+        }
+      } else if constexpr (kCanLowM) {
+        if (lowm_mode) {
+          if (live_t) {
+            const aff::aff_u32x2 v0 =
+                *(const AFF_GLOBAL aff::aff_u32x2*)(x8_lowm + c32 + k0_half);
+            const aff::aff_u32x2 v1 =
+                *(const AFF_GLOBAL aff::aff_u32x2*)(x8_lowm + c32 + 16u + k0_half);
+            bf_imm[0][0] = (int)v0[0]; bf_imm[0][1] = (int)v0[1];
+            bf_imm[1][0] = (int)v1[0]; bf_imm[1][1] = (int)v1[1];
+          } else {
+            bf_imm[0][0] = 0; bf_imm[0][1] = 0;
+            bf_imm[1][0] = 0; bf_imm[1][1] = 0;
+          }
+        }
+      }
+      [[maybe_unused]] const uint8_t* const s_b =
+          DIRECT_B ? nullptr : (s_b_all + (size_t)buf * kBSz);
+
+      // Hoist e8m0_to_f32 outside j = 0..NT-1: decoded in SALU from wave-uniform sc4, then
+      // half-wave selected once per row (0 redundant scale decodes across prefill N tiles).
+      const bool hi_half = (lane >= 16u);
+      float ws_hoist[MT][8];
+#pragma unroll
+      for (uint32_t i = 0u; i < MT; ++i) {
+        const aff::aff_u32x4 sc4 = pa[i].sc4;
+#pragma unroll
+        for (uint32_t q = 0u; q < 8u; ++q) {
+          const uint32_t sh = (q & 3u) * 8u;
+          const uint32_t e0 = (((q < 4u) ? sc4[0] : sc4[1]) >> sh) & 0xFFu;
+          const uint32_t e1 = (((q < 4u) ? sc4[2] : sc4[3]) >> sh) & 0xFFu;
+          const float f0 = e8m0_to_f32(e0);
+          const float f1 = e8m0_to_f32(e1);
+          ws_hoist[i][q] = hi_half ? f1 : f0;
+        }
+      }
+
+      wmma::i2v af[MT][2];
+#pragma unroll
+      for (uint32_t i = 0; i < MT; ++i) {
+        uint32_t q0, q1;
+        auto unpack = [&](uint32_t w, uint32_t& o0, uint32_t& o1) {
+          if constexpr (DEINTERLEAVE) mxfp4_unpack_8_deinterleaved(w, o0, o1);
+          else                      mxfp4_unpack_8(w, o0, o1);
+        };
+        unpack(pa[i].d.x, q0, q1);
+        af[i][0][0] = (int)q0;
+        af[i][0][1] = (int)q1;
+        unpack(pa[i].d.y, q0, q1);
+        af[i][1][0] = (int)q0;
+        af[i][1][1] = (int)q1;
+      }
+
+      [[maybe_unused]] uint32_t seq_sgpr = 0u;
+#pragma unroll
+      for (uint32_t j = 0; j < NT; ++j) {
+        float xsv;
+        if constexpr (DIRECT_B) {
+          xsv = xs_cur[0];
+        } else if constexpr (kCacheXRow) {
+          xsv = xs_cur[j];
+        } else {
+          const uint32_t t = tok0 + j * 16u;
+          xsv = (t < nt) ? as_global(xs)[(size_t)s_tok[t] * sc_cols + kb] : 0.0f;
+        }
+        wmma::f8v acc[MT];
+#pragma unroll
+        for (uint32_t kk = 0; kk < 2u; ++kk) {
+          wmma::i2v bf;
+          if constexpr (DIRECT_B) {
+            bf = bf_imm[kk];
+          } else if constexpr (kCanLowM) {
+            bf = lowm_mode ? bf_imm[kk] : load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
+          } else {
+            bf = load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
+          }
+#pragma unroll
+          for (uint32_t i = 0; i < MT; ++i) {
+            acc[i] = wmma::mma_fp8(af[i][kk], bf, kk == 0u ? zero8 : acc[i]);
+          }
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < MT; ++i) {
+#pragma unroll
+          for (uint32_t q = 0; q < 8u; ++q) {
+            const float s = ws_hoist[i][q] * xsv;
+            out[i][j][q] = __builtin_fmaf(acc[i][q], s, out[i][j][q]);
+          }
+        }
+        if constexpr (NT >= 2u) {
+          if constexpr (MT == 1u) {
+            asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]) : "memory");
+          } else {
+            asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]), "v"(out[1][j]) : "memory");
+          }
+        }
+      }
+    };
+
+    if (c_beg < c_end) {
+      if constexpr (kCanLowM) {
+        if (use_lowm) {
+          // GL2-coherent per-lane global loads on active token lanes (tok0 < nt <= 2).
+          const uint32_t lowm_tid = live_t ? (tok ? as_global(tok)[tok0] : tok0) : 0u;
+          const AFF_GLOBAL uint8_t* const x8_lowm = as_global(x8) + (size_t)lowm_tid * cols;
+          const AFF_GLOBAL float* const xs_lowm = as_global(xs) + (size_t)lowm_tid * sc_cols;
+
+          PrefPsAV2 pa0[MT], pa1[MT];
+          load_a_regs_v2(c_beg, pa0);
+          load_a_regs_v2(c_beg + 32u, pa1);
+          float xs_cur[1];
+#pragma unroll 1
+          for (uint32_t c64 = c_beg; c64 < c_end; c64 += 64u) {
+            const uint32_t kb = c64 >> 7;
+            if ((c64 & 64u) == 0u) {
+              xs_cur[0] = live_t ? xs_lowm[kb] : 0.0f;
+            }
+            PrefPsAV2 pa2[MT];
+            if (c64 + 64u < c_end) load_a_regs_v2(c64 + 64u, pa2);
+            mma_step_v2_core(0u, c64, kb, pa0, xs_cur, true, x8_lowm);
+            if (c64 + 96u < c_end) load_a_regs_v2(c64 + 96u, pa0);
+            mma_step_v2_core(1u, c64 + 32u, kb, pa1, xs_cur, true, x8_lowm);
+#pragma unroll
+            for (uint32_t i = 0u; i < MT; ++i) {
+              pa1[i] = pa0[i];
+              pa0[i] = pa2[i];
+            }
+          }
+        }
+      }
+      if (!use_lowm) {
+        if constexpr (!DIRECT_B) aff::lds_barrier();
+        PrefPsAV2 pa0[MT], pa1[MT];
+        load_a_regs_v2(c_beg, pa0);
+        load_a_regs_v2(c_beg + 32u, pa1);
+        if constexpr (!DIRECT_B) stage_b(0u, c_beg);
+
+        float xs_cur[(DIRECT_B || kCacheXRow) ? NT : 1u];
+#pragma unroll 1
+        for (uint32_t c64 = c_beg; c64 < c_end; c64 += 64u) {
+          const uint32_t kb = c64 >> 7;
+          if constexpr (DIRECT_B) {
+            if ((c64 & 64u) == 0u) xs_cur[0] = live_t ? xs_row0[kb] : 0.0f;
+          } else if constexpr (kCacheXRow) {
+            if ((c64 & 64u) == 0u) {
+#pragma unroll
+              for (uint32_t j = 0; j < NT; ++j)
+                xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+            }
+          }
+          if constexpr (!DIRECT_B) aff::lds_barrier();
+          PrefPsAV2 pa2[MT];
+          if (c64 + 64u < c_end) load_a_regs_v2(c64 + 64u, pa2);
+          if constexpr (!DIRECT_B) stage_b(1u, c64 + 32u);
+          mma_step_v2_core(0u, c64, kb, pa0, xs_cur, false, nullptr);
+          if constexpr (!DIRECT_B) aff::lds_barrier();
+          if (c64 + 96u < c_end) load_a_regs_v2(c64 + 96u, pa0);
+          if (c64 + 64u < c_end) {
+            if constexpr (!DIRECT_B) stage_b(0u, c64 + 64u);
+          }
+          mma_step_v2_core(1u, c64 + 32u, kb, pa1, xs_cur, false, nullptr);
+#pragma unroll
+          for (uint32_t i = 0u; i < MT; ++i) {
+            pa1[i] = pa0[i];
+            pa0[i] = pa2[i];
+          }
         }
       }
     }
-  };
+  } else {
+    struct PrefPsA {
+      uint2 d;
+      uint2 sc;
+    };
 
-  if constexpr (!DIRECT_B) aff::lds_barrier();
-  PrefPsA pa[MT];
-  load_a_regs(0u, pa);
-  if constexpr (!DIRECT_B) stage_b(0u, 0u);
-
-  float xs_cur[(DIRECT_B || kCacheXRow) ? NT : 1u];
-#pragma unroll 1
-  for (uint32_t c64 = 0u; c64 < cols; c64 += 64u) {
-    const uint32_t kb = c64 >> 7;
-    if constexpr (DIRECT_B) {
-      if ((c64 & 64u) == 0u) xs_cur[0] = live_t ? xs_row0[kb] : 0.0f;
-    } else if constexpr (kCacheXRow) {
-      if ((c64 & 64u) == 0u) {
+    auto load_a_regs_mode = [&](uint32_t c32, PrefPsA (&pa)[MT], auto cache_tag) {
+      constexpr bool kCachePooled = decltype(cache_tag)::value;
+      constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+      constexpr int kThFields = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNtHt;
+      const uint32_t g = c32 >> 6;
+      const uint32_t h32 = (c32 >> 5) & 1u;
 #pragma unroll
-        for (uint32_t j = 0; j < NT; ++j) xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+      for (uint32_t i = 0; i < MT; ++i) {
+        const uint32_t rt = wave_rt0 + i;
+        if (rt < rt_cnt) {
+          const size_t blk = ((size_t)g * rt_cnt + rt) * 2u + h32;
+          if constexpr (BUF_V2) {
+            const uint32_t doff = (uint32_t)(blk * 256u + (size_t)lane * 8u);
+            const uint32_t foff = (uint32_t)(blk * 16u + (size_t)(lane >> 4) * 8u);
+            pa[i].d = aff::buf_load_u32x2<kThData>(rsrc_d, doff);
+            pa[i].sc = aff::buf_load_u32x2<kThFields>(rsrc_f, foff);
+          } else {
+            const size_t doff = blk * 256u + (size_t)lane * 8u;
+            const size_t foff = blk * 16u + (size_t)(lane >> 4) * 8u;
+            pa[i].d = aff::load_uint2_nt<!kCachePooled>(as_global(data + doff));
+            pa[i].sc = aff::load_uint2_nt<!kCachePooled>(as_global(fields + foff));
+          }
+        } else {
+          pa[i].d = make_uint2(0u, 0u);
+          pa[i].sc = make_uint2(0u, 0u);
+        }
+      }
+    };
+
+    auto load_a_regs = [&](uint32_t c32, PrefPsA (&pa)[MT]) {
+      if (cp_u) load_a_regs_mode(c32, pa, std::true_type{});
+      else      load_a_regs_mode(c32, pa, std::false_type{});
+    };
+
+    auto mma_step = [&](uint32_t buf, [[maybe_unused]] uint32_t c32, uint32_t kb,
+                        const PrefPsA (&pa)[MT],
+                        const float (&xs_cur)[(DIRECT_B || kCacheXRow) ? NT : 1u]) {
+      wmma::i2v bf_direct[DIRECT_B ? 2u : 1u];
+      if constexpr (DIRECT_B) {
+        if (live_t) {
+          const aff::aff_u32x2 v0 =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + k0_half);
+          const aff::aff_u32x2 v1 =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_row + c32 + 16u + k0_half);
+          bf_direct[0][0] = (int)v0[0]; bf_direct[0][1] = (int)v0[1];
+          bf_direct[1][0] = (int)v1[0]; bf_direct[1][1] = (int)v1[1];
+        } else {
+          bf_direct[0][0] = 0; bf_direct[0][1] = 0;
+          bf_direct[1][0] = 0; bf_direct[1][1] = 0;
+        }
+      }
+      [[maybe_unused]] const uint8_t* const s_b =
+          DIRECT_B ? nullptr : (s_b_all + (size_t)buf * kBSz);
+      wmma::i2v af[MT][2];
+#pragma unroll
+      for (uint32_t i = 0; i < MT; ++i) {
+        uint32_t q0, q1;
+        auto unpack = [&](uint32_t w, uint32_t& o0, uint32_t& o1) {
+          if constexpr (DEINTERLEAVE) mxfp4_unpack_8_deinterleaved(w, o0, o1);
+          else                      mxfp4_unpack_8(w, o0, o1);
+        };
+        unpack(pa[i].d.x, q0, q1);
+        af[i][0][0] = (int)q0;
+        af[i][0][1] = (int)q1;
+        unpack(pa[i].d.y, q0, q1);
+        af[i][1][0] = (int)q0;
+        af[i][1][1] = (int)q1;
+      }
+      // Always unroll j (kJG = 1) so out[MT][NT] stays register-resident with zero scratch.
+      // Chain each j iteration through an empty SGPR+memory fence so LLVM finishes the FMA fold
+      // (freeing acc[MT] and bf) before starting the next j's LDS/WMMA chain.
+      [[maybe_unused]] uint32_t seq_sgpr = 0u;
+#pragma unroll
+      for (uint32_t j = 0; j < NT; ++j) {
+        float xsv;
+        if constexpr (DIRECT_B) {
+          xsv = xs_cur[0];
+        } else if constexpr (kCacheXRow) {
+          xsv = xs_cur[j];
+        } else {
+          const uint32_t t = tok0 + j * 16u;
+          xsv = (t < nt) ? as_global(xs)[(size_t)s_tok[t] * sc_cols + kb] : 0.0f;
+        }
+        wmma::f8v acc[MT];
+#pragma unroll
+        for (uint32_t kk = 0; kk < 2u; ++kk) {
+          const wmma::i2v bf = DIRECT_B ? bf_direct[kk]
+                                        : load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
+#pragma unroll
+          for (uint32_t i = 0; i < MT; ++i) {
+            acc[i] = wmma::mma_fp8(af[i][kk], bf, kk == 0u ? zero8 : acc[i]);
+          }
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < MT; ++i) {
+          const uint2 sc2 = pa[i].sc;
+#pragma unroll
+          for (uint32_t q = 0; q < 8u; ++q) {
+            const uint32_t w4 = (q < 4u) ? sc2.x : sc2.y;
+            const uint32_t e = (w4 >> ((q & 3u) * 8u)) & 0xFFu;
+            const float ws = e8m0_to_f32(e);
+            const float s = ws * xsv;
+            out[i][j][q] = __builtin_fmaf(acc[i][q], s, out[i][j][q]);
+          }
+        }
+        if constexpr (NT >= 2u) {
+          if constexpr (MT == 1u) {
+            asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]) : "memory");
+          } else {
+            asm volatile("" : "+s"(seq_sgpr) : "v"(out[0][j]), "v"(out[1][j]) : "memory");
+          }
+        }
+      }
+    };
+
+    if (c_beg < c_end) {
+      if constexpr (!DIRECT_B) aff::lds_barrier();
+      PrefPsA pa[MT];
+      load_a_regs(c_beg, pa);
+      if constexpr (!DIRECT_B) stage_b(0u, c_beg);
+
+      float xs_cur[(DIRECT_B || kCacheXRow) ? NT : 1u];
+#pragma unroll 1
+      for (uint32_t c64 = c_beg; c64 < c_end; c64 += 64u) {
+        const uint32_t kb = c64 >> 7;
+        if constexpr (DIRECT_B) {
+          if ((c64 & 64u) == 0u) xs_cur[0] = live_t ? xs_row0[kb] : 0.0f;
+        } else if constexpr (kCacheXRow) {
+          if ((c64 & 64u) == 0u) {
+#pragma unroll
+            for (uint32_t j = 0; j < NT; ++j)
+              xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+          }
+        }
+        if constexpr (!DIRECT_B) aff::lds_barrier();
+        PrefPsA pa1[MT];
+        load_a_regs(c64 + 32u, pa1);
+        if constexpr (!DIRECT_B) stage_b(1u, c64 + 32u);
+        mma_step(0u, c64, kb, pa, xs_cur);
+        if constexpr (!DIRECT_B) aff::lds_barrier();
+        if (c64 + 64u < c_end) {
+          load_a_regs(c64 + 64u, pa);
+          if constexpr (!DIRECT_B) stage_b(0u, c64 + 64u);
+        }
+        mma_step(1u, c64 + 32u, kb, pa1, xs_cur);
       }
     }
-    if constexpr (!DIRECT_B) aff::lds_barrier();
-    PrefPsA pa1[MT];
-    load_a_regs(c64 + 32u, pa1);
-    if constexpr (!DIRECT_B) stage_b(1u, c64 + 32u);
-    mma_step(0u, c64, kb, pa, xs_cur);
-    if constexpr (!DIRECT_B) aff::lds_barrier();
-    if (c64 + 64u < cols) {
-      load_a_regs(c64 + 64u, pa);
-      if constexpr (!DIRECT_B) stage_b(0u, c64 + 64u);
+  }
+
+  if constexpr (SPLITK) {
+    const uint32_t nt_eff = (nt < splitk_stride_t) ? nt : splitk_stride_t;
+    const uint32_t r0 = m0 + wave * 16u + (lane >> 4) * 8u;
+    if (tok0 < nt_eff && r0 < rows) {
+      const size_t slice_elems = (size_t)splitk_stride_t * rows;
+      const size_t base = ((size_t)sk_mat * gridDim.y + blockIdx.y) * 4u * slice_elems +
+                          (size_t)sk * slice_elems + (size_t)tok0 * rows;
+      if (r0 + 8u <= rows && ((rows & 3u) == 0u)) {
+        *(AFF_GLOBAL float4*)(as_global_mut(splitk_partial) + base + r0 + 0u) =
+            make_float4(out[0][0][0], out[0][0][1], out[0][0][2], out[0][0][3]);
+        *(AFF_GLOBAL float4*)(as_global_mut(splitk_partial) + base + r0 + 4u) =
+            make_float4(out[0][0][4], out[0][0][5], out[0][0][6], out[0][0][7]);
+      } else {
+#pragma unroll
+        for (uint32_t q = 0u; q < 8u; ++q) {
+          if (r0 + q < rows) as_global_mut(splitk_partial)[base + r0 + q] = out[0][0][q];
+        }
+      }
     }
-    mma_step(1u, c64 + 32u, kb, pa1, xs_cur);
+    return;
   }
 
   expert_wmma_store_epilogue<NT, MT, false>(out, y, nullptr, wscale, m0, wave, lane, tok0, nt,
                                             rows, yld, y_bf16, y_slot_major);
 }
 
-template <uint32_t NT, uint32_t MT, bool BUF_V2 = false, bool DEINTERLEAVE = true>
+template <uint32_t NT, uint32_t MT, bool BUF_V2 = false, bool DEINTERLEAVE = true,
+          bool PS_V2 = true, bool LOWM_BCAST = false>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<NT, MT>()),
                                    (expert_gemm_mxfp4_ps_max_waves<NT, MT>()))))
@@ -1877,12 +2342,12 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
   constexpr uint32_t kBSz = NT * 16u * 32u;
   alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
   __shared__ uint32_t s_tok[NT * 16u];
-  expert_gemm_mxfp4_ps_wmma_body<NT, MT, BUF_V2, false, DEINTERLEAVE>(
+  expert_gemm_mxfp4_ps_wmma_body<NT, MT, BUF_V2, false, DEINTERLEAVE, PS_V2, LOWM_BCAST, false>(
       tiles, x8, xs, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
       s_b_all, s_tok);
 }
 
-template <uint32_t MT, bool BUF_V2 = false, bool DEINTERLEAVE = true>
+template <uint32_t MT, bool BUF_V2 = false, bool DEINTERLEAVE = true, bool PS_V2 = true>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<1u, MT>()),
                                    (expert_gemm_mxfp4_ps_max_waves<1u, MT>()))))
@@ -1893,9 +2358,23 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_direct_b_wmma_
     const ExpertTile* __restrict__ tiles2 = nullptr, uint32_t allow_cache_pooled = 0u,
     uint32_t z_outer = 0u) {
   // Zero LDS (0 B) and zero lds_barrier() calls for NT=1 decode.
-  expert_gemm_mxfp4_ps_wmma_body<1u, MT, BUF_V2, true, DEINTERLEAVE>(
+  expert_gemm_mxfp4_ps_wmma_body<1u, MT, BUF_V2, true, DEINTERLEAVE, PS_V2, false, false>(
       tiles, x8, xs, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
       nullptr, nullptr);
+}
+
+template <bool BUF_V2, bool DEINTERLEAVE, bool PS_V2>
+__global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_splitk_wmma_kernel(
+    const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
+    const float* __restrict__ xs, uint32_t rows, uint32_t cols,
+    const ExpertTile* __restrict__ tiles2, uint32_t allow_cache_pooled,
+    float* __restrict__ splitk_partial, uint32_t splitk_stride_t) {
+  constexpr uint32_t kBSz = 16u * 32u;
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[16u];
+  expert_gemm_mxfp4_ps_wmma_body<1u, 1u, BUF_V2, false, DEINTERLEAVE, PS_V2, true, true>(
+      tiles, x8, xs, 1.0f, rows, cols, 0, tiles2, allow_cache_pooled, 0u,
+      s_b_all, s_tok, splitk_partial, splitk_stride_t);
 }
 
 template <uint32_t NT, uint32_t MT, bool DIRECT_B>
@@ -2512,6 +2991,854 @@ __global__ __launch_bounds__(kSQThreads) void expert_swiglu_quant_dpp_kernel(
       }
     }
   }
+}
+
+// ---- Track 610B B3: Single-pass fused Gate + Up + SwiGLU + E4M3-requant kernels ---------------
+// Each 256-thread (8-wave) CTA owns kGUM = 128 output rows = exactly one 128-element E4M3 scale
+// block (1152 = 9 x 128). Both Gate and Up accumulators stay in registers; `s_b` (x8) and `s_lut`
+// (for Q2P875) are loaded once; SwiGLU + per-128-row amax + hardware E4M3 pack execute in-place
+// with `s_amax[8][16]` (512 B) aliased onto `s_b_all`, eliminating all `bg_`/`bu_` VRAM traffic.
+constexpr uint32_t kGUWaves = 8u;
+constexpr uint32_t kGUThreads = kGUWaves * kWave;
+constexpr uint32_t kGUM = kGUWaves * 16u;
+
+template <uint32_t NT, bool HasRscales>
+__device__ __forceinline__ void expert_gu_swiglu_q8_epilogue(
+    const wmma::f8v (&out_g)[NT], const wmma::f8v (&out_u)[NT],
+    const uint16_t* __restrict__ rscales_g, const uint16_t* __restrict__ rscales_u,
+    float wscale, float limit, const float* __restrict__ slot_w,
+    uint8_t* __restrict__ out_q8, float* __restrict__ out_scales,
+    uint32_t rows, uint32_t m0, uint32_t kb, uint32_t nkb, uint32_t slot_off_base,
+    uint32_t nt_sub, uint32_t wave, uint32_t lane, float* s_amax) {
+  const uint32_t fc = lane & 15u;
+  const uint32_t hlf = lane >> 4;
+  const uint32_t r0 = m0 + wave * 16u + hlf * 8u;
+
+  float rs_g[HasRscales ? 8u : 1u];
+  float rs_u[HasRscales ? 8u : 1u];
+  if constexpr (HasRscales) {
+#pragma unroll
+    for (uint32_t q = 0u; q < 8u; ++q) {
+      const uint32_t row = r0 + q;
+      rs_g[q] = rscales_g
+                    ? (bf16_to_f32_dev(aff::load_nt<true>(&as_global(rscales_g)[row])) * wscale)
+                    : wscale;
+      rs_u[q] = rscales_u
+                    ? (bf16_to_f32_dev(aff::load_nt<true>(&as_global(rscales_u)[row])) * wscale)
+                    : wscale;
+    }
+  }
+
+  // Ensure all waves finished reading `s_b_all` before aliasing `s_amax[8][16]` onto it.
+  aff::lds_barrier();
+
+#pragma unroll
+  for (uint32_t j = 0u; j < NT; ++j) {
+    const uint32_t t = j * 16u + fc;
+    const uint32_t slot = slot_off_base + t;
+    const bool live = (t < nt_sub);
+    float yv[8];
+    float m = 0.0f;
+    if (live) {
+      const float wv = slot_w ? as_global(slot_w)[slot] : 1.0f;
+#pragma unroll
+      for (uint32_t q = 0u; q < 8u; ++q) {
+        const float sg = HasRscales ? rs_g[q] : wscale;
+        const float su = HasRscales ? rs_u[q] : wscale;
+        float gv = out_g[j][q] * sg;
+        float uv = out_u[j][q] * su;
+        if (limit > 0.0f) {
+          gv = fminf(gv, limit);
+          uv = fminf(limit, fmaxf(-limit, uv));
+        }
+        const float v = (gv / (1.0f + expf(-gv))) * uv * wv;
+        yv[q] = v;
+        m = fmaxf(m, fabsf(v));
+      }
+    } else {
+#pragma unroll
+      for (uint32_t q = 0u; q < 8u; ++q) yv[q] = 0.0f;
+    }
+    m = fmaxf(m, aff::dpp_xor_lane<16u>(m));
+    if (j > 0u) aff::lds_barrier();
+    if (hlf == 0u) s_amax[wave * 16u + fc] = m;
+    aff::lds_barrier();
+    float mm = s_amax[0u * 16u + fc];
+#pragma unroll
+    for (uint32_t ww = 1u; ww < kGUWaves; ++ww) {
+      mm = fmaxf(mm, s_amax[ww * 16u + fc]);
+    }
+    const float sc = (mm > 0.0f) ? (mm * (1.0f / 448.0f)) : 1.0f;
+    if (live) {
+      if (wave == 0u && hlf == 0u) {
+        as_global_mut(out_scales)[(size_t)slot * nkb + kb] = sc;
+      }
+      const float inv = 1.0f / sc;
+      const uint32_t w0 = swiglu_pack4_fp8(yv[0], yv[1], yv[2], yv[3], inv);
+      const uint32_t w1 = swiglu_pack4_fp8(yv[4], yv[5], yv[6], yv[7], inv);
+      *(AFF_GLOBAL uint2*)(as_global_mut(out_q8) + (size_t)slot * rows + r0) = make_uint2(w0, w1);
+    }
+  }
+}
+
+__device__ __forceinline__ void expert_gu_splitk_store_partials(
+    const wmma::f8v& out_g, const wmma::f8v& out_u, float* __restrict__ partial,
+    uint32_t tile_idx, uint32_t kb, uint32_t nkb, uint32_t sk, uint32_t stride_t,
+    uint32_t nt_sub, uint32_t wave, uint32_t lane) {
+  const uint32_t fc = lane & 15u;
+  const uint32_t hlf = lane >> 4;
+  const uint32_t nt_eff = (nt_sub < stride_t) ? nt_sub : stride_t;
+  if (fc >= nt_eff) return;
+  const uint32_t r_local0 = wave * 16u + hlf * 8u;
+  const size_t slice_elems = (size_t)stride_t * 2u * 128u;
+  const size_t base = (((size_t)tile_idx * nkb + kb) * 4u + sk) * slice_elems;
+  const size_t goff = base + (size_t)(fc * 2u + 0u) * 128u + r_local0;
+  const size_t uoff = base + (size_t)(fc * 2u + 1u) * 128u + r_local0;
+  *(AFF_GLOBAL float4*)(as_global_mut(partial) + goff + 0u) =
+      make_float4(out_g[0], out_g[1], out_g[2], out_g[3]);
+  *(AFF_GLOBAL float4*)(as_global_mut(partial) + goff + 4u) =
+      make_float4(out_g[4], out_g[5], out_g[6], out_g[7]);
+  *(AFF_GLOBAL float4*)(as_global_mut(partial) + uoff + 0u) =
+      make_float4(out_u[0], out_u[1], out_u[2], out_u[3]);
+  *(AFF_GLOBAL float4*)(as_global_mut(partial) + uoff + 4u) =
+      make_float4(out_u[4], out_u[5], out_u[6], out_u[7]);
+}
+
+template <bool HasRscales>
+__global__ __launch_bounds__(128) void expert_gu_splitk_swiglu_q8_reduce_kernel(
+    const float* __restrict__ partial, const ExpertTile* __restrict__ tiles_gate,
+    const ExpertTile* __restrict__ tiles_up, const uint32_t* __restrict__ tok_base,
+    const float* __restrict__ slot_w, uint8_t* __restrict__ out_q8,
+    float* __restrict__ out_scales, uint32_t rows, uint32_t stride_t,
+    float wscale, float limit) {
+  __shared__ float s_wmax[4];
+  const uint32_t kb = blockIdx.x;
+  const uint32_t tile_idx = blockIdx.y;
+  const uint32_t r_local = threadIdx.x;
+  const uint32_t wave = r_local >> 5;
+  const uint32_t lane = r_local & 31u;
+  const uint32_t m0 = kb * 128u;
+  const uint32_t row = m0 + r_local;
+  const uint32_t nkb = rows >> 7;
+
+  const ExpertTile tile_g = tiles_gate[tile_idx];
+  const uint32_t nt = tile_g.nt;
+  if (!nt) return;
+  const ExpertTile tile_u = tiles_up[tile_idx];
+  const uint32_t nt_eff = (nt < stride_t) ? nt : stride_t;
+  const uint32_t slot_off = (tok_base && tile_g.tok) ? (uint32_t)(tile_g.tok - tok_base) : 0u;
+
+  float rs_g = wscale;
+  float rs_u = wscale;
+  if constexpr (HasRscales) {
+    if (tile_g.rscales) {
+      rs_g = bf16_to_f32_dev(aff::load_nt<true>(&as_global(tile_g.rscales)[row])) * wscale;
+    }
+    if (tile_u.rscales) {
+      rs_u = bf16_to_f32_dev(aff::load_nt<true>(&as_global(tile_u.rscales)[row])) * wscale;
+    }
+  }
+
+  const size_t slice_elems = (size_t)stride_t * 2u * 128u;
+  const size_t blk_base = ((size_t)tile_idx * nkb + kb) * 4u * slice_elems;
+  const AFF_GLOBAL float* const p0 = as_global(partial) + blk_base + 0u * slice_elems + r_local;
+  const AFF_GLOBAL float* const p1 = as_global(partial) + blk_base + 1u * slice_elems + r_local;
+  const AFF_GLOBAL float* const p2 = as_global(partial) + blk_base + 2u * slice_elems + r_local;
+  const AFF_GLOBAL float* const p3 = as_global(partial) + blk_base + 3u * slice_elems + r_local;
+
+  for (uint32_t t = 0u; t < nt_eff; ++t) {
+    const uint32_t slot = slot_off + t;
+    const float wv = slot_w ? as_global(slot_w)[slot] : 1.0f;
+    const size_t goff = (size_t)(t * 2u + 0u) * 128u;
+    const size_t uoff = (size_t)(t * 2u + 1u) * 128u;
+    const float sg = ((p0[goff] + p1[goff]) + p2[goff]) + p3[goff];
+    const float su = ((p0[uoff] + p1[uoff]) + p2[uoff]) + p3[uoff];
+    float gv = sg * rs_g;
+    float uv = su * rs_u;
+    if (limit > 0.0f) {
+      gv = fminf(gv, limit);
+      uv = fminf(limit, fmaxf(-limit, uv));
+    }
+    const float v = (gv / (1.0f + expf(-gv))) * uv * wv;
+
+    const float m = aff::wave_reduce_max_dpp(fabsf(v));
+    if (lane == 0u) s_wmax[wave] = m;
+    aff::lds_barrier();
+    const float mm = fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+    const float sc = (mm > 0.0f) ? (mm * (1.0f / 448.0f)) : 1.0f;
+    if (r_local == 0u) {
+      as_global_mut(out_scales)[(size_t)slot * nkb + kb] = sc;
+    }
+    const float inv = 1.0f / sc;
+    const float c = fminf(fmaxf(v * inv, -448.0f), 448.0f);
+    const uint32_t q = (uint32_t)__builtin_amdgcn_cvt_pk_fp8_f32(c, 0.0f, 0, false) & 0xffu;
+    const uint32_t q1 = aff::dpp_xor_lane<1u>(q);
+    const uint32_t pair = ((lane & 1u) == 0u) ? (q | (q1 << 8)) : 0u;
+    const uint32_t p2v = aff::dpp_xor_lane<2u>(pair);
+    const uint32_t quad = pair | (p2v << 16);
+    if ((lane & 3u) == 0u) {
+      *(AFF_GLOBAL uint32_t*)(as_global_mut(out_q8) + (size_t)slot * rows + m0 + r_local) = quad;
+    }
+    if (t + 1u < nt_eff) aff::lds_barrier();
+  }
+}
+
+template <uint32_t NT, bool BUF_V2, bool DEINTERLEAVE, bool LOWM_BCAST, bool SPLITK>
+__global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_mxfp4_ps_kernel(
+    const ExpertTile* __restrict__ tiles_gate, const ExpertTile* __restrict__ tiles_up,
+    const uint8_t* __restrict__ x8, const float* __restrict__ xs,
+    const uint32_t* __restrict__ tok_base, const float* __restrict__ slot_w,
+    uint8_t* __restrict__ out_q8, float* __restrict__ out_scales,
+    uint32_t rows, uint32_t cols, float wscale, float limit,
+    uint32_t allow_cache_pooled, float* __restrict__ splitk_partial = nullptr,
+    uint32_t splitk_stride_t = 0u) {
+  static_assert(NT == 1u || NT == 2u || NT == 4u, "Fused GU MXFP4 PS supports NT in {1,2,4}");
+  static_assert(!LOWM_BCAST || NT == 1u, "Fused GU LOWM_BCAST requires NT == 1");
+  static_assert(!SPLITK || NT == 1u, "Fused GU SPLITK requires NT == 1");
+
+  constexpr uint32_t kBSz = NT * 16u * 32u;
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[NT * 16u];
+
+  const ExpertTile tile_g = tiles_gate[blockIdx.y];
+  const uint32_t tok_start = (!SPLITK && NT == 4u) ? (blockIdx.z * 64u) : 0u;
+  if (tok_start >= tile_g.nt || !rows || !cols) return;
+  const ExpertTile tile_u = tiles_up[blockIdx.y];
+
+  const uint32_t rem_nt = tile_g.nt - tok_start;
+  const uint32_t nt_sub = (rem_nt < NT * 16u) ? rem_nt : (NT * 16u);
+  const uint32_t slot_off_base =
+      ((tok_base && tile_g.tok) ? (uint32_t)(tile_g.tok - tok_base) : 0u) + tok_start;
+  const uint32_t* const tok_sub = tile_g.tok ? (tile_g.tok + tok_start) : nullptr;
+  const bool cache_pooled =
+      (allow_cache_pooled != 0u) && ((tile_g.ld & 0x80000000u) != 0u);
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & (kWave - 1u);
+  const uint32_t wave = tid >> 5;
+  const uint32_t kb_row = blockIdx.x;
+  const uint32_t m0 = kb_row * kGUM;
+  const uint32_t nkb = rows >> 7;
+  const uint32_t rt_cnt = rows >> 4;
+  const uint32_t wave_rt = wave_uniform((m0 >> 4) + wave);
+  const uint32_t sc_cols = (cols + 127u) >> 7;
+  const uint32_t tok0 = wmma::frag_c(lane);
+
+  constexpr bool kCanLowM = LOWM_BCAST && (NT == 1u);
+  const bool use_lowm = kCanLowM && (nt_sub <= 2u);
+
+  if (!use_lowm) {
+    for (uint32_t sn = tid; sn < NT * 16u; sn += kGUThreads) {
+      s_tok[sn] = (sn < nt_sub) ? (tok_sub ? as_global(tok_sub)[sn] : (tok_start + sn)) : 0u;
+    }
+  }
+
+  wmma::f8v out_g[NT], out_u[NT];
+#pragma unroll
+  for (uint32_t j = 0u; j < NT; ++j) {
+    out_g[j] = wmma::acc_zero();
+    out_u[j] = wmma::acc_zero();
+  }
+
+  uint32_t xrow_off[NT];
+  if (!use_lowm) {
+#pragma unroll
+    for (uint32_t j = 0u; j < NT; ++j) {
+      const uint32_t t = tok0 + j * 16u;
+      xrow_off[j] =
+          (t < nt_sub) ? (tok_sub ? as_global(tok_sub)[t] : (tok_start + t)) * sc_cols : 0u;
+    }
+  }
+
+  const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
+  const uint8_t* const data_g = tile_g.data;
+  const uint8_t* const data_u = tile_u.data;
+  const AFF_CONST uint8_t* const fields_g = as_const((const uint8_t*)uniform_ptr(tile_g.fields));
+  const AFF_CONST uint8_t* const fields_u = as_const((const uint8_t*)uniform_ptr(tile_u.fields));
+  const aff::gfx12_rsrc_t rsrc_dg = aff::make_gfx12_rsrc(data_g);
+  const aff::gfx12_rsrc_t rsrc_du = aff::make_gfx12_rsrc(data_u);
+
+  uint32_t c_beg = 0u, c_end = cols;
+  [[maybe_unused]] const uint32_t sk = SPLITK ? blockIdx.z : 0u;
+  if constexpr (SPLITK) {
+    splitk_col_range(cols, sk, c_beg, c_end);
+  }
+
+  struct PrefGuMx {
+    uint2 dg;
+    uint2 du;
+  };
+
+  auto load_gu_mode = [&](uint32_t c32, PrefGuMx& p, auto cache_tag) {
+    constexpr bool kCachePooled = decltype(cache_tag)::value;
+    constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+    const uint32_t g = wave_uniform(c32 >> 6);
+    const uint32_t h32 = wave_uniform((c32 >> 5) & 1u);
+    if (wave_rt < rt_cnt) {
+      const size_t blk = ((size_t)g * rt_cnt + wave_rt) * 2u + h32;
+      if constexpr (BUF_V2) {
+        const uint32_t doff = (uint32_t)(blk * 256u + (size_t)lane * 8u);
+        p.dg = aff::buf_load_u32x2<kThData>(rsrc_dg, doff);
+        p.du = aff::buf_load_u32x2<kThData>(rsrc_du, doff);
+      } else {
+        const size_t doff = blk * 256u + (size_t)lane * 8u;
+        p.dg = aff::load_uint2_nt<!kCachePooled>(as_global(data_g + doff));
+        p.du = aff::load_uint2_nt<!kCachePooled>(as_global(data_u + doff));
+      }
+    } else {
+      p.dg = make_uint2(0u, 0u);
+      p.du = make_uint2(0u, 0u);
+    }
+  };
+  auto load_gu = [&](uint32_t c32, PrefGuMx& p) {
+    if (cp_u) load_gu_mode(c32, p, std::true_type{});
+    else      load_gu_mode(c32, p, std::false_type{});
+  };
+
+  auto stage_b = [&](uint32_t buf, uint32_t c32) {
+    uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kGUThreads) {
+      const uint32_t sn = idx >> 1;
+      const uint32_t sk_off = (idx & 1u) * 16u;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u);
+      if (sn < nt_sub) {
+        const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c32 + sk_off);
+        v = *(const AFF_GLOBAL uint4*)p;
+      }
+      *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk_off + 0u)) = make_uint2(v.x, v.y);
+      *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk_off + 8u)) = make_uint2(v.z, v.w);
+    }
+  };
+
+  const wmma::f8v zero8 = wmma::acc_zero();
+  auto run_one_mat = [&](const uint2& d_w, const aff::aff_u32x4& sc4,
+                         wmma::f8v (&out_m)[NT], const uint8_t* s_b,
+                         const float (&xs_cur)[NT], bool lowm_mode,
+                         const wmma::i2v (&bf_lowm)[kCanLowM ? 2u : 1u]) {
+    const bool hi_half = (lane >= 16u);
+    const uint32_t sc_lo = hi_half ? sc4[2] : sc4[0];
+    const uint32_t sc_hi = hi_half ? sc4[3] : sc4[1];
+    float ws[8];
+#pragma unroll
+    for (uint32_t q = 0u; q < 8u; ++q) {
+      const uint32_t sh = (q & 3u) * 8u;
+      const uint32_t e = (((q < 4u) ? sc_lo : sc_hi) >> sh) & 0xFFu;
+      ws[q] = e8m0_to_f32(e);
+    }
+    wmma::i2v af[2];
+    uint32_t q0, q1;
+    if constexpr (DEINTERLEAVE) {
+      mxfp4_unpack_8_deinterleaved(d_w.x, q0, q1);
+      af[0][0] = (int)q0; af[0][1] = (int)q1;
+      mxfp4_unpack_8_deinterleaved(d_w.y, q0, q1);
+      af[1][0] = (int)q0; af[1][1] = (int)q1;
+    } else {
+      mxfp4_unpack_8(d_w.x, q0, q1);
+      af[0][0] = (int)q0; af[0][1] = (int)q1;
+      mxfp4_unpack_8(d_w.y, q0, q1);
+      af[1][0] = (int)q0; af[1][1] = (int)q1;
+    }
+    [[maybe_unused]] uint32_t seq_sgpr = 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < NT; ++j) {
+      const float xsv = xs_cur[j];
+      wmma::f8v acc;
+#pragma unroll
+      for (uint32_t kk = 0u; kk < 2u; ++kk) {
+        wmma::i2v bf;
+        if constexpr (kCanLowM) {
+          bf = lowm_mode ? bf_lowm[kk] : load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
+        } else {
+          bf = load_efrag_mx_sb(s_b, j * 16u, kk * 16u, lane);
+        }
+        acc = wmma::mma_fp8(af[kk], bf, kk == 0u ? zero8 : acc);
+      }
+#pragma unroll
+      for (uint32_t q = 0u; q < 8u; ++q) {
+        out_m[j][q] = __builtin_fmaf(acc[q], ws[q] * xsv, out_m[j][q]);
+      }
+      if constexpr (NT >= 2u) {
+        asm volatile("" : "+s"(seq_sgpr) : "v"(out_m[j]) : "memory");
+      }
+    }
+  };
+
+  const bool live_lowm = (tok0 < nt_sub);
+  const uint32_t k0_half = wmma::frag_k0(lane);
+  auto mma_gu_step = [&](uint32_t buf, uint32_t c32, const PrefGuMx& p,
+                         const float (&xs_cur)[NT], bool lowm_mode,
+                         [[maybe_unused]] const AFF_GLOBAL uint8_t* x8_lowm) {
+    wmma::i2v bf_lowm[kCanLowM ? 2u : 1u];
+    if constexpr (kCanLowM) {
+      if (lowm_mode) {
+        if (live_lowm) {
+          const aff::aff_u32x2 v0 =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_lowm + c32 + k0_half);
+          const aff::aff_u32x2 v1 =
+              *(const AFF_GLOBAL aff::aff_u32x2*)(x8_lowm + c32 + 16u + k0_half);
+          bf_lowm[0][0] = (int)v0[0]; bf_lowm[0][1] = (int)v0[1];
+          bf_lowm[1][0] = (int)v1[0]; bf_lowm[1][1] = (int)v1[1];
+        } else {
+          bf_lowm[0][0] = 0; bf_lowm[0][1] = 0;
+          bf_lowm[1][0] = 0; bf_lowm[1][1] = 0;
+        }
+      }
+    }
+    const uint32_t g = wave_uniform(c32 >> 6);
+    const uint32_t h32 = wave_uniform((c32 >> 5) & 1u);
+    const size_t blk = ((size_t)g * rt_cnt + wave_rt) * 2u + h32;
+    const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    const aff::aff_u32x4 scg = (wave_rt < rt_cnt)
+        ? *(const AFF_CONST aff::aff_u32x4*)(fields_g + blk * 16u)
+        : aff::aff_u32x4{0u, 0u, 0u, 0u};
+    run_one_mat(p.dg, scg, out_g, s_b, xs_cur, lowm_mode, bf_lowm);
+    const aff::aff_u32x4 scu = (wave_rt < rt_cnt)
+        ? *(const AFF_CONST aff::aff_u32x4*)(fields_u + blk * 16u)
+        : aff::aff_u32x4{0u, 0u, 0u, 0u};
+    run_one_mat(p.du, scu, out_u, s_b, xs_cur, lowm_mode, bf_lowm);
+  };
+
+  if (c_beg < c_end) {
+    if constexpr (kCanLowM) {
+      if (use_lowm) {
+        // GL2-coherent per-lane global loads on active token lanes (tok0 < nt_sub <= 2).
+        const uint32_t lowm_tid =
+            live_lowm ? (tok_sub ? as_global(tok_sub)[tok0] : (tok_start + tok0)) : 0u;
+        const AFF_GLOBAL uint8_t* const x8_lowm = as_global(x8) + (size_t)lowm_tid * cols;
+        const AFF_GLOBAL float* const xs_lowm = as_global(xs) + (size_t)lowm_tid * sc_cols;
+        PrefGuMx pa0{};
+        load_gu(c_beg, pa0);
+        float xs_cur[NT];
+#pragma unroll 1
+        for (uint32_t c64 = c_beg; c64 < c_end; c64 += 64u) {
+          const uint32_t kb = c64 >> 7;
+          if ((c64 & 64u) == 0u) {
+            xs_cur[0] = live_lowm ? xs_lowm[kb] : 0.0f;
+          }
+          PrefGuMx pa1{};
+          load_gu(c64 + 32u, pa1);
+          mma_gu_step(0u, c64, pa0, xs_cur, true, x8_lowm);
+          if (c64 + 64u < c_end) load_gu(c64 + 64u, pa0);
+          mma_gu_step(1u, c64 + 32u, pa1, xs_cur, true, x8_lowm);
+        }
+      }
+    }
+    if (!use_lowm) {
+      aff::lds_barrier();
+      PrefGuMx pa0{};
+      load_gu(c_beg, pa0);
+      stage_b(0u, c_beg);
+      float xs_cur[NT];
+#pragma unroll 1
+      for (uint32_t c64 = c_beg; c64 < c_end; c64 += 64u) {
+        const uint32_t kb = c64 >> 7;
+        if ((c64 & 64u) == 0u) {
+#pragma unroll
+          for (uint32_t j = 0u; j < NT; ++j)
+            xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+        }
+        aff::lds_barrier();
+        PrefGuMx pa1{};
+        load_gu(c64 + 32u, pa1);
+        stage_b(1u, c64 + 32u);
+        mma_gu_step(0u, c64, pa0, xs_cur, false, nullptr);
+        aff::lds_barrier();
+        if (c64 + 64u < c_end) {
+          load_gu(c64 + 64u, pa0);
+          stage_b(0u, c64 + 64u);
+        }
+        mma_gu_step(1u, c64 + 32u, pa1, xs_cur, false, nullptr);
+      }
+    }
+  }
+
+  if constexpr (SPLITK) {
+    expert_gu_splitk_store_partials(out_g[0], out_u[0], splitk_partial, blockIdx.y, kb_row, nkb,
+                                    sk, splitk_stride_t, nt_sub, wave, lane);
+    return;
+  }
+
+  expert_gu_swiglu_q8_epilogue<NT, false>(
+      out_g, out_u, nullptr, nullptr, wscale, limit, slot_w, out_q8, out_scales,
+      rows, m0, kb_row, nkb, slot_off_base, nt_sub, wave, lane,
+      reinterpret_cast<float*>(s_b_all));
+}
+
+template <uint32_t NT>
+constexpr int expert_gu_q2_min_waves() {
+  if constexpr (NT == 1u) return 12;
+  if constexpr (NT == 2u) return 10;
+  return 8;
+}
+
+template <uint32_t NT>
+constexpr int expert_gu_q2_max_waves() {
+  if constexpr (NT == 1u) return 16;
+  if constexpr (NT == 2u) return 12;
+  return 10;
+}
+
+template <uint32_t NT, bool BUF_V2, bool HALFTR_DEDUP, bool LOWM_BCAST, bool SPLITK>
+#ifdef __HIP_DEVICE_COMPILE__
+__attribute__((amdgpu_waves_per_eu((expert_gu_q2_min_waves<NT>()),
+                                   (expert_gu_q2_max_waves<NT>()))))
+#endif
+__global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_q2_kernel(
+    const ExpertTile* __restrict__ tiles_gate, const ExpertTile* __restrict__ tiles_up,
+    const uint8_t* __restrict__ x8, const float* __restrict__ xs, const float* __restrict__ cb,
+    const uint32_t* __restrict__ tok_base, const float* __restrict__ slot_w,
+    uint8_t* __restrict__ out_q8, float* __restrict__ out_scales,
+    uint32_t rows, uint32_t cols, float wscale, float limit,
+    uint32_t allow_cache_pooled, float* __restrict__ splitk_partial = nullptr,
+    uint32_t splitk_stride_t = 0u) {
+  static_assert(NT == 1u || NT == 2u || NT == 4u, "Fused GU Q2 supports NT in {1,2,4}");
+  static_assert(!LOWM_BCAST || NT == 1u, "Fused GU Q2 LOWM_BCAST requires NT == 1");
+  static_assert(!SPLITK || NT == 1u, "Fused GU Q2 SPLITK requires NT == 1");
+
+  constexpr uint32_t kLutW = fmt_variants(kFmtQuad2S) * 1024u;  // 2048 dwords = 8 KiB
+  constexpr uint32_t kASz = kGUM * kEMxPitch;                   // 128 * 64 = 8 KiB (wave-private)
+  constexpr uint32_t kBSz = NT * 16u * kEMxPitch;
+  __shared__ uint32_t s_lut[kLutW];
+  alignas(16) __shared__ uint8_t s_a[kASz];
+  alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
+  __shared__ uint32_t s_tok[NT * 16u];
+
+  const ExpertTile tile_g = tiles_gate[blockIdx.y];
+  const uint32_t tok_start = (!SPLITK && NT == 4u) ? (blockIdx.z * 64u) : 0u;
+  if (tok_start >= tile_g.nt || !rows || !cols) return;
+  const ExpertTile tile_u = tiles_up[blockIdx.y];
+
+  const uint32_t rem_nt = tile_g.nt - tok_start;
+  const uint32_t nt_sub = (rem_nt < NT * 16u) ? rem_nt : (NT * 16u);
+  const uint32_t slot_off_base =
+      ((tok_base && tile_g.tok) ? (uint32_t)(tile_g.tok - tok_base) : 0u) + tok_start;
+  const uint32_t* const tok_sub = tile_g.tok ? (tile_g.tok + tok_start) : nullptr;
+  const bool cache_pooled =
+      (allow_cache_pooled != 0u) && ((tile_g.ld & 0x80000000u) != 0u);
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & (kWave - 1u);
+  const uint32_t wave = tid >> 5;
+  const uint32_t sm = tid >> 1;             // 0..127: wave * 16 + (lane >> 1), wave-private!
+  const uint32_t sblk = (tid & 1u) * 2u;    // 0 or 2 (2 blocks of 16 cols per thread)
+  const uint32_t kb_row = blockIdx.x;
+  const uint32_t m0 = kb_row * kGUM;
+  const uint32_t nkb = rows >> 7;
+  const uint32_t sc_cols = cols >> 7;
+  const uint32_t tok0 = wmma::frag_c(lane);
+
+  {
+    const auto* cb4 = (const AFF_GLOBAL uint32_t*)cb;
+    for (uint32_t e = tid; e < kLutW; e += kGUThreads) s_lut[e] = cb4[e];
+  }
+
+  constexpr bool kCanLowM = LOWM_BCAST && (NT == 1u);
+  const bool use_lowm = kCanLowM && (nt_sub <= 2u);
+
+  if (!use_lowm) {
+    for (uint32_t sn = tid; sn < NT * 16u; sn += kGUThreads) {
+      s_tok[sn] = (sn < nt_sub) ? (tok_sub ? as_global(tok_sub)[sn] : (tok_start + sn)) : 0u;
+    }
+  }
+
+  wmma::f8v out_g[NT], out_u[NT];
+#pragma unroll
+  for (uint32_t j = 0u; j < NT; ++j) {
+    out_g[j] = wmma::acc_zero();
+    out_u[j] = wmma::acc_zero();
+  }
+
+  const AFF_GLOBAL float* xrow[NT];
+  if (!use_lowm) {
+#pragma unroll
+    for (uint32_t j = 0u; j < NT; ++j) {
+      const uint32_t t = tok0 + j * 16u;
+      xrow[j] = as_global(xs) +
+                (t < nt_sub ? (size_t)(tok_sub ? as_global(tok_sub)[t] : (tok_start + t)) * sc_cols
+                            : (size_t)0);
+    }
+  }
+
+  const bool cp_u = wave_uniform(cache_pooled ? 1u : 0u) != 0u;
+  const uint8_t* const data_g = tile_g.data;
+  const uint8_t* const fields_g = tile_g.fields;
+  const uint8_t* const data_u = tile_u.data;
+  const uint8_t* const fields_u = tile_u.fields;
+  const aff::gfx12_rsrc_t rsrc_dg = aff::make_gfx12_rsrc(data_g);
+  const aff::gfx12_rsrc_t rsrc_fg = aff::make_gfx12_rsrc(fields_g);
+  const aff::gfx12_rsrc_t rsrc_du = aff::make_gfx12_rsrc(data_u);
+  const aff::gfx12_rsrc_t rsrc_fu = aff::make_gfx12_rsrc(fields_u);
+
+  uint32_t c_beg = 0u, c_end = cols;
+  [[maybe_unused]] const uint32_t sk = SPLITK ? blockIdx.z : 0u;
+  if constexpr (SPLITK) {
+    splitk_col_range(cols, sk, c_beg, c_end);
+  }
+
+  using u16_ua = uint16_t __attribute__((aligned(1)));
+  struct PrefGuQ2 {
+    uint32_t w0, w1, w2, f01, f2;
+  };
+
+  auto load_q2_mode = [&](uint32_t c0, const uint8_t* data_m, const uint8_t* fields_m,
+                          const aff::gfx12_rsrc_t& rsrc_d, const aff::gfx12_rsrc_t& rsrc_f,
+                          auto cache_tag) -> PrefGuQ2 {
+    constexpr bool kCachePooled = decltype(cache_tag)::value;
+    constexpr int kThData = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNt;
+    constexpr int kThFields = kCachePooled ? aff::kGfx12ThRt : aff::kGfx12ThNtHt;
+    auto ld_w = [&](const auto* ptr) {
+      if constexpr (kCachePooled) return *ptr;
+      else return __builtin_nontemporal_load(ptr);
+    };
+    PrefGuQ2 p{};
+    const uint32_t row = m0 + sm;
+    if (row < rows) {
+      const size_t g = (size_t)(c0 / kEK) * rows + row;
+      if constexpr (HALFTR_DEDUP) {
+        if (sblk == 0u) {
+          if constexpr (BUF_V2) {
+            const uint32_t goff = (uint32_t)(g * 20u);
+            const uint3 w3 = aff::buf_load_u32x3<kThData>(rsrc_d, goff);
+            p.w0 = w3.x; p.w1 = w3.y; p.w2 = w3.z;
+            const uint32_t foff = (uint32_t)(g * 3u);
+            const uint32_t f0 = aff::buf_load_u8<kThFields>(rsrc_f, foff);
+            const uint32_t f1 = aff::buf_load_u8<kThFields>(rsrc_f, foff + 1u);
+            p.f01 = f0 | (f1 << 8);
+            p.f2  = aff::buf_load_u8<kThFields>(rsrc_f, foff + 2u);
+          } else {
+            const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data_m + g * 20u);
+            p.w0 = ld_w(&g32[0]); p.w1 = ld_w(&g32[1]); p.w2 = ld_w(&g32[2]);
+            const AFF_GLOBAL uint8_t* fp0 = as_global(fields_m + g * 3u);
+            p.f01 = (uint32_t)ld_w((const AFF_GLOBAL u16_ua*)fp0);
+            p.f2  = (uint32_t)ld_w(&fp0[2]);
+          }
+        } else {
+          if constexpr (BUF_V2) {
+            const uint32_t goff = (uint32_t)(g * 20u + 12u);
+            const uint2 w2 = aff::buf_load_u32x2<kThData>(rsrc_d, goff);
+            p.w1 = w2.x; p.w2 = w2.y;
+          } else {
+            const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data_m + g * 20u);
+            p.w1 = ld_w(&g32[3]); p.w2 = ld_w(&g32[4]);
+          }
+        }
+      } else {
+        if constexpr (BUF_V2) {
+          const uint32_t goff = (uint32_t)(g * 20u + (sblk ? 8u : 0u));
+          const uint3 w3 = aff::buf_load_u32x3<kThData>(rsrc_d, goff);
+          p.w0 = w3.x; p.w1 = w3.y; p.w2 = w3.z;
+          if (sblk == 0u) {
+            const uint32_t foff = (uint32_t)(g * 3u);
+            const uint32_t f0 = aff::buf_load_u8<kThFields>(rsrc_f, foff);
+            const uint32_t f1 = aff::buf_load_u8<kThFields>(rsrc_f, foff + 1u);
+            p.f01 = f0 | (f1 << 8);
+            p.f2  = aff::buf_load_u8<kThFields>(rsrc_f, foff + 2u);
+          }
+        } else {
+          const auto* g32 = (const AFF_GLOBAL uint32_t*)as_global(data_m + g * 20u);
+          const auto* gp = g32 + (sblk ? 2u : 0u);
+          p.w0 = ld_w(&gp[0]); p.w1 = ld_w(&gp[1]); p.w2 = ld_w(&gp[2]);
+          if (sblk == 0u) {
+            const AFF_GLOBAL uint8_t* fp0 = as_global(fields_m + g * 3u);
+            p.f01 = (uint32_t)ld_w((const AFF_GLOBAL u16_ua*)fp0);
+            p.f2  = (uint32_t)ld_w(&fp0[2]);
+          }
+        }
+      }
+    }
+    return p;
+  };
+  auto load_q2_g = [&](uint32_t c0) -> PrefGuQ2 {
+    if (cp_u) return load_q2_mode(c0, data_g, fields_g, rsrc_dg, rsrc_fg, std::true_type{});
+    return load_q2_mode(c0, data_g, fields_g, rsrc_dg, rsrc_fg, std::false_type{});
+  };
+  auto load_q2_u = [&](uint32_t c0) -> PrefGuQ2 {
+    if (cp_u) return load_q2_mode(c0, data_u, fields_u, rsrc_du, rsrc_fu, std::true_type{});
+    return load_q2_mode(c0, data_u, fields_u, rsrc_du, rsrc_fu, std::false_type{});
+  };
+
+  auto decode_store_a = [&](const PrefGuQ2& p) {
+    uint32_t w0 = p.w0;
+    uint32_t f24 = p.f01 | (p.f2 << 16);
+    if constexpr (HALFTR_DEDUP) {
+      const uint32_t w0_partner = aff::dpp_xor_lane<1u>(p.w2);
+      if (sblk != 0u) w0 = w0_partner;
+    }
+    const uint32_t f24_partner = aff::dpp_xor_lane<1u>(f24);
+    if (sblk != 0u) f24 = f24_partner;
+    const uint32_t w1 = p.w1, w2 = p.w2;
+    const uint32_t fsh0 = sblk * 6u;
+    const bool live_row = (m0 + sm < rows);
+#pragma unroll
+    for (uint32_t bb = 0u; bb < 2u; ++bb) {
+      uint32_t q0 = 0u, q1 = 0u, q2 = 0u, q3 = 0u;
+      if (live_row) {
+        const uint32_t field = (f24 >> (fsh0 + bb * 6u)) & 63u;
+        uint64_t win;
+        if (sblk == 0u) {
+          win = (bb == 0u) ? ((uint64_t)w0 | ((uint64_t)(w1 & 0xFFu) << 32))
+                           : ((uint64_t)(w1 >> 8) | ((uint64_t)(w2 & 0xFFFFu) << 24));
+        } else {
+          win = (bb == 0u) ? ((uint64_t)(w0 >> 16) | ((uint64_t)(w1 & 0xFFFFFFu) << 16))
+                           : ((uint64_t)(w1 >> 24) | ((uint64_t)w2 << 8));
+        }
+        const uint32_t add = (field & 7u) * 0x08080808u;
+        const uint32_t* tab = s_lut + ((field >> 5) & 1u) * 1024u;
+        const uint32_t neg = (field & 8u) * 0x10101010u;
+        const uint32_t rsh = (field & 16u) ? 16u : 0u;
+        auto dec1 = [&](uint32_t idx) -> uint32_t {
+          uint32_t q = (tab[(uint32_t)((win >> (10u * idx)) & 1023u)] + add) ^ neg;
+          return __builtin_amdgcn_alignbit(q, q, rsh);
+        };
+        q0 = dec1(0u); q1 = dec1(1u); q2 = dec1(2u); q3 = dec1(3u);
+      }
+      const uint32_t k0 = sblk * 16u + bb * 16u;
+      *(uint2*)(s_a + mxfp4_lds_off(sm, k0))      = make_uint2(q0, q1);
+      *(uint2*)(s_a + mxfp4_lds_off(sm, k0 + 8u)) = make_uint2(q2, q3);
+    }
+  };
+
+  auto stage_b = [&](uint32_t buf, uint32_t c0) {
+    uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kGUThreads) {
+      const uint32_t sn = idx >> 1;
+      const uint32_t sk_off = (idx & 1u) * 32u;
+      const bool live = sn < nt_sub && c0 + sk_off + 32u <= cols;
+      uint4 v = make_uint4(0u, 0u, 0u, 0u), w = make_uint4(0u, 0u, 0u, 0u);
+      if (live) {
+        const auto* p = as_global(x8 + (size_t)s_tok[sn] * cols + c0 + sk_off);
+        v = *(const AFF_GLOBAL uint4*)p;
+        w = *(const AFF_GLOBAL uint4*)(p + 16u);
+      }
+      const uint2 gr[4] = {make_uint2(v.x, v.y), make_uint2(v.z, v.w),
+                           make_uint2(w.x, w.y), make_uint2(w.z, w.w)};
+#pragma unroll
+      for (uint32_t g = 0u; g < 4u; ++g) {
+        const uint32_t k = sk_off + g * 8u;
+        *(uint2*)(s_b + mxfp4_lds_off(sn, k)) = gr[g];
+      }
+    }
+  };
+
+  const wmma::f8v zero8 = wmma::acc_zero();
+  auto mma_one_q2_sb = [&](uint32_t buf, wmma::f8v (&out_m)[NT], const float (&xs_cur)[NT]) {
+    const uint8_t* const s_b = s_b_all + (size_t)buf * kBSz;
+    [[maybe_unused]] uint32_t seq_sgpr = 0u;
+#pragma unroll
+    for (uint32_t j = 0u; j < NT; ++j) {
+      wmma::f8v acc;
+#pragma unroll
+      for (uint32_t ksi = 0u; ksi < 4u; ++ksi) {
+        const uint32_t ks = ksi * wmma::kK;
+        const wmma::i2v af = load_efrag_mx(s_a, wave * 16u, ks, lane);
+        const wmma::i2v bf = load_efrag_mx(s_b, j * 16u, ks, lane);
+        acc = wmma::mma_fp8(af, bf, ksi == 0u ? zero8 : acc);
+      }
+      const float s = xs_cur[j];
+#pragma unroll
+      for (uint32_t q = 0u; q < 8u; ++q) {
+        out_m[j][q] = __builtin_fmaf(acc[q], s, out_m[j][q]);
+      }
+      if constexpr (NT >= 2u) {
+        asm volatile("" : "+s"(seq_sgpr) : "v"(out_m[j]) : "memory");
+      }
+    }
+  };
+
+  // Single barrier covers s_lut (and s_tok when !use_lowm).
+  aff::lds_barrier();
+
+  if (c_beg < c_end) {
+    PrefGuQ2 pg = load_q2_g(c_beg);
+    if (!use_lowm) stage_b(0u, c_beg);
+
+    if constexpr (kCanLowM) {
+      if (use_lowm) {
+        // GL2-coherent per-lane global loads on active token lanes (tok0 < nt_sub <= 2).
+        const bool live_lowm = (tok0 < nt_sub);
+        const uint32_t k0_half = wmma::frag_k0(lane);
+        const uint32_t lowm_tid =
+            live_lowm ? (tok_sub ? as_global(tok_sub)[tok0] : (tok_start + tok0)) : 0u;
+        const AFF_GLOBAL uint8_t* const x8_lowm = as_global(x8) + (size_t)lowm_tid * cols;
+        const AFF_GLOBAL float* const xs_lowm = as_global(xs) + (size_t)lowm_tid * sc_cols;
+        auto mma_one_q2_lowm = [&](uint32_t c_cur, wmma::f8v& out_m, float xs_v) {
+          wmma::f8v acc;
+#pragma unroll
+          for (uint32_t ksi = 0u; ksi < 4u; ++ksi) {
+            const uint32_t ks = ksi * 16u;
+            const wmma::i2v af = load_efrag_mx(s_a, wave * 16u, ks, lane);
+            wmma::i2v bf;
+            if (live_lowm) {
+              const aff::aff_u32x2 v =
+                  *(const AFF_GLOBAL aff::aff_u32x2*)(x8_lowm + c_cur + ks + k0_half);
+              bf[0] = (int)v[0];
+              bf[1] = (int)v[1];
+            } else {
+              bf[0] = 0;
+              bf[1] = 0;
+            }
+            acc = wmma::mma_fp8(af, bf, ksi == 0u ? zero8 : acc);
+          }
+#pragma unroll
+          for (uint32_t q = 0u; q < 8u; ++q) {
+            out_m[q] = __builtin_fmaf(acc[q], xs_v, out_m[q]);
+          }
+        };
+#pragma unroll 1
+        for (uint32_t c0 = c_beg; c0 < c_end; c0 += kEK) {
+          const uint32_t kb = c0 >> 7;
+          const float xs_v = live_lowm ? xs_lowm[kb] : 0.0f;
+          const uint32_t c_next = c0 + kEK;
+          const bool has_next = (c_next < c_end);
+          decode_store_a(pg);
+          wave_lds_barrier();
+          const PrefGuQ2 pu = load_q2_u(c0);
+          mma_one_q2_lowm(c0, out_g[0], xs_v);
+          wave_lds_barrier();
+          decode_store_a(pu);
+          wave_lds_barrier();
+          if (has_next) pg = load_q2_g(c_next);
+          mma_one_q2_lowm(c0, out_u[0], xs_v);
+          if (has_next) wave_lds_barrier();
+        }
+      }
+    }
+    if (!use_lowm) {
+      uint32_t buf_id = 0u;
+#pragma unroll 1
+      for (uint32_t c0 = c_beg; c0 < c_end; c0 += kEK) {
+        const uint32_t kb = c0 >> 7;
+        float xs_cur[NT];
+#pragma unroll
+        for (uint32_t j = 0u; j < NT; ++j) xs_cur[j] = xrow[j][kb];
+        const uint32_t c_next = c0 + kEK;
+        const bool has_next = (c_next < c_end);
+        decode_store_a(pg);
+        aff::lds_barrier();
+        const PrefGuQ2 pu = load_q2_u(c0);
+        if (has_next) stage_b(buf_id ^ 1u, c_next);
+        mma_one_q2_sb(buf_id, out_g, xs_cur);
+        wave_lds_barrier();
+        decode_store_a(pu);
+        wave_lds_barrier();
+        if (has_next) pg = load_q2_g(c_next);
+        mma_one_q2_sb(buf_id, out_u, xs_cur);
+        if (has_next) wave_lds_barrier();
+        buf_id ^= 1u;
+      }
+    }
+  }
+
+  if constexpr (SPLITK) {
+    expert_gu_splitk_store_partials(out_g[0], out_u[0], splitk_partial, blockIdx.y, kb_row, nkb,
+                                    sk, splitk_stride_t, nt_sub, wave, lane);
+    return;
+  }
+
+  expert_gu_swiglu_q8_epilogue<NT, true>(
+      out_g, out_u, tile_g.rscales, tile_u.rscales, wscale, limit, slot_w, out_q8, out_scales,
+      rows, m0, kb_row, nkb, slot_off_base, nt_sub, wave, lane,
+      reinterpret_cast<float*>(s_b_all));
 }
 
 // Coalesced decode scatter (`nb_tok <= 16`, `total <= 192`): each WG of 128 threads owns 8 dims,
@@ -4689,6 +6016,48 @@ bool swiglu_narrow_tok_enabled() {
   return AFF_CACHED_ENV_BOOL(swiglu_narrow_tok, env_default_on("AFF_SWIGLU_NARROW_TOK"));
 }
 
+bool expert_halftr_dedup_enabled() {
+  return AFF_CACHED_ENV_BOOL(expert_halftr_dedup, [] {
+    const char* s = std::getenv("AFF_EXPERT_HALFTR_DEDUP");
+    if (!s || !*s) return AFF_EXPERT_HALFTR_DEDUP != 0;
+    return std::strcmp(s, "0") != 0;
+  }());
+}
+
+bool expert_buf_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(expert_buf_v2, [] {
+    if (const char* s = std::getenv("AFF_EXPERT_BUF_V2"); s && *s) {
+      return std::strcmp(s, "0") != 0;
+    }
+    if (const char* s = std::getenv("AFF_EXPERT_DECODE_V2"); s && *s) {
+      return std::strcmp(s, "0") != 0;
+    }
+    return false;
+  }());
+}
+
+bool expert_mxfp4_ps_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(mxfp4_ps_v2, env_default_on("AFF_MXFP4_PS_V2"));
+}
+
+static inline uint32_t moe_fuse_gu_swiglu_mode() {
+  return AFF_CACHED_ENV_U32(moe_fuse_gu_swiglu_mode, []() -> uint32_t {
+    const char* s = std::getenv("AFF_MOE_FUSE_GU_SWIGLU");
+    if (!s || !*s) return 1u;
+    if (std::strcmp(s, "0") == 0) return 0u;
+    if (std::strcmp(s, "2") == 0) return 2u;
+    return 1u;
+  }());
+}
+
+bool moe_fuse_gu_swiglu_enabled() {
+  return moe_fuse_gu_swiglu_mode() != 0u;
+}
+
+bool moe_lowm_splitk_enabled() {
+  return AFF_CACHED_ENV_BOOL(moe_lowm_splitk, env_default_off("AFF_MOE_LOWM_SPLITK"));
+}
+
 void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* w, uint8_t* out,
                              float* scales, uint32_t dim, uint32_t total, float limit,
                              void* stream, bool allow_hadamard) {
@@ -5328,6 +6697,78 @@ inline bool pooled_mall_multi_enabled() {
   }());
 }
 
+namespace {
+struct SplitKScratchSlot {
+  int dev = -1;
+  hipStream_t stream = nullptr;
+  float* buf = nullptr;
+  size_t cap_floats = 0;
+};
+constexpr size_t kMaxSplitKSlots = 32;
+constexpr size_t kMaxSplitKScratchBytes = 64ull << 20;  // 64 MiB safety cap per (dev, stream)
+std::mutex g_splitk_mu;
+SplitKScratchSlot g_splitk_slots[kMaxSplitKSlots];
+
+float* acquire_splitk_scratch(void* stream_v, size_t need_floats) {
+  const size_t need_bytes = need_floats * sizeof(float);
+  if (need_floats == 0u || need_bytes > kMaxSplitKScratchBytes) return nullptr;
+  int dev = 0;
+  if (hipGetDevice(&dev) != hipSuccess) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+  const hipStream_t st = (hipStream_t)stream_v;
+  hipStreamCaptureStatus cs = hipStreamCaptureStatusNone;
+  const hipError_t cap_err = hipStreamIsCapturing(st, &cs);
+  if (cap_err != hipSuccess) (void)hipGetLastError();
+  const bool capturing = (cap_err == hipSuccess && cs != hipStreamCaptureStatusNone);
+  std::lock_guard<std::mutex> lk(g_splitk_mu);
+  SplitKScratchSlot* slot = nullptr;
+  for (size_t i = 0; i < kMaxSplitKSlots; ++i) {
+    if (g_splitk_slots[i].dev == dev && g_splitk_slots[i].stream == st) {
+      slot = &g_splitk_slots[i];
+      break;
+    }
+  }
+  if (!slot) {
+    for (size_t i = 0; i < kMaxSplitKSlots; ++i) {
+      if (g_splitk_slots[i].dev < 0) {
+        slot = &g_splitk_slots[i];
+        slot->dev = dev;
+        slot->stream = st;
+        break;
+      }
+    }
+  }
+  if (!slot) return nullptr;
+  // Once allocated, NEVER hipFree slot->buf: a captured decode HIP graph may have baked the raw
+  // device pointer into an earlier node, and freeing on growth causes HSA_STATUS_ERROR_MEMORY_FAULT
+  // on subsequent graph replays. If a later call needs more than cap_floats, fall back to SK=1.
+  if (slot->buf) {
+    return (slot->cap_floats >= need_floats) ? slot->buf : nullptr;
+  }
+  if (capturing) return nullptr;
+  constexpr size_t kMinSplitKAllocBytes = 32ull << 20;  // covers up to 48 tiles x 16 tok x 1152 rows
+  size_t alloc_bytes =
+      std::min(kMaxSplitKScratchBytes, std::max(need_bytes, kMinSplitKAllocBytes));
+  float* p = nullptr;
+  hipError_t err = ::hipMalloc((void**)&p, alloc_bytes);
+  if ((err != hipSuccess || !p) && alloc_bytes > need_bytes) {
+    (void)hipGetLastError();
+    p = nullptr;
+    alloc_bytes = need_bytes;
+    err = ::hipMalloc((void**)&p, alloc_bytes);
+  }
+  if (err != hipSuccess || !p) {
+    (void)hipGetLastError();
+    return nullptr;
+  }
+  slot->buf = p;
+  slot->cap_floats = alloc_bytes / sizeof(float);
+  return p;
+}
+}  // namespace
+
 static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t max_nt,
                                        const uint8_t* x8, const float* xs, uint32_t rows,
                                        uint32_t cols, float wscale, void* stream, bool y_bf16,
@@ -5342,11 +6783,12 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
   const uint32_t step = (ntiles > 1u && rcap > 0u && rcap < n_tiles) ? rcap : n_tiles;
   const bool tr = expert_planes_are_colgroup_major();
   const bool ps = tr && expert_mxfp4_plane_preshuffled(rows, cols, (uint32_t)AFF_MXFP4, 1u);
-  const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
-                      ((uint64_t)rows * cols <= 0xffffff00ull);
+  const bool buf_v2 = expert_buf_v2_enabled() && ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
   const bool ps_direct_b = expert_mxfp4_ps_direct_b_enabled();
   const bool ps_deint = expert_mxfp4_deinterleave_enabled();
+  const bool ps_v2 = expert_mxfp4_ps_v2_enabled();
+  const bool lowm_splitk = moe_lowm_splitk_enabled();
   const bool gu_z_outer = moe_gu_z_outer_enabled();
   for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
     const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
@@ -5359,29 +6801,87 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
         (use_z_outer ? kExpertGemmZOuterFlag : 0u) |
         (y_slot_major ? kExpertGemmSlotMajorFlag : 0u);
     if (ps) {
-#define AFF_MXPS2(NTV, MTV, V2V, DIV)                                                              \
+      // Track 610B B4: Split-K=4 on low-tile Gate/Up decode (n_tiles <= 48, cols >= 2560).
+      if (ntiles <= 1u && !ps_direct_b && lowm_splitk && chunk_tiles <= 48u &&
+          cols >= 2560u && (cols & 127u) == 0u) {
+        const uint32_t stride_t = std::max<uint32_t>(1u, std::min<uint32_t>(16u, max_nt));
+        const uint32_t n_mats = cur_tiles2 ? 2u : 1u;
+        const size_t need_floats = (size_t)n_mats * chunk_tiles * 4u * stride_t * rows;
+        if (float* partial = acquire_splitk_scratch(stream, need_floats)) {
+          const dim3 sk_grid((rows + kEWaves * 16u - 1u) / (kEWaves * 16u), chunk_tiles,
+                             4u * n_mats);
+#define AFF_MXPS_SK3(V2V, DIV, PSV2)                                                               \
+  do {                                                                                             \
+    hipLaunchKernelGGL((expert_gemm_mxfp4_ps_splitk_wmma_kernel<V2V, DIV, PSV2>), sk_grid,         \
+                       dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, rows, cols,     \
+                       cur_tiles2, allow_cache_pooled, partial, stride_t);                         \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_MXPS_SK2(V2V, DIV)                                                                     \
+  do {                                                                                             \
+    if (ps_v2) AFF_MXPS_SK3(V2V, DIV, true);                                                       \
+    else       AFF_MXPS_SK3(V2V, DIV, false);                                                      \
+  } while (0)
+#define AFF_MXPS_SK1(V2V)                                                                          \
+  do {                                                                                             \
+    if (ps_deint) AFF_MXPS_SK2(V2V, true);                                                         \
+    else          AFF_MXPS_SK2(V2V, false);                                                        \
+  } while (0)
+          if (buf_v2) AFF_MXPS_SK1(true);
+          else        AFF_MXPS_SK1(false);
+#undef AFF_MXPS_SK1
+#undef AFF_MXPS_SK2
+#undef AFF_MXPS_SK3
+          hipLaunchKernelGGL((expert_splitk_reduce_epilogue_kernel<false>),
+                             dim3((rows + 127u) / 128u, chunk_tiles, n_mats), dim3(128u), 0,
+                             (hipStream_t)stream, partial, cur_tiles, cur_tiles2, wscale, rows,
+                             stride_t, y_bf16 ? 1 : 0, y_slot_major);
+          AFF_HIP_CHECK(hipGetLastError());
+          continue;
+        }
+      }
+#define AFF_MXPS3(NTV, MTV, V2V, DIV, PSV2)                                                        \
   do {                                                                                             \
     if constexpr ((NTV) == 1u) {                                                                   \
       if (ps_direct_b) {                                                                           \
-        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_direct_b_wmma_kernel<MTV, V2V, DIV>),             \
+        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_direct_b_wmma_kernel<MTV, V2V, DIV, PSV2>),       \
                            dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
                            dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,     \
                            rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
                            z_outer_arg);                                                           \
+      } else if constexpr (PSV2) {                                                                 \
+        if (lowm_splitk) {                                                                         \
+          hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, true>),   \
+                             dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz), \
+                             dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,   \
+                             rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,           \
+                             z_outer_arg);                                                         \
+        } else {                                                                                   \
+          hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, false>),  \
+                             dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz), \
+                             dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,   \
+                             rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,           \
+                             z_outer_arg);                                                         \
+        }                                                                                          \
       } else {                                                                                     \
-        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV>),                 \
+        hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, false>),    \
                            dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
                            dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,     \
                            rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled,             \
                            z_outer_arg);                                                           \
       }                                                                                            \
     } else {                                                                                       \
-      hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV>),                   \
+      hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, false>),      \
                          dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),     \
                          dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,       \
                          rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg); \
     }                                                                                              \
     AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_MXPS2(NTV, MTV, V2V, DIV)                                                              \
+  do {                                                                                             \
+    if (ps_v2) AFF_MXPS3(NTV, MTV, V2V, DIV, true);                                                \
+    else       AFF_MXPS3(NTV, MTV, V2V, DIV, false);                                               \
   } while (0)
 #define AFF_MXPS1(NTV, MTV, V2V)                                                                   \
   do {                                                                                             \
@@ -5400,6 +6900,7 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
 #undef AFF_MXPS
 #undef AFF_MXPS1
 #undef AFF_MXPS2
+#undef AFF_MXPS3
       continue;
     }
 #define AFF_MX1(NTV, MTV, TRV, V2V)                                                               \
@@ -5445,8 +6946,7 @@ static void expert_gemm_q2_ps_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
   }());
   const uint32_t rcap = (allow_recon || recon_devplan) ? expert_recon_tiles() : 0u;
   const uint32_t step = (ntiles > 1u && rcap > 0u && rcap < n_tiles) ? rcap : n_tiles;
-  const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
-                      ((uint64_t)rows * cols <= 0xffffff00ull);
+  const bool buf_v2 = expert_buf_v2_enabled() && ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
   const bool q2_direct_b = expert_q2_direct_b_enabled();
   const bool gu_z_outer = moe_gu_z_outer_enabled();
@@ -5537,10 +7037,11 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
                            ? expert_wire_format_for_quant(eff_q)
                            : eff_q;
   const bool tr = expert_planes_are_colgroup_major();
-  const bool buf_v2 = expert_decode_v2_enabled() && aff::gfx12_cache_hints_enabled() &&
-                      ((uint64_t)rows * cols <= 0xffffff00ull);
+  const bool buf_v2 = expert_buf_v2_enabled() && ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
   const bool q2_direct_b = expert_q2_direct_b_enabled();
+  const bool halftr_dedup = expert_halftr_dedup_enabled();
+  const bool lowm_splitk = moe_lowm_splitk_enabled();
   const bool gu_z_outer = moe_gu_z_outer_enabled();
   for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
     const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
@@ -5552,10 +7053,92 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
     const uint32_t z_outer_arg =
         (use_z_outer ? kExpertGemmZOuterFlag : 0u) |
         (y_slot_major ? kExpertGemmSlotMajorFlag : 0u);
+    // Track 610B B4: Split-K=4 on low-tile Q2P875_Q4 Gate/Up decode (n_tiles <= 48, cols >= 2560).
+    if (ntiles <= 1u && tr && fmt == kFmtQuad2S && !q2_direct_b && lowm_splitk &&
+        chunk_tiles <= 48u && cols >= 2560u && (cols & 127u) == 0u) {
+      const uint32_t stride_t = std::max<uint32_t>(1u, std::min<uint32_t>(16u, max_nt));
+      const uint32_t n_mats = cur_tiles2 ? 2u : 1u;
+      const size_t need_floats = (size_t)n_mats * chunk_tiles * 4u * stride_t * rows;
+      if (float* partial = acquire_splitk_scratch(stream, need_floats)) {
+        const dim3 sk_grid((rows + kEWaves * 16u - 1u) / (kEWaves * 16u), chunk_tiles, 4u * n_mats);
+#define AFF_Q2_SK2(V2V, DDV)                                                                       \
+  do {                                                                                             \
+    hipLaunchKernelGGL((expert_gemm_wmma_splitk_kernel<V2V, DDV>), sk_grid, dim3(kEThreads), 0,    \
+                       (hipStream_t)stream, cur_tiles, x8, xs, cb, rows, cols, cur_tiles2,         \
+                       allow_cache_pooled, partial, stride_t);                                     \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_Q2_SK1(V2V)                                                                            \
+  do {                                                                                             \
+    if (halftr_dedup) AFF_Q2_SK2(V2V, true);                                                       \
+    else              AFF_Q2_SK2(V2V, false);                                                      \
+  } while (0)
+        if (buf_v2) AFF_Q2_SK1(true);
+        else        AFF_Q2_SK1(false);
+#undef AFF_Q2_SK1
+#undef AFF_Q2_SK2
+        hipLaunchKernelGGL((expert_splitk_reduce_epilogue_kernel<true>),
+                           dim3((rows + 127u) / 128u, chunk_tiles, n_mats), dim3(128u), 0,
+                           (hipStream_t)stream, partial, cur_tiles, cur_tiles2, wscale, rows,
+                           stride_t, y_bf16 ? 1 : 0, y_slot_major);
+        AFF_HIP_CHECK(hipGetLastError());
+        continue;
+      }
+    }
 #define AFF_EW1(NTV, MTV, FV, TRV, V2V)                                                           \
   do {                                                                                             \
     if constexpr ((NTV) == 1u) {                                                                   \
-      if (q2_direct_b) {                                                                           \
+      if constexpr ((FV) == kFmtQuad2S && (TRV) && (MTV) == 1u) {                                  \
+        if (q2_direct_b) {                                                                         \
+          if (halftr_dedup) {                                                                      \
+            hipLaunchKernelGGL((expert_gemm_wmma_direct_b_kernel<MTV, FV, TRV, V2V, true>),        \
+                               dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy,    \
+                                    gz),                                                           \
+                               dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb,     \
+                               wscale, rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, \
+                               z_outer_arg);                                                       \
+          } else {                                                                                 \
+            hipLaunchKernelGGL((expert_gemm_wmma_direct_b_kernel<MTV, FV, TRV, V2V, false>),       \
+                               dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy,    \
+                                    gz),                                                           \
+                               dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb,     \
+                               wscale, rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, \
+                               z_outer_arg);                                                       \
+          }                                                                                        \
+        } else if (lowm_splitk) {                                                                  \
+          if (halftr_dedup) {                                                                      \
+            hipLaunchKernelGGL((expert_gemm_wmma_kernel<NTV, MTV, FV, TRV, V2V, true, true>),      \
+                               dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy,    \
+                                    gz),                                                           \
+                               dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb,     \
+                               wscale, rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, \
+                               z_outer_arg);                                                       \
+          } else {                                                                                 \
+            hipLaunchKernelGGL((expert_gemm_wmma_kernel<NTV, MTV, FV, TRV, V2V, false, true>),     \
+                               dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy,    \
+                                    gz),                                                           \
+                               dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb,     \
+                               wscale, rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, \
+                               z_outer_arg);                                                       \
+          }                                                                                        \
+        } else {                                                                                   \
+          if (halftr_dedup) {                                                                      \
+            hipLaunchKernelGGL((expert_gemm_wmma_kernel<NTV, MTV, FV, TRV, V2V, true, false>),     \
+                               dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy,    \
+                                    gz),                                                           \
+                               dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb,     \
+                               wscale, rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, \
+                               z_outer_arg);                                                       \
+          } else {                                                                                 \
+            hipLaunchKernelGGL((expert_gemm_wmma_kernel<NTV, MTV, FV, TRV, V2V, false, false>),    \
+                               dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy,    \
+                                    gz),                                                           \
+                               dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb,     \
+                               wscale, rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, \
+                               z_outer_arg);                                                       \
+          }                                                                                        \
+        }                                                                                          \
+      } else if (q2_direct_b) {                                                                    \
         hipLaunchKernelGGL((expert_gemm_wmma_direct_b_kernel<MTV, FV, TRV, V2V>),                  \
                            dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),   \
                            dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, cb, wscale, \
@@ -5611,6 +7194,204 @@ void expert_gemm_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles, uint32_t ma
 #undef AFF_EW2
 #undef AFF_EW1
   }
+}
+
+bool expert_gemm_gu_swiglu_q8_hip(const ExpertTile* tiles_gate, const ExpertTile* tiles_up,
+                                  uint32_t n_tiles, uint32_t max_nt,
+                                  const uint8_t* x8, const float* xs, const float* cb,
+                                  const uint32_t* tok_base, const float* slot_w,
+                                  uint8_t* out_q8, float* out_scales,
+                                  uint32_t rows, uint32_t cols, float wscale, float limit,
+                                  void* stream, uint32_t quant, bool hadamard, bool allow_recon) {
+  const uint32_t fuse_mode = moe_fuse_gu_swiglu_mode();
+  if (fuse_mode == 0u) return false;
+  if (hadamard) return false;
+  if (!n_tiles || !max_nt) return true;
+  if (!tiles_gate || !tiles_up || !x8 || !xs || !out_q8 || !out_scales) return false;
+  if (!rows || (rows & 127u) != 0u || !cols || (cols & 127u) != 0u) return false;
+
+  const uint32_t ntiles = (max_nt + 15u) / 16u;
+  // Default mode (=1) fuses narrow decode tiles only (ntiles == 1 && max_nt <= 16);
+  // wide prefill (NT=2/4) regresses due to dual-accumulator VGPR pressure unless opted in via =2.
+  if ((ntiles > 1u || max_nt > 16u) && fuse_mode < 2u) return false;
+
+  const uint32_t eff_q = quant ? quant : expert_wire_format();
+  const bool tr = expert_planes_are_colgroup_major();
+  const bool is_mxfp4 =
+      (eff_q == (uint32_t)AFF_MXFP4) && tr &&
+      expert_mxfp4_plane_preshuffled(rows, cols, (uint32_t)AFF_MXFP4, 1u);
+  const uint32_t q2_fmt =
+      (eff_q == (uint32_t)AFF_Q2P875 || eff_q == (uint32_t)AFF_Q2P875_Q4)
+          ? expert_wire_format_for_quant(eff_q)
+          : eff_q;
+  const bool is_q2 =
+      !is_mxfp4 && tr && (q2_fmt == kFmtQuad2S) && (cb != nullptr) &&
+      !expert_q2_plane_preshuffled(rows, cols, (uint32_t)AFF_Q2P875_Q4, 1u, 1u);
+  if (!is_mxfp4 && !is_q2) return false;
+
+  const bool recon_devplan = AFF_CACHED_ENV_BOOL(moe_recon_devplan, [] {
+    const char* s = std::getenv("AFF_MOE_RECON_DEVPLAN");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+  const uint32_t rcap = (allow_recon || recon_devplan) ? expert_recon_tiles() : 0u;
+  const uint32_t step = (ntiles > 1u && rcap > 0u && rcap < n_tiles) ? rcap : n_tiles;
+  const bool buf_v2 = expert_buf_v2_enabled() && ((uint64_t)rows * cols <= 0xffffff00ull);
+  const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
+  const bool lowm_splitk = moe_lowm_splitk_enabled();
+  const uint32_t gx = rows >> 7;  // exact 128-row E4M3 quantization blocks
+
+  for (uint32_t t0 = 0u; t0 < n_tiles; t0 += step) {
+    const uint32_t chunk_tiles = std::min<uint32_t>(step, n_tiles - t0);
+    const ExpertTile* cur_g = tiles_gate + t0;
+    const ExpertTile* cur_u = tiles_up + t0;
+
+    if (is_mxfp4) {
+      const bool ps_deint = expert_mxfp4_deinterleave_enabled();
+      if (ntiles <= 1u && lowm_splitk && chunk_tiles <= 48u && cols >= 2560u) {
+        const uint32_t stride_t = std::max<uint32_t>(1u, std::min<uint32_t>(16u, max_nt));
+        const size_t need_floats = (size_t)chunk_tiles * gx * 4u * stride_t * 2u * 128u;
+        if (float* partial = acquire_splitk_scratch(stream, need_floats)) {
+          const dim3 sk_grid(gx, chunk_tiles, 4u);
+#define AFF_GUMX_SK2(V2V, DIV)                                                                     \
+  do {                                                                                             \
+    hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, true, true>), sk_grid,   \
+                       dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, tok_base,   \
+                       slot_w, out_q8, out_scales, rows, cols, wscale, limit, allow_cache_pooled,  \
+                       partial, stride_t);                                                         \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_GUMX_SK1(V2V)                                                                          \
+  do {                                                                                             \
+    if (ps_deint) AFF_GUMX_SK2(V2V, true);                                                         \
+    else          AFF_GUMX_SK2(V2V, false);                                                        \
+  } while (0)
+          if (buf_v2) AFF_GUMX_SK1(true);
+          else        AFF_GUMX_SK1(false);
+#undef AFF_GUMX_SK1
+#undef AFF_GUMX_SK2
+          hipLaunchKernelGGL((expert_gu_splitk_swiglu_q8_reduce_kernel<false>),
+                             dim3(gx, chunk_tiles), dim3(128u), 0, (hipStream_t)stream, partial,
+                             cur_g, cur_u, tok_base, slot_w, out_q8, out_scales, rows, stride_t,
+                             wscale, limit);
+          AFF_HIP_CHECK(hipGetLastError());
+          continue;
+        }
+      }
+      const uint32_t gz = (ntiles <= 2u) ? 1u : ((max_nt + 63u) / 64u);
+      const dim3 grid(gx, chunk_tiles, gz);
+#define AFF_GUMX2(NTV, V2V, DIV)                                                                   \
+  do {                                                                                             \
+    if constexpr ((NTV) == 1u) {                                                                   \
+      if (lowm_splitk) {                                                                           \
+        hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, true, false>), grid, \
+                           dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs,         \
+                           tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,        \
+                           allow_cache_pooled);                                                    \
+      } else {                                                                                     \
+        hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, false, false>),      \
+                           grid, dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs,   \
+                           tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,        \
+                           allow_cache_pooled);                                                    \
+      }                                                                                            \
+    } else {                                                                                       \
+      hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<NTV, V2V, DIV, false, false>), grid, \
+                         dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, tok_base, \
+                         slot_w, out_q8, out_scales, rows, cols, wscale, limit,                    \
+                         allow_cache_pooled);                                                      \
+    }                                                                                              \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_GUMX1(NTV, V2V)                                                                        \
+  do {                                                                                             \
+    if (ps_deint) AFF_GUMX2(NTV, V2V, true);                                                       \
+    else          AFF_GUMX2(NTV, V2V, false);                                                      \
+  } while (0)
+#define AFF_GUMX(NTV)                                                                              \
+  do {                                                                                             \
+    if (buf_v2) AFF_GUMX1(NTV, true);                                                              \
+    else        AFF_GUMX1(NTV, false);                                                             \
+  } while (0)
+      if (ntiles <= 1u) AFF_GUMX(1u);
+      else if (ntiles == 2u) AFF_GUMX(2u);
+      else AFF_GUMX(4u);
+#undef AFF_GUMX
+#undef AFF_GUMX1
+#undef AFF_GUMX2
+    } else {
+      const bool halftr_dedup = expert_halftr_dedup_enabled();
+      if (ntiles <= 1u && lowm_splitk && chunk_tiles <= 48u && cols >= 2560u) {
+        const uint32_t stride_t = std::max<uint32_t>(1u, std::min<uint32_t>(16u, max_nt));
+        const size_t need_floats = (size_t)chunk_tiles * gx * 4u * stride_t * 2u * 128u;
+        if (float* partial = acquire_splitk_scratch(stream, need_floats)) {
+          const dim3 sk_grid(gx, chunk_tiles, 4u);
+#define AFF_GUQ2_SK2(V2V, DDV)                                                                     \
+  do {                                                                                             \
+    hipLaunchKernelGGL((expert_gu_swiglu_q8_q2_kernel<1u, V2V, DDV, true, true>), sk_grid,         \
+                       dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, cb,         \
+                       tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,            \
+                       allow_cache_pooled, partial, stride_t);                                     \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_GUQ2_SK1(V2V)                                                                          \
+  do {                                                                                             \
+    if (halftr_dedup) AFF_GUQ2_SK2(V2V, true);                                                     \
+    else              AFF_GUQ2_SK2(V2V, false);                                                    \
+  } while (0)
+          if (buf_v2) AFF_GUQ2_SK1(true);
+          else        AFF_GUQ2_SK1(false);
+#undef AFF_GUQ2_SK1
+#undef AFF_GUQ2_SK2
+          hipLaunchKernelGGL((expert_gu_splitk_swiglu_q8_reduce_kernel<true>),
+                             dim3(gx, chunk_tiles), dim3(128u), 0, (hipStream_t)stream, partial,
+                             cur_g, cur_u, tok_base, slot_w, out_q8, out_scales, rows, stride_t,
+                             wscale, limit);
+          AFF_HIP_CHECK(hipGetLastError());
+          continue;
+        }
+      }
+      const uint32_t gz = (ntiles <= 2u) ? 1u : ((max_nt + 63u) / 64u);
+      const dim3 grid(gx, chunk_tiles, gz);
+#define AFF_GUQ2_2(NTV, V2V, DDV)                                                                  \
+  do {                                                                                             \
+    if constexpr ((NTV) == 1u) {                                                                   \
+      if (lowm_splitk) {                                                                           \
+        hipLaunchKernelGGL((expert_gu_swiglu_q8_q2_kernel<1u, V2V, DDV, true, false>), grid,       \
+                           dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, cb,     \
+                           tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,        \
+                           allow_cache_pooled);                                                    \
+      } else {                                                                                     \
+        hipLaunchKernelGGL((expert_gu_swiglu_q8_q2_kernel<1u, V2V, DDV, false, false>), grid,      \
+                           dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, cb,     \
+                           tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,        \
+                           allow_cache_pooled);                                                    \
+      }                                                                                            \
+    } else {                                                                                       \
+      hipLaunchKernelGGL((expert_gu_swiglu_q8_q2_kernel<NTV, V2V, DDV, false, false>), grid,       \
+                         dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, cb,       \
+                         tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,          \
+                         allow_cache_pooled);                                                      \
+    }                                                                                              \
+    AFF_HIP_CHECK(hipGetLastError());                                                              \
+  } while (0)
+#define AFF_GUQ2_1(NTV, V2V)                                                                       \
+  do {                                                                                             \
+    if (halftr_dedup) AFF_GUQ2_2(NTV, V2V, true);                                                  \
+    else              AFF_GUQ2_2(NTV, V2V, false);                                                 \
+  } while (0)
+#define AFF_GUQ2(NTV)                                                                              \
+  do {                                                                                             \
+    if (buf_v2) AFF_GUQ2_1(NTV, true);                                                             \
+    else        AFF_GUQ2_1(NTV, false);                                                            \
+  } while (0)
+      if (ntiles <= 1u) AFF_GUQ2(1u);
+      else if (ntiles == 2u) AFF_GUQ2(2u);
+      else AFF_GUQ2(4u);
+#undef AFF_GUQ2
+#undef AFF_GUQ2_1
+#undef AFF_GUQ2_2
+    }
+  }
+  return true;
 }
 
 } // namespace aff

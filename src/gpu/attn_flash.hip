@@ -178,7 +178,7 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
     int q_bf16, float* __restrict__ part_o, float* __restrict__ part_ml, uint32_t part_tok,
     const uint32_t* __restrict__ adm, uint32_t adm_stride, uint32_t raw_floor,
     const float* __restrict__ q_scales, uint32_t flat_win = 0u, uint32_t flat_raw0 = 0u,
-    int skip_masked = 0) {
+    int skip_masked = 0, const uint32_t* __restrict__ dyn_draft = nullptr) {
 
   constexpr uint32_t NH = NT * 16u;                   // query heads a block
   constexpr bool kLate = KLATE && RESOLVE_4W;
@@ -200,11 +200,15 @@ __global__ __launch_bounds__(kThreads) void flash_kernel(
   const uint32_t c = lane & 15u, hlf = lane >> 4;    // fragment column, lane half
   const uint32_t h0 = blockIdx.y * NH;
   const uint32_t tk = blockIdx.x;
-  const uint32_t pos = pos0 + tk;
+  const uint32_t eff_pos0 = dyn_draft ? dyn_draft[0] : pos0;
+  const uint32_t eff_flat_win = dyn_draft ? dyn_draft[1] : flat_win;
+  const uint32_t eff_flat_raw0 = dyn_draft ? dyn_draft[2] : flat_raw0;
+  const uint32_t pos = eff_pos0 + tk;
   const uint32_t raw_avail = (pos >= raw_floor) ? (pos - raw_floor + 1u) : 0u;
-  const uint32_t n_raw = flat_win ? flat_win : ((raw_avail < sliding) ? raw_avail : sliding);
-  const uint32_t raw0 = flat_win ? flat_raw0 : ((pos + 1u - n_raw) % ring);
-  const uint32_t n_comp = flat_win ? 0u : (n_comp_v ? n_comp_v[tk] : n_comp1);
+  const uint32_t n_raw =
+      eff_flat_win ? eff_flat_win : ((raw_avail < sliding) ? raw_avail : sliding);
+  const uint32_t raw0 = eff_flat_win ? eff_flat_raw0 : ((pos + 1u - n_raw) % ring);
+  const uint32_t n_comp = eff_flat_win ? 0u : (n_comp_v ? n_comp_v[tk] : n_comp1);
   const uint32_t n_keys = n_raw + n_comp;
   const size_t qoff = (size_t)(b0 + tk) * n_head * kW + (size_t)h0 * kW;
 
@@ -681,6 +685,479 @@ __global__ __launch_bounds__(kCT) void flash_combine_kernel(
       make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
 }
 
+// 2-query-token-per-WG (2T) shared-KV prefill kernel with K_TILE=32 (32 x 528 B = 16.5 KiB <= 32 KiB
+// L0/CU!). Uses 2-way D-split QK^T (16 waves / 512 thr at NT_H=2; 8 waves / 256 thr at NT_H=1) so O
+// accumulators stay at 64 VGPRs/wave (0 spills!) while serving 64 query rows (248 FLOP/B AI, 4x V reuse).
+template <uint32_t NT_H, bool HAS_SINK, bool HAS_MASK, bool EXP2 = true>
+__global__ __launch_bounds__((4u * 2u * NT_H) * 32u) void flash_prefill_2t_kernel(
+    const void* __restrict__ qp, const uint8_t* __restrict__ raw, const uint8_t* __restrict__ comp,
+    const uint8_t* __restrict__ allowed, const uint32_t* __restrict__ n_comp_v, uint32_t n_comp1,
+    const float* __restrict__ sinks, float* __restrict__ out, uint32_t b0, uint32_t n,
+    uint32_t pos0, uint32_t sliding, uint32_t ring, uint32_t max_comp, uint32_t n_head,
+    float scale, int q_bf16, const uint32_t* __restrict__ adm, uint32_t adm_stride,
+    uint32_t raw_floor, const float* __restrict__ q_scales) {
+  static_assert(NT_H == 1u || NT_H == 2u, "flash_prefill_2t_kernel supports NT_H=1 or 2");
+  constexpr uint32_t kNH = NT_H * 16u;
+  constexpr uint32_t kQT = 2u * NT_H;          // 4 query tiles (NT_H=2) or 2 (NT_H=1)
+  constexpr uint32_t kQRows = kQT * 16u;       // 64 or 32 query rows per WG
+  constexpr uint32_t kW2 = 4u * kQT;           // 16 waves (512 thr) or 8 waves (256 thr)
+  constexpr uint32_t kTh2 = kW2 * 32u;
+  constexpr uint32_t kKT2 = 32u;               // 32 keys x 528 B = 16.5 KiB <= 32 KiB L0!
+  constexpr uint32_t kPLd2 = kKT2 + 8u;        // 40 B, 8-byte aligned
+  constexpr uint32_t kDW2 = kW / kW2;          // 32 dims/wave (NT_H=2) or 64 (NT_H=1)
+  constexpr uint32_t kOT2 = kDW2 / 16u;        // 2 or 4 output tiles/wave -> 64 VGPRs total!
+  constexpr uint32_t kQTh2 = kTh2 / 16u;       // 32 or 16 threads per head
+  constexpr uint32_t kQD2 = kW / kQTh2;        // 16 or 32 dims per thread
+  constexpr uint32_t kQV2 = kQD2 / 4u;         // 4 or 8 float4s per thread
+
+  __shared__ __align__(16) uint8_t s_q[kQRows * kQLd];
+  __shared__ __align__(16) union {
+    float qk[2u * kQT * 256u];                 // 8 KiB (NT_H=2) or 4 KiB (NT_H=1) D-split scratch
+    uint8_t p[kQRows * kPLd2];                 // 2.5 KiB or 1.25 KiB P staging
+  } s_u;
+  __shared__ const uint8_t* s_ptr[kKT2];
+  __shared__ float s_rs[2][kKT2];
+  __shared__ float s_qs[kQRows];
+  __shared__ float s_m[kQRows], s_l[kQRows], s_af[kQRows];
+  __shared__ float s_red[2u * kQRows];
+  __shared__ float s_ps[2u * kQRows];
+  __shared__ float s_scur[2], s_sprev[2];
+  __shared__ int s_skip[2], s_empty[2];
+  __shared__ uint32_t s_cr[kKT2];
+  __shared__ uint8_t s_m0[kKT2], s_m1[kKT2];
+  __shared__ uint32_t s_adm_i0, s_adm_i1;
+  // Phase metadata in LDS so scalar bounds never occupy VGPRs across the main loop.
+  // [0]=n_raw0 [1]=rlo0 [2]=rhi0 [3]=n_raw1 [4]=rlo1 [5]=rhi1 [6]=u_lo [7]=n_raw_u
+  // [8]=nc0    [9]=nc1  [10]=n_cu
+  __shared__ uint32_t s_meta[11];
+
+  const uint32_t tid = threadIdx.x, lane = tid & 31u, wave = tid >> 5;
+  const uint32_t c = lane & 15u, hlf = lane >> 4;
+  const uint32_t kw = wave & 1u;
+  const uint32_t dh = (wave >> 1) & 1u;
+  const uint32_t qt_w = wave >> 2;
+  const uint32_t tl_w = (NT_H == 2u) ? (qt_w >> 1) : qt_w;
+
+  const uint32_t tk0 = blockIdx.x * 2u;
+  const uint32_t tk1 = tk0 + 1u;
+  const bool has_tk1 = (tk1 < n);
+  const uint32_t h0 = blockIdx.y * kNH;
+  const uint8_t* const safe_fallback = raw ? raw : comp;
+
+  // Stage Q -> E4M3 for token 0 and (if present) token 1, 16 heads per pass.
+#pragma nounroll
+  for (uint32_t qt = 0u; qt < kQT; ++qt) {
+    const uint32_t tl = (NT_H == 2u) ? (qt >> 1) : qt;
+    const uint32_t ht = (NT_H == 2u) ? (qt & 1u) : 0u;
+    const uint32_t tk_q = tl ? tk1 : tk0;
+    const uint32_t hh_loc = tid / kQTh2;
+    const uint32_t seg = (tid % kQTh2) * kQD2;
+    const uint32_t qr_row = qt * 16u + hh_loc;
+    if (tl == 1u && !has_tk1) {
+      if (tid < 16u) {
+        const uint32_t qr = qt * 16u + tid;
+        s_qs[qr] = 1.0f;
+        s_m[qr] = kNeg;
+        s_l[qr] = 0.0f;
+      }
+      uint8_t* dst = s_q + (size_t)qr_row * kQLd + seg;
+      for (uint32_t i = 0u; i < kQD2 / 16u; ++i)
+        *(uint4*)(dst + i * 16u) = make_uint4(0u, 0u, 0u, 0u);
+      continue;
+    }
+    const size_t qoff_t = (size_t)(b0 + tk_q) * n_head * kW + (size_t)h0 * kW;
+    const size_t qo = qoff_t + (size_t)(ht * 16u + hh_loc) * kW + seg;
+    if (q_scales) {
+      const uint8_t* src8 = (const uint8_t*)qp + qo;
+      uint8_t* dst = s_q + (size_t)qr_row * kQLd + seg;
+      for (uint32_t i = 0u; i < kQD2 / 16u; ++i)
+        *(uint4*)(dst + i * 16u) = *(const uint4*)(src8 + i * 16u);
+      if (tid < 16u) {
+        const uint32_t hd = ht * 16u + tid;
+        const uint32_t qr = qt * 16u + tid;
+        s_qs[qr] = q_scales[(size_t)(b0 + tk_q) * n_head + (h0 + hd)];
+        s_m[qr] = HAS_SINK ? (EXP2 ? sinks[h0 + hd] * kLog2e : sinks[h0 + hd]) : kNeg;
+        s_l[qr] = HAS_SINK ? 1.0f : 0.0f;
+      }
+      continue;
+    }
+    float a = 0.0f;
+    if (q_bf16) {
+      const uint16_t* src = (const uint16_t*)qp + qo;
+      for (uint32_t i = 0u; i < kQV2; ++i) {
+        const ushort4 h = *(const ushort4*)(src + i * 4u);
+        a = fmaxf(fmaxf(fabsf(wmma::bf16_to_f32(h.x)), fabsf(wmma::bf16_to_f32(h.y))),
+                  fmaxf(fmaxf(fabsf(wmma::bf16_to_f32(h.z)), fabsf(wmma::bf16_to_f32(h.w))), a));
+      }
+    } else {
+      const float* src = (const float*)qp + qo;
+      for (uint32_t i = 0u; i < kQV2; ++i) {
+        const float4 v = *(const float4*)(src + i * 4u);
+        a = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fmaxf(fabsf(v.z), fabsf(v.w)), a));
+      }
+    }
+    if constexpr (kQTh2 == 32u) {
+      a = wave_reduce_max_dpp(a);
+    } else {
+      a = fmaxf(a, dpp_xor_lane<8u>(a));
+      a = fmaxf(a, dpp_xor_lane<4u>(a));
+      a = fmaxf(a, dpp_xor_lane<2u>(a));
+      a = fmaxf(a, dpp_xor_lane<1u>(a));
+    }
+    if ((tid & (kQTh2 - 1u)) == 0u) {
+      const uint32_t hd = ht * 16u + hh_loc;
+      const uint32_t qr = qt * 16u + hh_loc;
+      s_qs[qr] = (a > 0.0f) ? a * (1.0f / 448.0f) : 1.0f;
+      s_m[qr] = HAS_SINK ? (EXP2 ? sinks[h0 + hd] * kLog2e : sinks[h0 + hd]) : kNeg;
+      s_l[qr] = HAS_SINK ? 1.0f : 0.0f;
+    }
+    lds_barrier();
+    const float inv = 1.0f / s_qs[qr_row];
+    uint8_t* dst = s_q + (size_t)qr_row * kQLd + seg;
+    if (q_bf16) {
+      const uint16_t* src = (const uint16_t*)qp + qo;
+      for (uint32_t i = 0u; i < kQV2; ++i) {
+        const ushort4 h = *(const ushort4*)(src + i * 4u);
+        *(uint32_t*)(dst + i * 4u) = pack4(wmma::bf16_to_f32(h.x) * inv,
+                                           wmma::bf16_to_f32(h.y) * inv,
+                                           wmma::bf16_to_f32(h.z) * inv,
+                                           wmma::bf16_to_f32(h.w) * inv);
+      }
+    } else {
+      const float* src = (const float*)qp + qo;
+      for (uint32_t i = 0u; i < kQV2; ++i) {
+        const float4 v = *(const float4*)(src + i * 4u);
+        *(uint32_t*)(dst + i * 4u) = pack4(v.x * inv, v.y * inv, v.z * inv, v.w * inv);
+      }
+    }
+  }
+  if (tid == 0u) {
+    s_sprev[0] = 1.0f;
+    s_sprev[1] = 1.0f;
+    s_adm_i0 = 0u;
+    s_adm_i1 = 0u;
+    uint32_t nr0 = 0u, rl0 = 0u, rh0 = 0u, nr1 = 0u, rl1 = 0u, rh1 = 0u, ulo = 0u, nru = 0u;
+    if (raw && sliding > 0u && ring > 0u) {
+      const uint32_t pos_t0 = pos0 + tk0;
+      const uint32_t raw_avail0 = (pos_t0 >= raw_floor) ? (pos_t0 - raw_floor + 1u) : 0u;
+      nr0 = (raw_avail0 < sliding) ? raw_avail0 : sliding;
+      rl0 = pos_t0 + 1u - nr0;
+      rh0 = pos_t0 + 1u;
+      rl1 = rl0;
+      rh1 = rl0;
+      if (has_tk1) {
+        const uint32_t pos_t1 = pos0 + tk1;
+        const uint32_t raw_avail1 = (pos_t1 >= raw_floor) ? (pos_t1 - raw_floor + 1u) : 0u;
+        nr1 = (raw_avail1 < sliding) ? raw_avail1 : sliding;
+        rl1 = pos_t1 + 1u - nr1;
+        rh1 = pos_t1 + 1u;
+      }
+      uint32_t uhi = 0u;
+      if (nr0 > 0u && nr1 > 0u) {
+        ulo = (rl0 < rl1) ? rl0 : rl1;
+        uhi = (rh0 > rh1) ? rh0 : rh1;
+      } else if (nr0 > 0u) {
+        ulo = rl0;
+        uhi = rh0;
+      } else if (nr1 > 0u) {
+        ulo = rl1;
+        uhi = rh1;
+      }
+      nru = uhi - ulo;
+    }
+    const uint32_t nc0 = comp ? (n_comp_v ? n_comp_v[tk0] : n_comp1) : 0u;
+    const uint32_t nc1 = (comp && has_tk1) ? (n_comp_v ? n_comp_v[tk1] : n_comp1) : 0u;
+    s_meta[0] = nr0; s_meta[1] = rl0; s_meta[2] = rh0;
+    s_meta[3] = nr1; s_meta[4] = rl1; s_meta[5] = rh1;
+    s_meta[6] = ulo; s_meta[7] = nru;
+    s_meta[8] = nc0; s_meta[9] = nc1; s_meta[10] = (nc0 > nc1) ? nc0 : nc1;
+  }
+  lds_barrier();
+
+  // Only 64 VGPRs for O across all kQT x kOT2 tiles (zero spills guaranteed!).
+  wmma::f8v o[kQT * kOT2];
+#pragma unroll
+  for (uint32_t oi = 0u; oi < kQT * kOT2; ++oi) o[oi] = wmma::acc_zero();
+
+  const uint32_t kr = tr_row(lane), co = tr_col(lane);
+  const float qscale = EXP2 ? (scale * kLog2e) : scale;
+  const uint32_t qr_w = qt_w * 16u + c;
+  const float qs_w = s_qs[qr_w] * qscale;
+
+  uint32_t phase = 0u;  // 0 = raw union, 1 = dense comp, 2 = adm union, 3 = done
+  uint32_t k0 = 0u;
+  while (phase < 3u) {
+    if (phase == 0u) {
+      if (k0 >= s_meta[7]) {
+        phase = (comp && !adm) ? 1u : ((comp && adm) ? 2u : 3u);
+        k0 = 0u;
+        continue;
+      }
+      if (tid < kKT2) {
+        const uint32_t ki = k0 + tid;
+        const uint32_t p_pos = s_meta[6] + ki;
+        const bool v0 = (ki < s_meta[7]) && (s_meta[0] > 0u) && (p_pos >= s_meta[1]) &&
+                        (p_pos < s_meta[2]);
+        const bool v1 = (ki < s_meta[7]) && (s_meta[3] > 0u) && (p_pos >= s_meta[4]) &&
+                        (p_pos < s_meta[5]);
+        if (v0 || v1) {
+          const uint8_t* const ptr = raw + (size_t)(p_pos % ring) * kRowB;
+          const float r = *(const AFF_GLOBAL float*)(ptr + kW);
+          s_ptr[tid] = ptr;
+          s_rs[0][tid] = v0 ? r : 0.0f;
+          s_rs[1][tid] = v1 ? r : 0.0f;
+        } else {
+          s_ptr[tid] = safe_fallback;
+          s_rs[0][tid] = 0.0f;
+          s_rs[1][tid] = 0.0f;
+        }
+      }
+      k0 += kKT2;
+    } else if (phase == 1u) {
+      if (k0 >= s_meta[10]) {
+        phase = 3u;
+        continue;
+      }
+      if (tid < kKT2) {
+        const uint32_t c_idx = k0 + tid;
+        const bool v0 =
+            (c_idx < s_meta[8]) && (!HAS_MASK || allowed[(size_t)tk0 * max_comp + c_idx] != 0u);
+        const bool v1 =
+            (c_idx < s_meta[9]) && (!HAS_MASK || allowed[(size_t)tk1 * max_comp + c_idx] != 0u);
+        if (v0 || v1) {
+          const uint8_t* const ptr = comp + (size_t)c_idx * kRowB;
+          const float r = *(const AFF_GLOBAL float*)(ptr + kW);
+          s_ptr[tid] = ptr;
+          s_rs[0][tid] = v0 ? r : 0.0f;
+          s_rs[1][tid] = v1 ? r : 0.0f;
+        } else {
+          s_ptr[tid] = safe_fallback;
+          s_rs[0][tid] = 0.0f;
+          s_rs[1][tid] = 0.0f;
+        }
+      }
+      k0 += kKT2;
+    } else {
+      const uint32_t nc0 = s_meta[8];
+      const uint32_t nc1 = s_meta[9];
+      if (s_adm_i0 >= nc0 && s_adm_i1 >= nc1) {
+        phase = 3u;
+        continue;
+      }
+      if (tid == 0u) {
+        const uint32_t* const adm0 = adm + (size_t)tk0 * adm_stride;
+        const uint32_t* const adm1 = has_tk1 ? (adm + (size_t)tk1 * adm_stride) : nullptr;
+        uint32_t i0 = s_adm_i0, i1 = s_adm_i1;
+        for (uint32_t k = 0u; k < kKT2; ++k) {
+          if (i0 >= nc0 && i1 >= nc1) {
+            s_cr[k] = 0u;
+            s_m0[k] = 0u;
+            s_m1[k] = 0u;
+          } else {
+            const uint32_t a0 = (i0 < nc0) ? adm0[i0] : 0xFFFFFFFFu;
+            const uint32_t a1 = (i1 < nc1) ? adm1[i1] : 0xFFFFFFFFu;
+            const uint32_t cr = (a0 < a1) ? a0 : a1;
+            const bool hit0 = (a0 == cr);
+            const bool hit1 = (a1 == cr);
+            s_cr[k] = cr;
+            s_m0[k] = hit0 ? 1u : 0u;
+            s_m1[k] = hit1 ? 1u : 0u;
+            if (hit0) ++i0;
+            if (hit1) ++i1;
+          }
+        }
+        s_adm_i0 = i0;
+        s_adm_i1 = i1;
+      }
+      lds_barrier();
+      if (tid < kKT2) {
+        const uint8_t m0 = s_m0[tid], m1 = s_m1[tid];
+        if (m0 | m1) {
+          const uint8_t* const ptr = comp + (size_t)s_cr[tid] * kRowB;
+          const float r = *(const AFF_GLOBAL float*)(ptr + kW);
+          s_ptr[tid] = ptr;
+          s_rs[0][tid] = m0 ? r : 0.0f;
+          s_rs[1][tid] = m1 ? r : 0.0f;
+        } else {
+          s_ptr[tid] = safe_fallback;
+          s_rs[0][tid] = 0.0f;
+          s_rs[1][tid] = 0.0f;
+        }
+      }
+    }
+    lds_barrier();
+
+    if (wave == 0u) {
+      const float mx0 = wave_reduce_max_dpp(s_rs[0][lane]);
+      const float mx1 = wave_reduce_max_dpp(s_rs[1][lane]);
+      if (lane == 0u) {
+        s_scur[0] = (mx0 > 0.0f) ? mx0 : s_sprev[0];
+        s_scur[1] = (mx1 > 0.0f) ? mx1 : s_sprev[1];
+        s_empty[0] = (mx0 <= 0.0f) ? 1 : 0;
+        s_empty[1] = (mx1 <= 0.0f) ? 1 : 0;
+        s_skip[0] = 1;
+        s_skip[1] = 1;
+      }
+    }
+    lds_barrier();
+    if (s_empty[0] != 0 && s_empty[1] != 0) {
+      lds_barrier();
+      continue;
+    }
+
+    // 2-way D-split QK^T: dh=0 covers dims [0..255], dh=1 covers dims [256..511].
+    const uint8_t* const kp = s_ptr[16u * kw + c] + hlf * 16u;
+    wmma::f8v acc = wmma::acc_zero();
+    const uint32_t d_start = dh * 256u;
+    const uint32_t d_end = d_start + 256u;
+#pragma unroll 2
+    for (uint32_t d = d_start; d < d_end; d += 32u) {
+      const uint4 k4 = *(const AFF_GLOBAL uint4*)(kp + d);
+      wmma::i2v a0, a1;
+      a0[0] = (int)k4.x; a0[1] = (int)k4.y;
+      a1[0] = (int)k4.z; a1[1] = (int)k4.w;
+      const uint4 qq = *(const uint4*)(s_q + (size_t)qr_w * kQLd + hlf * 16u + d);
+      wmma::i2v b0, b1;
+      b0[0] = (int)qq.x; b0[1] = (int)qq.y;
+      b1[0] = (int)qq.z; b1[1] = (int)qq.w;
+      acc = wmma::mma_fp8(a0, b0, acc);
+      acc = wmma::mma_fp8(a1, b1, acc);
+    }
+
+    const uint32_t qk_off = ((qt_w * 2u + kw) * 32u + lane) * 8u;
+    if (dh == 1u) {
+      *(float4*)(&s_u.qk[qk_off + 0u]) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+      *(float4*)(&s_u.qk[qk_off + 4u]) = make_float4(acc[4], acc[5], acc[6], acc[7]);
+    }
+    lds_barrier();
+
+    const uint32_t rs_base = 16u * kw + hlf * 8u;
+    float mnew = kNeg, alpha = 0.0f;
+    if (dh == 0u) {
+      const float4 hi0 = *(const float4*)(&s_u.qk[qk_off + 0u]);
+      const float4 hi1 = *(const float4*)(&s_u.qk[qk_off + 4u]);
+      acc[0] += hi0.x; acc[1] += hi0.y; acc[2] += hi0.z; acc[3] += hi0.w;
+      acc[4] += hi1.x; acc[5] += hi1.y; acc[6] += hi1.z; acc[7] += hi1.w;
+
+      float mt = kNeg;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float rwj = s_rs[tl_w][rs_base + (uint32_t)j];
+        acc[j] = (rwj > 0.0f) ? acc[j] * rwj * qs_w : kNeg;
+        mt = fmaxf(mt, acc[j]);
+      }
+      mt = fmaxf(mt, dpp_xor_lane<16u>(mt));
+      if (lane < 16u) s_red[kw * kQRows + qr_w] = mt;
+    }
+    lds_barrier();
+
+    if (dh == 0u) {
+      const float mtile = fmaxf(s_red[qr_w], s_red[kQRows + qr_w]);
+      const float mold = s_m[qr_w];
+      mnew = fmaxf(mold, mtile);
+      alpha = (mold <= kNeg) ? 0.0f : (EXP2 ? flash_exp2f(mold - mnew) : __expf(mold - mnew));
+      float psum = 0.0f;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const float e = (acc[j] > kNeg)
+                            ? (EXP2 ? flash_exp2f(acc[j] - mnew) : __expf(acc[j] - mnew))
+                            : 0.0f;
+        acc[j] = e;
+        psum += e;
+      }
+      const float ps = psum + dpp_xor_lane<16u>(psum);
+      if (lane < 16u) s_ps[kw * kQRows + qr_w] = ps;
+    }
+    lds_barrier();
+
+    if (dh == 0u) {
+      uint8_t* pdst = s_u.p + (size_t)qr_w * kPLd2 + 16u * kw + hlf * 8u;
+      if (s_empty[tl_w] != 0) {
+        if (kw == 0u && lane < 16u) s_af[qr_w] = 1.0f;
+        *(uint2*)(pdst) = make_uint2(0u, 0u);
+      } else {
+        const float inv_scur = flash_rcpf(s_scur[tl_w]);
+        const float fac = alpha * (s_sprev[tl_w] * inv_scur);
+        if (kw == 0u && lane < 16u) {
+          const float ltile = s_ps[qr_w] + s_ps[kQRows + qr_w];
+          s_m[qr_w] = mnew;
+          s_l[qr_w] = __builtin_fmaf(s_l[qr_w], alpha, ltile);
+          s_af[qr_w] = fac;
+          if (fac != 1.0f) s_skip[tl_w] = 0;
+        }
+        *(uint2*)(pdst) = make_uint2(
+            pack4(acc[0] * (s_rs[tl_w][rs_base + 0u] * inv_scur),
+                  acc[1] * (s_rs[tl_w][rs_base + 1u] * inv_scur),
+                  acc[2] * (s_rs[tl_w][rs_base + 2u] * inv_scur),
+                  acc[3] * (s_rs[tl_w][rs_base + 3u] * inv_scur)),
+            pack4(acc[4] * (s_rs[tl_w][rs_base + 4u] * inv_scur),
+                  acc[5] * (s_rs[tl_w][rs_base + 5u] * inv_scur),
+                  acc[6] * (s_rs[tl_w][rs_base + 6u] * inv_scur),
+                  acc[7] * (s_rs[tl_w][rs_base + 7u] * inv_scur)));
+      }
+    }
+    lds_barrier();
+
+    // Rescale O (single branch across both tokens; unchanged token has s_af == 1.0f).
+    if (!s_skip[0] || !s_skip[1]) {
+#pragma unroll
+      for (uint32_t qt = 0u; qt < kQT; ++qt) {
+        float f[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) f[j] = s_af[qt * 16u + hlf * 8u + (uint32_t)j];
+#pragma unroll
+        for (uint32_t n_i = 0u; n_i < kOT2; ++n_i)
+#pragma unroll
+          for (int j = 0; j < 8; ++j) o[qt * kOT2 + n_i][j] *= f[j];
+      }
+    }
+
+    // PV: one hardware transpose V fragment feeds all kQT query tiles (4x reuse at NT_H=2!).
+#pragma nounroll
+    for (uint32_t t = 0u; t < 2u; ++t) {
+      const uint8_t* const vp = s_ptr[16u * t + kr] + co + wave * kDW2;
+#pragma unroll
+      for (uint32_t n_i = 0u; n_i < kOT2; ++n_i) {
+        const wmma::i2v b = load_b_tr<false>(vp + n_i * 16u);
+#pragma unroll
+        for (uint32_t qt = 0u; qt < kQT; ++qt) {
+          const wmma::i2v aq =
+              *(const wmma::i2v*)(s_u.p + (size_t)(qt * 16u + c) * kPLd2 + 16u * t + hlf * 8u);
+          o[qt * kOT2 + n_i] = wmma::mma_fp8(aq, b, o[qt * kOT2 + n_i]);
+        }
+      }
+    }
+    if (tid == 0u) {
+      s_sprev[0] = s_scur[0];
+      s_sprev[1] = s_scur[1];
+    }
+    lds_barrier();
+  }
+
+  // Epilogue: normalize O and write output for both tokens.
+#pragma unroll
+  for (uint32_t qt = 0u; qt < kQT; ++qt) {
+    const uint32_t tl = (NT_H == 2u) ? (qt >> 1) : qt;
+    if (tl == 1u && !has_tk1) continue;
+    const uint32_t ht = (NT_H == 2u) ? (qt & 1u) : 0u;
+    const uint32_t tk_out = tl ? tk1 : tk0;
+    const size_t qoff_t = (size_t)(b0 + tk_out) * n_head * kW + (size_t)h0 * kW;
+    const float sfin = s_sprev[tl];
+#pragma unroll
+    for (uint32_t n_i = 0u; n_i < kOT2; ++n_i) {
+      const uint32_t dim = wave * kDW2 + n_i * 16u + c;
+#pragma unroll
+      for (int j = 0; j < 8; ++j) {
+        const uint32_t hd = ht * 16u + hlf * 8u + (uint32_t)j;
+        const uint32_t qr = qt * 16u + hlf * 8u + (uint32_t)j;
+        const float den = s_l[qr];
+        out[qoff_t + (size_t)hd * kW + dim] =
+            o[qt * kOT2 + n_i][j] * sfin * ((den > 0.0f) ? 1.0f / den : 0.0f);
+      }
+    }
+  }
+}
+
 }  // namespace
 
 // Head tiles a block, 16 heads each — the kernel's arithmetic-intensity knob.
@@ -841,15 +1318,22 @@ static inline bool flash_decode_waves_enabled() {
   }());
 }
 
-void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
-                          const uint8_t* allowed, const uint32_t* n_comp_v, uint32_t n_comp1,
-                          const float* sinks,
-                          float* out, uint32_t b0, uint32_t n, uint32_t /*nb*/, uint32_t pos0,
-                          uint32_t sliding, uint32_t ring, uint32_t max_comp, uint32_t n_head,
-                          float scale, void* stream, bool q_bf16, const FlashSplit* split,
-                          uint32_t n_comp_hint, const uint32_t* adm, uint32_t adm_stride,
-                          uint32_t raw_floor, const float* q_scales,
-                          uint32_t flat_win, uint32_t flat_raw0) {
+static inline bool flash_prefill_2t_enabled() {
+  return AFF_CACHED_ENV_BOOL(flash_prefill_2t, []() {
+    const char* s = std::getenv("AFF_FLASH_PREFILL_2T");
+    return s && *s && std::strcmp(s, "0") != 0;
+  }());
+}
+
+static void mqa_attend_flash_impl(const void* q, const void* raw, const void* comp,
+                                  const uint8_t* allowed, const uint32_t* n_comp_v,
+                                  uint32_t n_comp1, const float* sinks, float* out, uint32_t b0,
+                                  uint32_t n, uint32_t pos0, uint32_t sliding, uint32_t ring,
+                                  uint32_t max_comp, uint32_t n_head, float scale, void* stream,
+                                  bool q_bf16, const FlashSplit* split, uint32_t n_comp_hint,
+                                  const uint32_t* adm, uint32_t adm_stride, uint32_t raw_floor,
+                                  const float* q_scales, uint32_t flat_win, uint32_t flat_raw0,
+                                  const uint32_t* dyn_draft) {
   if (!n || !n_head) return;
   hipStream_t st = (hipStream_t)stream;
   const uint8_t* r8 = (const uint8_t*)raw;
@@ -866,6 +1350,36 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
       n <= split->tok_cap;
   const uint32_t nsp =
       flat_win ? (can_draft_split ? 2u : 1u) : flash_split_slices(n, ntiles, nkeys, split);
+  const bool exp2 = flash_exp2_enabled();
+  const bool nt_kv = (n <= 16u) && flash_longctx_nt_enabled() &&
+                     ((uint64_t)nkeys * kRowB > (flash_nt_threshold_mib() << 20));
+  if (flash_prefill_2t_enabled() && !dyn_draft && flat_win == 0u && nsp == 1u && n > 16u &&
+      !nt_kv && (nt == 1u || nt == 2u)) {
+    const dim3 g2((n + 1u) / 2u, ntiles, 1u);
+    const dim3 b2((nt == 2u) ? 512u : 256u);
+#define AFF_LAUNCH_2T(NTH_, S_, M_, E2_)                                                           \
+  hipLaunchKernelGGL((flash_prefill_2t_kernel<NTH_, S_, M_, E2_>), g2, b2, 0, st, q, r8, c8,       \
+                     allowed, n_comp_v, n_comp1, sinks, out, b0, n, pos0, sliding, ring, max_comp, \
+                     n_head, scale, q_bf16 ? 1 : 0, adm, adm_stride, raw_floor, q_scales)
+#define AFF_PICK_2T_SM(NTH_, E2_)                                                                  \
+  do {                                                                                             \
+    if (sinks && allowed) AFF_LAUNCH_2T(NTH_, true, true, E2_);                                    \
+    else if (sinks)       AFF_LAUNCH_2T(NTH_, true, false, E2_);                                   \
+    else if (allowed)     AFF_LAUNCH_2T(NTH_, false, true, E2_);                                   \
+    else                  AFF_LAUNCH_2T(NTH_, false, false, E2_);                                  \
+  } while (0)
+    if (nt == 2u) {
+      if (exp2) AFF_PICK_2T_SM(2u, true);
+      else      AFF_PICK_2T_SM(2u, false);
+    } else {
+      if (exp2) AFF_PICK_2T_SM(1u, true);
+      else      AFF_PICK_2T_SM(1u, false);
+    }
+#undef AFF_PICK_2T_SM
+#undef AFF_LAUNCH_2T
+    AFF_HIP_CHECK(hipGetLastError());
+    return;
+  }
   float* po = nsp > 1u ? split->o : nullptr;
   float* pm = nsp > 1u ? split->ml : nullptr;
   const uint32_t ptok = nsp > 1u ? split->tok_cap : 0u;
@@ -873,11 +1387,8 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
     const char* r4v = std::getenv("AFF_FLASH_4WAVE_RESOLVE");
     return !r4v || !*r4v || !(r4v[0] == '0' && r4v[1] == '\0');
   }());
-  const bool exp2 = flash_exp2_enabled();
   const bool klate = flash_klate_enabled();
   const int skip_masked = (allowed && flash_skip_masked_enabled()) ? 1 : 0;
-  const bool nt_kv = (n <= 16u) && flash_longctx_nt_enabled() &&
-                     ((uint64_t)nkeys * kRowB > (flash_nt_threshold_mib() << 20));
   const bool prefill_waves = flash_prefill_waves_enabled() && !nt_kv && (n > 16u);
   const bool decode_waves_on = flash_decode_waves_enabled();
   const bool decode_waves = decode_waves_on && (n <= 16u);
@@ -886,7 +1397,7 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
   hipLaunchKernelGGL((flash_kernel<T, S, M, R4, NK, E2, KL, MW, XW>), g, b, 0, st, q, r8, c8,      \
                      allowed, n_comp_v, n_comp1, sinks, out, b0, pos0, sliding, ring, max_comp,    \
                      n_head, scale, q_bf16 ? 1 : 0, po, pm, ptok, adm, adm_stride, raw_floor,      \
-                     q_scales, flat_win, flat_raw0, skip_masked)
+                     q_scales, flat_win, flat_raw0, skip_masked, dyn_draft)
 #define AFF_PICK_OPT(T, S, M, R4, NK, MW, XW)                                                      \
   do {                                                                                             \
     if (exp2 && klate && (R4))   AFF_LAUNCH(T, S, M, R4, NK, true, true, MW, XW);                  \
@@ -906,21 +1417,14 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
     if constexpr (!(NK)) {                                                                         \
       if (prefill_waves) {                                                                         \
         AFF_PICK(T, R4, NK, ((T) == 1u ? 8 : 6), 16);                                              \
-      } else {                                                                                     \
-        if constexpr ((T) == 1u) {                                                                 \
-          if (decode_waves) AFF_PICK(T, R4, NK, 4, 6);                                             \
-          else              AFF_PICK(T, R4, NK, 1, 16);                                            \
-        } else {                                                                                   \
-          AFF_PICK(T, R4, NK, 1, 16);                                                              \
-        }                                                                                          \
-      }                                                                                            \
-    } else {                                                                                       \
-      if constexpr ((T) == 1u) {                                                                   \
-        if (decode_waves) AFF_PICK(T, R4, NK, 4, 6);                                               \
-        else              AFF_PICK(T, R4, NK, 1, 16);                                              \
+      } else if (decode_waves) {                                                                   \
+        AFF_PICK(T, R4, NK, 4, 6);                                                                 \
       } else {                                                                                     \
         AFF_PICK(T, R4, NK, 1, 16);                                                                \
       }                                                                                            \
+    } else {                                                                                       \
+      if (decode_waves) AFF_PICK(T, R4, NK, 4, 6);                                                 \
+      else              AFF_PICK(T, R4, NK, 1, 16);                                                \
     }                                                                                              \
   } while (0)
   if (nt_kv) {
@@ -964,6 +1468,33 @@ void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
     }
   }
   AFF_HIP_CHECK(hipGetLastError());
+}
+
+void mqa_attend_flash_hip(const void* q, const void* raw, const void* comp,
+                          const uint8_t* allowed, const uint32_t* n_comp_v, uint32_t n_comp1,
+                          const float* sinks, float* out, uint32_t b0, uint32_t n, uint32_t /*nb*/,
+                          uint32_t pos0, uint32_t sliding, uint32_t ring, uint32_t max_comp,
+                          uint32_t n_head, float scale, void* stream, bool q_bf16,
+                          const FlashSplit* split, uint32_t n_comp_hint, const uint32_t* adm,
+                          uint32_t adm_stride, uint32_t raw_floor, const float* q_scales,
+                          uint32_t flat_win, uint32_t flat_raw0) {
+  mqa_attend_flash_impl(q, raw, comp, allowed, n_comp_v, n_comp1, sinks, out, b0, n, pos0, sliding,
+                        ring, max_comp, n_head, scale, stream, q_bf16, split, n_comp_hint, adm,
+                        adm_stride, raw_floor, q_scales, flat_win, flat_raw0, nullptr);
+}
+
+void mqa_attend_flash_dynpos_hip(const void* q, const void* raw, const void* comp,
+                                 const uint8_t* allowed, const uint32_t* n_comp_v,
+                                 uint32_t n_comp1, const float* sinks, float* out, uint32_t b0,
+                                 uint32_t n, uint32_t /*nb*/, uint32_t pos0, uint32_t sliding,
+                                 uint32_t ring, uint32_t max_comp, uint32_t n_head, float scale,
+                                 void* stream, bool q_bf16, const FlashSplit* split,
+                                 uint32_t n_comp_hint, const uint32_t* adm, uint32_t adm_stride,
+                                 uint32_t raw_floor, const float* q_scales, uint32_t flat_win,
+                                 uint32_t flat_raw0, const uint32_t* dyn_draft) {
+  mqa_attend_flash_impl(q, raw, comp, allowed, n_comp_v, n_comp1, sinks, out, b0, n, pos0, sliding,
+                        ring, max_comp, n_head, scale, stream, q_bf16, split, n_comp_hint, adm,
+                        adm_stride, raw_floor, q_scales, flat_win, flat_raw0, dyn_draft);
 }
 
 }  // namespace aff

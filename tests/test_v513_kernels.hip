@@ -2939,6 +2939,8 @@ int check_v680_loan_cold_burst_per_class_and_tp2_pairing() {
     ::setenv("AFF_LOAN_PER_CLASS_CAND", "1", 1);
     ::setenv("AFF_LOAN_PAIR_SYMMETRIC", "1", 1);
     ::setenv("AFF_BONUS_SLAB", "1", 1);
+    // Test legacy single-shard bonus_slab[0] mirroring explicitly (EP-full is tested in test_gpu_ports).
+    ::setenv("AFF_BONUS_EP_FULL", "0", 1);
 
     const int dev_ids[2] = {devs[0], devs[1]};
     aff::StaticPlacement sp;

@@ -82,6 +82,20 @@ bool tp_ar_fp8_batch_hc_expand_live(TpContext& ctx, uint16_t* const out_hc[kTpMa
                                     const float* const comb[kTpMaxRanks], uint32_t n_embd,
                                     uint32_t n_hc, uint32_t nb, uint32_t n_live,
                                     bool has_control, int zb);
+bool kv_norm_commit_batch_dynpos_hip(KvDtype d, const float* latent, const float* nw, float eps,
+                                     uint32_t nb, uint32_t b0, uint32_t n, uint8_t* raw,
+                                     const uint32_t* pos_dev, uint32_t ring, uint32_t width,
+                                     uint32_t n_rot, float freq_scale, float theta_scale,
+                                     float ext_factor, float lo, float hi, void* stream);
+void mqa_attend_flash_dynpos_hip(const void* q, const void* raw, const void* comp,
+                                 const uint8_t* allowed, const uint32_t* n_comp_v,
+                                 uint32_t n_comp1, const float* sinks, float* out, uint32_t b0,
+                                 uint32_t n, uint32_t nb, uint32_t pos0, uint32_t sliding,
+                                 uint32_t ring, uint32_t max_comp, uint32_t n_head, float scale,
+                                 void* stream, bool q_bf16, const FlashSplit* split,
+                                 uint32_t n_comp_hint, const uint32_t* adm, uint32_t adm_stride,
+                                 uint32_t raw_floor, const float* q_scales, uint32_t flat_win,
+                                 uint32_t flat_raw0, const uint32_t* dyn_draft);
 
 // Largest index_topk the attention gather serves. Above it the top-k keeps the mask alone and
 // attention walks every candidate row.
@@ -346,6 +360,61 @@ __global__ __launch_bounds__(1) void p2p_wait_flags_kernel(
 #else
   std::atomic_thread_fence(std::memory_order_acquire);
 #endif
+}
+
+__global__ __launch_bounds__(1) void set_draft_dyn_pos_kernel(
+    uint32_t* __restrict__ dst, uint32_t pos0, uint32_t flat_win, uint32_t flat_raw0) {
+  if (threadIdx.x == 0u) {
+    dst[0] = pos0;
+    dst[1] = flat_win;
+    dst[2] = flat_raw0;
+    dst[3] = 0u;
+  }
+}
+
+__global__ __launch_bounds__(256) void copy_u32_local_kernel(
+    const uint32_t* __restrict__ src, uint32_t* __restrict__ dst, uint32_t n_u32) {
+  const uint32_t tid = threadIdx.x;
+  if ((n_u32 & 3u) == 0u &&
+      (((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15u) == 0u)) {
+    const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(src);
+    uint4* __restrict__ d4 = reinterpret_cast<uint4*>(dst);
+    const uint32_t n4 = n_u32 >> 2;
+    for (uint32_t i = tid; i < n4; i += blockDim.x) d4[i] = s4[i];
+  } else {
+    for (uint32_t i = tid; i < n_u32; i += blockDim.x) dst[i] = src[i];
+  }
+}
+
+__global__ __launch_bounds__(256) void p2p_push_2buf_flag_kernel(
+    const uint32_t* __restrict__ src1, uint32_t* __restrict__ dst1_peer, uint32_t n1_u32,
+    const uint32_t* __restrict__ src2, uint32_t* __restrict__ dst2_peer, uint32_t n2_u32,
+    unsigned long long* __restrict__ peer_flag, unsigned long long* __restrict__ local_seq) {
+  const uint32_t tid = threadIdx.x;
+  auto copy_region = [&](const uint32_t* s, uint32_t* d, uint32_t n_u32) {
+    if (!n_u32 || !s || !d) return;
+    if ((n_u32 & 3u) == 0u &&
+        (((reinterpret_cast<uintptr_t>(s) | reinterpret_cast<uintptr_t>(d)) & 15u) == 0u)) {
+      const uint4* __restrict__ s4 = reinterpret_cast<const uint4*>(s);
+      uint4* __restrict__ d4 = reinterpret_cast<uint4*>(d);
+      const uint32_t n4 = n_u32 >> 2;
+      for (uint32_t i = tid; i < n4; i += blockDim.x) d4[i] = s4[i];
+    } else {
+      for (uint32_t i = tid; i < n_u32; i += blockDim.x) d[i] = s[i];
+    }
+  };
+  copy_region(src1, dst1_peer, n1_u32);
+  copy_region(src2, dst2_peer, n2_u32);
+  asm volatile("s_wait_storecnt 0x0" ::: "memory");
+  __syncthreads();
+  if (tid == 0u && peer_flag) {
+#ifdef __HIP_DEVICE_COMPILE__
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "");
+#endif
+    unsigned long long tag = *local_seq + 1ull;
+    *local_seq = tag;
+    __hip_atomic_store(peer_flag, tag, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
 }
 
 }
@@ -873,6 +942,12 @@ struct DenseGpu::Impl {
     size_t e_in_bytes = 0, e_out_bytes = 0, e_stg_bytes = 0;
     bool e_narrow = false;
     hipEvent_t ev_eng = nullptr, ev_eng_done = nullptr;
+    static constexpr size_t kEngFgRxBytes = 512u << 10; // finegrained P2P rx for split-gate engram
+    uint8_t* eng_fg_rx = nullptr;                   // finegrained P2P receive buffer (part + V)
+    unsigned long long* eng_fg_flag = nullptr;      // finegrained P2P data-ready flag
+    unsigned long long* eng_fg_done_flag = nullptr; // finegrained P2P buffer-free flag
+    unsigned long long* eng_seq = nullptr;          // [4] device monotonic seq counters
+    uint32_t* b_draft_dyn_pos = nullptr;            // [4] {pos0, flat_win, flat_raw0, 0}
     hipEvent_t ev_idx = nullptr, ev_idx_read = nullptr;
     // ---- THE FOUR STAGING RINGS -----------------------------------------------------------------
     //
@@ -1118,6 +1193,7 @@ struct DenseGpu::Impl {
   std::vector<uint8_t> router_replicated;
   bool last_route_replicated = false;
   bool draft_graph_capturing = false;
+  bool draft_graph_full_stage = false;
   struct DraftGraphKey {
     uint32_t slot = 0;
     uint32_t B = 0;
@@ -1805,11 +1881,24 @@ inline uint32_t lmhead_fp8_max_t_cfg() {
 }
 
 inline bool draft_kv_fp8_wmma_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(draft_kv_fp8_wmma, []() {
     const char* v = std::getenv("AFF_DRAFT_KV_FP8_WMMA");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }());
+}
+
+inline bool lmhead_ps_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(lmhead_ps_v2, []() {
+    const char* v = std::getenv("AFF_LMHEAD_PS_V2");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }());
+}
+
+inline bool lmhead_ps_target_enabled() {
+  return AFF_CACHED_ENV_BOOL(lmhead_ps_target, []() {
+    const char* v = std::getenv("AFF_LMHEAD_PS_TARGET");
     return v && *v && std::strcmp(v, "0") != 0;
-  }();
-  return on;
+  }());
 }
 
 inline bool lmhead_wmma_enabled() {
@@ -1840,9 +1929,40 @@ inline float* b_qtm_qscales(uint16_t* b_qtm, uint32_t nh, uint32_t width, uint32
 static bool launch_fp8_g128_head(const uint8_t* fp8, const uint16_t* sc, const float* x_tm,
                                  void* y, uint32_t nr_rows, uint32_t cols, uint32_t nt,
                                  uint32_t out_ld, int out_tm, hipStream_t st,
-                                 bool out_bf16 = false) {
+                                 bool out_bf16 = false, bool fp8_ps = false,
+                                 bool is_draft = false) {
   if (!fp8 || !sc || (cols % 256u) != 0u || !nt) return false;
   const uint32_t max_t = lmhead_fp8_max_t_cfg();
+  if (fp8_ps) {
+    if ((nr_rows % 16u) != 0u) return false;
+    const uint32_t min_t = is_draft ? lmhead_wmma_min_t_cfg() : lmhead_bf16_wmma_min_t_hip();
+    for (uint32_t t0 = 0u; t0 < nt; t0 += max_t) {
+      const uint32_t chunk = std::min<uint32_t>(max_t, nt - t0);
+      const size_t elem_off = out_tm ? ((size_t)t0 * out_ld) : (size_t)t0;
+      void* const dst = out_bf16 ? static_cast<void*>(static_cast<uint16_t*>(y) + elem_off)
+                                 : static_cast<void*>(static_cast<float*>(y) + elem_off);
+      if (chunk >= min_t) {
+        if (is_draft) {
+          if (lmhead_fp8_g128_ps_fp8_wmma_hip(fp8, sc, x_tm + (size_t)t0 * cols, dst, nr_rows, cols,
+                                              chunk, out_ld, out_tm, out_bf16, st))
+            continue;
+        } else if (lmhead_ps_target_enabled()) {
+          if (lmhead_fp8_g128_ps_bf16_wmma_hip(fp8, sc, x_tm + (size_t)t0 * cols, dst, nr_rows,
+                                               cols, chunk, out_ld, out_tm, out_bf16, st))
+            continue;
+        }
+      }
+      for (uint32_t ti = 0u; ti < chunk; ++ti) {
+        const size_t e_off = out_tm ? ((size_t)(t0 + ti) * out_ld) : (size_t)(t0 + ti);
+        void* const d_ti = out_bf16 ? static_cast<void*>(static_cast<uint16_t*>(y) + e_off)
+                                    : static_cast<void*>(static_cast<float*>(y) + e_off);
+        if (!matvec_fp8_g128_ps_f32x_hip(fp8, sc, x_tm + (size_t)(t0 + ti) * cols, d_ti, nr_rows,
+                                         cols, out_ld, out_tm, out_bf16, st))
+          return false;
+      }
+    }
+    return true;
+  }
   for (uint32_t t0 = 0u; t0 < nt; t0 += max_t) {
     const uint32_t chunk = std::min<uint32_t>(max_t, nt - t0);
     const size_t elem_off = out_tm ? ((size_t)t0 * out_ld) : (size_t)t0;
@@ -1872,21 +1992,33 @@ static bool launch_fp8_g128_head(const uint8_t* fp8, const uint16_t* sc, const f
 }
 
 inline bool prefetch_beside_enabled() {
-  static const bool on = [] {
+  return AFF_CACHED_ENV_BOOL(prefetch_beside, []() {
     const char* v = std::getenv("AFF_PREFETCH_BESIDE");
     return v && *v && std::strcmp(v, "0") != 0;
-  }();
-  return on;
+  }());
 }
 
 inline uint32_t prefetch_blocks_cfg() {
-  static const uint32_t blocks = []() -> uint32_t {
+  return AFF_CACHED_ENV_U32(prefetch_blocks, []() -> uint32_t {
     const char* v = std::getenv("AFF_PREFETCH_BLOCKS");
     if (!v || !*v) return 16u;
     const int n = std::atoi(v);
     return n > 1 ? (uint32_t)n : 1u;
-  }();
-  return blocks;
+  }());
+}
+
+inline bool engram_wkv_nt_enabled() {
+  return AFF_CACHED_ENV_BOOL(engram_wkv_nt, []() {
+    const char* v = std::getenv("AFF_ENGRAM_WKV_NT");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }());
+}
+
+inline bool engram_64wg_enabled() {
+  return AFF_CACHED_ENV_BOOL(engram_64wg, []() {
+    const char* v = std::getenv("AFF_ENGRAM_64WG");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }());
 }
 
 inline bool dense_weight_slab_enabled() {
@@ -1970,9 +2102,9 @@ inline bool all_ranks_p2p_ok(const DevVecT& devs) {
 // single KFD finegrained allocation per device so sub-2 MiB allocations share one BO.
 template <typename DevT>
 inline bool p2p_fg_slab_alloc_dev(DevT& D, bool is_rank0, bool need_mk, bool need_route,
-                                  bool need_head, std::string* err) {
+                                  bool need_head, std::string* err, bool need_eng = false) {
   std::vector<RuntimeAllocItem> fg_items;
-  fg_items.reserve(7);
+  fg_items.reserve(9);
   if (need_mk && !D.b_mk_fg && !D.b_mk_flag) {
     const size_t fg_cnt = 2u * kNarrowTok * (kMaxRanks - 1u);
     fg_items.push_back({reinterpret_cast<void**>(&D.b_mk_fg), fg_cnt * sizeof(uint64_t), true});
@@ -1991,6 +2123,14 @@ inline bool p2p_fg_slab_alloc_dev(DevT& D, bool is_rank0, bool need_mk, bool nee
     const size_t fl_bytes = (size_t)kMaxRanks * sizeof(unsigned long long);
     fg_items.push_back({reinterpret_cast<void**>(&D.b_apeer_fg), apeer_bytes, false});
     fg_items.push_back({reinterpret_cast<void**>(&D.b_amx_fg_flag), fl_bytes, true});
+  }
+  if (need_eng && !D.eng_fg_rx && !D.eng_fg_flag && !D.eng_fg_done_flag) {
+    fg_items.push_back(
+        {reinterpret_cast<void**>(&D.eng_fg_rx), DevT::kEngFgRxBytes, false});
+    fg_items.push_back(
+        {reinterpret_cast<void**>(&D.eng_fg_flag), sizeof(unsigned long long), true});
+    fg_items.push_back(
+        {reinterpret_cast<void**>(&D.eng_fg_done_flag), sizeof(unsigned long long), true});
   }
   if (fg_items.empty()) return true;
   return runtime_slab_alloc(D, fg_items.data(), fg_items.size(), "p2p finegrained slab", err,
@@ -2118,6 +2258,7 @@ inline void free_shard_bufs(ShardT& sh, const DevT& D) {
   free_if(sh.scales);
   free_if(sh.fp8_data);
   free_if(sh.fp8_scales);
+  sh.fp8_ps = false;
   free_if(sh.w4_data);
   free_if(sh.w4_scales);
   free_if(sh.b12_sm);
@@ -2323,6 +2464,11 @@ DenseGpu::~DenseGpu() {
     free_rt(D.route_fg_graph_flag);
     free_rt(D.route_prod_seq);
     free_rt(D.route_cons_seq);
+    free_rt(D.eng_fg_rx);
+    free_rt(D.eng_fg_flag);
+    free_rt(D.eng_fg_done_flag);
+    free_rt(D.eng_seq);
+    free_rt(D.b_draft_dyn_pos);
     for (auto& sl : D.runtime_slabs) if (sl.base) { (void)hipFree(sl.base); sl.base = nullptr; }
     D.runtime_slabs.clear();
     for (void*& ev : D.ev_route) if (ev) { (void)hipEventDestroy((hipEvent_t)ev); ev = nullptr; }
@@ -2918,8 +3064,12 @@ int32_t DenseGpu::reg(const char* name, const void* host, const uint8_t* scales,
     const uint64_t sh_sc_cols = (s.ncols + 127) / 128;
     const uint64_t sc_bytes = (quant == AFF_FP8_E4M3) ? ((s.nrows + 127) / 128) * sh_sc_cols : 0;
 
-    const bool is_output = name && !std::strcmp(name, "output") && quant == AFF_BF16 &&
-                           (s.ncols % 256) == 0;
+    const bool is_draft_output =
+        name && std::strstr(name, "draft") != nullptr && std::strstr(name, "output") != nullptr &&
+        quant == AFF_BF16 && (s.ncols % 256) == 0;
+    const bool is_output =
+        ((name && !std::strcmp(name, "output")) || is_draft_output) && quant == AFF_BF16 &&
+        (s.ncols % 256) == 0;
     const bool is_w4_chunked_output = want_w4_head && lmhead_int4_only && is_output;
     const bool is_fp8_output = lmhead_fp8 && !lmhead_int4_only && is_output && (s.ncols % 128) == 0;
     const bool is_fp8_markov_w2 = want_w2_fp8 && (s.ncols % 128) == 0;
@@ -3050,18 +3200,38 @@ int32_t DenseGpu::reg(const char* name, const void* host, const uint8_t* scales,
         rollback_shards(d);
         return -1;
       }
+      const bool want_fp8_ps =
+          is_fp8_output && lmhead_ps_v2_enabled() &&
+          (is_draft_output || lmhead_ps_target_enabled()) &&
+          (s.nrows % 16u) == 0u && (s.ncols % 128u) == 0u;
+      const uint64_t ng = s.ncols / 128;
+      uint8_t* const fp8_base = static_cast<uint8_t*>(s.fp8_data);
       for (uint64_t r = 0; r < s.nrows; r += kChunkRows) {
         const uint64_t cur_r = std::min<uint64_t>(kChunkRows, s.nrows - r);
         AFF_HIP_CHECK(hipMemcpy(d_chunk, (const uint8_t*)host + (s.row0 + r) * cols * elem,
                                 cur_r * s.ncols * elem, hipMemcpyHostToDevice));
-        quantize_bf16_to_fp8_g128_hip(d_chunk, static_cast<uint8_t*>(s.fp8_data), s.fp8_scales,
+        quantize_bf16_to_fp8_g128_hip(d_chunk, fp8_base, s.fp8_scales,
                                       (uint32_t)cur_r, (uint32_t)s.ncols, (uint32_t)r, nullptr);
         if (want_w4_here) {
           quantize_bf16_to_w4_g128_hip(d_chunk, s.w4_data + r * (s.ncols / 2),
-                                       s.w4_scales + r * (s.ncols / 128),
+                                       s.w4_scales + r * ng,
                                        (uint32_t)cur_r, (uint32_t)s.ncols, nullptr);
         }
+        if (want_fp8_ps) {
+          // Reuse d_chunk (cur_r * ncols * 2 B >= cur_r * ncols B) to preshuffle in-place with
+          // zero extra permanent or peak VRAM.
+          preshuffle_fp8_hip(fp8_base + r * s.ncols, reinterpret_cast<uint8_t*>(d_chunk),
+                             (uint32_t)cur_r, (uint32_t)s.ncols, nullptr);
+          AFF_HIP_CHECK(hipMemcpyAsync(fp8_base + r * s.ncols, d_chunk, cur_r * s.ncols,
+                                       hipMemcpyDeviceToDevice, nullptr));
+          preshuffle_fp8_g128_scales_hip(s.fp8_scales + r * ng, d_chunk, (uint32_t)cur_r,
+                                         (uint32_t)ng, nullptr);
+          AFF_HIP_CHECK(hipMemcpyAsync(s.fp8_scales + r * ng, d_chunk,
+                                       cur_r * ng * sizeof(uint16_t), hipMemcpyDeviceToDevice,
+                                       nullptr));
+        }
       }
+      s.fp8_ps = want_fp8_ps;
       AFF_HIP_CHECK(hipDeviceSynchronize());
       AFF_HIP_CHECK(hipFree(d_chunk));
       s.data = nullptr;
@@ -3069,9 +3239,9 @@ int32_t DenseGpu::reg(const char* name, const void* host, const uint8_t* scales,
       freed_bf16 = true;
       const uint64_t fp8_tot = fp8_bytes + fp8s_bytes;
       placed += fp8_tot + w4_bytes + w4s_bytes;
-      aff::ui::err("dense-gpu: chunked-quantised %s shard %zu to fp8_g128 (%.1f MiB vs %.1f MiB bf16%s)\n",
-                   name, d, fp8_tot / 1048576.0, nbytes / 1048576.0,
-                   want_w4_here ? " + int4_g128" : "");
+      aff::ui::err("dense-gpu: chunked-quantised %s shard %zu to fp8_g128%s (%.1f MiB vs %.1f MiB bf16%s)\n",
+                   name, d, want_fp8_ps ? " [ps_v2]" : "", fp8_tot / 1048576.0,
+                   nbytes / 1048576.0, want_w4_here ? " + int4_g128" : "");
     } else if (is_w4_chunked_output) {
       // Radiance 2ec647c: chunked staging trim (CH = 1024) avoids 1.3 GiB peak VRAM allocation
       const uint64_t w4_bytes = s.nrows * (s.ncols / 2);
@@ -3402,10 +3572,11 @@ bool DenseGpu::mv_multi(const int32_t* h, const uint64_t* rows, uint64_t cols, u
           return false;
       } else if (!lmhead_int4 && !e.sh[d].data && e.sh[d].fp8_data && e.sh[d].fp8_scales &&
                  (cols % 256) == 0) {
-        if (!matvec_fp8_g128_multix_hip(static_cast<const uint8_t*>(e.sh[d].fp8_data) + local * cols,
-                                        e.sh[d].fp8_scales + local * (cols / 128), xin, D.d_y + off,
-                                        (uint32_t)nr[d][i], (uint32_t)cols, 1u, (uint32_t)nr[d][i],
-                                        /*out_token_major=*/1, D.stream))
+        if (!launch_fp8_g128_head(static_cast<const uint8_t*>(e.sh[d].fp8_data) + local * cols,
+                                  e.sh[d].fp8_scales + local * (cols / 128), xin, D.d_y + off,
+                                  (uint32_t)nr[d][i], (uint32_t)cols, 1u, (uint32_t)nr[d][i],
+                                  /*out_token_major=*/1, D.stream, /*out_bf16=*/false,
+                                  e.sh[d].fp8_ps, /*is_draft=*/false))
           return false;
       } else if (!e.sh[d].data && e.sh[d].w4_data && e.sh[d].w4_scales && (cols % 256) == 0) {
         if (!matvec_w4_multix_hip(e.sh[d].w4_data + local * (cols / 2),
@@ -6009,9 +6180,10 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
                                   (uint32_t)rows, (uint32_t)s.ncols, 1u, (uint32_t)rows,
                                   /*out_token_major=*/1, I.dev[d].stream);
       else if (!lmhead_int4 && !s.data && s.fp8_data && s.fp8_scales && (s.ncols % 256) == 0)
-        matvec_fp8_g128_multix_hip(static_cast<const uint8_t*>(s.fp8_data), s.fp8_scales,
-                                   I.dev[d].d_x, I.dev[d].d_y, (uint32_t)rows, (uint32_t)s.ncols,
-                                   1u, (uint32_t)rows, /*out_token_major=*/1, I.dev[d].stream);
+        launch_fp8_g128_head(static_cast<const uint8_t*>(s.fp8_data), s.fp8_scales,
+                             I.dev[d].d_x, I.dev[d].d_y, (uint32_t)rows, (uint32_t)s.ncols,
+                             1u, (uint32_t)rows, /*out_token_major=*/1, I.dev[d].stream,
+                             /*out_bf16=*/false, s.fp8_ps, /*is_draft=*/false);
       else if (!s.data && s.w4_data && s.w4_scales && (s.ncols % 256) == 0)
         matvec_w4_multix_hip(s.w4_data, s.w4_scales, I.dev[d].d_x, I.dev[d].d_y, (uint32_t)rows,
                              (uint32_t)s.ncols, 1u, (uint32_t)rows, /*out_token_major=*/1,
@@ -6048,9 +6220,10 @@ void DenseGpu::mv(int32_t h, const float* x, uint64_t rows, uint64_t cols, float
                                 (uint32_t)cols, 1u, (uint32_t)n, /*out_token_major=*/1,
                                 I.dev[d].stream);
     else if (!lmhead_int4 && !s.data && s.fp8_data && s.fp8_scales && (cols % 256) == 0)
-      matvec_fp8_g128_multix_hip(static_cast<const uint8_t*>(s.fp8_data), s.fp8_scales,
-                                 I.dev[d].d_x, I.dev[d].d_y, (uint32_t)n, (uint32_t)cols, 1u,
-                                 (uint32_t)n, /*out_token_major=*/1, I.dev[d].stream);
+      launch_fp8_g128_head(static_cast<const uint8_t*>(s.fp8_data), s.fp8_scales,
+                           I.dev[d].d_x, I.dev[d].d_y, (uint32_t)n, (uint32_t)cols, 1u,
+                           (uint32_t)n, /*out_token_major=*/1, I.dev[d].stream,
+                           /*out_bf16=*/false, s.fp8_ps, /*is_draft=*/false);
     else if (!s.data && s.w4_data && s.w4_scales && (cols % 256) == 0)
       matvec_w4_multix_hip(s.w4_data, s.w4_scales, I.dev[d].d_x, I.dev[d].d_y, (uint32_t)n,
                            (uint32_t)cols, 1u, (uint32_t)n, /*out_token_major=*/1,
@@ -7529,13 +7702,15 @@ bool DenseGpu::batch_attn_q_rope_tr(size_t d, uint32_t nh, uint32_t width, uint3
     D.check_qtm_loan_write(caller, d, D.b_qtm,
                            q_as_e4m3 ? q8_need : ((size_t)nh * width * b_nb_ * sizeof(uint16_t)));
   }
+  const uint32_t* const pos_dev =
+      (impl_->draft_graph_capturing && impl_->draft_graph_full_stage) ? D.b_draft_dyn_pos : nullptr;
   if (q_as_e4m3 &&
       batch_head_rope_q8_tr_hip(D.b_q, reinterpret_cast<uint8_t*>(D.b_qtm),
                                 b_qtm_qscales(D.b_qtm, nh, width, b_nb_), nh, width, n_rot,
-                                b_pos0_, rope, b_nb_, D.stream)) {
+                                b_pos0_, rope, b_nb_, D.stream, pos_dev)) {
     D.b_qtm_e4m3 = true;
   } else if (!batch_head_rms_rope_tr_hip(D.b_q, D.b_qtm, D.b_hinv, nh, width, n_rot, b_pos0_,
-                                         rope, eps, b_nb_, D.stream, !no_qrms_)) {
+                                         rope, eps, b_nb_, D.stream, !no_qrms_, pos_dev)) {
     return false;
   }
   return true;
@@ -7873,14 +8048,28 @@ bool DenseGpu::batch_kv_commit(uint32_t layer, uint32_t b0, uint32_t n, uint32_t
     Impl::Dev& D = impl_->dev[d];
     AFF_HIP_CHECK(aff_set_device(D.id));
     bool done = false;
+    const bool dyn_pos =
+        impl_->draft_graph_capturing && impl_->draft_graph_full_stage && D.b_draft_dyn_pos != nullptr;
     if (b_kvn_pending_ && b_kvn_src_[d] && b_kvn_nb_) {
-      done = kv_norm_commit_batch_hip(a_dt_, b_kvn_src_[d], b_kvn_w_[d], b_kvn_eps_, b_kvn_nb_, b0,
-                                      n, D.a_raw_s[slot_][layer], pos0, a_ring_, width, n_rot,
-                                      b_kvn_rope_.freq_scale, b_kvn_rope_.theta_scale,
-                                      b_kvn_rope_.ext_factor, b_kvn_rope_.lo, b_kvn_rope_.hi,
-                                      D.stream);
+      if (dyn_pos) {
+        done = kv_norm_commit_batch_dynpos_hip(
+            a_dt_, b_kvn_src_[d], b_kvn_w_[d], b_kvn_eps_, b_kvn_nb_, b0, n,
+            D.a_raw_s[slot_][layer], D.b_draft_dyn_pos, a_ring_, width, n_rot,
+            b_kvn_rope_.freq_scale, b_kvn_rope_.theta_scale, b_kvn_rope_.ext_factor,
+            b_kvn_rope_.lo, b_kvn_rope_.hi, D.stream);
+      } else {
+        done = kv_norm_commit_batch_hip(a_dt_, b_kvn_src_[d], b_kvn_w_[d], b_kvn_eps_, b_kvn_nb_,
+                                        b0, n, D.a_raw_s[slot_][layer], pos0, a_ring_, width, n_rot,
+                                        b_kvn_rope_.freq_scale, b_kvn_rope_.theta_scale,
+                                        b_kvn_rope_.ext_factor, b_kvn_rope_.lo, b_kvn_rope_.hi,
+                                        D.stream);
+      }
     }
     if (!done) {
+      if (dyn_pos) {
+        b_kvn_pending_ = false;
+        return false;
+      }
       if (!ensure_b_kv(width)) { b_kvn_pending_ = false; return false; }
       if (b_kvn_pending_ && b_kvn_src_[d] && b_kvn_nb_) {
         any_fallback = true;
@@ -8539,6 +8728,19 @@ bool DenseGpu::engram_grow(void* devp, uint32_t tile, uint32_t in_dim, uint32_t 
     if (!D.ev_eng) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng, hipEventDisableTiming));
     if (!D.ev_eng_done) AFF_HIP_CHECK(hipEventCreateWithFlags(&D.ev_eng_done, hipEventDisableTiming));
   }
+  if (engram_64wg_enabled() && impl_->dev.size() == 2u && !impl_->draft_graph_capturing &&
+      (!D.eng_fg_rx || !D.eng_fg_flag || !D.eng_fg_done_flag || !D.eng_seq)) {
+    AFF_HIP_CHECK(aff_set_device_force(D.id));
+    if (!D.eng_fg_rx || !D.eng_fg_flag || !D.eng_fg_done_flag) {
+      (void)p2p_fg_slab_alloc_dev(D, false, false, false, false, nullptr, /*need_eng=*/true);
+    }
+    if (!D.eng_seq) {
+      RuntimeAllocItem eng_items[1] = {
+          {reinterpret_cast<void**>(&D.eng_seq), 4u * sizeof(unsigned long long), true},
+      };
+      (void)runtime_slab_alloc(D, eng_items, 1u, "engram p2p seq", nullptr, false);
+    }
+  }
   const bool want_narrow = (tile <= kNarrowTok);
   const uint32_t eff_tile = want_narrow ? kNarrowTok : tile;
   size_t raw_in = 0, raw_out = 0, raw_stg = 0;
@@ -8763,9 +8965,26 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
       engram_bf16_p2p_enabled() && split_gate && batched && v_owner < 2u &&
       (part_peer_off[v_owner] + part_rows <= r0[v_owner]) &&
       (r0[v_owner] - (part_peer_off[v_owner] + part_rows) >= (v_rows + 1u) / 2u);
+  const uint32_t max_tile_nt = std::min(tile, n);
+  const size_t max_part_rx = align256((size_t)part_rows * max_tile_nt * sizeof(float));
+  const size_t max_v_rx = std::max<size_t>(
+      (bf16_p2p_ok && max_tile_nt >= 2u) ? ((size_t)v_rows * max_tile_nt * sizeof(uint16_t))
+                                         : ((size_t)v_rows * max_tile_nt * sizeof(float)),
+      (size_t)v_rows * sizeof(float));
+  const bool use_bar_p2p =
+      row_sharded && split_gate && R == 2u && v_owner < 2u && nr[0] > 0u && nr[1] > 0u &&
+      engram_64wg_enabled() && ((v_rows & 1u) == 0u) &&
+      (max_part_rx + max_v_rx <= Impl::Dev::kEngFgRxBytes) &&
+      p2p_peer_access_ok(impl_->dev[0].id, impl_->dev[1].id) &&
+      p2p_peer_access_ok(impl_->dev[1].id, impl_->dev[0].id) &&
+      impl_->dev[0].eng_fg_rx && impl_->dev[0].eng_fg_flag && impl_->dev[0].eng_fg_done_flag &&
+      impl_->dev[0].eng_seq &&
+      impl_->dev[1].eng_fg_rx && impl_->dev[1].eng_fg_flag && impl_->dev[1].eng_fg_done_flag &&
+      impl_->dev[1].eng_seq;
   for (uint32_t off = 0, tile_idx = 0; off < n; off += tile, ++tile_idx) {
     const uint32_t nt = std::min(tile, n - off);
     const bool use_bf16_p2p = bf16_p2p_ok && (nt >= 2u);
+    const size_t part_rx_off = align256((size_t)part_rows * nt * sizeof(float));
     uint16_t* const v_bf16_owner =
         use_bf16_p2p
             ? reinterpret_cast<uint16_t*>(impl_->dev[v_owner].e_out +
@@ -8773,8 +8992,23 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
             : nullptr;
     uint16_t* const v_bf16_peer =
         use_bf16_p2p
-            ? reinterpret_cast<uint16_t*>(impl_->dev[v_peer].e_out + (size_t)vband * nt)
+            ? (use_bar_p2p ? reinterpret_cast<uint16_t*>(impl_->dev[v_peer].eng_fg_rx + part_rx_off)
+                           : reinterpret_cast<uint16_t*>(impl_->dev[v_peer].e_out +
+                                                         (size_t)vband * nt))
             : nullptr;
+    if (use_bar_p2p) {
+      // Announce our receive regions in e_out are free before the GEMM runs so peer BAR pushes
+      // can overlap with compute and stay 100% hipGraphExec_t-safe across tiles and layers.
+      for (size_t d = 0; d < 2u; ++d) {
+        Impl::Dev& D = impl_->dev[d];
+        Impl::Dev& P = impl_->dev[1u - d];
+        AFF_HIP_CHECK(aff_set_device(D.id));
+        hipLaunchKernelGGL(p2p_push_bytes_flag_kernel, dim3(1), dim3(1), 0, D.stream,
+                           (const uint32_t*)nullptr, (uint32_t*)nullptr, 0u, P.eng_fg_done_flag,
+                           D.eng_seq + 2, 0ull);
+        AFF_HIP_LAUNCH_CHECK();
+      }
+    }
     const void* const slice_rows = static_cast<const uint8_t*>(rows) + (size_t)off * token_bytes;
     const size_t row_bytes = token_bytes * nt;
     const uint8_t* const slice_u8 = static_cast<const uint8_t*>(slice_rows);
@@ -8834,12 +9068,13 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
         float* const e_out_d = D.e_out + (size_t)r0[d] * nt;
         const uint64_t rel_r = (e.split == Split::Row) ? (r0[d] - e.sh[d].row0) : 0ull;
         auto wait_peer_eng_done = [&]() {
-          if (row_sharded && off > 0u) {
+          if (row_sharded && !use_bar_p2p && off > 0u) {
             for (size_t p = 0; p < R; ++p) {
               if (p != d) AFF_HIP_CHECK(hipStreamWaitEvent(st, impl_->dev[p].ev_eng_done, 0));
             }
           }
         };
+        const int eng_cm = engram_wkv_nt_enabled() ? 1 : -1;
         if (raw_mxfp8) {
           if (native_b32 && (rel_r % 128u) == 0u) {
             const uint8_t* const x_raw = reinterpret_cast<const uint8_t*>(e_stage);
@@ -8848,7 +9083,7 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
             wait_peer_eng_done();
             batch_gemm_fp8_b32_hip((const uint8_t*)e.sh[d].data, e.sh[d].scales, x_raw, sx_raw,
                                    e_out_d, (uint32_t)nr[d], in_dim, nt, (uint32_t)rel_r,
-                                   raw_stride, raw_stride, st, e.sh[d].ps);
+                                   raw_stride, raw_stride, st, e.sh[d].ps, eng_cm);
           } else {
             uint8_t* const eq8 = reinterpret_cast<uint8_t*>(D.e_in);
             const size_t qs_off = ((size_t)nt * in_dim + 15u) & ~size_t(15);
@@ -8858,7 +9093,8 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
               return false;
             wait_peer_eng_done();
             batch_gemm_fp8_hip((const uint8_t*)e.sh[d].data, e.sh[d].scales, eq8, eqs, e_out_d,
-                               (uint32_t)nr[d], in_dim, nt, 0u, (uint32_t)rel_r, st, e.sh[d].ps);
+                               (uint32_t)nr[d], in_dim, nt, 0u, (uint32_t)rel_r, st, e.sh[d].ps,
+                               0u, 0u, false, 0u, nullptr, 0u, eng_cm);
           }
         } else if (engram_fp8_enabled() && e.quant == AFF_FP8_E4M3 && (in_dim % 128u) == 0u) {
           // e_stage is already token-major [nt][in_dim]: quantize directly into D.e_in (holding
@@ -8869,7 +9105,8 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
           batch_quant_tm_fp8_hip(e_stage, eq8, eqs, in_dim, nt, st);
           wait_peer_eng_done();
           batch_gemm_fp8_hip((const uint8_t*)e.sh[d].data, e.sh[d].scales, eq8, eqs, e_out_d,
-                             (uint32_t)nr[d], in_dim, nt, 0u, (uint32_t)rel_r, st, e.sh[d].ps);
+                             (uint32_t)nr[d], in_dim, nt, 0u, (uint32_t)rel_r, st, e.sh[d].ps,
+                             0u, 0u, false, 0u, nullptr, 0u, eng_cm);
         } else {
           const float* x = e_stage;
           if (nt > 1u) {                     // token-major -> dim-major; the identity at one token
@@ -8892,40 +9129,88 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
           }
         }
       }
-      if (row_sharded && nr[d]) AFF_HIP_CHECK(hipEventRecord(D.ev_eng, st));
+      if (row_sharded && !use_bar_p2p && nr[d]) AFF_HIP_CHECK(hipEventRecord(D.ev_eng, st));
     }
     if (row_sharded) {
-      for (size_t d = 0; d < R; ++d) {
-        Impl::Dev& D = impl_->dev[d];
-        AFF_HIP_CHECK(aff_set_device(D.id));
-        for (size_t p = 0; p < R; ++p) {
-          if (p == d || !nr[p]) continue;
+      if (use_bar_p2p) {
+        // Track 610C (C4): Fixed-address finegrained P2P BAR store + monotonic flag (graph-safe).
+        for (size_t d = 0; d < 2u; ++d) {
+          const size_t p = 1u - d;
+          Impl::Dev& D = impl_->dev[d];
           Impl::Dev& P = impl_->dev[p];
-          AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, P.ev_eng, 0));
-          if (split_gate) {
-            AFF_HIP_CHECK(hipMemcpyPeerAsync(D.e_out + (size_t)part_peer_off[d] * nt, D.id,
-                                             P.e_out + (size_t)part_loc_off[p] * nt, P.id,
-                                             (size_t)part_rows * nt * sizeof(float), D.stream));
-            if (use_bf16_p2p && p == v_owner && d == v_peer) {
-              AFF_HIP_CHECK(hipMemcpyPeerAsync(v_bf16_peer, D.id, v_bf16_owner, P.id,
-                                               (size_t)v_rows * nt * sizeof(uint16_t), D.stream));
+          AFF_HIP_CHECK(aff_set_device(D.id));
+          hipLaunchKernelGGL(p2p_wait_flags_kernel, dim3(1), dim3(1), 0, D.stream,
+                             D.eng_fg_done_flag, 1u, D.eng_seq + 3, 0ull);
+          AFF_HIP_LAUNCH_CHECK();
+          const uint32_t* const src1 =
+              reinterpret_cast<const uint32_t*>(D.e_out + (size_t)part_loc_off[d] * nt);
+          uint32_t* const dst1 = reinterpret_cast<uint32_t*>(P.eng_fg_rx);
+          const uint32_t n1_u32 = (uint32_t)(part_rows * nt);
+          const uint32_t* src2 = nullptr;
+          uint32_t* dst2 = nullptr;
+          uint32_t n2_u32 = 0u;
+          if (d == v_owner) {
+            if (use_bf16_p2p) {
+              src2 = reinterpret_cast<const uint32_t*>(v_bf16_owner);
+              dst2 = reinterpret_cast<uint32_t*>(v_bf16_peer);
+              n2_u32 = (uint32_t)((v_rows * nt) >> 1);
             } else {
-              const uint64_t v_lo = std::max<uint64_t>(r0[p], vband);
-              const uint64_t v_hi = std::min<uint64_t>(r0[p] + nr[p], out_dim);
-              if (v_hi > v_lo) {
-                AFF_HIP_CHECK(hipMemcpyPeerAsync(D.e_out + (size_t)v_lo * nt, D.id,
-                                                 P.e_out + (size_t)v_lo * nt, P.id,
-                                                 (size_t)(v_hi - v_lo) * nt * sizeof(float),
-                                                 D.stream));
-              }
+              src2 = reinterpret_cast<const uint32_t*>(D.e_out + (size_t)vband * nt);
+              dst2 = reinterpret_cast<uint32_t*>(P.eng_fg_rx + part_rx_off);
+              n2_u32 = (uint32_t)(v_rows * nt);
             }
-          } else {
-            AFF_HIP_CHECK(hipMemcpyPeerAsync(D.e_out + (size_t)r0[p] * nt, D.id,
-                                             P.e_out + (size_t)r0[p] * nt, P.id,
-                                             (size_t)nr[p] * nt * sizeof(float), D.stream));
+          }
+          hipLaunchKernelGGL(p2p_push_2buf_flag_kernel, dim3(1), dim3(256), 0, D.stream,
+                             src1, dst1, n1_u32, src2, dst2, n2_u32, P.eng_fg_flag, D.eng_seq + 0);
+          AFF_HIP_LAUNCH_CHECK();
+        }
+        for (size_t d = 0; d < 2u; ++d) {
+          Impl::Dev& D = impl_->dev[d];
+          AFF_HIP_CHECK(aff_set_device(D.id));
+          hipLaunchKernelGGL(p2p_wait_flags_kernel, dim3(1), dim3(1), 0, D.stream, D.eng_fg_flag, 1u,
+                             D.eng_seq + 1, 0ull);
+          AFF_HIP_LAUNCH_CHECK();
+          if (!use_bf16_p2p && d == v_peer) {
+            hipLaunchKernelGGL(copy_u32_local_kernel, dim3(1), dim3(256), 0, D.stream,
+                               reinterpret_cast<const uint32_t*>(D.eng_fg_rx + part_rx_off),
+                               reinterpret_cast<uint32_t*>(D.e_out + (size_t)vband * nt),
+                               (uint32_t)(v_rows * nt));
+            AFF_HIP_LAUNCH_CHECK();
           }
         }
-        AFF_HIP_CHECK(hipEventRecord(D.ev_eng_done, D.stream));
+      } else {
+        for (size_t d = 0; d < R; ++d) {
+          Impl::Dev& D = impl_->dev[d];
+          AFF_HIP_CHECK(aff_set_device(D.id));
+          for (size_t p = 0; p < R; ++p) {
+            if (p == d || !nr[p]) continue;
+            Impl::Dev& P = impl_->dev[p];
+            AFF_HIP_CHECK(hipStreamWaitEvent(D.stream, P.ev_eng, 0));
+            if (split_gate) {
+              AFF_HIP_CHECK(hipMemcpyPeerAsync(D.e_out + (size_t)part_peer_off[d] * nt, D.id,
+                                               P.e_out + (size_t)part_loc_off[p] * nt, P.id,
+                                               (size_t)part_rows * nt * sizeof(float), D.stream));
+              if (use_bf16_p2p && p == v_owner && d == v_peer) {
+                AFF_HIP_CHECK(hipMemcpyPeerAsync(v_bf16_peer, D.id, v_bf16_owner, P.id,
+                                                 (size_t)v_rows * nt * sizeof(uint16_t), D.stream));
+              } else {
+                const uint64_t v_lo = std::max<uint64_t>(r0[p], vband);
+                const uint64_t v_hi = std::min<uint64_t>(r0[p] + nr[p], out_dim);
+                if (v_hi > v_lo) {
+                  AFF_HIP_CHECK(hipMemcpyPeerAsync(D.e_out + (size_t)v_lo * nt, D.id,
+                                                   P.e_out + (size_t)v_lo * nt, P.id,
+                                                   (size_t)(v_hi - v_lo) * nt * sizeof(float),
+                                                   D.stream));
+                }
+              }
+            } else {
+              AFF_HIP_CHECK(hipMemcpyPeerAsync(D.e_out + (size_t)r0[p] * nt, D.id,
+                                               P.e_out + (size_t)r0[p] * nt, P.id,
+                                               (size_t)nr[p] * nt * sizeof(float), D.stream));
+            }
+          }
+          AFF_HIP_CHECK(hipEventRecord(D.ev_eng_done, D.stream));
+        }
       }
     }
     for (size_t d = 0; d < R; ++d) {
@@ -8938,16 +9223,18 @@ bool DenseGpu::engram_impl(int32_t h_wkv, int32_t qk_vec, const void* rows, bool
       if (split_gate) {
         const uint16_t* const v_bf16 =
             use_bf16_p2p ? ((d == v_owner) ? v_bf16_owner : v_bf16_peer) : nullptr;
+        const float* const part_peer_ptr =
+            use_bar_p2p ? reinterpret_cast<const float*>(D.eng_fg_rx)
+                        : (D.e_out + (size_t)part_peer_off[d] * nt);
         engram_gate_apply_hip(hc, batched, D.e_out, D.e_out + (size_t)part_loc_off[d] * nt,
-                              D.e_out + (size_t)part_peer_off[d] * nt, n_embd, n_hc, nt, hc_stride,
-                              eps, D.stream, v_bf16);
+                              part_peer_ptr, n_embd, n_hc, nt, hc_stride, eps, D.stream, v_bf16);
       } else {
         engram_gate_hip(hc, batched, D.e_out, D.vec[qk_vec], n_embd, n_hc, nt, hc_stride, eps,
                         D.stream);
       }
     }
   }
-  if (row_sharded) {
+  if (row_sharded && !use_bar_p2p) {
     for (size_t d = 0; d < R; ++d) {
       if (!nr[d]) continue;
       Impl::Dev& D = impl_->dev[d];
@@ -9746,6 +10033,9 @@ bool DenseGpu::batch_attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_
                               (size_t)A.sh[d].nrows * b_nb_ * sizeof(float));
       }
     }
+    const uint32_t* const pos_dev =
+        (impl_->draft_graph_capturing && impl_->draft_graph_full_stage) ? D.b_draft_dyn_pos
+                                                                        : nullptr;
     bool did_fused_woa_q8 = false;
     if (use_fp8_woa) {
       uint8_t* const q8 = reinterpret_cast<uint8_t*>(D.b_heads);
@@ -9753,7 +10043,7 @@ bool DenseGpu::batch_attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_
       {
         AFF_TRACE(42);
         if (!batch_attn_out_prep_fp8_hip(D.b_htm, q8, sc, ng, group_dim, width, n_rot, b_pos0_,
-                                         rope, -1.0f, b_nb_, D.stream))
+                                         rope, -1.0f, b_nb_, D.stream, pos_dev))
           return false;
       }
       if (fuse_woa_q8_enabled() && q8_ok(hwb, B.sh[d].ncols) &&
@@ -9779,7 +10069,8 @@ bool DenseGpu::batch_attn_out(int32_t hwa, int32_t hwb, uint32_t n_head, uint32_
         AFF_TRACE(42);
         if (!fused_prep_on ||
             !batch_attn_out_prep_hip(D.b_htm, D.b_heads, a_hpr_, width, n_rot, b_pos0_, rope,
-                                     -1.0f, b_nb_, do_qdq, D.stream)) {
+                                     -1.0f, b_nb_, do_qdq, D.stream, pos_dev)) {
+          if (pos_dev) return false;
           batch_transpose_bf16_hip(D.b_htm, D.b_heads, (uint32_t)((uint64_t)a_hpr_ * width), b_nb_, 0,
                                    D.stream);
           // V carried the rotated tail, so undo the rotation. Sine negated: this is the INVERSE.
@@ -9839,6 +10130,8 @@ inline void resolve_pf_entry(const std::vector<EntryT>& ent, int32_t h,
   bytes = 0u;
   if (h < 0 || (size_t)h >= ent.size()) return;
   const EntryT& e = ent[h];
+  // Never prefetch >16 MiB streaming tensors (e.g. 75 MiB engram_wkv or 320 MiB head) into MALL.
+  if (e.is_engram && engram_wkv_nt_enabled()) return;
   size_t b = 0u;
   for (size_t d = 0; d < 2; ++d) {
     const auto& s = e.sh[d];
@@ -9847,7 +10140,7 @@ inline void resolve_pf_entry(const std::vector<EntryT>& ent, int32_t h,
                              : (s.b12_sm ? (size_t)s.nrows * s.ncols : 0u);
     if (d == 0 || (sb > 0u && (b == 0u || sb < b))) b = sb;
   }
-  if (ptr[0] && ptr[1] && b > 0u) bytes = b;
+  if (ptr[0] && ptr[1] && b > 0u && b <= (size_t)(16u << 20)) bytes = b;
   else { ptr[0] = ptr[1] = nullptr; bytes = 0u; }
 }
 
@@ -9969,7 +10262,7 @@ bool DenseGpu::batch_hc_post(bool has_control, uint32_t n_embd, uint32_t n_hc) {
     const void* pf_p1[kTpMaxRanks] = {};
     size_t pf_b0 = 0u, pf_b1 = 0u;
     uint32_t pf_blocks = 0u;
-    if (prefetch_beside_enabled()) {
+    if (prefetch_beside_enabled() && b_nb_ <= kNarrowTok && !impl_->capture_active) {
       resolve_pf_entry(ent_, pf0, pf_p0, pf_b0);
       resolve_pf_entry(ent_, pf1, pf_p1, pf_b1);
       if (pf_b0 > 0u || pf_b1 > 0u) pf_blocks = prefetch_blocks_cfg();
@@ -11216,7 +11509,7 @@ bool DenseGpu::batch_hc_post_tap(bool has_control, uint32_t slot, uint32_t n_tap
     const void* pf_p1[kTpMaxRanks] = {};
     size_t pf_b0 = 0u, pf_b1 = 0u;
     uint32_t pf_blocks = 0u;
-    if (prefetch_beside_enabled()) {
+    if (prefetch_beside_enabled() && b_nb_ <= kNarrowTok && !impl_->capture_active) {
       resolve_pf_entry(ent_, pf0, pf_p0, pf_b0);
       resolve_pf_entry(ent_, pf1, pf_p1, pf_b1);
       if (pf_b0 > 0u || pf_b1 > 0u) pf_blocks = prefetch_blocks_cfg();
@@ -11390,7 +11683,8 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
         if (!launch_fp8_g128_head(static_cast<const uint8_t*>(e.sh[d].fp8_data) + off * n_embd,
                                   e.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb, D.b_head,
                                   (uint32_t)nr, (uint32_t)n_embd, n, (uint32_t)nr,
-                                  /*out_token_major=*/1, D.stream))
+                                  /*out_token_major=*/1, D.stream, /*out_bf16=*/false,
+                                  e.sh[d].fp8_ps, /*is_draft=*/false))
           return false;
       } else if (use_b12) {
         const uint64_t off = r0 - e.sh[d].row0;
@@ -11421,7 +11715,8 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
         if (!launch_fp8_g128_head(static_cast<const uint8_t*>(e.sh[d].fp8_data) + off * n_embd,
                                   e.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb, D.b_head,
                                   (uint32_t)nr, (uint32_t)n_embd, n, b_nb_,
-                                  /*out_token_major=*/0, D.stream))
+                                  /*out_token_major=*/0, D.stream, /*out_bf16=*/false,
+                                  e.sh[d].fp8_ps, /*is_draft=*/false))
           return false;
       } else if (use_b12) {
         const uint64_t off = r0 - e.sh[d].row0;
@@ -11697,7 +11992,8 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
       if (!launch_fp8_g128_head(static_cast<const uint8_t*>(e.sh[d].fp8_data) + off * n_embd,
                                 e.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb,
                                 band_dst, (uint32_t)nr, (uint32_t)n_embd, n,
-                                band_ld, band_tm, D.stream, peer_direct_bf16))
+                                band_ld, band_tm, D.stream, peer_direct_bf16,
+                                e.sh[d].fp8_ps, /*is_draft=*/false))
         return no("fp8 g128 head kernel failed");
     } else if (use_b12) {
       const uint64_t off = r0 - e.sh[d].row0;
@@ -11999,10 +12295,11 @@ bool DenseGpu::batch_last_tok_head(int32_t head, int32_t nw, int32_t fn, int32_t
                                 /*out_token_major=*/1, D.stream))
         return false;
     } else if (use_fp8) {
-      if (!matvec_fp8_g128_multix_hip(static_cast<const uint8_t*>(H.sh[d].fp8_data) + off * n_embd,
-                                      H.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb, head_dst,
-                                      (uint32_t)nr[d], (uint32_t)n_embd, 1u, (uint32_t)nr[d],
-                                      /*out_token_major=*/1, D.stream))
+      if (!launch_fp8_g128_head(static_cast<const uint8_t*>(H.sh[d].fp8_data) + off * n_embd,
+                                H.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb, head_dst,
+                                (uint32_t)nr[d], (uint32_t)n_embd, 1u, (uint32_t)nr[d],
+                                /*out_token_major=*/1, D.stream, /*out_bf16=*/false,
+                                H.sh[d].fp8_ps, /*is_draft=*/false))
         return false;
     } else if (use_b12) {
       if (!matvec_bf16x12_multix_hip(
@@ -12328,11 +12625,23 @@ bool DenseGpu::draft_attend(uint32_t layer, uint32_t n, uint32_t pos0, uint32_t 
           (D.fsplit.o && D.fsplit.ml && D.fsplit.slots >= 2u && n <= D.fsplit.tok_cap)
               ? &D.fsplit
               : nullptr;
-      mqa_attend_flash_hip(D.b_qtm, D.a_raw_s[slot_][layer], nullptr, nullptr, nullptr, 0u,
-                           D.a_sink[layer], D.b_htm, 0u, n, b_nb_, pos0, a_sliding_, a_ring_,
-                           a_maxcomp_, a_hpr_, scale, D.stream, /*q_bf16=*/!D.b_qtm_e4m3,
-                           draft_sp, 0u, nullptr, 0u, 0u, q_sc, win, win_lo % a_ring_);
+      const uint32_t* const dyn_draft =
+          (impl_->draft_graph_capturing && impl_->draft_graph_full_stage) ? D.b_draft_dyn_pos
+                                                                          : nullptr;
+      if (dyn_draft) {
+        mqa_attend_flash_dynpos_hip(D.b_qtm, D.a_raw_s[slot_][layer], nullptr, nullptr, nullptr, 0u,
+                                    D.a_sink[layer], D.b_htm, 0u, n, b_nb_, pos0, a_sliding_,
+                                    a_ring_, a_maxcomp_, a_hpr_, scale, D.stream,
+                                    /*q_bf16=*/!D.b_qtm_e4m3, draft_sp, 0u, nullptr, 0u, 0u, q_sc,
+                                    win, win_lo % a_ring_, dyn_draft);
+      } else {
+        mqa_attend_flash_hip(D.b_qtm, D.a_raw_s[slot_][layer], nullptr, nullptr, nullptr, 0u,
+                             D.a_sink[layer], D.b_htm, 0u, n, b_nb_, pos0, a_sliding_, a_ring_,
+                             a_maxcomp_, a_hpr_, scale, D.stream, /*q_bf16=*/!D.b_qtm_e4m3,
+                             draft_sp, 0u, nullptr, 0u, 0u, q_sc, win, win_lo % a_ring_);
+      }
     } else {
+      if (impl_->draft_graph_capturing && impl_->draft_graph_full_stage) return false;
       mqa_attend_batch_hip(a_dt_, D.b_qtm, D.a_raw_s[slot_][layer], nullptr, nullptr, nullptr,
                            D.a_sink[layer], D.b_htm, 0, n, b_nb_, pos0, a_sliding_, a_ring_, 0,
                            a_maxcomp_, a_hpr_, a_width_, a_rot_, scale, D.stream,
@@ -12480,7 +12789,8 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
         if (!launch_fp8_g128_head(static_cast<const uint8_t*>(H.sh[d].fp8_data) + off * n_embd,
                                   H.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb, D.b_head,
                                   (uint32_t)nr[d], (uint32_t)n_embd, n, (uint32_t)nr[d],
-                                  /*out_token_major=*/1, D.stream))
+                                  /*out_token_major=*/1, D.stream, /*out_bf16=*/false,
+                                  H.sh[d].fp8_ps, /*is_draft=*/true))
           return false;
       } else if (!H.sh[d].data && H.sh[d].b12_sm && (n_embd % 256) == 0) {
         const uint64_t off = r0[d] - H.sh[d].row0;
@@ -12514,7 +12824,8 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
       if (!launch_fp8_g128_head(static_cast<const uint8_t*>(H.sh[d].fp8_data) + off * n_embd,
                                 H.sh[d].fp8_scales + off * (n_embd / 128), D.b_emb, D.b_head,
                                 (uint32_t)nr[d], (uint32_t)n_embd, n, kNarrowTok,
-                                /*out_token_major=*/0, D.stream))
+                                /*out_token_major=*/0, D.stream, /*out_bf16=*/false,
+                                H.sh[d].fp8_ps, /*is_draft=*/true))
         return false;
     } else if (!H.sh[d].data && H.sh[d].b12_sm) {
       const uint64_t off = r0[d] - H.sh[d].row0;
@@ -13796,6 +14107,7 @@ void DenseGpu::invalidate_draft_graphs() {
     (void)hipGetLastError();
     aff::trace::g_capturing = false;
     impl_->draft_graph_capturing = false;
+    impl_->draft_graph_full_stage = false;
     impl_->capture_active = false;
   }
   for (auto& e : impl_->draft_graphs) {
@@ -13819,6 +14131,20 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   const size_t R = impl_->dev.size();
   if (R > kMaxRanks || (R > 1u && !dg_tp_ar_parity_enabled())) return false;
   if (impl_->capture_active) return false;
+  const bool is_full_stage = (stage & 0x2000u) != 0u;
+  if (is_full_stage) {
+    if (!dspark_hip_graph_v2_enabled() || !attn_ok_ || !a_sliding_ || !a_ring_ ||
+        b_pos0_ < a_sliding_ || a_sliding_ + B > a_ring_ || a_dt_ != KvDtype::FP8R ||
+        a_width_ != kFlashWidth || a_rot_ != 64u || (a_hpr_ % 16u) != 0u ||
+        !kv_fuse_batch_norm_enabled()) {
+      return false;
+    }
+    static const bool draft_flash = [] {
+      const char* df_env = std::getenv("AFF_DRAFT_FLASH");
+      return !df_env || !*df_env || std::strcmp(df_env, "0") != 0;
+    }();
+    if (!draft_flash) return false;
+  }
   const uint64_t sk_ep = batch_splitk_epoch_hip();
   if (!impl_->draft_graphs.empty() && sk_ep != impl_->draft_graphs_splitk_epoch) {
     invalidate_draft_graphs();
@@ -13826,6 +14152,32 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   for (size_t d = 0; d < R; ++d) {
     if (impl_->dev[d].b_shexp_ev) return false;
   }
+  if (is_full_stage) {
+    for (size_t d = 0; d < R; ++d) {
+      Impl::Dev& D = impl_->dev[d];
+      if (!D.b_draft_dyn_pos) {
+        AFF_HIP_CHECK(aff_set_device_force(D.id));
+        RuntimeAllocItem dp_item{reinterpret_cast<void**>(&D.b_draft_dyn_pos),
+                                 4u * sizeof(uint32_t), true};
+        if (!runtime_slab_alloc(D, &dp_item, 1u, "draft dyn pos", nullptr, false) ||
+            !D.b_draft_dyn_pos) {
+          return false;
+        }
+      }
+    }
+  }
+  auto update_draft_dyn_pos = [&]() {
+    if (!is_full_stage) return;
+    const uint32_t flat_win = a_sliding_ + B;
+    const uint32_t flat_raw0 = (b_pos0_ - a_sliding_) % a_ring_;
+    for (size_t d = 0; d < R; ++d) {
+      Impl::Dev& D = impl_->dev[d];
+      AFF_HIP_CHECK(aff_set_device(D.id));
+      hipLaunchKernelGGL(set_draft_dyn_pos_kernel, dim3(1), dim3(1), 0, D.stream, D.b_draft_dyn_pos,
+                         b_pos0_, flat_win, flat_raw0);
+      AFF_HIP_LAUNCH_CHECK();
+    }
+  };
   const Impl::Dev& D0 = impl_->dev[0];
   Impl::DraftGraphKey key{};
   key.slot = slot_;
@@ -13844,6 +14196,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
     if (!(e.key == key)) continue;
     if (e.failed) return false;
     if (!e.ready) continue;
+    update_draft_dyn_pos();
     for (size_t d = 0; d < R; ++d) {
       Impl::Dev& D = impl_->dev[d];
       const uint8_t cur_hc = (D.b_hc != D.b_hc_alloc) ? 1u : 0u;
@@ -13856,9 +14209,11 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
       D.clear_q8_tail();
       norm_q8_invalidate(D.id, D.b_norm);
       D.b_shexp_ev = false;
+      if (is_full_stage) D.b_qtm_e4m3 = false;
     }
     b_ar_pending_ = e.exit_ar_pending;
     b_norm_rows_ = e.exit_b_norm_rows;
+    if (is_full_stage) b_kvn_pending_ = false;
     pending_pf0_ = -1;
     pending_pf1_ = -1;
     for (size_t d = 0; d < R; ++d) {
@@ -13881,6 +14236,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
       (void)ensure_shexp_stream(d);
     }
   }
+  update_draft_dyn_pos();
 
   impl_->capture_key = key;
   for (size_t d = 0; d < R; ++d) impl_->capture_entry_ar_npart[d] = impl_->dev[d].b_ar_npart;
@@ -13913,6 +14269,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   }
   impl_->capture_active = true;
   impl_->draft_graph_capturing = true;
+  impl_->draft_graph_full_stage = is_full_stage;
   aff::trace::g_capturing = true;
   return false;
 }
@@ -13931,8 +14288,10 @@ bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, b
     return true;
   }
   const size_t R = impl_->dev.size();
+  const bool was_full_stage = impl_->draft_graph_full_stage;
   aff::trace::g_capturing = false;
   impl_->draft_graph_capturing = false;
+  impl_->draft_graph_full_stage = false;
   impl_->capture_active = false;
 
   hipGraph_t graphs[kMaxRanks] = {};
@@ -13997,9 +14356,11 @@ bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, b
       D.clear_q8_tail();
       norm_q8_invalidate(D.id, D.b_norm);
       D.b_shexp_ev = false;
+      if (was_full_stage) D.b_qtm_e4m3 = false;
     }
     b_ar_pending_ = impl_->capture_entry_b_ar_pending;
     b_norm_rows_ = impl_->capture_entry_b_norm_rows;
+    if (was_full_stage) b_kvn_pending_ = false;
     pending_pf0_ = -1;
     pending_pf1_ = -1;
     Impl::DraftGraphEntry fail_e{};

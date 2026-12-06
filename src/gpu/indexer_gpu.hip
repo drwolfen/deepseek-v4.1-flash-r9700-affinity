@@ -42,6 +42,13 @@ inline bool idx_score_nt_store_enabled() {
   }());
 }
 
+inline bool idx_nt_score_enabled() {
+  return AFF_CACHED_ENV_BOOL(idx_nt_score, []() {
+    const char* s = std::getenv("AFF_IDX_NT_SCORE");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
+}
+
 inline uint64_t idx_score_nt_threshold_bytes() {
   return (uint64_t)AFF_CACHED_ENV_SIZE(idx_score_nt_bytes, []() -> size_t {
     const char* s = std::getenv("AFF_IDX_SCORE_NT_BYTES");
@@ -1589,13 +1596,14 @@ __global__ void idx_apply_cand_kernel(float* __restrict__ sc, const uint8_t* __r
 // `cand_ids[t][0..cand_n[t]-1]` and run top-k directly over those compact scores, emitting
 // ascending global key indices into `adm` (or setting dense `mask` bits).
 template <bool ExactHeadOrder, uint32_t FixedBlock, uint32_t KPT = 1u,
-          uint32_t MaxHeads = kIdxDecHeads>
+          uint32_t MaxHeads = kIdxDecHeads, bool NT_SCORE = false>
 __global__ __launch_bounds__(kThreads) void indexer_scores_cand_kernel(
     const uint8_t* __restrict__ q8, const float* __restrict__ qs, const uint8_t* __restrict__ k8,
     const float* __restrict__ ks, const float* __restrict__ hw,
     const uint16_t* __restrict__ cand_ids, const uint32_t* __restrict__ cand_n,
     const uint32_t* __restrict__ nkeys, float* __restrict__ out, uint32_t n_keys, uint32_t n_head,
-    uint32_t cand_stride, uint32_t cand_block, uint32_t cand_max_blocks, uint32_t out_stride) {
+    uint32_t cand_stride, uint32_t cand_block, uint32_t cand_max_blocks, uint32_t out_stride,
+    uint32_t tiles_per_blk = 1u) {
   __shared__ __align__(16) uint8_t s_q[MaxHeads * kQLd];
   __shared__ float s_w[MaxHeads];
 
@@ -1608,119 +1616,246 @@ __global__ __launch_bounds__(kThreads) void indexer_scores_cand_kernel(
   const uint32_t nc = nc0 < nc_cap ? nc0 : nc_cap;
   const uint32_t n_cand_keys = nc * cand_block;
   constexpr uint32_t kpb = KPT * kWaves * 16u;
-  if (blockIdx.x * kpb >= n_cand_keys) return;
+  const uint32_t tile0 = blockIdx.x * tiles_per_blk;
+  if (tile0 * kpb >= n_cand_keys) return;
 
   const uint32_t tok_keys0 = nkeys ? nkeys[tok] : n_keys;
   const uint32_t tok_keys = tok_keys0 < n_keys ? tok_keys0 : n_keys;
-  uint32_t u[KPT];
-  bool in_cand[KPT];
-  bool live_key[KPT];
-  float kscale[KPT];
-  wmma::i2v bf[KPT][kD / 16u];
   const bool k8_aligned16 = (reinterpret_cast<uintptr_t>(k8) & 15u) == 0u;
-#pragma unroll
-  for (uint32_t kp = 0u; kp < KPT; ++kp) {
-    u[kp] = blockIdx.x * kpb + (kp * kWaves + wave) * 16u + c;
-    in_cand[kp] = (u[kp] < n_cand_keys) && (u[kp] < out_stride);
-    uint32_t key = 0u;
-    live_key[kp] = false;
-    if (in_cand[kp]) {
-      const uint32_t blk_w = (FixedBlock > 0u) ? FixedBlock : cand_block;
-      const uint32_t j = (FixedBlock > 0u) ? (u[kp] / FixedBlock) : (u[kp] / cand_block);
-      const uint32_t r = (FixedBlock > 0u) ? (u[kp] & (FixedBlock - 1u)) : (u[kp] - j * cand_block);
-      const uint32_t b = (uint32_t)cand_ids[(size_t)tok * cand_stride + j];
-      key = b * blk_w + r;
-      live_key[kp] = (key < tok_keys);
-    }
-    const uint8_t* row_kp = k8 + (size_t)(live_key[kp] ? key : 0u) * kD;
-    if (k8_aligned16) {
-      const uint4* ku4 = reinterpret_cast<const uint4*>(row_kp);
-#pragma unroll
-      for (uint32_t d2 = 0; d2 < kD / 32u; ++d2) {
-        const uint4 uv = ku4[2u * d2 + hlf];
-        const uint32_t ex0 = dpp_xor_lane<16>(hlf == 0u ? uv.z : uv.x);
-        const uint32_t ex1 = dpp_xor_lane<16>(hlf == 0u ? uv.w : uv.y);
-        bf[kp][2u * d2 + 0u] = wmma::i2v{
-            static_cast<int>(hlf == 0u ? uv.x : ex0),
-            static_cast<int>(hlf == 0u ? uv.y : ex1)};
-        bf[kp][2u * d2 + 1u] = wmma::i2v{
-            static_cast<int>(hlf == 0u ? ex0 : uv.z),
-            static_cast<int>(hlf == 0u ? ex1 : uv.w)};
-      }
-    } else {
-      const uint8_t* kp_p = row_kp + hlf * 8u;
-#pragma unroll
-      for (uint32_t d = 0; d < kD / 16u; ++d) bf[kp][d] = *(const wmma::i2v*)(kp_p + d * 16u);
-    }
-    kscale[kp] = live_key[kp] ? ks[key] : 0.0f;
-  }
-
   const uint8_t* const q8_b = q8 + (size_t)tok * n_head * kD;
   const float* const hw_b = hw + (size_t)tok * n_head;
   const float qs_b = qs[tok];
-  float sum[KPT];
-#pragma unroll
-  for (uint32_t kp = 0u; kp < KPT; ++kp) sum[kp] = 0.0f;
 
-  for (uint32_t hg = 0; hg < n_head; hg += MaxHeads) {
-    if (hg > 0u) lds_barrier();
-    const uint32_t n_stage = (n_head - hg < MaxHeads) ? (n_head - hg) : MaxHeads;
-    const uint32_t n_stage_pad = (n_stage + 15u) & ~15u;
+  // Track 610C (C4): When all heads fit in s_q (n_head <= MaxHeads), hoist Q/hw LDS staging ONCE
+  // across `tiles_per_blk` key tiles, avoiding redundant Q global loads and lds_barrier() calls.
+  if (n_head <= MaxHeads) {
+    const uint32_t n_stage_pad = (n_head + 15u) & ~15u;
     for (uint32_t i = tid; i < n_stage_pad * (kD / 16u); i += kThreads) {
       const uint32_t row = i / (kD / 16u), dq = (i % (kD / 16u)) * 16u;
-      const uint4 qv = (row < n_stage)
-                           ? *(const uint4*)(q8_b + (size_t)(hg + row) * kD + dq)
+      const uint4 qv = (row < n_head)
+                           ? *(const uint4*)(q8_b + (size_t)row * kD + dq)
                            : make_uint4(0u, 0u, 0u, 0u);
       uint8_t* dst = s_q + (size_t)row * kQLd + dq;
       *(uint64_t*)(dst + 0) = *(const uint64_t*)&qv.x;
       *(uint64_t*)(dst + 8) = *(const uint64_t*)&qv.z;
     }
-    if (tid < MaxHeads) s_w[tid] = (tid < n_stage) ? hw_b[hg + tid] : 0.0f;
+    if (tid < MaxHeads) s_w[tid] = (tid < n_head) ? hw_b[tid] : 0.0f;
     lds_barrier();
 
-    for (uint32_t mt = 0; mt < n_stage; mt += 16u) {
-      wmma::i2v af[kD / 16u];
-      const uint8_t* qp = s_q + (size_t)(mt + c) * kQLd + hlf * 8u;
-#pragma unroll
-      for (uint32_t d = 0; d < kD / 16u; ++d) af[d] = *(const wmma::i2v*)(qp + d * 16u);
+    for (uint32_t ti = 0u; ti < tiles_per_blk; ++ti) {
+      const uint32_t tile_idx = tile0 + ti;
+      if (tile_idx * kpb >= n_cand_keys) break;
+
+      uint32_t u[KPT];
+      bool in_cand[KPT];
+      bool live_key[KPT];
+      float kscale[KPT];
+      wmma::i2v bf[KPT][kD / 16u];
 #pragma unroll
       for (uint32_t kp = 0u; kp < KPT; ++kp) {
-        wmma::f8v acc = wmma::acc_zero();
+        u[kp] = tile_idx * kpb + (kp * kWaves + wave) * 16u + c;
+        in_cand[kp] = (u[kp] < n_cand_keys) && (u[kp] < out_stride);
+        uint32_t key = 0u;
+        live_key[kp] = false;
+        if (in_cand[kp]) {
+          const uint32_t blk_w = (FixedBlock > 0u) ? FixedBlock : cand_block;
+          const uint32_t j = (FixedBlock > 0u) ? (u[kp] / FixedBlock) : (u[kp] / cand_block);
+          const uint32_t r =
+              (FixedBlock > 0u) ? (u[kp] & (FixedBlock - 1u)) : (u[kp] - j * cand_block);
+          const uint32_t b = (uint32_t)cand_ids[(size_t)tok * cand_stride + j];
+          key = b * blk_w + r;
+          live_key[kp] = (key < tok_keys);
+        }
+        const uint8_t* row_kp = k8 + (size_t)(live_key[kp] ? key : 0u) * kD;
+        if (k8_aligned16) {
+          const uint4* ku4 = reinterpret_cast<const uint4*>(row_kp);
 #pragma unroll
-        for (uint32_t d = 0; d < kD / 16u; ++d) acc = wmma::mma_fp8(af[d], bf[kp][d], acc);
-        if constexpr (!ExactHeadOrder) {
-#pragma unroll
-          for (int j = 0; j < 8; ++j)
-            sum[kp] += s_w[mt + hlf * 8u + (uint32_t)j] * fmaxf(acc[j], 0.0f);
-        } else {
-          float v[8];
-#pragma unroll
-          for (int j = 0; j < 8; ++j) {
-            const uint32_t hr = mt + hlf * 8u + (uint32_t)j;
-            v[j] = (hr < n_stage) ? (s_w[hr] * fmaxf(acc[j], 0.0f)) : 0.0f;
+          for (uint32_t d2 = 0; d2 < kD / 32u; ++d2) {
+            const uint4 uv = ku4[2u * d2 + hlf];
+            const uint32_t ex0 = dpp_xor_lane<16>(hlf == 0u ? uv.z : uv.x);
+            const uint32_t ex1 = dpp_xor_lane<16>(hlf == 0u ? uv.w : uv.y);
+            bf[kp][2u * d2 + 0u] = wmma::i2v{
+                static_cast<int>(hlf == 0u ? uv.x : ex0),
+                static_cast<int>(hlf == 0u ? uv.y : ex1)};
+            bf[kp][2u * d2 + 1u] = wmma::i2v{
+                static_cast<int>(hlf == 0u ? ex0 : uv.z),
+                static_cast<int>(hlf == 0u ? ex1 : uv.w)};
           }
-          float uval[8];
+        } else {
+          const uint8_t* kp_p = row_kp + hlf * 8u;
 #pragma unroll
-          for (int j = 0; j < 8; ++j) uval[j] = dpp_xor_lane<16u>(v[j]);
-          if (hlf == 0u) {
+          for (uint32_t d = 0; d < kD / 16u; ++d) bf[kp][d] = *(const wmma::i2v*)(kp_p + d * 16u);
+        }
+        kscale[kp] = live_key[kp] ? ks[key] : 0.0f;
+      }
+
+      float sum[KPT];
+#pragma unroll
+      for (uint32_t kp = 0u; kp < KPT; ++kp) sum[kp] = 0.0f;
+
+      for (uint32_t mt = 0; mt < n_head; mt += 16u) {
+        wmma::i2v af[kD / 16u];
+        const uint8_t* qp = s_q + (size_t)(mt + c) * kQLd + hlf * 8u;
+#pragma unroll
+        for (uint32_t d = 0; d < kD / 16u; ++d) af[d] = *(const wmma::i2v*)(qp + d * 16u);
+#pragma unroll
+        for (uint32_t kp = 0u; kp < KPT; ++kp) {
+          wmma::f8v acc = wmma::acc_zero();
+#pragma unroll
+          for (uint32_t d = 0; d < kD / 16u; ++d) acc = wmma::mma_fp8(af[d], bf[kp][d], acc);
+          if constexpr (!ExactHeadOrder) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+              sum[kp] += s_w[mt + hlf * 8u + (uint32_t)j] * fmaxf(acc[j], 0.0f);
+          } else {
+            float v[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-              if (mt + (uint32_t)j < n_stage) sum[kp] += v[j];
+              const uint32_t hr = mt + hlf * 8u + (uint32_t)j;
+              v[j] = (hr < n_head) ? (s_w[hr] * fmaxf(acc[j], 0.0f)) : 0.0f;
             }
+            float uval[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) uval[j] = dpp_xor_lane<16u>(v[j]);
+            if (hlf == 0u) {
+#pragma unroll
+              for (int j = 0; j < 8; ++j) {
+                if (mt + (uint32_t)j < n_head) sum[kp] += v[j];
+              }
+#pragma unroll
+              for (int j = 0; j < 8; ++j) {
+                if (mt + 8u + (uint32_t)j < n_head) sum[kp] += uval[j];
+              }
+            }
+          }
+        }
+      }
+#pragma unroll
+      for (uint32_t kp = 0u; kp < KPT; ++kp) {
+        if constexpr (!ExactHeadOrder) sum[kp] += dpp_xor_lane<16u>(sum[kp]);
+        if (hlf == 0u && in_cand[kp]) {
+          aff::store_nt<NT_SCORE>(
+              &out[(size_t)tok * out_stride + u[kp]],
+              live_key[kp] ? (sum[kp] * qs_b * kscale[kp]) : -INFINITY);
+        }
+      }
+    }
+    return;
+  }
+
+  for (uint32_t ti = 0u; ti < tiles_per_blk; ++ti) {
+    const uint32_t tile_idx = tile0 + ti;
+    if (tile_idx * kpb >= n_cand_keys) break;
+    if (ti > 0u) lds_barrier();
+    uint32_t u[KPT];
+    bool in_cand[KPT];
+    bool live_key[KPT];
+    float kscale[KPT];
+    wmma::i2v bf[KPT][kD / 16u];
+#pragma unroll
+    for (uint32_t kp = 0u; kp < KPT; ++kp) {
+      u[kp] = tile_idx * kpb + (kp * kWaves + wave) * 16u + c;
+      in_cand[kp] = (u[kp] < n_cand_keys) && (u[kp] < out_stride);
+      uint32_t key = 0u;
+      live_key[kp] = false;
+      if (in_cand[kp]) {
+        const uint32_t blk_w = (FixedBlock > 0u) ? FixedBlock : cand_block;
+        const uint32_t j = (FixedBlock > 0u) ? (u[kp] / FixedBlock) : (u[kp] / cand_block);
+        const uint32_t r =
+            (FixedBlock > 0u) ? (u[kp] & (FixedBlock - 1u)) : (u[kp] - j * cand_block);
+        const uint32_t b = (uint32_t)cand_ids[(size_t)tok * cand_stride + j];
+        key = b * blk_w + r;
+        live_key[kp] = (key < tok_keys);
+      }
+      const uint8_t* row_kp = k8 + (size_t)(live_key[kp] ? key : 0u) * kD;
+      if (k8_aligned16) {
+        const uint4* ku4 = reinterpret_cast<const uint4*>(row_kp);
+#pragma unroll
+        for (uint32_t d2 = 0; d2 < kD / 32u; ++d2) {
+          const uint4 uv = ku4[2u * d2 + hlf];
+          const uint32_t ex0 = dpp_xor_lane<16>(hlf == 0u ? uv.z : uv.x);
+          const uint32_t ex1 = dpp_xor_lane<16>(hlf == 0u ? uv.w : uv.y);
+          bf[kp][2u * d2 + 0u] = wmma::i2v{
+              static_cast<int>(hlf == 0u ? uv.x : ex0),
+              static_cast<int>(hlf == 0u ? uv.y : ex1)};
+          bf[kp][2u * d2 + 1u] = wmma::i2v{
+              static_cast<int>(hlf == 0u ? ex0 : uv.z),
+              static_cast<int>(hlf == 0u ? ex1 : uv.w)};
+        }
+      } else {
+        const uint8_t* kp_p = row_kp + hlf * 8u;
+#pragma unroll
+        for (uint32_t d = 0; d < kD / 16u; ++d) bf[kp][d] = *(const wmma::i2v*)(kp_p + d * 16u);
+      }
+      kscale[kp] = live_key[kp] ? ks[key] : 0.0f;
+    }
+
+    float sum[KPT];
+#pragma unroll
+    for (uint32_t kp = 0u; kp < KPT; ++kp) sum[kp] = 0.0f;
+
+    for (uint32_t hg = 0; hg < n_head; hg += MaxHeads) {
+      if (hg > 0u) lds_barrier();
+      const uint32_t n_stage = (n_head - hg < MaxHeads) ? (n_head - hg) : MaxHeads;
+      const uint32_t n_stage_pad = (n_stage + 15u) & ~15u;
+      for (uint32_t i = tid; i < n_stage_pad * (kD / 16u); i += kThreads) {
+        const uint32_t row = i / (kD / 16u), dq = (i % (kD / 16u)) * 16u;
+        const uint4 qv = (row < n_stage)
+                             ? *(const uint4*)(q8_b + (size_t)(hg + row) * kD + dq)
+                             : make_uint4(0u, 0u, 0u, 0u);
+        uint8_t* dst = s_q + (size_t)row * kQLd + dq;
+        *(uint64_t*)(dst + 0) = *(const uint64_t*)&qv.x;
+        *(uint64_t*)(dst + 8) = *(const uint64_t*)&qv.z;
+      }
+      if (tid < MaxHeads) s_w[tid] = (tid < n_stage) ? hw_b[hg + tid] : 0.0f;
+      lds_barrier();
+
+      for (uint32_t mt = 0; mt < n_stage; mt += 16u) {
+        wmma::i2v af[kD / 16u];
+        const uint8_t* qp = s_q + (size_t)(mt + c) * kQLd + hlf * 8u;
+#pragma unroll
+        for (uint32_t d = 0; d < kD / 16u; ++d) af[d] = *(const wmma::i2v*)(qp + d * 16u);
+#pragma unroll
+        for (uint32_t kp = 0u; kp < KPT; ++kp) {
+          wmma::f8v acc = wmma::acc_zero();
+#pragma unroll
+          for (uint32_t d = 0; d < kD / 16u; ++d) acc = wmma::mma_fp8(af[d], bf[kp][d], acc);
+          if constexpr (!ExactHeadOrder) {
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+              sum[kp] += s_w[mt + hlf * 8u + (uint32_t)j] * fmaxf(acc[j], 0.0f);
+          } else {
+            float v[8];
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-              if (mt + 8u + (uint32_t)j < n_stage) sum[kp] += uval[j];
+              const uint32_t hr = mt + hlf * 8u + (uint32_t)j;
+              v[j] = (hr < n_stage) ? (s_w[hr] * fmaxf(acc[j], 0.0f)) : 0.0f;
+            }
+            float uval[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) uval[j] = dpp_xor_lane<16u>(v[j]);
+            if (hlf == 0u) {
+#pragma unroll
+              for (int j = 0; j < 8; ++j) {
+                if (mt + (uint32_t)j < n_stage) sum[kp] += v[j];
+              }
+#pragma unroll
+              for (int j = 0; j < 8; ++j) {
+                if (mt + 8u + (uint32_t)j < n_stage) sum[kp] += uval[j];
+              }
             }
           }
         }
       }
     }
-  }
 #pragma unroll
-  for (uint32_t kp = 0u; kp < KPT; ++kp) {
-    if constexpr (!ExactHeadOrder) sum[kp] += dpp_xor_lane<16u>(sum[kp]);
-    if (hlf == 0u && in_cand[kp]) {
-      out[(size_t)tok * out_stride + u[kp]] = live_key[kp] ? (sum[kp] * qs_b * kscale[kp]) : -INFINITY;
+    for (uint32_t kp = 0u; kp < KPT; ++kp) {
+      if constexpr (!ExactHeadOrder) sum[kp] += dpp_xor_lane<16u>(sum[kp]);
+      if (hlf == 0u && in_cand[kp]) {
+        aff::store_nt<NT_SCORE>(
+            &out[(size_t)tok * out_stride + u[kp]],
+            live_key[kp] ? (sum[kp] * qs_b * kscale[kp]) : -INFINITY);
+      }
     }
   }
 }
@@ -2301,47 +2436,63 @@ void indexer_scores_cand_hip(const uint8_t* q8, const float* qs, const uint8_t* 
   const bool exact_head_order = !(nb <= dec_max_nb && n_head <= kIdxDecHeads && (n_head % 16u) == 0u);
   const bool cand_kpt2 =
       idx_cand_multitok_enabled() && exact_head_order && n_cand_max >= 256u;
+  const bool nt_opt = idx_nt_score_enabled();
+  const bool nt_score = nt_opt && (nb > dec_max_nb);
   constexpr uint32_t kMaxGridZ = 65535u;
   hipStream_t st = (hipStream_t)stream;
 
-  auto launch = [&]<bool Exact, uint32_t FixedBlk, uint32_t KPT>() {
+  auto launch = [&]<bool Exact, uint32_t FixedBlk, uint32_t KPT, bool NtScore>() {
     const uint32_t kpb = KPT * kWaves * 16u;
-    const uint32_t gx = (n_cand_max + kpb - 1u) / kpb;
+    const uint32_t raw_tiles = (n_cand_max + kpb - 1u) / kpb;
+    uint32_t tpb = 1u;
+    if (nt_opt && n_head <= kIdxDecHeads && raw_tiles > 1u) {
+      // Reuse hoisted s_q across up to 8 key tiles while keeping >= 256 blocks across 64 CUs.
+      while (tpb < 8u && tpb < raw_tiles &&
+             (uint64_t)((raw_tiles + (tpb * 2u) - 1u) / (tpb * 2u)) * nb >= 256ull) {
+        tpb *= 2u;
+      }
+    }
+    const uint32_t gx = (raw_tiles + tpb - 1u) / tpb;
     for (uint32_t t_off = 0; t_off < nb; t_off += kMaxGridZ) {
       const uint32_t chunk = std::min(nb - t_off, kMaxGridZ);
       const dim3 g(gx, 1u, chunk);
       if (n_head <= 32u) {
-        hipLaunchKernelGGL((indexer_scores_cand_kernel<Exact, FixedBlk, KPT, 32u>), g,
+        hipLaunchKernelGGL((indexer_scores_cand_kernel<Exact, FixedBlk, KPT, 32u, NtScore>), g,
                            dim3(kThreads), 0, st, q8 + (size_t)t_off * n_head * kD, qs + t_off, k8,
                            ks, hw + (size_t)t_off * n_head, cand_ids + (size_t)t_off * cand_stride,
                            cand_n ? cand_n + t_off : nullptr, nkeys ? nkeys + t_off : nullptr,
                            out + (size_t)t_off * out_stride, n_keys, n_head, cand_stride,
-                           cand_block, eff_blocks, out_stride);
+                           cand_block, eff_blocks, out_stride, tpb);
       } else {
-        hipLaunchKernelGGL((indexer_scores_cand_kernel<Exact, FixedBlk, KPT, kIdxDecHeads>), g,
-                           dim3(kThreads), 0, st, q8 + (size_t)t_off * n_head * kD, qs + t_off, k8,
-                           ks, hw + (size_t)t_off * n_head, cand_ids + (size_t)t_off * cand_stride,
+        hipLaunchKernelGGL((indexer_scores_cand_kernel<Exact, FixedBlk, KPT, kIdxDecHeads, NtScore>),
+                           g, dim3(kThreads), 0, st, q8 + (size_t)t_off * n_head * kD, qs + t_off,
+                           k8, ks, hw + (size_t)t_off * n_head,
+                           cand_ids + (size_t)t_off * cand_stride,
                            cand_n ? cand_n + t_off : nullptr, nkeys ? nkeys + t_off : nullptr,
                            out + (size_t)t_off * out_stride, n_keys, n_head, cand_stride,
-                           cand_block, eff_blocks, out_stride);
+                           cand_block, eff_blocks, out_stride, tpb);
       }
       AFF_HIP_LAUNCH_CHECK();
     }
   };
+  auto dispatch = [&]<bool Exact, uint32_t FixedBlk, uint32_t KPT>() {
+    if (nt_score) launch.template operator()<Exact, FixedBlk, KPT, true>();
+    else          launch.template operator()<Exact, FixedBlk, KPT, false>();
+  };
   if (exact_head_order) {
     if (cand_kpt2) {
-      if (cand_block == 16u) launch.template operator()<true, 16u, 2u>();
-      else if (cand_block == 8u) launch.template operator()<true, 8u, 2u>();
-      else launch.template operator()<true, 0u, 2u>();
+      if (cand_block == 16u) dispatch.template operator()<true, 16u, 2u>();
+      else if (cand_block == 8u) dispatch.template operator()<true, 8u, 2u>();
+      else dispatch.template operator()<true, 0u, 2u>();
     } else {
-      if (cand_block == 16u) launch.template operator()<true, 16u, 1u>();
-      else if (cand_block == 8u) launch.template operator()<true, 8u, 1u>();
-      else launch.template operator()<true, 0u, 1u>();
+      if (cand_block == 16u) dispatch.template operator()<true, 16u, 1u>();
+      else if (cand_block == 8u) dispatch.template operator()<true, 8u, 1u>();
+      else dispatch.template operator()<true, 0u, 1u>();
     }
   } else {
-    if (cand_block == 16u) launch.template operator()<false, 16u, 1u>();
-    else if (cand_block == 8u) launch.template operator()<false, 8u, 1u>();
-    else launch.template operator()<false, 0u, 1u>();
+    if (cand_block == 16u) dispatch.template operator()<false, 16u, 1u>();
+    else if (cand_block == 8u) dispatch.template operator()<false, 8u, 1u>();
+    else dispatch.template operator()<false, 0u, 1u>();
   }
 }
 

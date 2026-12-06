@@ -830,6 +830,11 @@ fn main() -> ExitCode {
         draft_placement = Some(dp);
     }
 
+    // Declare host_pool before placement so placement always drops (and hipHostUnregisters)
+    // before host_pool unmaps on any early exit path.
+    let mut host_pool: Option<Box<HostExpertPool>> = None;
+    let mut host_pool_view: Option<AffHostPoolView> = None;
+
     // Target StaticPlacement setup.
     let mut placement = match PlacementHandle::new() {
         Ok(p) => Box::new(p),
@@ -888,7 +893,6 @@ fn main() -> ExitCode {
         learned_profile = prof;
     }
 
-    dash.stage(Stage::LoadExperts, "uploading the hottest experts", -1.0);
     placement.set_rank_plan(&rank_plan);
     for d in 0..ranks {
         let ext = dense_gpu.moe_ext_arenas(d);
@@ -903,6 +907,135 @@ fn main() -> ExitCode {
             placement.set_ext_ba8_narrow(d, ext.ba8_narrow_ptr, ext.ba8_narrow_bytes);
         }
     }
+
+    let pool_tf_fn = global_api().map(|a| a.placement_pool_tf);
+    let fast_startup_env = env_bool_default_on("AFF_FAST_STARTUP");
+    let pool_full_env = env_bool_default_on("AFF_POOL_FULL");
+
+    // Fast single-read startup (AFF_FAST_STARTUP=1 + AFF_POOL_FULL=1):
+    // prep placement layout metadata, read the immutable HostExpertPool ONCE from .aff,
+    // stash its view on placement, and upload VRAM slabs via batched async dual-PCIe SDMA
+    // directly from HostExpertPool (eliminating the 43.8 GiB double-read of .aff).
+    if fast_startup_env && args.host_pool_mib != 0.0 && pool_tf_fn.is_some() {
+        if let Some(reader) = model.reader() {
+            let reserve = (args.host_pool_reserve_mib * 1_048_576.0) as u64;
+            let need_pool_for_elastic = args.vram_elastic && placement.vram_elastic_enabled();
+            if pool_full_env || need_pool_for_elastic {
+                // Release Dense/Engram container page cache before estimating RAM headroom.
+                let _ = reader.release_cache();
+                if let Some(dr) = model.dspark_reader() {
+                    let _ = dr.release_cache();
+                }
+                let avail = memavailable_bytes();
+                let ceiling = avail.saturating_sub(reserve);
+                let budget = if args.host_pool_mib > 0.0 {
+                    (args.host_pool_mib * 1_048_576.0) as u64
+                } else {
+                    ceiling
+                };
+                let eff_budget = if reserve != 0 && ceiling != 0 && budget > ceiling {
+                    ceiling
+                } else {
+                    budget
+                };
+                let tp_devs = ranks.max(1) as u32;
+                let layer_descs: Vec<_> = (0..c.n_layer as usize).map(|l| *reader.layer(l)).collect();
+                let layer_out_strides =
+                    aff_placement::policy::compute_layer_out_strides(&layer_descs, tp_devs);
+                let full_need: u64 = layer_out_strides
+                    .iter()
+                    .map(|&s| (c.n_expert as u64).saturating_mul(s))
+                    .sum();
+                if eff_budget >= full_need && full_need > 0 {
+                    let rv = make_reader_view(reader);
+                    let cb = model.codebook();
+                    let prep_ok = unsafe {
+                        placement
+                            .init_with_views(
+                                &rv,
+                                cb.variants,
+                                cb.k,
+                                cb.pair,
+                                &cb.v,
+                                -1.0,
+                                c.n_layer,
+                                c.n_expert,
+                                0,
+                                0,
+                            )
+                            .is_ok()
+                    };
+                    if prep_ok {
+                        dash.stage(
+                            Stage::LoadPool,
+                            "reading all experts into immutable RAM pool",
+                            -1.0,
+                        );
+                        let mut hp = Box::new(HostExpertPool::new());
+                        let stride = placement.pool_out_stride();
+                        let plc_tf_addr = placement.as_mut_ptr() as usize;
+                        let hp_res = hp.init_with_layer_strides(
+                            reader,
+                            budget,
+                            |_l, _e| true,
+                            c.n_layer,
+                            c.n_expert,
+                            pool_tf_fn.map(|tf| {
+                                move |layer: u32, src: &[u8], dst: &mut [u8]| unsafe {
+                                    tf(
+                                        plc_tf_addr as *mut c_void,
+                                        layer,
+                                        src.as_ptr(),
+                                        dst.as_mut_ptr(),
+                                    );
+                                }
+                            }),
+                            Some(&layer_out_strides),
+                            stride,
+                            0,
+                            reserve,
+                        );
+                        match hp_res {
+                            Ok(()) if hp.stats().ssd == 0 => {
+                                let hst = hp.stats();
+                                let thp_pct = if hst.bytes != 0 {
+                                    100.0 * (hst.thp_bytes as f64) / (hst.bytes as f64)
+                                } else {
+                                    0.0
+                                };
+                                aff_ui::log::out(&format!(
+                                    "host pool (fast-startup): {} experts in {:.1} GiB of RAM in {:.1} s ({:.2} GB/s), {} on the ssd tier, {thp_pct:.0}% on 2 MiB pages\n",
+                                    hst.pooled,
+                                    (hst.bytes as f64) / 1_073_741_824.0,
+                                    hst.load_seconds,
+                                    hst.load_gbps,
+                                    hst.ssd
+                                ));
+                                let view = make_host_pool_view(&mut hp);
+                                if unsafe { placement.set_host_pool_view(&view) } {
+                                    host_pool_view = Some(view);
+                                    host_pool = Some(hp);
+                                }
+                            }
+                            Ok(()) => {
+                                aff_ui::log::err(&format!(
+                                    "host pool (fast-startup): {} experts spilled to ssd; falling back to two-pass startup\n",
+                                    hp.stats().ssd
+                                ));
+                            }
+                            Err(e) => {
+                                aff_ui::log::err(&format!(
+                                    "host pool (fast-startup): pre-load declined ({e}); falling back to two-pass startup\n"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    dash.stage(Stage::LoadExperts, "uploading the hottest experts", -1.0);
 
     let mut fctx_box: Option<Box<DispatchCtx>> = None;
     let init_res = match model.reader() {
@@ -1008,7 +1141,7 @@ fn main() -> ExitCode {
     }
 
     // Release container page cache before host pool hipHostRegister and placement_engine_init.
-    {
+    if host_pool.is_none() {
         let f0 = meminfo_gib("MemFree:");
         let c0 = meminfo_gib("Cached:");
         let mut asked = model.reader().map_or(0, |r| r.release_cache());
@@ -1025,8 +1158,6 @@ fn main() -> ExitCode {
             ));
         }
     }
-
-    let pool_tf_fn = global_api().map(|a| a.placement_pool_tf);
 
     // Draft host tier (before target host pool).
     let mut draft_pool: Option<Box<HostExpertPool>> = None;
@@ -1112,10 +1243,14 @@ fn main() -> ExitCode {
         }
     }
 
-    // Target host expert pool.
-    let mut host_pool: Option<Box<HostExpertPool>> = None;
-    let mut host_pool_view: Option<AffHostPoolView> = None;
-    if placement.enabled() && args.host_pool_mib != 0.0 {
+    // Target host expert pool (if not already preloaded via AFF_FAST_STARTUP=1).
+    if placement.enabled() && host_pool.is_some() {
+        if let Some(ref view) = host_pool_view {
+            unsafe {
+                placement.set_host_pool_view(view);
+            }
+        }
+    } else if placement.enabled() && args.host_pool_mib != 0.0 {
         if let Some(reader) = model.reader() {
             let mut hp = Box::new(HostExpertPool::new());
             let reserve = (args.host_pool_reserve_mib * 1_048_576.0) as u64;
@@ -1126,7 +1261,6 @@ fn main() -> ExitCode {
             } else {
                 ceiling
             };
-            let pool_full_env = env_bool_default_on("AFF_POOL_FULL");
             let tp_devs = placement.devices().len() as u32;
             let layer_descs: Vec<_> = (0..c.n_layer as usize).map(|l| *reader.layer(l)).collect();
             let layer_out_strides =

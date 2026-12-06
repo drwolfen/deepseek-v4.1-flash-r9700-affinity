@@ -6,7 +6,9 @@
 //! - Rayon/worker parallel `pread` + transform + shard straight into the anonymous mapping.
 //! - Parallel `posix_fadvise(DONTNEED)` across loaded experts to release duplicate page cache.
 
-use aff_core::{detect_gpu_numa_node, mbind_preferred_node, pin_thread_numa0, K_POOL_ALIGN};
+use aff_core::{
+    detect_gpu_numa_node, mbind_preferred_node, numa::parse_cpulist, pin_thread_numa0, K_POOL_ALIGN,
+};
 use aff_format::AffReader;
 use rayon::prelude::*;
 use std::ffi::c_void;
@@ -36,13 +38,43 @@ pub struct HostPoolStats {
     pub load_gbps: f64,
 }
 
-/// Scalable NUMA0 pre-touch thread count: `min(cores / 2, 16)`, clamped to `[1, n_pages]`.
+#[inline]
+fn fast_startup_enabled() -> bool {
+    match std::env::var("AFF_FAST_STARTUP") {
+        Ok(v) if !v.trim().is_empty() => v.trim() != "0",
+        _ => true,
+    }
+}
+
+/// Returns the count of CPUs on NUMA node 0 from sysfs, or 0 if unavailable.
+pub fn numa0_cpu_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/sys/devices/system/node/node0/cpulist")
+            .ok()
+            .and_then(|t| parse_cpulist(&t))
+            .map_or(0, |cpus| cpus.len())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Scalable NUMA0 pre-touch thread count: `min(cores / 2, cap)` clamped to `[1, n_pages]`,
+/// where `cap` is `min(numa0_cpus, 44)` under `AFF_FAST_STARTUP=1` (default) or `16` when off.
 #[inline]
 pub fn pretouch_thread_count(cores: usize, n_pages: u64) -> usize {
     if n_pages == 0 {
         return 1;
     }
-    let half = (cores / 2).clamp(1, 16);
+    let cap = if fast_startup_enabled() {
+        let n0 = numa0_cpu_count();
+        if n0 > 0 { n0.min(44) } else { 44 }
+    } else {
+        16
+    };
+    let half = (cores / 2).clamp(1, cap);
     (half as u64).min(n_pages).max(1) as usize
 }
 
@@ -539,14 +571,20 @@ impl HostExpertPool {
             }
         }
 
-        // Scalable parallel NUMA0 hugepage pre-touch: min(cores/2, 16) threads.
+        // Scalable parallel NUMA0 hugepage pre-touch: up to min(numa0_cpus, 44) under AFF_FAST_STARTUP=1.
         if thp_first {
             let tp0 = Instant::now();
             const K_TOUCH_STRIDE: u64 = 2u64 << 20;
             const MADV_POPULATE_WRITE: libc::c_int = 23;
             let n_pages = self.alloc_bytes.div_ceil(K_TOUCH_STRIDE);
             let cores = thread::available_parallelism().map_or(1, |n| n.get());
-            let nt = pretouch_thread_count(cores, n_pages);
+            let eff_cores = if fast_startup_enabled() {
+                let n0 = numa0_cpu_count();
+                if n0 > 0 { cores.max(n0.saturating_mul(2)) } else { cores }
+            } else {
+                cores
+            };
+            let nt = pretouch_thread_count(eff_cores, n_pages);
             let base_addr = self.base as usize;
             let alloc_bytes = self.alloc_bytes;
 
@@ -884,12 +922,18 @@ mod tests {
     use aff_format::{AffWriter, ExpertData, LayerDecl, MatrixData};
 
     #[test]
-    fn pretouch_threads_scale_up_to_16() {
+    fn pretouch_threads_scale_up_to_cap() {
+        let cap = if fast_startup_enabled() {
+            let n0 = numa0_cpu_count();
+            if n0 > 0 { n0.min(44) } else { 44 }
+        } else {
+            16
+        };
         assert_eq!(pretouch_thread_count(1, 100), 1);
-        assert_eq!(pretouch_thread_count(8, 100), 4);
-        assert_eq!(pretouch_thread_count(32, 100), 16);
-        assert_eq!(pretouch_thread_count(64, 100), 16);
-        assert_eq!(pretouch_thread_count(64, 5), 5);
+        assert_eq!(pretouch_thread_count(8, 100), 4.min(cap).max(1));
+        assert_eq!(pretouch_thread_count(32, 100), 16.min(cap).max(1));
+        assert_eq!(pretouch_thread_count(128, 100), cap);
+        assert_eq!(pretouch_thread_count(64, 5), 5.min(cap).max(1));
         assert_eq!(pretouch_thread_count(64, 0), 1);
     }
 

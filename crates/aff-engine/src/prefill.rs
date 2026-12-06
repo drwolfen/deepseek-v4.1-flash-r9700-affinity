@@ -70,7 +70,31 @@ struct EngramBgState {
     task: Option<EngramTask>,
     busy: bool,
     tile0_done: bool,
+    layers_done: u32,
     stop: bool,
+}
+
+fn fast_startup_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_FAST_STARTUP"))
+}
+
+fn engram_async_per_layer_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_ENGRAM_ASYNC_PER_LAYER"))
+}
+
+fn router_pre_shexp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("AFF_ROUTER_PRE_SHEXP")
+            .ok()
+            .map(|v| {
+                let s = v.trim();
+                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+            })
+            .unwrap_or(false)
+    })
 }
 
 /// Persistent background worker overlapping Engram mmap gathers with GPU layer compute.
@@ -86,7 +110,13 @@ impl EngramBgWorker {
             .map(|n| n.get())
             .unwrap_or(4);
         let n1 = numa1_cpu_count();
-        let mut nthr = if n1 >= 16 { 16 } else { (hc / 2).clamp(2, 8) };
+        let mut nthr = if fast_startup_enabled() && n1 >= 24 {
+            24
+        } else if n1 >= 16 {
+            16
+        } else {
+            (hc / 2).clamp(2, 8)
+        };
         if let Ok(s) = std::env::var("AFF_ENGRAM_THREADS") {
             if let Ok(v) = s.trim().parse::<usize>() {
                 if v > 0 {
@@ -116,6 +146,7 @@ impl EngramBgWorker {
                 task: None,
                 busy: false,
                 tile0_done: false,
+                layers_done: 0,
                 stop: false,
             }),
             Condvar::new(),
@@ -143,6 +174,7 @@ impl EngramBgWorker {
                     let (mu, cv) = &*st_bg;
                     let mut g = mu.lock();
                     g.tile0_done = true;
+                    g.layers_done = u32::MAX;
                     g.busy = false;
                     cv.notify_all();
                 }
@@ -163,6 +195,7 @@ impl EngramBgWorker {
         let mut g = mu.lock();
         g.task = Some(boxed);
         g.tile0_done = false;
+        g.layers_done = 0;
         g.busy = true;
         cv.notify_one();
     }
@@ -175,11 +208,18 @@ impl EngramBgWorker {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn wait_tile0(&self) {
         let (mu, cv) = &*self.st;
         let mut g = mu.lock();
         while g.busy && !g.tile0_done {
+            cv.wait(&mut g);
+        }
+    }
+
+    pub(crate) fn wait_layer(&self, layer_idx: u32) {
+        let (mu, cv) = &*self.st;
+        let mut g = mu.lock();
+        while g.busy && g.layers_done <= layer_idx {
             cv.wait(&mut g);
         }
     }
@@ -209,6 +249,16 @@ impl<'a> EngramWaitGuard<'a> {
     }
     pub(crate) fn arm(&mut self, worker: &'a EngramBgWorker) {
         self.w = Some(worker);
+    }
+    pub(crate) fn wait_tile0(&self) {
+        if let Some(w) = self.w {
+            w.wait_tile0();
+        }
+    }
+    pub(crate) fn wait_layer(&self, layer_idx: u32) {
+        if let Some(w) = self.w {
+            w.wait_layer(layer_idx);
+        }
     }
     pub(crate) fn sync(&mut self) {
         if let Some(w) = self.w.take() {
@@ -370,6 +420,151 @@ pub(crate) fn launch_engram_layer(
             gather_range(K_TILE0, lo - K_TILE0, n_threads);
         } else {
             gather_range(0, lo, n_threads);
+        }
+    });
+}
+
+/// Gathers all Engram layers `0..nl` continuously in one background worker pass, signaling
+/// `tile0_done` after Tile 0 of layer 0 and `layers_done = si + 1` after each layer completes
+/// so prefill waits per-Engram-layer instead of blocking the entire chunk on `eng_wait.sync()`.
+#[allow(clippy::too_many_arguments)]
+fn launch_engram_chunk(
+    bg: &EngramBgWorker,
+    eng_t_arc: Arc<aff_engram::EngramTables>,
+    ids_ptr: SendConstPtr<i64>,
+    raw_ptrs: [SendPtr<u8>; 8],
+    raw_fallback_base: SendPtr<u8>,
+    rows_ptr: SendPtr<f32>,
+    nl: usize,
+    nc: usize,
+    lo: usize,
+    rstride: usize,
+    idim: usize,
+    use_raw_eng: bool,
+) {
+    let st_sig = Arc::clone(&bg.st);
+    bg.launch(move |pool| {
+        if lo == 0 || nl == 0 {
+            return;
+        }
+        const K_TILE0: usize = 4096;
+        let n_threads = pool.current_num_threads().max(1);
+        for si in 0..nl {
+            let layer_raw_ptr = if si < raw_ptrs.len() && !raw_ptrs[si].get().is_null() {
+                raw_ptrs[si]
+            } else {
+                SendPtr(unsafe { raw_fallback_base.get().add(si * lo * rstride) })
+            };
+            let gather_range = |t_base: usize, count: usize, n_workers: usize| {
+                let chunk_toks = count.div_ceil(n_workers.max(1)).max(1);
+                let run_slice_raw = |t0: usize, cnt: usize, dst_chunk: &mut [u8]| {
+                    let ids_slice = unsafe {
+                        let start = (t0 * nl + si) * nc;
+                        let len = (cnt - 1) * nl * nc + nc;
+                        std::slice::from_raw_parts(ids_ptr.get().add(start), len)
+                    };
+                    eng_t_arc.gather_mxfp8_strided(ids_slice, nl * nc, si, cnt, dst_chunk);
+                };
+                let run_slice_deq = |t0: usize, cnt: usize, dst_chunk: &mut [f32]| {
+                    for dt in 0..cnt {
+                        let t = t0 + dt;
+                        let idp = unsafe {
+                            std::slice::from_raw_parts(ids_ptr.get().add((t * nl + si) * nc), nc)
+                        };
+                        eng_t_arc.gather(
+                            si as u32,
+                            idp,
+                            &mut dst_chunk[dt * idim..(dt + 1) * idim],
+                        );
+                    }
+                };
+                if n_workers <= 1 {
+                    if use_raw_eng {
+                        let dst_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                layer_raw_ptr.get().add(t_base * rstride),
+                                count * rstride,
+                            )
+                        };
+                        run_slice_raw(t_base, count, dst_slice);
+                    } else {
+                        let dst_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                rows_ptr.get().add((si * lo + t_base) * idim),
+                                count * idim,
+                            )
+                        };
+                        run_slice_deq(t_base, count, dst_slice);
+                    }
+                    return;
+                }
+                pool.install(|| {
+                    if use_raw_eng {
+                        let dst_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                layer_raw_ptr.get().add(t_base * rstride),
+                                count * rstride,
+                            )
+                        };
+                        dst_slice
+                            .par_chunks_mut(chunk_toks * rstride)
+                            .enumerate()
+                            .for_each(|(ci, dst_chunk)| {
+                                let t0 = t_base + ci * chunk_toks;
+                                let cnt = dst_chunk.len() / rstride;
+                                run_slice_raw(t0, cnt, dst_chunk);
+                            });
+                    } else {
+                        let dst_slice = unsafe {
+                            std::slice::from_raw_parts_mut(
+                                rows_ptr.get().add((si * lo + t_base) * idim),
+                                count * idim,
+                            )
+                        };
+                        dst_slice
+                            .par_chunks_mut(chunk_toks * idim)
+                            .enumerate()
+                            .for_each(|(ci, dst_chunk)| {
+                                let t0 = t_base + ci * chunk_toks;
+                                let cnt = dst_chunk.len() / idim;
+                                run_slice_deq(t0, cnt, dst_chunk);
+                            });
+                    }
+                });
+            };
+            let eff_workers = if lo <= 16 {
+                if lo >= 6 && engram_dec_mt_enabled() {
+                    (lo / 4).clamp(2, 4).min(n_threads)
+                } else {
+                    1
+                }
+            } else {
+                n_threads
+            };
+            if si == 0 && lo > K_TILE0 {
+                gather_range(0, K_TILE0, eff_workers);
+                {
+                    let (mu, cv) = &*st_sig;
+                    let mut g = mu.lock();
+                    g.tile0_done = true;
+                    cv.notify_all();
+                }
+                gather_range(K_TILE0, lo - K_TILE0, eff_workers);
+            } else {
+                gather_range(0, lo, eff_workers);
+                if si == 0 {
+                    let (mu, cv) = &*st_sig;
+                    let mut g = mu.lock();
+                    g.tile0_done = true;
+                    cv.notify_all();
+                }
+            }
+            {
+                let (mu, cv) = &*st_sig;
+                let mut g = mu.lock();
+                g.layers_done = (si + 1) as u32;
+                cv.notify_all();
+            }
         }
     });
 }
@@ -788,6 +983,7 @@ impl Model {
 
             // Engram hashing + async background gather overlap.
             let async_eng = self.eng_on && eng_n_layer > 0 && live_orig >= async_min_live;
+            let per_layer_eng = async_eng && engram_async_per_layer_enabled();
             let mut pin_layer_raw: [*mut u8; 8] = [ptr::null_mut(); 8];
             let layer_raw_bytes = (live_orig as usize) * (eng_raw_stride as usize);
 
@@ -801,10 +997,8 @@ impl Model {
                         std::mem::swap(&mut sc.eng_rows, &mut next_eng_rows);
                     }
                 } else {
-                    if prehashed_base.is_some() {
-                        eng_wait.sync();
-                        prehashed_base = None;
-                    }
+                    eng_wait.sync();
+                    prehashed_base = None;
                     let eng_c = self.eng_c.as_ref().unwrap();
                     let eng_t = self.eng_t.as_ref().unwrap();
                     if !s.eng_h.ready() {
@@ -814,24 +1008,57 @@ impl Model {
                         (live_orig as usize) * (eng_n_layer as usize) * (eng_n_cols as usize);
                     sc.eng_ids.resize(ids_need, 0);
                     let mut raw0_ptr = ptr::null_mut();
+                    let mut need_fallback_raw = false;
                     if use_raw_eng {
-                        let claimed = if async_eng {
-                            self.bops
-                                .engram_stage_claim
-                                .map(|f| unsafe { f(self.bops.ctx, layer_raw_bytes, 0) })
-                                .unwrap_or(ptr::null_mut())
+                        if per_layer_eng {
+                            let claim_lim = (eng_n_layer as usize).min(pin_layer_raw.len());
+                            for si in 0..claim_lim {
+                                let claimed = self
+                                    .bops
+                                    .engram_stage_claim
+                                    .map(|f| unsafe { f(self.bops.ctx, layer_raw_bytes, si) })
+                                    .unwrap_or(ptr::null_mut());
+                                let dup = !claimed.is_null()
+                                    && pin_layer_raw[..si].contains(&claimed);
+                                if !claimed.is_null() && !dup {
+                                    pin_layer_raw[si] = claimed;
+                                } else {
+                                    need_fallback_raw = true;
+                                }
+                            }
+                            if (eng_n_layer as usize) > pin_layer_raw.len() {
+                                need_fallback_raw = true;
+                            }
+                            if need_fallback_raw {
+                                sc.eng_raw.resize(
+                                    (eng_n_layer as usize) * layer_raw_bytes,
+                                    0,
+                                );
+                            }
+                            raw0_ptr = if !pin_layer_raw[0].is_null() {
+                                pin_layer_raw[0]
+                            } else {
+                                sc.eng_raw.as_mut_ptr()
+                            };
                         } else {
-                            ptr::null_mut()
-                        };
-                        if !claimed.is_null() {
-                            pin_layer_raw[0] = claimed;
-                            raw0_ptr = claimed;
-                        } else {
-                            sc.eng_raw.resize(
-                                (eng_n_layer as usize) * layer_raw_bytes,
-                                0,
-                            );
-                            raw0_ptr = sc.eng_raw.as_mut_ptr();
+                            let claimed = if async_eng {
+                                self.bops
+                                    .engram_stage_claim
+                                    .map(|f| unsafe { f(self.bops.ctx, layer_raw_bytes, 0) })
+                                    .unwrap_or(ptr::null_mut())
+                            } else {
+                                ptr::null_mut()
+                            };
+                            if !claimed.is_null() {
+                                pin_layer_raw[0] = claimed;
+                                raw0_ptr = claimed;
+                            } else {
+                                sc.eng_raw.resize(
+                                    (eng_n_layer as usize) * layer_raw_bytes,
+                                    0,
+                                );
+                                raw0_ptr = sc.eng_raw.as_mut_ptr();
+                            }
                         }
                     } else {
                         sc.eng_rows.resize(
@@ -885,6 +1112,37 @@ impl Model {
                                 }
                             }
                         }
+                    } else if per_layer_eng {
+                        let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
+                        let raw_send = [
+                            SendPtr(pin_layer_raw[0]),
+                            SendPtr(pin_layer_raw[1]),
+                            SendPtr(pin_layer_raw[2]),
+                            SendPtr(pin_layer_raw[3]),
+                            SendPtr(pin_layer_raw[4]),
+                            SendPtr(pin_layer_raw[5]),
+                            SendPtr(pin_layer_raw[6]),
+                            SendPtr(pin_layer_raw[7]),
+                        ];
+                        launch_engram_chunk(
+                            bg,
+                            Arc::clone(eng_t),
+                            SendConstPtr(sc.eng_ids.as_ptr()),
+                            raw_send,
+                            SendPtr(if need_fallback_raw {
+                                sc.eng_raw.as_mut_ptr()
+                            } else {
+                                ptr::null_mut()
+                            }),
+                            SendPtr(sc.eng_rows.as_mut_ptr()),
+                            eng_n_layer as usize,
+                            eng_n_cols as usize,
+                            live_orig as usize,
+                            eng_raw_stride as usize,
+                            eng_in_dim as usize,
+                            use_raw_eng,
+                        );
+                        eng_wait.arm(bg);
                     } else {
                         let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
                         launch_engram_layer(
@@ -920,9 +1178,14 @@ impl Model {
                 // Engram before block.
                 if self.eng_on && self.eng_slot[l as usize] >= 0 && self.bops.engram.is_some() {
                     let i = self.eng_slot[l as usize] as u32;
-                    if async_eng {
-                        // `bops.engram*` copies all tiles of `live` synchronously on host before
-                        // returning, so wait for full gather (Tile-0 signal is exposed on `EngramBgWorker`).
+                    if per_layer_eng {
+                        // Wait per Engram layer (with `tile0_done` readiness check on layer 0)
+                        // instead of blocking the entire chunk on `eng_wait.sync()`.
+                        if i == 0 {
+                            eng_wait.wait_tile0();
+                        }
+                        eng_wait.wait_layer(i);
+                    } else if async_eng {
                         eng_wait.sync();
                     }
                     let eng_tok_off = (i as usize) * (live_orig as usize)
@@ -982,7 +1245,7 @@ impl Model {
                         ));
                         std::process::abort();
                     }
-                    if async_eng && i + 1 < eng_n_layer {
+                    if async_eng && !per_layer_eng && i + 1 < eng_n_layer {
                         let next_si = (i + 1) as usize;
                         let next_raw_ptr = if use_raw_eng {
                             let claimed = if next_si < pin_layer_raw.len() {
@@ -1023,6 +1286,7 @@ impl Model {
                         );
                         eng_wait.arm(bg);
                     } else if async_eng && i + 1 == eng_n_layer && base + live_orig < n {
+                        eng_wait.sync();
                         let next_base = base + live_orig;
                         let (next_live_orig, _, next_is_img) = chunk_span(next_base);
                         if next_live_orig >= async_min_live && next_live_orig > 0 {
@@ -1060,20 +1324,37 @@ impl Model {
                                 next_alive_opt,
                             );
                             let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
-                            launch_engram_layer(
-                                bg,
-                                Arc::clone(eng_t),
-                                SendConstPtr(next_eng_ids.as_ptr()),
-                                SendPtr(next_eng_raw.as_mut_ptr()),
-                                SendPtr(next_eng_rows.as_mut_ptr()),
-                                0,
-                                eng_n_layer as usize,
-                                eng_n_cols as usize,
-                                next_live_orig as usize,
-                                eng_raw_stride as usize,
-                                eng_in_dim as usize,
-                                use_raw_eng,
-                            );
+                            if per_layer_eng {
+                                launch_engram_chunk(
+                                    bg,
+                                    Arc::clone(eng_t),
+                                    SendConstPtr(next_eng_ids.as_ptr()),
+                                    [SendPtr(ptr::null_mut()); 8],
+                                    SendPtr(next_eng_raw.as_mut_ptr()),
+                                    SendPtr(next_eng_rows.as_mut_ptr()),
+                                    eng_n_layer as usize,
+                                    eng_n_cols as usize,
+                                    next_live_orig as usize,
+                                    eng_raw_stride as usize,
+                                    eng_in_dim as usize,
+                                    use_raw_eng,
+                                );
+                            } else {
+                                launch_engram_layer(
+                                    bg,
+                                    Arc::clone(eng_t),
+                                    SendConstPtr(next_eng_ids.as_ptr()),
+                                    SendPtr(next_eng_raw.as_mut_ptr()),
+                                    SendPtr(next_eng_rows.as_mut_ptr()),
+                                    0,
+                                    eng_n_layer as usize,
+                                    eng_n_cols as usize,
+                                    next_live_orig as usize,
+                                    eng_raw_stride as usize,
+                                    eng_in_dim as usize,
+                                    use_raw_eng,
+                                );
+                            }
                             eng_wait.arm(bg);
                             prehashed_base = Some(next_base);
                             prehashed_live = next_live_orig;
@@ -1973,6 +2254,26 @@ impl Model {
                 ensure_vec_len(&mut sc.nselb, live as usize);
                 sc.nselb[..live as usize].fill(0);
 
+                let router_pre_shexp = router_pre_shexp_enabled();
+                if !router_pre_shexp && w.shexp_gate.is_present() {
+                    if !unsafe {
+                        self.bops.shexp.unwrap()(
+                            self.bops.ctx,
+                            w.shexp_gate.gpu,
+                            w.shexp_up.gpu,
+                            w.shexp_down.gpu,
+                            e as u64,
+                            self.cfg.moe_inter as u64,
+                            self.cfg.swiglu_limit,
+                        )
+                    } {
+                        return false;
+                    }
+                    if prof_on {
+                        pt.record(&mut self.prof.lock().ffn_dense);
+                    }
+                }
+
                 let dev_plan = self.ddp.is_some_and(|f| unsafe { f(self.ddp_ctx, l) }) && !prof_on;
                 if dev_route && routed_experts {
                     let soft_res_bias = soft_res_bias_cfg && live > K_SPEC_TOK;
@@ -2169,8 +2470,8 @@ impl Model {
                     pt.record(&mut self.prof.lock().route);
                 }
 
-                if w.shexp_gate.is_present()
-                    && !unsafe {
+                if router_pre_shexp && w.shexp_gate.is_present() {
+                    if !unsafe {
                         self.bops.shexp.unwrap()(
                             self.bops.ctx,
                             w.shexp_gate.gpu,
@@ -2180,12 +2481,12 @@ impl Model {
                             self.cfg.moe_inter as u64,
                             self.cfg.swiglu_limit,
                         )
+                    } {
+                        return false;
                     }
-                {
-                    return false;
-                }
-                if prof_on {
-                    pt.record(&mut self.prof.lock().ffn_dense);
+                    if prof_on {
+                        pt.record(&mut self.prof.lock().ffn_dense);
+                    }
                 }
 
                 if !(routed_experts && dev_plan && self.ffnb.is_some()) {
@@ -2872,6 +3173,40 @@ mod tests {
         // When task completes without explicitly setting tile0_done, wait_tile0 still returns.
         bg.launch(|_| {});
         bg.wait_tile0();
+        bg.wait();
+    }
+
+    #[test]
+    fn engram_bg_worker_per_layer_signal_deadlock_free() {
+        let bg = EngramBgWorker::new();
+        let st_sig = Arc::clone(&bg.st);
+        let layer1_gate = Arc::new(AtomicBool::new(false));
+        let layer1_gate_bg = Arc::clone(&layer1_gate);
+
+        bg.launch(move |_| {
+            {
+                let (mu, cv) = &*st_sig;
+                let mut g = mu.lock();
+                g.tile0_done = true;
+                g.layers_done = 1;
+                cv.notify_all();
+            }
+            while !layer1_gate_bg.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            {
+                let (mu, cv) = &*st_sig;
+                let mut g = mu.lock();
+                g.layers_done = 2;
+                cv.notify_all();
+            }
+        });
+
+        // Layer 0 must unblock while layer 1 is still gated.
+        bg.wait_tile0();
+        bg.wait_layer(0);
+        layer1_gate.store(true, Ordering::Release);
+        bg.wait_layer(1);
         bg.wait();
     }
 

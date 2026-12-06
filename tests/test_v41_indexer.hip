@@ -484,6 +484,112 @@ int check_idx_dec_v2_densegpu_l20_bypass_parity() {
   return 0;
 }
 
+// ------------------------------------------------------------------------------------------------
+// Test 7 (Track 610C C4): AFF_IDX_NT_SCORE (TH_STORE_NT + hoisted s_q reuse across key tiles)
+// ------------------------------------------------------------------------------------------------
+int child_run_idx_nt_score(const char* out_path) {
+  assert(hipSetDevice(0) == hipSuccess);
+  constexpr uint32_t dim = kIdxDim;
+  std::vector<uint8_t> out_all;
+  auto append = [&](const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    out_all.insert(out_all.end(), b, b + n);
+  };
+  struct Case {
+    uint32_t nb, n_head, n_keys, cand_block, cand_max_blocks;
+  };
+  const Case cases[] = {
+      {32u, 64u, 4096u, 16u, 256u},  // prefill NT_SCORE=1 + tiles_per_blk=8, MaxHeads=64
+      {32u, 32u, 4096u, 8u, 256u},   // prefill NT_SCORE=1 + tiles_per_blk=8, MaxHeads=32
+      {64u, 64u, 2048u, 8u, 200u},   // prefill non-power-of-2 cand_max_blocks
+      {5u, 64u, 4096u, 16u, 256u},   // decode NT_SCORE=0 + hoisted s_q
+  };
+  for (const Case& tc : cases) {
+    const uint32_t cand_stride = tc.cand_max_blocks;
+    const uint32_t compact_stride = tc.cand_max_blocks * tc.cand_block;
+    std::vector<uint8_t> h_q8((size_t)tc.nb * tc.n_head * dim);
+    std::vector<uint8_t> h_k8((size_t)tc.n_keys * dim);
+    std::vector<float> h_qs(tc.nb), h_ks(tc.n_keys), h_hw((size_t)tc.nb * tc.n_head);
+    for (size_t i = 0; i < h_q8.size(); ++i) {
+      const uint8_t code = (uint8_t)((i * 19u + 7u) % 0x38u);
+      h_q8[i] = (uint8_t)((i & 1u) ? (0x80u | code) : code);
+    }
+    for (size_t i = 0; i < h_k8.size(); ++i) {
+      const uint8_t code = (uint8_t)((i * 29u + 11u) % 0x38u);
+      h_k8[i] = (uint8_t)((i & 2u) ? (0x80u | code) : code);
+    }
+    for (uint32_t t = 0; t < tc.nb; ++t) h_qs[t] = 0.03f + 0.002f * (float)(t % 11u);
+    for (uint32_t k = 0; k < tc.n_keys; ++k) h_ks[k] = 0.02f + 0.001f * (float)(k % 17u);
+    for (size_t i = 0; i < h_hw.size(); ++i) h_hw[i] = 0.3f + 0.7f * std::sin((float)i * 0.11f);
+
+    const uint32_t nblk = (tc.n_keys + tc.cand_block - 1u) / tc.cand_block;
+    std::vector<uint16_t> h_cand_ids((size_t)tc.nb * cand_stride, 0u);
+    std::vector<uint32_t> h_cand_n(tc.nb), h_nkeys(tc.nb);
+    for (uint32_t t = 0; t < tc.nb; ++t) {
+      const uint32_t nk = std::max<uint32_t>(tc.cand_block * 4u, tc.n_keys - (t * 23u) % 512u);
+      h_nkeys[t] = nk;
+      const uint32_t max_b = (nk + tc.cand_block - 1u) / tc.cand_block;
+      const uint32_t nc = std::min<uint32_t>(tc.cand_max_blocks, max_b);
+      h_cand_n[t] = nc;
+      for (uint32_t j = 0; j < nc; ++j) {
+        h_cand_ids[(size_t)t * cand_stride + j] = (uint16_t)((j * 1u + (t % 3u)) % max_b);
+      }
+    }
+
+    uint8_t *d_q8 = nullptr, *d_k8 = nullptr;
+    float *d_qs = nullptr, *d_ks = nullptr, *d_hw = nullptr, *d_out = nullptr;
+    uint16_t* d_cids = nullptr;
+    uint32_t *d_cn = nullptr, *d_nk = nullptr;
+    assert(hipMalloc(&d_q8, h_q8.size()) == hipSuccess);
+    assert(hipMalloc(&d_k8, h_k8.size()) == hipSuccess);
+    assert(hipMalloc(&d_qs, h_qs.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_ks, h_ks.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_hw, h_hw.size() * sizeof(float)) == hipSuccess);
+    assert(hipMalloc(&d_cids, h_cand_ids.size() * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_cn, h_cand_n.size() * sizeof(uint32_t)) == hipSuccess);
+    assert(hipMalloc(&d_nk, h_nkeys.size() * sizeof(uint32_t)) == hipSuccess);
+    assert(hipMalloc(&d_out, (size_t)tc.nb * compact_stride * sizeof(float)) == hipSuccess);
+
+    assert(hipMemcpy(d_q8, h_q8.data(), h_q8.size(), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_k8, h_k8.data(), h_k8.size(), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_qs, h_qs.data(), h_qs.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_ks, h_ks.data(), h_ks.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_hw, h_hw.data(), h_hw.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_cids, h_cand_ids.data(), h_cand_ids.size() * sizeof(uint16_t), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_cn, h_cand_n.data(), h_cand_n.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_nk, h_nkeys.data(), h_nkeys.size() * sizeof(uint32_t), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemset(d_out, 0x5A, (size_t)tc.nb * compact_stride * sizeof(float)) == hipSuccess);
+
+    indexer_scores_cand_hip(d_q8, d_qs, d_k8, d_ks, d_hw, d_cids, d_cn, d_nk, d_out, tc.nb,
+                            tc.n_keys, tc.n_head, cand_stride, tc.cand_block, tc.cand_max_blocks,
+                            compact_stride, nullptr);
+    assert(hipDeviceSynchronize() == hipSuccess);
+
+    std::vector<float> h_out((size_t)tc.nb * compact_stride);
+    assert(hipMemcpy(h_out.data(), d_out, h_out.size() * sizeof(float), hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t t = 0; t < tc.nb; ++t) {
+      const uint32_t n_live = h_cand_n[t] * tc.cand_block;
+      append(h_out.data() + (size_t)t * compact_stride, (size_t)n_live * sizeof(float));
+    }
+    for (void* p : {(void*)d_q8, (void*)d_k8, (void*)d_qs, (void*)d_ks, (void*)d_hw,
+                    (void*)d_cids, (void*)d_cn, (void*)d_nk, (void*)d_out})
+      (void)hipFree(p);
+  }
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int check_idx_nt_score_parity() {
+  const auto def_b = run_child_capture("idx_nt_score", {{"AFF_IDX_NT_SCORE", ""}});
+  const auto on_b = run_child_capture("idx_nt_score", {{"AFF_IDX_NT_SCORE", "1"}});
+  const auto off_b = run_child_capture("idx_nt_score", {{"AFF_IDX_NT_SCORE", "0"}});
+  assert(!def_b.empty() && def_b.size() == on_b.size() && on_b.size() == off_b.size());
+  assert(std::memcmp(def_b.data(), on_b.data(), on_b.size()) == 0);
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+  std::printf("PASS: Test 7 - AFF_IDX_NT_SCORE (TH_STORE_NT + hoisted s_q reuse nb=5,32,64 blk=8,16 memcmp==0)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -492,6 +598,7 @@ int main(int argc, char** argv) {
     const char* out_path = argv[3];
     if (std::strcmp(mode, "idx_dec_v2_kernels") == 0) return child_run_idx_dec_v2_kernels(out_path);
     if (std::strcmp(mode, "idx_dec_v2_densegpu") == 0) return child_run_idx_dec_v2_densegpu(out_path);
+    if (std::strcmp(mode, "idx_nt_score") == 0) return child_run_idx_nt_score(out_path);
     std::fprintf(stderr, "Unknown child mode: %s\n", mode);
     return 2;
   }
@@ -1130,6 +1237,7 @@ int main(int argc, char** argv) {
   // ------------------------------------------------------------------------------------------------
   if (check_idx_dec_v2_scores_topk_parity() != 0) return 1;
   if (check_idx_dec_v2_densegpu_l20_bypass_parity() != 0) return 1;
+  if (check_idx_nt_score_parity() != 0) return 1;
 
   std::printf("ALL TEST_V41_INDEXER CHECKS PASSED SUCCESSFULLY!\n");
   return 0;

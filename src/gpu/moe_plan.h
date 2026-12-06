@@ -46,6 +46,12 @@
 
 namespace aff {
 
+// Placement table entry low bits (all slab/pool shard bases are 256-byte aligned).
+constexpr uint64_t kPlcResidentBit = 1ull;  // bit 0: shard is in VRAM
+constexpr uint64_t kPlcEpFullBit   = 2ull;  // bit 1: owner card holds shard 0 + shard 1 contiguously
+constexpr uint64_t kPlcSkipPeerBit = 4ull;  // bit 2: peer card skips expert (0 tiles, 0 PCIe, non-SSD)
+constexpr uint64_t kPlcAddrMask    = ~7ull;
+
 // Written by the kernel, read by the host only when it wants to know — never on the dispatch path.
 struct MoePlanStatus {
   uint32_t taken;        // routed (token, expert) slots this card took
@@ -56,6 +62,7 @@ struct MoePlanStatus {
   uint32_t over;         // a class needed more tiles than `tile_cap`. Fatal: tiles were dropped.
   uint32_t n_pref = 0;   // pooled experts staged into `pref_slab`
   uint32_t n_res_slots = 0;  // resident slots [0, n_res_slots); pooled slots [n_res_slots, taken)
+  uint32_t arena_ld = 0;     // column stride used by bg/bu/bydn and tok identity half
 };
 
 // ---- THE ACTIVATION RING: what the cards tell the CPU about routing ------------------------------
@@ -105,6 +112,52 @@ struct ActRing {
   ActRecord slot[kActSlots];
   alignas(128) unsigned long long head;
 };
+
+// Compact active-pooled-expert summary written by moe_plan_kernel when `pool_plan_out != nullptr`
+// (`AFF_PREFILL_SDMA_RING=1`, wide prefill). In A1 v2 (zero-sync), `moe_sdma_build_batch_tiles_hip`
+// reads `counts[]` and `start[]` directly on device without any host readback or synchronization.
+struct MoePoolPlanOut {
+  uint64_t pool_mask[8];         // 64 B bitmask over up to 512 experts (1 = active pooled)
+  uint16_t counts[kActExperts];  // routed hit count per expert (0 if unrouted or non-pooled)
+  uint32_t start[kActExperts];   // arena column start per expert
+  uint32_t taken;                // total slots taken by this card
+  uint32_t n_res_slots;          // resident slot boundary [0, n_res_slots)
+  uint32_t n_pool;               // distinct active pooled experts
+  uint32_t bad;                  // bad counter snapshot
+};
+
+constexpr uint32_t kSdmaBatchMaxExp = 32u;
+
+// By-value batch expert list passed in kernarg to `moe_sdma_build_batch_tiles_hip` (68 B).
+struct SdmaBatchExps {
+  uint16_t exps[kSdmaBatchMaxExp];
+  uint32_t n_exp;
+};
+
+// Lightweight pinned mapped host route mailbox written by moe_plan_narrow_kernel in decode
+// (`nb_tok <= 16`) and polled by the NUMA-0 SDMA feeder thread (`AFF_DECODE_SDMA_PRESTAGE=1`).
+// Strictly CWSR-safe: GPU publishes with system-scope release and NEVER spins on CPU.
+constexpr uint32_t kDecPrestageMaxExp = 16u;
+constexpr uint32_t kDecPrestageMailSlots = 32u;
+constexpr uint32_t kDecPrestageRingCap = 16u;
+
+struct DecPrestageMailSlot {
+  uint32_t seq;
+  uint32_t layer;
+  uint32_t n_pool;
+  uint32_t pad;
+  uint16_t exp[kDecPrestageMaxExp];
+};
+
+struct DecPrestageMailbox {
+  DecPrestageMailSlot slot[kDecPrestageMailSlots];
+  alignas(128) unsigned long long head;
+};
+
+constexpr uint32_t dec_prestage_make_tag(uint32_t seq, uint32_t layer, uint32_t exp) {
+  const uint32_t s16 = (seq % 65535u) + 1u;
+  return (s16 << 16) | ((layer & 0x3Fu) << 10) | (exp & 0x3FFu);
+}
 
 // ---- PUBLISHING A PLACEMENT EDIT, IN STREAM ORDER ------------------------------------------------
 //
@@ -207,6 +260,26 @@ struct MoePlanArgs {
   // When > 0, Down (`pl == 2`) writes [taken][dn_slot_major_dim] BF16 instead of [dim][taken], so
   // `T.y = bydn + (size_t)off * dn_slot_major_dim` (`T.ld` keeps `taken` + pooled bit unchanged).
   uint32_t        dn_slot_major_dim = 0u;
+
+  // Explicit arena column stride for bg/bu/bydn and tok identity offset (0 = use `taken`).
+  uint32_t        arena_ld = 0u;
+  // Hybrid EP-Full mode (`AFF_BONUS_EP_FULL=1`):
+  //   0 = dual-slot single-pass (decode/narrow: owner emits shard 0 + shard 1 in one dispatch)
+  //   1 = prefill Pass 1 (owner emits shard 0 for EP-Full; peer skips kPlcSkipPeerBit)
+  //   2 = prefill Pass 2 (owner emits ONLY shard 1 of kPlcEpFullBit experts)
+  uint8_t         ep_mode = 0u;
+  bool            has_ep_full = false;
+
+  // A1 (`AFF_PREFILL_SDMA_RING=1`): skip pooled tile emission in moe_plan_kernel and populate
+  // compact `pool_plan_out` so host drives double-buffered hardware SDMA batches on I.mv[dv].
+  bool            skip_pooled_tiles = false;
+  MoePoolPlanOut* pool_plan_out = nullptr;
+
+  // A4 (`AFF_DECODE_SDMA_PRESTAGE=1`): decode route mailbox + per-pooled-tile expert id array.
+  DecPrestageMailbox* dec_mail = nullptr;
+  uint64_t*           dec_mail_head = nullptr;
+  uint32_t            dec_mail_seq = 0u;
+  uint16_t*           pool_tile_exp = nullptr;
 };
 
 // Bit 31 of ExpertTile::ld: marks pooled (host/non-resident) multi-tile experts (`ce > 128`)
@@ -228,13 +301,47 @@ void moe_prefetch_pack_hip(uint8_t* pref_slab, const uint8_t* const* pref_src,
                            const MoePlanStatus* status, uint32_t stride, uint32_t pref_cap,
                            void* stream, uint32_t src_off = 0, uint32_t copy_bytes = 0);
 
-// Range-partitioned SwiGLU + FP8 E4M3 quantization reading `[0, st_dev->n_res_slots)` for `part==0`
-// and `[st_dev->n_res_slots, st_dev->taken)` for `part==1` directly from device `MoePlanStatus`.
+// Range-partitioned SwiGLU + FP8 E4M3 quantization reading `[0, st_dev->n_res_slots)` for `part==0`,
+// `[st_dev->n_res_slots, st_dev->taken)` for `part==1`, or `[0, st_dev->taken)` for `part==2`
+// directly from device `MoePlanStatus` (using `st_dev->arena_ld` as row stride when non-zero).
 void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const float* wt,
                                 uint8_t* q8, float* qs, uint32_t inter,
                                 const MoePlanStatus* st_dev, uint32_t part, float limit,
                                 void* stream, uint32_t taken_hint = 0,
                                 bool allow_hadamard = true);
+
+// A4 (`AFF_DECODE_SDMA_PRESTAGE=1`): 1-block non-spinning check-once kernel patching pooled tile
+// pointers in group 4 to borrowed VRAM ring slots when `ring_tags[s] == expected_tag`, otherwise
+// keeping UVA host_pool pointers unchanged. Zero GPU spin on CPU (100% CWSR-safe).
+// When `down_only` is true, patches ONLY plane 2 (Down) assuming each ring slot starts at
+// `shard.data_off[2]` (so `fields` and `rscales` use relative offsets `*_off[2] - data_off[2]`).
+void moe_patch_pooled_ptrs_hip(ExpertTile* tiles, uint32_t plane_stride, uint32_t group4_off,
+                               uint32_t group4_cap, const uint32_t* counts,
+                               const uint16_t* tile_exp, ExpertShardLayout shard,
+                               const uint32_t* ring_tags, uint8_t* const* ring_ptrs,
+                               uint32_t n_slots, uint32_t seq, uint32_t layer,
+                               uint32_t* hit_counter, void* stream, bool down_only = false);
+
+// A4: 1-thread completion marker on D.stream signaling CPU SDMA feeder that `seq` finished reading
+// pooled ring slots so slots with `use_seq <= done_seq` may be recycled safely.
+void moe_dec_prestage_mark_done_hip(uint32_t* done_seq_dev, uint32_t seq, void* stream);
+
+// A1 v2 (`AFF_PREFILL_SDMA_RING=1`, zero-sync): 1-block GPU kernel building ExpertTile arrays
+// for one SDMA batch directly from device `MoePoolPlanOut` (`counts[]`, `start[]`) without host
+// sync or H2D tile upload.
+// Output layout per plane (`plane_stride = cap0 + cap1`):
+//   bk0 `[0, cap0)`:         tiles with `1 <= nt <= 32` (`max_nt = 32`, `cap0 >= n_exp`)
+//   bk1 `[cap0, cap0+cap1)`: tiles with `33 <= nt <= wmax` (`max_nt = wmax`)
+// Unused tail entries are zeroed (`nt = 0`).
+// `phase == 0`: populates Gate (`out_tiles`) and Up (`out_tiles + plane_stride`).
+// `phase == 1`: populates Down (`out_tiles + 2 * plane_stride`), expecting `data_off[2]` at byte 0
+//               of each `stride_al`-spaced slot in `ring_buf`.
+void moe_sdma_build_batch_tiles_hip(
+    SdmaBatchExps batch, const MoePoolPlanOut* d_plan, uint8_t* ring_buf, uint32_t stride_al,
+    ExpertShardLayout shard, const uint32_t* tok_base, uint16_t* bg, uint16_t* bu,
+    uint16_t* bydn, uint32_t arena_ld, uint32_t wmax, uint32_t phase,
+    uint32_t dn_slot_major_dim, ExpertTile* out_tiles, uint32_t cap0, uint32_t cap1,
+    void* stream);
 
 // The dynamic LDS the kernel needs, so the caller can refuse before launching rather than after.
 size_t moe_plan_lds_bytes(uint32_t n_expert, uint32_t nb_tok);

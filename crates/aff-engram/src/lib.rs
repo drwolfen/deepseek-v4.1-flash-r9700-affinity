@@ -751,6 +751,25 @@ fn alloc_packed_thp_slab(rows: usize, row_stride: usize, numa_node: Option<i32>)
     })
 }
 
+fn engram_warm_thread_count() -> usize {
+    if let Ok(v) = std::env::var("AFF_ENGRAM_WARM_THREADS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n > 0 {
+                return n.clamp(1, 64);
+            }
+        }
+    }
+    let fast_startup = match std::env::var("AFF_FAST_STARTUP") {
+        Ok(v) if !v.trim().is_empty() => v.trim() != "0",
+        _ => true,
+    };
+    if fast_startup && aff_core::numa1_cpu_count() >= 24 {
+        24
+    } else {
+        8
+    }
+}
+
 fn pretouch_packed_thp_slab(slab: &PackedThpSlab, numa_node: Option<i32>, stop: Option<&AtomicBool>) {
     const K_TOUCH_CHUNK: usize = 64 * 1024 * 1024;
     const K_HUGE_2M: usize = 2 * 1024 * 1024;
@@ -759,7 +778,7 @@ fn pretouch_packed_thp_slab(slab: &PackedThpSlab, numa_node: Option<i32>, stop: 
     if n_chunks == 0 {
         return;
     }
-    let n_workers = 8usize.min(n_chunks).max(1);
+    let n_workers = engram_warm_thread_count().min(n_chunks).max(1);
     let next_chunk = std::sync::atomic::AtomicUsize::new(0);
     let base_addr = slab.ptr as usize;
     let total_len = slab.len;
@@ -878,11 +897,11 @@ fn pack_layer_thp(
         );
     }
 
-    // Stream-pack weights in 64 MiB chunks across up to 8 workers, interleaving [w[dim] | s[nsc]].
+    // Stream-pack weights in 64 MiB chunks across warm workers, interleaving [w[dim] | s[nsc]].
     const K_W_CHUNK: usize = 64 * 1024 * 1024;
     let chunk_rows = (K_W_CHUNK / dim).max(1);
     let n_chunks = rows.div_ceil(chunk_rows);
-    let n_workers = 8usize.min(n_chunks).max(1);
+    let n_workers = engram_warm_thread_count().min(n_chunks).max(1);
     let next_chunk = AtomicUsize::new(0);
     let had_err = AtomicBool::new(false);
     let slab_addr = slab.ptr as usize;
@@ -1413,7 +1432,7 @@ impl EngramTables {
                         pos += chunk_len;
                     }
                 }
-                let n_workers = 8usize.min(chunks.len()).max(1);
+                let n_workers = engram_warm_thread_count().min(chunks.len()).max(1);
                 let next_idx = AtomicUsize::new(0);
                 let warmed_bytes = AtomicU64::new(0);
                 let layers_ref = &layers;

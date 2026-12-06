@@ -1999,12 +1999,22 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
     const uint32_t pid = b_blk - ar_blk;
     const size_t p_stride = (size_t)pf_blocks * nt;
     unsigned int init_f = 0u;
-    if ((tid & 31u) == 0u) init_f = load_sys_relaxed(&my_flags[0]);
+    if ((tid & 31u) == 0u) {
+      init_f = load_sys_relaxed(&my_flags[0]);
+      if constexpr (NH <= 4u) {
+        if (init_f > load_sys_relaxed(&seq_ctrs[0])) {
+          init_f = 0xFFFFFFFFu;
+        }
+      }
+    }
 #ifdef __HIP_DEVICE_COMPILE__
     init_f = (unsigned int)__builtin_amdgcn_readfirstlane((int)init_f);
 #else
     init_f = (unsigned int)__shfl((int)init_f, 0, kWave);
 #endif
+    if constexpr (NH <= 4u) {
+      if (init_f == 0xFFFFFFFFu) return;
+    }
     auto peer_done = [&]() -> bool {
       unsigned int f = 0u;
       if ((tid & 31u) == 0u) f = load_sys_relaxed(&my_flags[0]);
@@ -2034,8 +2044,8 @@ __global__ __launch_bounds__(256) void tp_ar_batch_hc_expand_kernel(
     return;
   }
 
-  constexpr bool kPreDpp = HasPreCollapse && HcDpp;
-  constexpr bool kPreLds = HasPreCollapse && !HcDpp;
+  constexpr bool kPreDpp = HasPreCollapse && HcDpp && (NH <= 4u || !HasTap || LiveOne || FixedTok);
+  constexpr bool kPreLds = HasPreCollapse && !kPreDpp;
   constexpr bool kStagePostComb = HasControl && !FixedTok;
   __shared__ unsigned int s_seq, s_slot;
   __shared__ float s_pre[HasPreCollapse ? (NH * 16u) : 1u];

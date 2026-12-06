@@ -510,10 +510,12 @@ private:
   // host never chose, which moves `start[e]`, which fixes the summation order, which moves the text.
   // The device-side word is published on the compute stream instead (`plc_publish_hip`); moe_plan.h
   // carries the argument and the measurement.
-  // Bit 0 of an entry: set means the address is in this card's slab, clear means the registered host
-  // pool. 0 as a whole word means neither — the SSD tier, which has no address until it is staged.
+  // Bit 0: VRAM resident. Bit 1: EP-Full (owner holds shard 0 + shard 1 contiguously).
+  // Bit 2: Skip-Peer (peer card skips this expert cleanly, non-SSD). 0 as whole word = SSD tier.
   static constexpr uint64_t kPlcResident = 1ull;
-  static constexpr uint64_t kPlcAddrMask = ~1ull;
+  static constexpr uint64_t kPlcEpFull   = 2ull;
+  static constexpr uint64_t kPlcSkipPeer = 4ull;
+  static constexpr uint64_t kPlcAddrMask = ~7ull;
   std::vector<uint64_t*> plc_;                            // one table a card, on the card
   // The same words in ordinary host memory, laid out card-major. Fine-grained device memory is
   // readable by the CPU, which is what makes the publish a plain store — but only the STORE is
@@ -661,6 +663,11 @@ private:
   std::vector<uint32_t> resident_at_load_;    // per layer, for the before/after histogram
   std::vector<uint64_t> bonus_off_;           // [card][layer*n_expert + e], UINT64_MAX if absent
   uint64_t bonus_shards_ = 0;                 // count of asymmetric bonus slab shards across cards
+  bool bonus_ep_full_mode_ = false;           // AFF_BONUS_EP_FULL=1: bonus_slab holds full 2-shard experts
+  std::vector<int8_t> bonus_ep_owner_;        // [layer*n_expert + e]: owner card (0/1) or -1
+  bool meta_prepped_ = false;                 // AFF_FAST_STARTUP=1: metadata prepped before host pool load
+  bool has_preloaded_pool_ = false;           // AFF_FAST_STARTUP=1: pool view stashed before slab upload
+  HostPoolView preloaded_pool_view_;
   // Bit 1: this engine has promoted it before. Bit 2: it has demoted it before. Two bits over 11008
   // experts, so the thrash question costs 11 KiB and no time on the dispatch path.
   std::vector<uint8_t> ever_moved_;
@@ -768,6 +775,13 @@ private:
   void init_prefill_stager();
   void free_prefill_stager();
   void drain_prefill_stager();
+  bool ensure_sdma_ring(size_t dv, size_t max_tiles);
+  void free_sdma_ring();
+  bool init_dec_prestage_ring(size_t dv);
+  void start_dec_prestage_feeder();
+  void stop_dec_prestage_feeder();
+  void pause_dec_prestage_feeder(bool pause);
+  void free_dec_prestage();
   void loan_free_expert_on_promote(uint32_t idx);
   void loan_tick_admit(void* const* streams);
   uint64_t plan_calls_ = 0, plan_bad_ = 0, plan_over_ = 0;
