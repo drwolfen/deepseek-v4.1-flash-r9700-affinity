@@ -35,6 +35,9 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
    - [`v6.5.0`: Dual-`gfx1201` Architectural Fixes, NUMA-1 `2 MiB` THP Engram & DSpark/Prefill Recovery](#whats-new-in-v650-dual-gfx1201-architectural-fixes-numa-1-2-mib-thp-engram--dsparkprefill-recovery)
    - [`v6.4.0`: Radiance `2.4.1` Backports, Dual-`gfx1201` PCIe & Warm-Ckpt](#whats-new-in-v640-radiance-241-backports-dual-gfx1201-pcie--warm-ckpt)
    - [`v6.3.0`: PCIe Prefill `D.b_y` Staging, `L20` Split, Wide DSpark & NUMA-1 Engram](#whats-new-in-v630-pcie-prefill-db_y-staging-l20-split-wide-dspark--numa-1-engram)
+   - [`v6.2.0`: Holistic Engine, Engram NUMA-1 & `aff-proxy`](#whats-new-in-v620-holistic-engine-engram-numa-1--aff-proxy)
+   - [`v6.1.0`: `gfx1201` Cache-Aware HIP Kernels & Rust Optimizations](#whats-new-in-v610-gfx1201-cache-aware-hip-kernels--rust-optimizations)
+   - [`v6.0.0`: Rust Host Engine & CLI Rewrite](#whats-new-in-v600-rust-host-engine--cli-rewrite)
    - [`v5.13.0`: Prefill Chunk `8192`, Expanded `vram_loan` & Elastic VRAM](#whats-new-in-v5130-prefill-chunk-8192-expanded-vram_loan--elastic-vram)
    - [`v5.12.0`: Decode Recovery, Prefill Throughput, Radiance `v2.3.0` & VRAM Loan](#whats-new-in-v5120-decode-recovery-prefill-throughput-radiance-v230--vram-loan)
    - [`v5.11.0`: `gfx1201` Slab, Cache, ISA & Portable AVX](#whats-new-in-v5110-gfx1201-slab-cache-isa--portable-avx)
@@ -150,7 +153,7 @@ Cold uncached prefill (`cached_tokens == 0`) sustains **963.66 tok/s @32K** and 
 
 ## Step-by-Step Quickstart: Download & Run via Docker
 
-> **Hardware Prerequisites:** Two AMD Radeon AI PRO R9700 (`gfx1201`, 2 × 32 GiB VRAM) GPUs with ROCm kernel driver (`/dev/kfd`, `/dev/dri`) and **~200 GiB+ system RAM** (see [Minimum RAM Floor](#minimum-ram-floor) and [Minimum CPU Floor](#minimum-cpu-floor)).
+> **Hardware Prerequisites:** Two AMD Radeon AI PRO R9700 (`gfx1201`, 2 × 32 GiB VRAM) GPUs with ROCm kernel driver (`/dev/kfd`, `/dev/dri`) and **~200 GiB+ system RAM** (`q2p875q4`, or **~240 GiB+ RAM** for `mxfp4mix` / **~400 GiB+** to also keep the `188.8 GiB` NUMA-1 `PackedThp` Engram tables in anonymous 2 MiB THP; see [Minimum RAM Floor](#minimum-ram-floor) and [Minimum CPU Floor](#minimum-cpu-floor)).
 
 ### 1. Pull & Tag the Container Image
 
@@ -201,6 +204,7 @@ Launch the server on port `8000` with chunked `8192` prefill, NUMA Node 0 pinnin
 docker run -d --name deepseek-affinity \
   --security-opt label=disable \
   --cap-add SYS_NICE \
+  --cpuset-cpus=0-95 \
   --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
   -e AFF_ENGRAM_WARM=1 -e AFF_SPEC_BACKOFF=2 -e AFF_ADAPTIVE_WIDTH=1 \
   -e AFF_BOUNDED_REPLAY=1 -e AFF_FUSE_HC_TAP=1 \
@@ -237,6 +241,8 @@ docker run -d --name deepseek-affinity \
     --repeat-penalty 1.1 --repeat-last-n 96 --dry-delta 40 \
     --max-tokens-floor 0
 ```
+
+> **Serving quality-first `mxfp4mix` instead of speed-first `q2p875q4`:** Point `-m` to `/data/moonmath-aff/model-moonmath-1017-mxfp4mix.aff`, raise `--host-pool-mib` to `240000`, and use a separate `--prefix-cache-dir` / `--placement-save` (matching [`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service)). Omit `--cpuset-cpus=0-95` if your host has fewer than 96 logical CPUs.
 
 ### 4. Verify `/health` & Run a Chat Completions Smoke Test
 
@@ -328,41 +334,43 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 | Component | Specification |
 |---|---|
 | GPUs | **2 × AMD Radeon AI PRO R9700**, `gfx1201` (RDNA 4, Wave32, TP=2), 32 GiB VRAM each (`32,624 MiB` total reported/card) |
-| CPU | **2 × Intel Xeon Platinum 8160** (Skylake-SP), 48 cores / 96 threads total (`--cpuset-cpus=0-23,48-71` pinned for serving) |
-| Host RAM | **754 GiB DDR4** across 2 NUMA nodes |
-| PCIe Interconnect | GPUs negotiate **Gen5 ×16**, switched host/peer uplink runs at **Gen3 ×16 (8.0 GT/s)** |
+| CPU | **2 × Intel Xeon Platinum 8160** (Skylake-SP), 48 cores / 96 threads total (`--cpuset-cpus=0-95`: NUMA Node 0 expert pool + NUMA Node 1 `PackedThp` Engram) |
+| Host RAM | **754 GiB DDR4** across 2 NUMA nodes (`376.6 GiB` Node 0 + `377.9 GiB` Node 1) |
+| PCIe Interconnect | GPUs negotiate **Gen5 ×16**, host/peer uplinks run at **2 × independent Gen3 ×16 (8.0 GT/s, `~13.8 GB/s/card`)** on NUMA Node 0 |
 | Host OS | **Ubuntu 24.04.5 LTS** (Noble Numbat), kernel 7.0 |
 | Container Base | **ROCm `10.1.0-full`** (`docker.io/rocm/dev-ubuntu-24.04:10.1.0-full`, `gfx1201`) + **Rust `1.99.0`** (`--profile minimal`) |
-| Image Tag | `deepseek-affinity:v6.10.0` |
-| Serving Topology | OpenAI-compatible HTTP/SSE container on `:8000` (with optional local reverse proxy on `:8080`) |
+| Image Tag | `deepseek-affinity:v6.10.0` (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.10.0`) |
+| Serving Topology | OpenAI-compatible HTTP/SSE container on `:8000` (with optional `aff-proxy` local reverse proxy on `:8080`) |
 
 ### DeepSeek-V4.1-Flash Memory & Placement Architecture
 
-DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token), `hidden_size = 5120`, and `vocab_size = 129,280`. At 2.875 bpw the routed experts total ~93 GiB and the full quantized container is **191.32 GiB** — exceeding 64 GiB aggregate VRAM, so Affinity splits weights across GPU HBM/GDDR, 2 MiB transparent hugepages in host RAM, mmap'd NVMe tables, and GPU caches:
+DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token), `hidden_size = 5120`, and `vocab_size = 129,280`. Two quantized `.aff` containers are supported without engine changes: speed-first **`q2p875q4`** (`model-moonmath-1017.aff`, `190.4 GiB`, `2.875 bpw`) and quality-first selective **`mxfp4mix`** (`model-moonmath-1017-mxfp4mix.aff`, `213.72 GiB`, `4.25 bpw` `AFF_MXFP4` on `L24–30,32` + `down` of `L15,20,23,31,33,37,39`, remainder `2.875 bpw`, `1.9693` `--kl-eval` PPL). Because routed experts exceed 64 GiB aggregate VRAM, Affinity splits weights across dual-GPU GDDR6, NUMA Node 0 `2 MiB` THP host RAM, NUMA Node 1 `2 MiB` THP `PackedThp` Engram slabs, and persistent NVMe prefix caches:
 
-| Subsystem | Placement / Backing | Measured Footprint (`v5.13.0` Live Ledger) |
+| Subsystem | Placement / Backing | Measured Footprint (`v6.10.0` `29c8c6d` Live Ledger) |
 |---|---|---|
-| **Dense Weights** | TP=2 sharded across both GPUs (`69` dense slab chunks/card; `AFF_ROUTER_RANK=split` 50/50 router split; `AFF_ENGRAM_TP_SHARD=1`; shared `fp8_g128` LM head) | **`4,026 / 3,994 MiB`** GPU0/GPU1 |
-| **Routed MoE Experts (GPU)** | 2-way shards (`6.08 MiB/shard`), demand placement with `32` shadow slots (`0.00 GiB` D2H) + expanded **`AFF_VRAM_LOAN=1`** decode tail loan (`+436` slots at `c8192`, `1,325.1 MiB/card`, `6,224 KiB/slot`) + optional `--vram-elastic` `VirtualSpan` `512 MiB` segments (`3,732` symmetric pool + `43` bonus at load) | **`3,775` base (`3,732` shared + `43` bonus) + `436` loan = `4,211` effective decode experts** (`c4096`: `3,919 + 200 = 4,119`) |
-| **Routed MoE Experts (Host Pool)** | Immutable zero-D2H 2 MiB THP host pool (`AFF_POOL_FULL=1`, `--cap-add SYS_NICE` -> `MPOL_PREFERRED` Node 0), unmasked `AFF_HYBRID_CU_FRAC=1.0` (`32/32` WGPs, `6` KFD queues) | **`15,360` experts pinned in `182.36 GiB` RAM** (`47,804,160 / 47,804,160` = `100.0000%` Node 0, `0` on SSD tier) |
-| **DSpark Speculative Drafter** | 3 blocks, block width 5, taps `[37, 38, 39]`, `384/384` draft experts resident; `mtp_main_proj` col-sharded, `mtp_markov_w1` UVA host (`63.1 MiB`), `mtp_markov_w2` `fp8_g128` | `286 / 318 MiB` dense + `2,338 / 2,338 MiB` draft expert slab |
-| **KV Cache & Prefill Arena** | Virtual span `327,680` positions reserved / `262,144` backed (`128` raw/layer); `--prefill-chunk-size 8192` default when `min_free >= 24 GiB` (clamped `<= 8192`); isolated decode `ext_bydn_`/`ext_ba8_narrow` + guarded `D.b_y` + `W8A8` comp/idx | **`340 / 340 MiB`** KV + **`c8192` prefill arena** (reclaims `1,325.1 MiB/card` on decode) + **`110 / 110 MiB`** comp/idx |
-| **Engram Tables & ViT** | `32`-layer BF16 DeepSeek ViT on CPU; `188.8 GiB` Engram n-gram tables host-mmapped (`AFF_ENGRAM_WARM=1`, `AFF_ENGRAM_THREADS` worker override, runtime SIMD decode overlap) | Host page cache mmap |
-| **Persistent Prefix Cache** | Multi-slot NVMe state-only delta checkpoints (`AFF_PCACHE_DELTA=1`, parallel block restore `AFF_PCACHE_PAR_RESTORE=1`, `AFF_PCACHE_PIPELINE=1`) | `64.0 GiB` configured (`512`-tok blocks, `60,505` block slots, `1,793` checkpoint slots) |
-| **Total Card & Host Totals** | **`[383, 387] MiB`** free VRAM at load (`gpu_headroom_mib=384`; live `POST /v1/vram` shrinks up to `~24.2 GiB` free when `--vram-elastic` enabled) | **`32,624 MiB/card`** · **`182.36 GiB`** host pool + RSS |
+| **Dense Weights** | TP=2 sharded across both GPUs (`AFF_DENSE_WEIGHT_SLAB=1`, `AFF_ROUTER_RANK=split`, `AFF_ENGRAM_TP_SHARD=1`, shared `fp8_g128` LM head, single-BO consolidated finegrained P2P flags) | **`4,030 / 3,998 MiB`** GPU0/GPU1 |
+| **Routed MoE Experts (GPU)** | 2-way shards (`3` size classes on `mxfp4mix`, `6.08 MiB/shard` on `q2`), demand placement with `32` shadow slots (`0.00 GiB` D2H), multi-class **`AFF_VRAM_LOAN=1`** (`412` slots / `1,404.0 MiB/card` on `mxfp4mix`; `464` slots / `1,410.2 MiB/card` on `q2`), `--vram-elastic` `512 MiB` `VirtualSpan` segments, and batched dual-PCIe3 SDMA slab upload (`AFF_FAST_STARTUP=1`, **`1.77 s`**, `~8.3×` faster) | **`mxfp4mix`: `3,372` live `:8000` (`3,284` base + `88` bonus; `3,321` clean rel) + `412` loan = `3,784` decode experts** · **`q2`: `3,745` (`3,650+95`) + `464` loan = `4,209`** |
+| **Routed MoE Experts (Host Pool)** | Immutable zero-D2H `2 MiB` THP host pool (`AFF_POOL_FULL=1`, `AFF_FAST_STARTUP=1` `44`-thread pre-touch in `20.94 s`, `--cap-add SYS_NICE` -> `MPOL_PREFERRED` Node 0), unmasked `AFF_HYBRID_CU_FRAC=1.0` (`32/32` WGPs, `6` KFD queues) | **`mxfp4mix`: `15,360` experts in `204.7 GiB` RAM (`100.0%` Node 0)** · **`q2`: `182.4 GiB` (`100.0%` Node 0)**, `0` SSD tier |
+| **DSpark Speculative Drafter** | 3 stages, block width 5, taps `[37, 38, 39]`, `384/384` draft experts resident; `mtp_main_proj` col-sharded, `mtp_markov_w1` UVA host (`63.1 MiB`), `mtp_markov_w2` `fp8_g128`, `AFF_DSPARK_HIP_GRAPH_V2=1` + `AFF_LMHEAD_PS_V2=1` | `286 / 318 MiB` dense + `2,336 / 2,336 MiB` draft expert slab |
+| **KV Cache & Prefill Arena** | Virtual span `327,680` positions reserved / `262,144` backed (`128` raw/layer); `--prefill-chunk-size 8192` default; isolated decode arenas + `AFF_VRAM_LOAN=1` reclaim + `W8A8` comp/idx (`AFF_IDX_NT_SCORE=1`) | **`340 / 340 MiB`** KV + **`1,704 / 1,704 MiB`** `c8192` prefill arena + **`134 / 134 MiB`** comp/idx |
+| **Engram Tables & ViT** | `32`-layer BF16 DeepSeek ViT on CPU; **`188.83 GiB` `PackedThp` (`AFF_ENGRAM_THP_PACK=1`)** `[256 B E4M3 \| 8 B E8M0]` anonymous `2 MiB` THP bound to NUMA Node 1 (`MPOL_BIND`, `24`-thread background warm in **`42.7–44.1 s`**, `FilePmdMapped=0`, auto-fallback to page-cache mmap if `< 48 GiB` RAM headroom) | **`188.83 GiB` (`100.0%` Node 1, `0` legacy file mmap)** |
+| **Persistent Prefix Cache** | Multi-slot NVMe state-only delta checkpoints (`AFF_PCACHE_DELTA=1`, parallel block restore `AFF_PCACHE_PAR_RESTORE=1`, `AFF_PCACHE_PIPELINE=1`, optional deferred rolling `AFF_PCACHE_PREFILL_CKPT=1`) | `64.0 GiB` configured (`512`-tok blocks, `60,505` block slots, `1,793` checkpoint slots) |
+| **Total Card, Host & Power Profile** | **`[384, 386] MiB`** free VRAM at load (`gpu_headroom_mib=384`; live `POST /v1/vram` shrinks up to `~24.2 GiB` free when `--vram-elastic` enabled); 20 Hz virtual Hermes decode draws **`135–157 W`** (`57–67%` of `235 W` TDP) at **`99.6–99.8%` `gpu_busy`** and **`9.5–11.9%` GDDR6 `mem_busy`** (PCIe 3.0 x16 streaming ceiling) | **`32,624 MiB/card`** · **`392.47 GiB` `AnonHugePages` / `~397 GiB` RSS (`mxfp4mix` + `PackedThp`)** · `78.5–86 s` boot |
 
-> **Residency progression (`v5.4.0 -> v5.13.0`):** `v5.4.0` held `3,563` clean (`3,593` live) experts. `v5.5.0` reached `3,617` (`+24`). `v5.6.0` reached `3,644` (`+27`). `v5.6.2` reached `3,699` (`+55`). `v5.7.0` reached `3,718` (`+19`). `v5.8.0` reached `3,813` (`+95`). `v5.9.0` reached `3,934` (`+121`). `v5.10.0` reached `3,946` (`+12`). `v5.11.0` reached `3,948` symmetric (`3,938 + 10`). `v5.12.0/v5.12.1` held `3,919` base (`c4096`) + `108` loan = `4,027` effective decode experts. **`v5.13.0`** doubles prefill chunking to **`8,192`** (`3,775` base: `3,732` shared + `43` bonus) while expanding narrowed `vram_loan` guards across `b_hc*`, `b_norm`, `b_block`, `b_qtm`, and **`D.b_y`** (`+436` slots, `1,325.1 MiB/card`) to reach **`4,211` effective decode-resident experts** (`+184` vs `v5.12.1`, `+618` vs `v5.4.0` live).
+> **Residency progression (`v5.4.0 -> v6.10.0`):** `v5.4.0` held `3,563` clean (`3,593` live) experts -> `v5.8.0` `3,813` -> `v5.11.0` `3,948` (`c4096`) -> `v5.13.0` `3,775 + 436 loan = 4,211` (`c8192`) -> `v6.6.0` introduced selective `mxfp4mix` (`3,325 + 294 loan`) -> `v6.7.0` added multi-class `vram_loan` (`412` `mxfp4mix` / `464` `q2`) -> `v6.9.0` consolidated P2P finegrained buffers into 1 BO/card -> **`v6.10.0`** serves **`mxfp4mix` at `3,372` live `:8000` (`3,284 + 88 bonus`) + `412` loan = `3,784` decode experts** (`3,321 + 412` clean release gate) and **`q2p875q4` at `3,745` (`3,650 + 95`) + `464` loan = `4,209` decode experts**, with **`N0=100.0%` / `N1=100.0%`** NUMA isolation.
 
 ### Minimum RAM Floor
 
-- **~200 GiB RAM** (`--host-pool-mib 200000`) is recommended for the default zero-D2H `AFF_POOL_FULL=1` full immutable pool (`182.4 GiB` pinned for all `15,360` experts + OS headroom). Hosts with tighter RAM can set `AFF_POOL_FULL=0` (~`160 GiB` floor, pinning only non-resident experts at `140–143 GiB`).
-- Below that threshold, demand-paged experts spill to the SSD staging tier (4 slots / `48.6 MiB`) and generation collapses toward SSD read latency (~8 tok/s instead of ~22–51 tok/s).
+- **Speed-first `q2p875q4` (`model-moonmath-1017.aff`):** **~200 GiB RAM** (`--host-pool-mib 200000`) is recommended for the zero-D2H `AFF_POOL_FULL=1` immutable host pool (`182.4 GiB` pinned for all `15,360` experts + OS headroom). Hosts with tighter RAM can set `AFF_POOL_FULL=0` (`~160 GiB` floor, pinning only non-resident experts at `140–143 GiB`).
+- **Quality-first `mxfp4mix` (`model-moonmath-1017-mxfp4mix.aff`):** **~240 GiB RAM** (`--host-pool-mib 240000`) is recommended for the full `204.7 GiB` immutable host pool (`AFF_POOL_FULL=1`).
+- **Full RAM-resident `PackedThp` Engram (`AFF_ENGRAM_THP_PACK=1`):** Packing the `188.83 GiB` Engram tables into anonymous `2 MiB` THP on NUMA Node 1 requires **~400–450+ GiB total system RAM** (`204.7 GiB` pool + `188.83 GiB` Engram + OS headroom). Hosts with `< 48 GiB` free headroom automatically fall back to demand-paged NVMe mmap with zero manual tuning.
+- Below the host-pool threshold, demand-paged experts spill to the SSD staging tier (`4` slots / `48.6 MiB`) and generation collapses toward SSD read latency (`~8 tok/s` instead of `~22–51 tok/s`).
 
 ### Minimum CPU Floor
 
 - **Release / Docker Minimum ISA (`AVX1`, `-DAFF_CPU_ARCH=avx` default):** Starting in `v5.11.0`, every prebuilt release and container image compiles baseline C++ and Rust (`libaff_rust.a`, `aff-*`, `affinity`) translation units strictly for **`AVX` (`-mavx -mno-avx2 -mno-fma -mno-f16c -mno-avx512f`)**, eliminating host `SIGILL` crashes when deploying across older Xeon/EPYC or non-AVX-512 consumer chips.
 - **Runtime Multi-ISA Dispatch (`crates/aff-core/src/cpu_dispatch.rs`, `crates/aff-cpu-ops`):** At startup, Affinity queries `CPUID` + `OSXSAVE`/`XGETBV` (`hw_max_cpu_isa()`) and dynamically routes CPU hot paths (`aff-engram::EngramTables::gather_mxfp8`, `aff-cpu-ops` `expert_gemv` / `matvec_bf16` / `matvec_fp8` / `blockquant`, AVX2 `json_escape`, `aff-vision` 32-layer ViT, and `aff-draft` SAM) to the highest safe SIMD tier supported by the host (`AFF_CPU_ISA=scalar|avx1|avx2|avx512|avx512vbmi` overrides automatic selection for debugging or regression testing).
-- **Non-AVX Fallback (`-DAFF_CPU_ARCH=portable`):** CPUs lacking `AVX1` (SSE2-only `x86-64` / `qemu64`) are supported by rebuilding from source with `-DAFF_CPU_ARCH=portable` (`Scalar` fallback). Both `avx` and `portable` builds are statically audited with `audit_cpu_isa.py` (`0` out-of-band instructions across all `v6.0.0` Rust and C++ targets).
+- **Non-AVX Fallback (`-DAFF_CPU_ARCH=portable`):** CPUs lacking `AVX1` (SSE2-only `x86-64` / `qemu64`) are supported by rebuilding from source with `-DAFF_CPU_ARCH=portable` (`Scalar` fallback). Both `avx` and `portable` builds are statically audited with `audit_cpu_isa.py` (`0` out-of-band instructions across all `12` `v6.10.0` Rust and C++ targets).
 
 | Dispatch Tier (`CpuIsa`) | Build Requirement | Required x86 Features | Compatible Intel Models | Compatible AMD Models |
 |---|---|---|---|---|
@@ -372,7 +380,7 @@ DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token),
 | **`Avx512Vbmi` (Full Speedup)** | Included in `avx` binary | `+ AVX-512VBMI` | **Cannon Lake**, **Ice Lake-SP/X** (`Xeon Scalable 3rd Gen`), **Tiger Lake / Rocket Lake** (`11xxx`), **Sapphire Rapids / Emerald Rapids / Granite Rapids** (`Xeon Scalable 4th–6th Gen`, `Xeon W-2400/3400/3500`) | **Zen 4 / Zen 5** (`Ryzen 7000/8000/9000`, `Threadripper 7000`, `EPYC 9004 Genoa/Bergamo/Siena`, `EPYC 9005 Turin`) |
 | **`Scalar` (SSE2 Build Floor)** | `-DAFF_CPU_ARCH=portable` (source build) | `x86-64` (`SSE2`) | **Core 2**, **Nehalem**, **Westmere** (`Xeon 5500/5600`), pre-AVX Pentium/Celeron, `qemu64` | **K8 / K10** (`Athlon 64`, `Phenom II`, `Opteron 2xxx/8xxx/61xx`), `qemu64` |
 
-> **Practical Platform Note:** While any `AVX1` CPU executes the binary cleanly without illegal-instruction traps, serving full `DeepSeek-V4.1-Flash` (`191.32 GiB` hybrid MoE + `188.8 GiB` Engram + `32`-layer CPU ViT) alongside the `~200 GiB RAM` pool practically favors multi-channel DDR4/DDR5 ECC server or workstation platforms with **`>= 24–32+` physical cores** and dedicated PCIe x16 slots per R9700 (e.g., dual `Xeon E5 v3/v4`, `Xeon Scalable`, `AMD EPYC 7002/7003/9004/9005`, or `Threadripper`).
+> **Practical Platform Note:** While any `AVX1` CPU executes the binary cleanly without illegal-instruction traps, serving full `DeepSeek-V4.1-Flash` (`190.4 GiB` `q2p875q4` or `213.72 GiB` `mxfp4mix` hybrid MoE + `188.83 GiB` Engram + `32`-layer CPU ViT) practically favors multi-channel DDR4/DDR5 ECC server or workstation platforms with **`>= 24–32+` physical cores**, **`>= 256–512 GiB` RAM**, and dedicated PCIe x16 slots per R9700 (e.g., dual `Xeon E5 v3/v4`, `Xeon Scalable`, `AMD EPYC 7002/7003/9004/9005`, or `Threadripper`).
 
 ---
 
@@ -1102,7 +1110,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 
 | Variable | Value in Production | Purpose |
 |---|---|---|
-| `AFF_ENGRAM_WARM` | `1` | Pre-warm mmapped Engram page tables |
+| `AFF_ENGRAM_WARM` | `1` | Pre-warm `188.83 GiB` NUMA-1 `PackedThp` Engram tables (`24` threads in `~42.7–44.1 s` via `AFF_FAST_STARTUP=1`) |
 | `AFF_SPEC_BACKOFF` | `2` | Adaptive DSpark draft backoff after zero-accept streak |
 | `AFF_ADAPTIVE_WIDTH` | `1` | Adaptive speculative verify block width |
 | `AFF_BOUNDED_REPLAY` | `1` | Bounded context replay recovery |
@@ -1436,7 +1444,7 @@ docker build -f Dockerfile \
 
 ### Verification Commands
 
-Rust workspace tests on host and CPU / offline container `ctest` (`6/6` CPU tests + ELF link audit, no GPU required):
+Rust workspace tests on host (`135/135` tests across `21` runners) and CPU / offline container `ctest` (`6/6` CPU tests + ELF link audit, no GPU required):
 
 ```sh
 cargo test --workspace --release
@@ -1446,7 +1454,7 @@ docker run --rm --security-opt label=disable --entrypoint bash deepseek-affinity
 '
 ```
 
-GPU kernel test suites (`deepseek-affinity:v6.10.0`, requires exclusive GPU access):
+Full GPU+CPU kernel test suite (`19/19` CTests in `deepseek-affinity:v6.10.0`, requires exclusive GPU access):
 
 ```sh
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
@@ -1458,7 +1466,7 @@ docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host
 
 ### Serving DeepSeek-V4.1-Flash
 
-Run via [`deploy/run.sh`](deploy/run.sh) or systemd unit [`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service) (add `--vram-elastic --vram-segment-mib 512` to enable live `/v1/vram` resizing):
+Run via [`deploy/run.sh`](deploy/run.sh) or systemd unit [`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service) (add `--vram-elastic --vram-segment-mib 512` to enable live `/v1/vram` resizing; shown below for quality-first `mxfp4mix` — swap `-m` to `model-moonmath-1017.aff` and `--host-pool-mib 200000` for speed-first `q2p875q4`):
 
 ```sh
 docker run --name deepseek-affinity \
@@ -1477,7 +1485,7 @@ docker run --name deepseek-affinity \
   -p 8000:8000 \
   -v /models:/models \
   deepseek-affinity:v6.10.0 \
-    -m /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017.aff \
+    -m /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017-mxfp4mix.aff \
     --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8/tokenizer.json \
     --host 0.0.0.0 --port 8000 \
     --raw-completions \
@@ -1486,15 +1494,15 @@ docker run --name deepseek-affinity \
     --dspark-model /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017.dspark.aff \
     --engram /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017.engram \
     --engram-tables /models/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8 \
-    --prefix-cache-dir /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/pcache \
+    --prefix-cache-dir /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/pcache-mxfp4mix \
     --prefix-cache-gib 64 \
     --persistent-prefix-cache \
     --kv-size 327680 \
     --kv-commit 262144 \
-    --host-pool-mib 200000 --host-pool-reserve-mib 1024 \
+    --host-pool-mib 240000 --host-pool-reserve-mib 1024 \
     --placement-strategy demand \
     --placement-hysteresis 1.6 --placement-min-gain 3.0 \
-    --placement-save /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/placement.affprof \
+    --placement-save /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/placement-mxfp4mix.affprof \
     --prefill-chunk-size 8192 \
     --vram-elastic --vram-segment-mib 512 \
     --default-effort 75 \
@@ -1505,9 +1513,9 @@ docker run --name deepseek-affinity \
 Health check & live elastic VRAM control (`POST /v1/vram`, requires `--vram-elastic`):
 
 ```sh
-# Health + live elastic VRAM telemetry
+# Health + live elastic VRAM telemetry (mxfp4mix live :8000 example; q2p875q4 holds 3,745 resident)
 curl -sS http://127.0.0.1:8000/health
-# {"status":"ok","version":"v6.0.0","git_sha":"...","resident_experts":3775,"free_vram_mib":[386,386],"vram_elastic":{"enabled":true,"reserve_mib":384,"expert_slots":3729,"expert_slots_full":3729,...}}
+# {"status":"ok","version":"v6.10.0","git_sha":"29c8c6d","resident_experts":3372,"free_vram_mib":[384,386],"vram_elastic":{"enabled":true,"reserve_mib":384,"expert_slots":3284,"expert_slots_full":3284,"expert_cache_mib":45340,"expert_cache_full_mib":45340,...}}
 
 # Shrink expert cache at runtime to leave >= 12000 MiB free VRAM per GPU (returns 409 model_busy if requests are active)
 curl -sS -X POST http://127.0.0.1:8000/v1/vram \
@@ -1524,10 +1532,26 @@ curl -sS -X POST http://127.0.0.1:8000/v1/vram \
 
 ## Credits
 
-- DeepSeek for the base model architecture and reference code.
-- Yoshi Exeler / StillDeadcode for Affinity and Radiance algorithmic foundations.
-- Lucebox AI ([Luce-Org/lucebox](https://github.com/Luce-Org/lucebox)) for bounded replay, adaptive verify width, and evaluation corpus.
-- 05yuki ([05yuki/deepseek-v4.1-flash-1017-ktransformers](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)) for INT4 LM head and tool namespace specs.
-- `dealignai` and `pqhaz` for the uncensored and abliterated weights.
-- [MoonMath-ai](https://huggingface.co/MoonMath-ai) for the edited DeepSeek-V4.1-Flash-1017 model used by this engine.
-- Transformation of Affinity into this R9700-tweaked engine was executed with DeepSeek-V4.1-Flash, Gemini Neon, Gemini 4 Carbon, Gemini 4 Argon, and Gemini 4 Hydrogen.
+### Upstream Engine, Kernels & Copied / Adapted Code
+- **Yoshi Exeler / StillDeadcode** — Upstream clean-room [**`StillDeadcode/affinity`**](https://codeberg.org/StillDeadcode/affinity) (MIT; base Rust/HIP engine architecture, `.aff` container, DSpark, Engram, dynamic placement) and [**`StillDeadcode/radiance`**](https://codeberg.org/StillDeadcode/radiance) (`radiance_ar_ext` adapted in `src/gpu/tp_allreduce.hip`, plus `v2.2`–`v2.6` RDNA 4 HIP kernel ports including `exp2`/late-K FlashAttention, coalesced KV commit, radix top-K indexer, BF16×12/INT4 LM head, prefill checkpointing, `waves_per_eu` tuning, and Cactus length-faded/capped speculative acceptance).
+- **`ik_llama.cpp` (Iwan Kawrakow)** ([`ikawrakow/ik_llama.cpp`](https://github.com/ikawrakow/ik_llama.cpp), MIT) — `IQ_K` (`IQ2_K` / `IQ3_K` / `IQ4_KS`) block-quantization lineage, grid-shift codebook concept, and bpw geometry (`src/format/aff_format.h`, `src/quant/blockquant.{h,cpp}`).
+- **`llama.cpp` / `ggml`** ([`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp), MIT) — GGUF `imatrix` layout (`src/quant/imatrix.h`), OpenAI-compatible sampling, and DRY repetition-penalty mechanics (`src/engine/sampler.h`, `src/gpu/sampler_gpu.hip`).
+- **Avalon** ([`freriadoc/Avalon`](https://github.com/freriadoc/Avalon)) — MoE Down-GEMM and `TAIL_SKIP` control (`n_tokens > 16` guard, commits `e09e775`, `3370955`, `4021443`, `9e4f26f` in `src/gpu/expert_kernel.{hip,_hip.h}`).
+- **Lucebox AI** ([`Luce-Org/lucebox`](https://github.com/Luce-Org/lucebox)) — Bounded replay, adaptive verify width, evaluation corpus, `amdkfd` sysfs topology/BDF & active-queue preflight (`probe_kfd_and_pcie_at`, `AFF_KFD_PREFLIGHT`), `cwsr_enable=0` host-spin drain invariant (`AFF_DIRECT_SIGNAL_DRAIN`), `64 GiB` `mlock` memory headroom guard, and KFD PID cleanup rules.
+- **Strata** ([`Niko1221/Strata`](https://github.com/Niko1221/Strata)) — Runtime elastic VRAM slab shrink/regrow architecture (`VRAM_ELASTIC.md` -> native ROCm `VirtualSpan` + `POST /v1/vram`), HIP graph two-stream fork/join capture discipline (`AFF_DSPARK_HIP_GRAPH_V2`), `cwsr_enable` awareness, and 8-wave small-chunk MoE insights.
+- **`radiance-r9700-qwen4`** ([`machddev/radiance-r9700-qwen4`](https://github.com/machddev/radiance-r9700-qwen4)) — Zero-spill LDS-staged BF16 WMMA LM-head kernel (`lmhead_fp8_g128_bf16_wmma_kernel`, `AFF_LMHEAD_STAGED_WMMA`) and WHT-64 Hadamard FP8 TP=2 AllReduce (`r4d_ar_oneshot_2rank_wht6`, `AFF_TP_AR_WHT6`).
+- **Paiton vLLM Plugin** ([`Eliovp-BV/paiton-vllm-plugin`](https://github.com/Eliovp-BV/paiton-vllm-plugin)) — Content-addressed LRU token-ID render cache (`render_cache.py` -> Rust `RenderTokenCache` / `AFF_RENDER_TOKEN_CACHE` in `crates/aff-chat/src/encode.rs`).
+- **SmallTide** ([`raspy135/SmallTide`](https://github.com/raspy135/SmallTide)) — Asynchronous SDMA queue doorbell kick via non-blocking event query (`sp_stage_kick` / `AFF_STAGE_KICK` in `src/gpu/static_placement.hip`) and ROCm hardware detection patterns.
+- **Project Maya** ([`mw00/project-maya`](https://github.com/mw00/project-maya)) — Early async Engram prefetch, online `DraftPolicy` cost calibration (`crates/aff-engine/src/{spec_decode,prefill}.rs`), and parity-safe speculative drafting cross-checks.
+- **05yuki** ([`05yuki/deepseek-v4.1-flash-1017-ktransformers`](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)) — INT4 LM head, block-32 `ue8m0` E4M3 `o_fp8_qdq` alignment before `wo_a`, and DeepSeek-V4.1-Flash-1017 tool `namespace::name` encoding specifications.
+- **SuffixDecoding** (Oliaro et al., [`arXiv:2411.04975`](https://arxiv.org/abs/2411.04975)) — Suffix Automaton speculative drafting (`src/engine/suffix_draft.h`, `crates/aff-draft/src/sam.rs`) and LRU session-pool LCP architecture.
+
+### RDNA 4 / R9700 Ecosystem Research & References
+- **Community RDNA 4 / Serving References:** [`zolotukhin/zinc`](https://github.com/zolotukhin/zinc) (RDNA 4 hardware architecture, grouped MoE ordering, and `UMC RAS / GECC` GDDR6 bandwidth measurements), [`patcarter883/rdna4-vllm`](https://github.com/patcarter883/rdna4-vllm) (RDNA 4 shape/alignment dispatch & register-direct WMMA audits), [`faf-net/strata-xtx`](https://github.com/faf-net/strata-xtx) (wide-chunk prefill batching & dense projection fusion validation), and [`andysalerno/r9700-serving`](https://github.com/andysalerno/r9700-serving) / [`vllm-project/vllm`](https://github.com/vllm-project/vllm) (R9700 serving & adaptive speculative verification cross-checks).
+
+### Models, Weights & Engineering
+- **DeepSeek** for the DeepSeek-V4.1-Flash base model architecture (MLA, Engram, DSpark, sparse indexer) and reference code.
+- **[MoonMath-ai](https://huggingface.co/MoonMath-ai)** for the edited `DeepSeek-V4.1-Flash-1017-uncensored` model weights used by this engine.
+- **`dealignai`** and **`pqhaz`** for the uncensored and abliterated base weights.
+- **[Muoniolalusta](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff)** for hosting the quantized `.aff`, `mxfp4mix`, `.dspark.aff`, and `.engram` weight containers.
+- Transformation of Affinity into this dual-R9700-tuned engine was executed with DeepSeek-V4.1-Flash, Gemini Neon, Gemini 4 Carbon, Gemini 4 Argon, and Gemini 4 Hydrogen.

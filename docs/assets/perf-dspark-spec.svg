@@ -226,7 +226,7 @@
   <rect x="990" y="291" width="218.9" height="11" rx="3" fill="#34d399" />
   <text x="1214.9" y="300" fill="#34d399" font-size="9.6" font-weight="700">77.69s</text>
   <text x="990" y="332" fill="#e6edf3" font-size="10.8" font-weight="700">Static Placement (all)</text>
-  <text x="1394" y="332" text-anchor="end" fill="#fb923c" font-size="10.2" font-weight="700">49% (6.17-6.63 GB/s)</text>
+  <text x="1394" y="332" text-anchor="end" fill="#fb923c" font-size="10.2" font-weight="700">-49% (2.0× · 6.17–6.63 GB/s)</text>
   <rect x="990" y="338" width="238.1" height="11" rx="3" fill="#475569" />
   <text x="1234.1" y="347" fill="#94a3b8" font-size="9.6">14.7s</text>
   <rect x="990" y="353" width="121.5" height="11" rx="3" fill="#fb923c" />
