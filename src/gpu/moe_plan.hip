@@ -175,6 +175,15 @@ __device__ inline PlanLds plan_lds(char* raw, uint32_t n_expert, uint32_t nb_tok
 
 constexpr uint32_t kNone = 0xffffffffu;
 
+__device__ __forceinline__ bool plc_is_skip(uint64_t pv, uint8_t ep_mode) {
+  if (ep_mode == 2u) return (pv & kPlcEpFullBit) == 0ull;
+  return (pv & kPlcSkipPeerBit) != 0ull;
+}
+
+__device__ __forceinline__ bool plc_is_ep_dual(uint64_t pv, uint8_t ep_mode) {
+  return (ep_mode == 0u) && ((pv & kPlcEpFullBit) != 0ull);
+}
+
 __device__ __forceinline__ void actring_publish_head(unsigned long long* head_ptr,
                                                      unsigned long long next_head,
                                                      bool fast_act_rel) {
@@ -222,7 +231,13 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   for (uint32_t e = threadIdx.x; e < NE; e += kPlanThreads) {
     const uint64_t pv = plc[e];
     const uint32_t live = L.counts[e] ? 1u : 0u;
-    const uint32_t res = (pv & 1ull) ? 1u : 0u;
+    if (plc_is_skip(pv, a.ep_mode)) {
+      L.tc[e] = 0u;
+      L.tc[NE + e] = 0u;
+      L.counts[e] = 0u;
+      continue;
+    }
+    const uint32_t res = (pv & kPlcResidentBit) ? 1u : 0u;
     L.tc[e] = live & res;                                  // row 0: resident and routed to
     L.tc[NE + e] = live & (res ^ 1u) & (pv ? 1u : 0u);     // row 1: pooled and routed to
     // NEITHER TIER. The engine's invariant is that no expert reachable by a live dispatch is on
@@ -242,8 +257,9 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   for (uint32_t e = threadIdx.x; e < NE; e += kPlanThreads) {
     const uint64_t pv = plc[e];
     if (!L.counts[e]) continue;
-    atomicAdd(&s_taken, L.counts[e]);
-    if (pv & 1ull) atomicAdd(&s_nres, 1u);
+    const uint32_t span = plc_is_ep_dual(pv, a.ep_mode) ? (L.counts[e] * 2u) : L.counts[e];
+    atomicAdd(&s_taken, span);
+    if (pv & kPlcResidentBit) atomicAdd(&s_nres, 1u);
     else if (pv) atomicAdd(&s_npool, 1u);
   }
   aff::lds_barrier();
@@ -251,12 +267,15 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   for (uint32_t e = threadIdx.x; e < NE; e += kPlanThreads) {
     const uint64_t pv = plc[e];
     if (!L.counts[e] || !pv) continue;
-    const uint32_t j = (pv & 1ull) ? L.tc[e] : n_res + L.tc[NE + e];
+    const uint32_t j = (pv & kPlcResidentBit) ? L.tc[e] : n_res + L.tc[NE + e];
     L.uniq[j] = e;
   }
   aff::lds_barrier();
-  // start[e] = prefix of counts in uniq order. Permute into `tmp`, scan, permute back.
-  for (uint32_t j = threadIdx.x; j < n_uniq; j += kPlanThreads) L.start[j] = L.counts[L.uniq[j]];
+  // start[e] = prefix of slot spans in uniq order. Permute into `tmp`, scan, permute back.
+  for (uint32_t j = threadIdx.x; j < n_uniq; j += kPlanThreads) {
+    const uint32_t e = L.uniq[j];
+    L.start[j] = plc_is_ep_dual(plc[e], a.ep_mode) ? (L.counts[e] * 2u) : L.counts[e];
+  }
   for (uint32_t j = n_uniq + threadIdx.x; j < NE; j += kPlanThreads) L.start[j] = 0u;
   aff::lds_barrier();
   wg_excl_scan(L.start, L.tmp, NE, 1u);
@@ -290,6 +309,11 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
       a.slot_col[s] = col;
       a.tok[col] = t;
       a.wt_out[col] = a.wt[s];
+      if (plc_is_ep_dual(plc[e], a.ep_mode)) {
+        const uint32_t col2 = col + L.counts[e];
+        a.tok[col2] = t;
+        a.wt_out[col2] = a.wt[s];
+      }
     }
     // Global stores to a.slot_col/a.tok/a.wt_out must be visible across waves before Phase D/E reads a.slot_col.
     __syncthreads();
@@ -300,9 +324,10 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     aff::lds_barrier();
   }
   const uint32_t taken = s_taken;
+  const uint32_t eff_ld = a.arena_ld ? a.arena_ld : taken;
   // The down tiles read the SwiGLU arena, which is indexed by slot rather than by token, so their
   // token list is the identity.
-  for (uint32_t s = threadIdx.x; s < taken; s += kPlanThreads) a.tok[taken + s] = s;
+  for (uint32_t s = threadIdx.x; s < taken; s += kPlanThreads) a.tok[eff_ld + s] = s;
 
   // ---- D. run: the per-token slot prefix ---------------------------------------------------------
   // The scan input is the per-token COUNT at index t — not at t+1, which is where the host
@@ -313,8 +338,13 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   aff::lds_barrier();
   for (uint32_t t = threadIdx.x; t < NB; t += kPlanThreads) {
     uint32_t n = 0;
-    for (uint32_t j = 0; j < K; ++j)
-      if (a.slot_col[(size_t)t * K + j] != kNone) ++n;
+    for (uint32_t j = 0; j < K; ++j) {
+      const size_t s = (size_t)t * K + j;
+      if (a.slot_col[s] != kNone) {
+        const uint32_t e = a.sel[s];
+        n += (e < NE && plc_is_ep_dual(plc[e], a.ep_mode)) ? 2u : 1u;
+      }
+    }
     L.run[t] = n;
   }
   // Keep full barrier after global reads/a.tok global stores before Phase D scan & Phase E global writes.
@@ -324,16 +354,23 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
 
   // ---- E. ord: each token's slots in ascending column --------------------------------------------
   //
-  // At most K per token, so an insertion sort in registers by one thread per token. K is 6 here and
-  // capped by the router; the loop below is 36 comparisons at that width.
+  // At most K (or 2*K under EP-Full dual-emit, <= kMoePlanMaxK) per token, so an insertion sort in
+  // registers by one thread per token.
   for (uint32_t t = threadIdx.x; t < NB; t += kPlanThreads) {
     uint32_t c[kMoePlanMaxK], n = 0;
-    for (uint32_t j = 0; j < K; ++j) {
-      const uint32_t v = a.slot_col[(size_t)t * K + j];
-      if (v == kNone) continue;
+    auto ins = [&](uint32_t v) {
+      if (n >= kMoePlanMaxK) return;
       uint32_t m = n++;
       while (m && c[m - 1] > v) { c[m] = c[m - 1]; --m; }
       c[m] = v;
+    };
+    for (uint32_t j = 0; j < K; ++j) {
+      const size_t s = (size_t)t * K + j;
+      const uint32_t v = a.slot_col[s];
+      if (v == kNone) continue;
+      ins(v);
+      const uint32_t e = a.sel[s];
+      if (e < NE && plc_is_ep_dual(plc[e], a.ep_mode)) ins(v + L.counts[e]);
     }
     const uint32_t base = L.run[t];
     for (uint32_t m = 0; m < n; ++m) a.ord[base + m] = c[m];
@@ -352,6 +389,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   for (uint32_t j = threadIdx.x; j < n_uniq; j += kPlanThreads) {
     const uint32_t e = L.uniq[j], c = L.counts[e];
     const bool is_pooled = (j >= n_res);
+    if (a.skip_pooled_tiles && is_pooled) continue;
     const uint32_t cls = is_pooled ? 1u : 0u;
     const uint32_t emit_cls = a.unified_stream ? 0u : cls;
     const uint32_t u = a.unified_stream ? (is_pooled ? (j - n_res) : (j + n_pool)) : j;
@@ -359,10 +397,11 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     const uint32_t wmax = tile128 ? 128u : kExpertWmmaTok;
     const uint32_t full_b = tile128 ? 3u : 2u;
     const uint32_t q = c / wmax, r = c % wmax;
+    const uint32_t mult = plc_is_ep_dual(plc[e], a.ep_mode) ? 2u : 1u;
     // One thread owns j, so these accumulate rather than race — and they DO have to accumulate:
     // when the remainder lands in `full_b` it sits in the same row as the full tiles.
-    L.tc[(emit_cls * 4u + full_b) * NE + u] += q;
-    if (r) L.tc[(emit_cls * 4u + plan_bucket(r)) * NE + u] += 1u;
+    L.tc[(emit_cls * 4u + full_b) * NE + u] += q * mult;
+    if (r) L.tc[(emit_cls * 4u + plan_bucket(r)) * NE + u] += mult;
   }
   aff::lds_barrier();
   // The per-group totals, needed both for `bbeg` and for the pad. Recomputed rather than recovered
@@ -392,7 +431,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
       (a.pref_cap_dn > 0u && a.shard.data_off[2] > 0u && a.shard.stride > a.shard.data_off[2]);
   const uint32_t max_pref_cap =
       split_phase_pref ? (a.pref_cap_dn > a.pref_cap ? a.pref_cap_dn : a.pref_cap) : a.pref_cap;
-  const bool pref_on = (a.pref_slab && a.pref_src && max_pref_cap > 0u && n_uniq > n_res);
+  const bool pref_on = (!a.skip_pooled_tiles && a.pref_slab && a.pref_src && max_pref_cap > 0u && n_uniq > n_res);
   const uint32_t min_pref_hits =
       (a.pref_min_tok > a.pref_min_hits) ? a.pref_min_tok : a.pref_min_hits;
   const bool rank_pref =
@@ -530,6 +569,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
   for (uint32_t j = threadIdx.x; j < n_uniq; j += kPlanThreads) {
     const uint32_t e = L.uniq[j], c = L.counts[e];
     const bool is_pooled = (j >= n_res);
+    if (a.skip_pooled_tiles && is_pooled) continue;
     const uint32_t cls = is_pooled ? 1u : 0u;
     const uint32_t emit_cls = a.unified_stream ? 0u : cls;
     const uint32_t u = a.unified_stream ? (is_pooled ? (j - n_res) : (j + n_pool)) : j;
@@ -538,7 +578,9 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     const uint32_t full_b = tile128 ? 3u : 2u;
     const uint32_t q = c / wmax, r = c % wmax;
     const uint64_t pv = plc[e];
-    uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
+    const uint32_t mult = plc_is_ep_dual(pv, a.ep_mode) ? 2u : 1u;
+    uint8_t* base = (uint8_t*)(uintptr_t)(pv & kPlcAddrMask);
+    if (a.ep_mode == 2u) base += a.shard.stride;
     uint8_t* base_gu = base;
     uint8_t* base_dn = base;
     if (cls == 1u && a.pref_slab && a.pref_src && max_pref_cap > 0u) {
@@ -560,20 +602,21 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
       }
     }
     const bool cache_pooled_multi = is_pooled && (c > 128u);
-    auto emit = [&](uint32_t grp, uint32_t slot, uint32_t off, uint32_t nt) {
+    auto emit = [&](uint32_t grp, uint32_t slot, uint32_t off, uint32_t nt,
+                    uint8_t* hbase_gu, uint8_t* hbase_dn) {
       const uint32_t gcap = custom_caps ? a.group_cap[grp] : cap;
       if (slot >= gcap) return;
       const uint32_t goff = custom_caps ? a.group_off[grp] : grp * cap;
       const uint32_t at = goff + slot;
       for (uint32_t pl = 0; pl < 3; ++pl) {
-        uint8_t* const pbase = (pl == 2u) ? base_dn : base_gu;
+        uint8_t* const pbase = (pl == 2u) ? hbase_dn : hbase_gu;
         ExpertTile& T = a.tiles[(size_t)pl * pstride + at];
         T.data = pbase + a.shard.data_off[pl];
         T.fields = pbase + a.shard.scale_off[pl];
         T.rscales = (const uint16_t*)(pbase + a.shard.rscale_off[pl]);
         // gate and up read the chunk's token columns; down reads the slot arena, so its token list
         // is the identity half of `tok`.
-        T.tok = a.tok + (pl == 2u ? taken : 0u) + off;
+        T.tok = a.tok + (pl == 2u ? eff_ld : 0u) + off;
         T.y = (pl == 0u) ? (a.bg + off)
             : (pl == 1u) ? (a.bu + off)
                          : (a.bydn + (a.dn_slot_major_dim
@@ -582,30 +625,67 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
         T.nt = nt;
         const bool cp =
             (c > 128u) && ((is_pooled && (pbase == base)) ? cache_pooled_multi : a.res_mall_multi);
-        T.ld = taken | (cp ? kExpertTileCachePooledBit : 0u);
+        T.ld = eff_ld | (cp ? kExpertTileCachePooledBit : 0u);
       }
     };
     // Within its own region a group starts at 0, so the scan offset IS the slot.
     const uint32_t sf = L.tc[(emit_cls * 4u + full_b) * NE + u];
-    for (uint32_t i = 0; i < q; ++i)
-      emit(emit_cls * 4u + full_b, sf + i, L.start[e] + i * wmax, wmax);
-    if (r) {
-      const uint32_t b = plan_bucket(r);
-      // `+ q` when the remainder shares `full_b` with this expert's own full tiles: the scan offset
-      // counts all of j's tiles in the bucket, and the host emits them in ascending `off`, so the
-      // remainder is the last of them and not the first. Without this the remainder overwrites the
-      // expert's first full tile and one full tile of the dispatch is silently dropped.
-      const uint32_t at = L.tc[(emit_cls * 4u + b) * NE + u] + (b == full_b ? q : 0u);
-      emit(emit_cls * 4u + b, at, L.start[e] + q * wmax, r);
+    const uint32_t b_rem = r ? plan_bucket(r) : 99u;
+    const uint32_t per_half_full = q + ((r && b_rem == full_b) ? 1u : 0u);
+    for (uint32_t h = 0u; h < mult; ++h) {
+      uint8_t* const hbase_gu = base_gu + (size_t)h * a.shard.stride;
+      uint8_t* const hbase_dn = base_dn + (size_t)h * a.shard.stride;
+      const uint32_t hoff = L.start[e] + h * c;
+      for (uint32_t i = 0; i < q; ++i)
+        emit(emit_cls * 4u + full_b, sf + h * per_half_full + i, hoff + i * wmax, wmax,
+             hbase_gu, hbase_dn);
+      if (r) {
+        const uint32_t at = (b_rem == full_b)
+                                ? (sf + h * per_half_full + q)
+                                : (L.tc[(emit_cls * 4u + b_rem) * NE + u] + h);
+        emit(emit_cls * 4u + b_rem, at, hoff + q * wmax, r, hbase_gu, hbase_dn);
+      }
     }
   }
   aff::lds_barrier();
+
+  // ---- A1: compact active-pooled-expert bitmask + metadata for double-buffered SDMA ring --------
+  if (a.pool_plan_out) {
+    __shared__ unsigned long long s_pmask[8];
+    if (threadIdx.x < 8u) s_pmask[threadIdx.x] = 0ull;
+    aff::lds_barrier();
+    const uint32_t n_lim = (NE < kActExperts) ? NE : kActExperts;
+    for (uint32_t e = threadIdx.x; e < n_lim; e += kPlanThreads) {
+      const uint64_t pv = plc[e];
+      const uint32_t c = L.counts[e];
+      const bool is_p = (c > 0u) && (pv != 0ull) && ((pv & (kPlcResidentBit | kPlcSkipPeerBit)) == 0ull);
+      if (is_p) {
+        atomicOr(&s_pmask[e >> 6], 1ull << (e & 63u));
+        a.pool_plan_out->counts[e] = (uint16_t)(c > 65535u ? 65535u : c);
+        a.pool_plan_out->start[e] = L.start[e];
+      } else {
+        a.pool_plan_out->counts[e] = 0u;
+        a.pool_plan_out->start[e] = 0u;
+      }
+    }
+    aff::lds_barrier();
+    if (threadIdx.x < 8u) {
+      a.pool_plan_out->pool_mask[threadIdx.x] = s_pmask[threadIdx.x];
+    }
+    if (!threadIdx.x) {
+      const uint32_t n_res_slots = (n_res < n_uniq) ? L.start[L.uniq[n_res]] : taken;
+      a.pool_plan_out->taken = taken;
+      a.pool_plan_out->n_res_slots = n_res_slots;
+      a.pool_plan_out->n_pool = n_pool;
+      a.pool_plan_out->bad = a.status->bad;
+    }
+  }
 
   // ---- G. the pad, and the status ----------------------------------------------------------------
   //
   // The host sizes the grid from `tile_cap`, which it can compute without the routing, and the
   // surplus is `nt = 0` — a tile the GEMM returns on before it builds its codebook.
-  const uint32_t g_lim = a.unified_stream ? 4u : 8u;
+  const uint32_t g_lim = (a.unified_stream || a.skip_pooled_tiles) ? 4u : 8u;
   for (uint32_t g = 0; g < g_lim; ++g) {
     const uint32_t lg = (g < 4u) ? last_group_res : last_group_hyb;
     if ((g & 3u) > lg) continue;
@@ -683,6 +763,7 @@ __global__ __launch_bounds__(kPlanThreads) void moe_plan_kernel(MoePlanArgs a,
     a.status->n_tiles = s_ntile[0] + s_ntile[1];
     a.status->n_pref = s_npref;
     a.status->n_res_slots = n_res_slots;
+    a.status->arena_ld = eff_ld;
     for (uint32_t b = 0; b < 8u; ++b) a.counts[b] = s_gtot[b];
     // An overflowing class is a bug in the host's bound, and it has already silently dropped tiles
     // by the time anyone can read this — so it is recorded beside `bad` rather than clamped, and
@@ -787,7 +868,13 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     const uint64_t pv = plc[e];
     const uint32_t c = L.counts[e];
     const uint32_t live = c ? 1u : 0u;
-    const uint32_t res = (pv & 1ull) ? 1u : 0u;
+    if (plc_is_skip(pv, a.ep_mode)) {
+      L.tc[e] = 0u;
+      L.tc[NE + e] = 0u;
+      L.counts[e] = 0u;
+      continue;
+    }
+    const uint32_t res = (pv & kPlcResidentBit) ? 1u : 0u;
     L.tc[e] = live & res;
     L.tc[NE + e] = live & (res ^ 1u) & (pv ? 1u : 0u);
     if (live) {
@@ -795,7 +882,8 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
         atomicAdd(&a.status->bad, 1u);
         L.counts[e] = 0u;
       } else {
-        atomicAdd(&s_taken, c);
+        const uint32_t span = plc_is_ep_dual(pv, a.ep_mode) ? (c * 2u) : c;
+        atomicAdd(&s_taken, span);
         if (res) atomicAdd(&s_nres, 1u);
         else atomicAdd(&s_npool, 1u);
       }
@@ -807,12 +895,15 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
   for (uint32_t e = tid; e < NE; e += kNarrowThreads) {
     const uint64_t pv = plc[e];
     if (!L.counts[e] || !pv) continue;
-    const uint32_t j = (pv & 1ull) ? L.tc[e] : n_res + L.tc[NE + e];
+    const uint32_t j = (pv & kPlcResidentBit) ? L.tc[e] : n_res + L.tc[NE + e];
     L.uniq[j] = e;
   }
   aff::lds_barrier();
 
-  for (uint32_t j = tid; j < n_uniq; j += kNarrowThreads) L.start[j] = L.counts[L.uniq[j]];
+  for (uint32_t j = tid; j < n_uniq; j += kNarrowThreads) {
+    const uint32_t e = L.uniq[j];
+    L.start[j] = plc_is_ep_dual(plc[e], a.ep_mode) ? (L.counts[e] * 2u) : L.counts[e];
+  }
   if constexpr (FastPlan && Decode16) {
     const uint32_t scan_n = n_uniq ? n_uniq : 1u;
     for (uint32_t j = n_uniq + tid; j < scan_n; j += kNarrowThreads) L.start[j] = 0u;
@@ -851,9 +942,15 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     a.slot_col[i] = col;
     a.tok[col] = t;
     a.wt_out[col] = a.wt[i];
+    if (plc_is_ep_dual(plc[e], a.ep_mode)) {
+      const uint32_t col2 = col + L.counts[e];
+      a.tok[col2] = t;
+      a.wt_out[col2] = a.wt[i];
+    }
   }
   const uint32_t taken = s_taken;
-  for (uint32_t s = tid; s < taken; s += kNarrowThreads) a.tok[taken + s] = s;
+  const uint32_t eff_ld = a.arena_ld ? a.arena_ld : taken;
+  for (uint32_t s = tid; s < taken; s += kNarrowThreads) a.tok[eff_ld + s] = s;
   // Pure LDS barrier: Phases D and E read s_slot_col from LDS instead of draining global stores.
   aff::lds_barrier();
 
@@ -891,8 +988,13 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
   } else {
     if (tid < NB) {
       uint32_t n = 0u;
-      for (uint32_t j = 0u; j < K; ++j)
-        if (s_slot_col[tid * K + j] != kNone) ++n;
+      for (uint32_t j = 0u; j < K; ++j) {
+        const uint32_t s = tid * K + j;
+        if (s_slot_col[s] != kNone) {
+          const uint32_t e = a.sel[s];
+          n += (e < NE && plc_is_ep_dual(plc[e], a.ep_mode)) ? 2u : 1u;
+        }
+      }
       L.run[tid] = n;
     } else if (tid == NB) {
       L.run[NB] = 0u;
@@ -904,12 +1006,19 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     // ---- E. ord: each token's slots in ascending column ------------------------------------------
     if (tid < NB) {
       uint32_t c[kMoePlanMaxK], n = 0u;
-      for (uint32_t j = 0u; j < K; ++j) {
-        const uint32_t v = s_slot_col[tid * K + j];
-        if (v == kNone) continue;
+      auto ins = [&](uint32_t v) {
+        if (n >= kMoePlanMaxK) return;
         uint32_t m = n++;
         while (m && c[m - 1u] > v) { c[m] = c[m - 1u]; --m; }
         c[m] = v;
+      };
+      for (uint32_t j = 0u; j < K; ++j) {
+        const uint32_t s = tid * K + j;
+        const uint32_t v = s_slot_col[s];
+        if (v == kNone) continue;
+        ins(v);
+        const uint32_t e = a.sel[s];
+        if (e < NE && plc_is_ep_dual(plc[e], a.ep_mode)) ins(v + L.counts[e]);
       }
       const uint32_t base = L.run[tid];
       for (uint32_t m = 0u; m < n; ++m) a.ord[base + m] = c[m];
@@ -932,19 +1041,20 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
       const bool is_pooled = (j >= n_res);
       const uint32_t emit_cls = a.unified_stream ? 0u : (is_pooled ? 1u : 0u);
       const uint32_t u = a.unified_stream ? (is_pooled ? (j - n_res) : (j + n_pool)) : j;
+      const uint32_t mult = plc_is_ep_dual(plc[e], a.ep_mode) ? 2u : 1u;
       if constexpr (Decode16) {
-        L.tc[emit_cls * NE + u] = 1u;
-        atomicAdd(&s_gtot[emit_cls * 4u], 1u);
+        L.tc[emit_cls * NE + u] = mult;
+        atomicAdd(&s_gtot[emit_cls * 4u], mult);
       } else {
         const uint32_t q = c / kExpertWmmaTok, r = c % kExpertWmmaTok;
         if (q) {
-          L.tc[(emit_cls * 3u + 2u) * NE + u] += q;
-          atomicAdd(&s_gtot[emit_cls * 4u + 2u], q);
+          L.tc[(emit_cls * 3u + 2u) * NE + u] += q * mult;
+          atomicAdd(&s_gtot[emit_cls * 4u + 2u], q * mult);
         }
         if (r) {
           const uint32_t b = plan_bucket(r);
-          L.tc[(emit_cls * 3u + b) * NE + u] += 1u;
-          atomicAdd(&s_gtot[emit_cls * 4u + b], 1u);
+          L.tc[(emit_cls * 3u + b) * NE + u] += mult;
+          atomicAdd(&s_gtot[emit_cls * 4u + b], mult);
         }
       }
     }
@@ -969,7 +1079,9 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
     const uint32_t emit_cls = a.unified_stream ? 0u : cls;
     const uint32_t u = a.unified_stream ? (is_pooled ? (j - n_res) : (j + n_pool)) : j;
     const uint64_t pv = plc[e];
-    uint8_t* base = (uint8_t*)(uintptr_t)(pv & ~1ull);
+    const uint32_t mult = plc_is_ep_dual(pv, a.ep_mode) ? 2u : 1u;
+    uint8_t* base = (uint8_t*)(uintptr_t)(pv & kPlcAddrMask);
+    if (a.ep_mode == 2u) base += a.shard.stride;
     uint8_t* base_gu = base;
     uint8_t* base_dn = base;
     if (cls == 1u && a.pref_slab && a.pref_src && min_pref_hits <= 1u &&
@@ -989,48 +1101,89 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
         base_dn = base_gu;
       }
     }
-    auto emit = [&](uint32_t grp, uint32_t slot, uint32_t off, uint32_t nt) {
+    auto emit = [&](uint32_t grp, uint32_t slot, uint32_t off, uint32_t nt,
+                    uint8_t* hbase_gu, uint8_t* hbase_dn) {
       const uint32_t gcap = custom_caps ? a.group_cap[grp] : cap;
       if (slot >= gcap) return;
       const uint32_t goff = custom_caps ? a.group_off[grp] : grp * cap;
       const uint32_t at = goff + slot;
+      if (a.pool_tile_exp && grp == 4u) {
+        a.pool_tile_exp[slot] = (uint16_t)e;
+      }
       for (uint32_t pl = 0u; pl < 3u; ++pl) {
-        uint8_t* const pbase = (pl == 2u) ? base_dn : base_gu;
+        uint8_t* const pbase = (pl == 2u) ? hbase_dn : hbase_gu;
         ExpertTile& T = a.tiles[(size_t)pl * pstride + at];
         T.data = pbase + a.shard.data_off[pl];
         T.fields = pbase + a.shard.scale_off[pl];
         T.rscales = (const uint16_t*)(pbase + a.shard.rscale_off[pl]);
-        T.tok = a.tok + (pl == 2u ? taken : 0u) + off;
+        T.tok = a.tok + (pl == 2u ? eff_ld : 0u) + off;
         T.y = (pl == 0u) ? (a.bg + off)
             : (pl == 1u) ? (a.bu + off)
                          : (a.bydn + (a.dn_slot_major_dim
                                           ? (size_t)off * a.dn_slot_major_dim
                                           : (size_t)off));
         T.nt = nt;
-        T.ld = taken;
+        T.ld = eff_ld;
       }
     };
     if constexpr (Decode16) {
-      const uint32_t slot =
+      const uint32_t slot0 =
           FastPlan ? (a.unified_stream ? u : (cls == 0u ? j : (j - n_res)))
                    : L.tc[emit_cls * NE + u];
-      emit(emit_cls * 4u, slot, s_exp_start[e], c);
+      for (uint32_t h = 0u; h < mult; ++h) {
+        emit(emit_cls * 4u, slot0 + h, s_exp_start[e] + h * c, c,
+             base_gu + (size_t)h * a.shard.stride, base_dn + (size_t)h * a.shard.stride);
+      }
     } else {
       const uint32_t q = c / kExpertWmmaTok, r = c % kExpertWmmaTok;
       const uint32_t sf = L.tc[(emit_cls * 3u + 2u) * NE + u];
-      for (uint32_t i = 0u; i < q; ++i)
-        emit(emit_cls * 4u + 2u, sf + i, s_exp_start[e] + i * kExpertWmmaTok, kExpertWmmaTok);
-      if (r) {
-        const uint32_t b = plan_bucket(r);
-        const uint32_t at = L.tc[(emit_cls * 3u + b) * NE + u] + (b == 2u ? q : 0u);
-        emit(emit_cls * 4u + b, at, s_exp_start[e] + q * kExpertWmmaTok, r);
+      const uint32_t b_rem = r ? plan_bucket(r) : 99u;
+      const uint32_t per_half_full = q + ((r && b_rem == 2u) ? 1u : 0u);
+      for (uint32_t h = 0u; h < mult; ++h) {
+        uint8_t* const hbase_gu = base_gu + (size_t)h * a.shard.stride;
+        uint8_t* const hbase_dn = base_dn + (size_t)h * a.shard.stride;
+        const uint32_t hoff = s_exp_start[e] + h * c;
+        for (uint32_t i = 0u; i < q; ++i)
+          emit(emit_cls * 4u + 2u, sf + h * per_half_full + i, hoff + i * kExpertWmmaTok,
+               kExpertWmmaTok, hbase_gu, hbase_dn);
+        if (r) {
+          const uint32_t at = (b_rem == 2u)
+                                  ? (sf + h * per_half_full + q)
+                                  : (L.tc[(emit_cls * 3u + b_rem) * NE + u] + h);
+          emit(emit_cls * 4u + b_rem, at, hoff + q * kExpertWmmaTok, r, hbase_gu, hbase_dn);
+        }
       }
     }
   }
   aff::lds_barrier();
 
+  // ---- A4: decode route mailbox publish for NUMA-0 SDMA feeder (strictly CWSR-safe) -------------
+  if constexpr (Decode16) {
+    if (a.dec_mail && n_pool > 0u) {
+      __shared__ unsigned long long s_mhead;
+      if (!tid) {
+        s_mhead = a.dec_mail_head ? *a.dec_mail_head : a.dec_mail->head;
+        if (a.dec_mail_head) *a.dec_mail_head = s_mhead + 1ull;
+      }
+      aff::lds_barrier();
+      const unsigned long long mh = s_mhead;
+      DecPrestageMailSlot* const ms = &a.dec_mail->slot[mh % kDecPrestageMailSlots];
+      const uint32_t np = n_pool < kDecPrestageMaxExp ? n_pool : kDecPrestageMaxExp;
+      if (tid < np) {
+        ms->exp[tid] = (uint16_t)L.uniq[n_res + tid];
+      }
+      if (!tid) {
+        ms->seq = a.dec_mail_seq;
+        ms->layer = a.layer;
+        ms->n_pool = np;
+        ms->pad = 0u;
+      }
+      actring_publish_head(&a.dec_mail->head, mh + 1ull, fast_act_rel);
+    }
+  }
+
   // ---- G. the pad, and the status ----------------------------------------------------------------
-  const uint32_t g_lim = a.unified_stream ? 4u : 8u;
+  const uint32_t g_lim = (a.unified_stream || a.skip_pooled_tiles) ? 4u : 8u;
   if constexpr (Decode16) {
     for (uint32_t g = 0u; g < g_lim; g += 4u) {
       const uint32_t gcap = custom_caps ? a.group_cap[g] : cap;
@@ -1135,6 +1288,7 @@ __global__ __launch_bounds__(kNarrowThreads) void moe_plan_narrow_kernel(
                            ? (n_pool < max_pref_cap ? n_pool : max_pref_cap)
                            : 0u;
     a.status->n_res_slots = n_res_slots;
+    a.status->arena_ld = eff_ld;
     for (uint32_t g = 0u; g < 8u; ++g) {
       const uint32_t gcap = custom_caps ? a.group_cap[g] : cap;
       if (s_gtot[g] > gcap) a.status->over = 1u;
@@ -1207,15 +1361,20 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
   const bool pref_needs_rank =
       (args.pref_slab && args.pref_src && (args.pref_cap > 0u || args.pref_cap_dn > 0u) &&
        min_pref_hits > 1u && min_pref_hits <= args.nb_tok);
-  if (narrow_on && !pref_needs_rank && args.nb_tok <= kMoePlanNarrowMaxTok &&
-      (uint64_t)args.nb_tok * args.k <= kMoePlanNarrowMaxSlots) {
+  const bool allow_narrow =
+      narrow_on && !pref_needs_rank && !args.skip_pooled_tiles && !args.pool_plan_out &&
+      args.nb_tok <= kMoePlanNarrowMaxTok &&
+      (uint64_t)args.nb_tok * args.k <= kMoePlanNarrowMaxSlots &&
+      !(args.has_ep_full && args.ep_mode == 0u && args.nb_tok > 16u);
+  if (allow_narrow) {
     const size_t dyn_lds = moe_plan_narrow_lds_bytes(args.n_expert, args.nb_tok);
     constexpr size_t kNarrowStaticLds = kMoePlanNarrowMaxSlots * sizeof(uint32_t) + 256u;
     if (dyn_lds + kNarrowStaticLds <= device_lds_per_block()) {
       const uint32_t last_res = moe_plan_last_group(args.nb_tok);
       const bool fast_rel = actring_fast_rel_enabled();
+      const bool use_fast = moe_plan_fast_enabled() && !args.has_ep_full && args.ep_mode == 0u;
       if (args.nb_tok <= 16u) {
-        if (moe_plan_fast_enabled()) {
+        if (use_fast) {
           hipLaunchKernelGGL((moe_plan_narrow_kernel<true, true>), dim3(1), dim3(kNarrowThreads),
                              dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         } else {
@@ -1223,7 +1382,7 @@ bool moe_plan_hip(const MoePlanArgs& a, void* stream) {
                              dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         }
       } else {
-        if (moe_plan_fast_enabled()) {
+        if (use_fast) {
           hipLaunchKernelGGL((moe_plan_narrow_kernel<false, true>), dim3(1), dim3(kNarrowThreads),
                              dyn_lds, (hipStream_t)stream, args, last_res, fast_rel);
         } else {
@@ -1314,8 +1473,9 @@ __global__ __launch_bounds__(kSplitSQThreads) void moe_swiglu_quant_split_kernel
   __shared__ float smax[kSplitSQTok];
 
   const uint32_t total = st_dev->taken;
+  const uint32_t ld = st_dev->arena_ld ? st_dev->arena_ld : total;
   const uint32_t res_slots = st_dev->n_res_slots < total ? st_dev->n_res_slots : total;
-  const uint32_t sl_beg = (part == 0u) ? 0u : res_slots;
+  const uint32_t sl_beg = (part == 1u) ? res_slots : 0u;
   const uint32_t sl_end = (part == 0u) ? res_slots : total;
   if (sl_beg >= sl_end) return;
 
@@ -1334,7 +1494,7 @@ __global__ __launch_bounds__(kSplitSQThreads) void moe_swiglu_quant_split_kernel
         const uint32_t k = kk + i * 8;
         float v = 0.0f;
         if (sl < sl_end) {
-          const size_t o = (size_t)(kb * 128 + k) * total + sl;
+          const size_t o = (size_t)(kb * 128 + k) * ld + sl;
           float gv = sq_bf16_to_f32(g[o]), uv = sq_bf16_to_f32(u[o]);
           if (limit > 0.0f) { gv = fminf(gv, limit); uv = fminf(limit, fmaxf(-limit, uv)); }
           v = (gv / (1.0f + expf(-gv))) * uv * wv;
@@ -1413,8 +1573,9 @@ __global__ __launch_bounds__(kSplitSQThreads) void moe_swiglu_quant_split_dpp_ke
   __shared__ float tile[128][kSplitSQTok + 1];
 
   const uint32_t total = st_dev->taken;
+  const uint32_t ld = st_dev->arena_ld ? st_dev->arena_ld : total;
   const uint32_t res_slots = st_dev->n_res_slots < total ? st_dev->n_res_slots : total;
-  const uint32_t sl_beg = (part == 0u) ? 0u : res_slots;
+  const uint32_t sl_beg = (part == 1u) ? res_slots : 0u;
   const uint32_t sl_end = (part == 0u) ? res_slots : total;
   if (sl_beg >= sl_end) return;
 
@@ -1436,7 +1597,7 @@ __global__ __launch_bounds__(kSplitSQThreads) void moe_swiglu_quant_split_dpp_ke
         const uint32_t k = kk + i * 8;
         float v = 0.0f;
         if (sl < sl_end) {
-          const size_t o = (size_t)(kb * 128 + k) * total + sl;
+          const size_t o = (size_t)(kb * 128 + k) * ld + sl;
           float gv = sq_bf16_to_f32(g[o]), uv = sq_bf16_to_f32(u[o]);
           if (limit > 0.0f) { gv = fminf(gv, limit); uv = fminf(limit, fmaxf(-limit, uv)); }
           v = (gv / (1.0f + expf(-gv))) * uv * wv;
@@ -1521,6 +1682,239 @@ void moe_swiglu_quant_split_hip(const uint16_t* g, const uint16_t* u, const floa
                        dim3(kSplitSQThreads), 0, (hipStream_t)stream, g, u, wt, q8, qs, inter,
                        st_dev, part, limit);
   }
+  AFF_HIP_LAUNCH_CHECK();
+}
+
+namespace {
+__global__ __launch_bounds__(64) void moe_patch_pooled_ptrs_kernel(
+    ExpertTile* __restrict__ tiles, uint32_t plane_stride, uint32_t group4_off,
+    uint32_t group4_cap, const uint32_t* __restrict__ counts,
+    const uint16_t* __restrict__ tile_exp, ExpertShardLayout shard,
+    const uint32_t* __restrict__ ring_tags, uint8_t* const* __restrict__ ring_ptrs,
+    uint32_t n_slots, uint32_t seq, uint32_t layer, uint32_t* __restrict__ hit_counter,
+    bool down_only) {
+  __shared__ uint32_t s_tags[kDecPrestageRingCap];
+  __shared__ uint8_t* s_ptrs[kDecPrestageRingCap];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t ns = (n_slots < kDecPrestageRingCap) ? n_slots : kDecPrestageRingCap;
+  if (tid < ns) {
+    // Check ONCE without spinning (strictly CWSR-safe under amdgpu.cwsr_enable=0).
+    s_tags[tid] = __hip_atomic_load(const_cast<uint32_t*>(&ring_tags[tid]), __ATOMIC_ACQUIRE,
+                                    __HIP_MEMORY_SCOPE_SYSTEM);
+    s_ptrs[tid] = ring_ptrs[tid];
+  }
+  aff::lds_barrier();
+  const uint32_t n_tiles = counts[4] < group4_cap ? counts[4] : group4_cap;
+  for (uint32_t i = tid; i < n_tiles; i += blockDim.x) {
+    const uint32_t exp = tile_exp[i];
+    const uint32_t want = dec_prestage_make_tag(seq, layer, exp);
+    uint8_t* hit_base = nullptr;
+    for (uint32_t s = 0u; s < ns; ++s) {
+      if (s_tags[s] == want && s_ptrs[s] != nullptr) {
+        hit_base = s_ptrs[s];
+        break;
+      }
+    }
+    if (hit_base) {
+      const uint32_t at = group4_off + i;
+      if (down_only) {
+        ExpertTile& T = tiles[(size_t)2u * plane_stride + at];
+        T.data = hit_base;
+        T.fields = hit_base + (shard.scale_off[2] - shard.data_off[2]);
+        T.rscales = (shard.rscale_off[2] >= shard.data_off[2])
+                        ? (const uint16_t*)(hit_base + (shard.rscale_off[2] - shard.data_off[2]))
+                        : nullptr;
+      } else {
+        for (uint32_t pl = 0u; pl < 3u; ++pl) {
+          ExpertTile& T = tiles[(size_t)pl * plane_stride + at];
+          T.data = hit_base + shard.data_off[pl];
+          T.fields = hit_base + shard.scale_off[pl];
+          T.rscales = (const uint16_t*)(hit_base + shard.rscale_off[pl]);
+        }
+      }
+      if (hit_counter) atomicAdd(hit_counter, 1u);
+    }
+  }
+}
+
+__global__ __launch_bounds__(1) void moe_dec_prestage_mark_done_kernel(
+    uint32_t* __restrict__ done_seq_dev, uint32_t seq) {
+  if (!threadIdx.x && !blockIdx.x) {
+#ifdef __HIP_DEVICE_COMPILE__
+    asm volatile("s_wait_storecnt 0x0" ::: "memory");
+#endif
+    __hip_atomic_store(done_seq_dev, seq, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_SYSTEM);
+  }
+}
+
+__global__ __launch_bounds__(256) void moe_sdma_build_batch_tiles_kernel(
+    SdmaBatchExps batch, const MoePoolPlanOut* __restrict__ d_plan, uint8_t* __restrict__ ring_buf,
+    uint32_t stride_al, ExpertShardLayout shard, const uint32_t* __restrict__ tok_base,
+    uint16_t* __restrict__ bg, uint16_t* __restrict__ bu, uint16_t* __restrict__ bydn,
+    uint32_t arena_ld, uint32_t wmax, uint32_t phase, uint32_t dn_slot_major_dim,
+    ExpertTile* __restrict__ out_tiles, uint32_t cap0, uint32_t cap1) {
+  __shared__ uint32_t s_cnt[kSdmaBatchMaxExp];
+  __shared__ uint32_t s_start[kSdmaBatchMaxExp];
+  __shared__ uint32_t s_bk0_off[kSdmaBatchMaxExp + 1u];
+  __shared__ uint32_t s_bk1_off[kSdmaBatchMaxExp + 1u];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t n_exp = batch.n_exp < kSdmaBatchMaxExp ? batch.n_exp : kSdmaBatchMaxExp;
+  const uint32_t pstride = cap0 + cap1;
+  const uint32_t eff_wmax = wmax ? wmax : kExpertWmmaTok;
+
+  if (tid < n_exp) {
+    const uint32_t e = batch.exps[tid];
+    const uint32_t c = (e < kActExperts) ? (uint32_t)d_plan->counts[e] : 0u;
+    const uint32_t st = (c > 0u) ? d_plan->start[e] : 0u;
+    s_cnt[tid] = c;
+    s_start[tid] = st;
+    uint32_t n0 = 0u, n1 = 0u;
+    if (c > 0u) {
+      const uint32_t q = c / eff_wmax;
+      const uint32_t r = c % eff_wmax;
+      if (eff_wmax > 32u) {
+        n0 = (r > 0u && r <= 32u) ? 1u : 0u;
+        n1 = q + ((r > 32u) ? 1u : 0u);
+      } else {
+        n0 = q + (r > 0u ? 1u : 0u);
+      }
+    }
+    s_bk0_off[tid] = n0;
+    s_bk1_off[tid] = n1;
+  }
+  aff::lds_barrier();
+
+  if (tid == 0u) {
+    uint32_t acc0 = 0u, acc1 = 0u;
+    for (uint32_t i = 0u; i < n_exp; ++i) {
+      const uint32_t c0 = s_bk0_off[i];
+      const uint32_t c1 = s_bk1_off[i];
+      s_bk0_off[i] = acc0;
+      s_bk1_off[i] = acc1;
+      acc0 += c0;
+      acc1 += c1;
+    }
+    s_bk0_off[n_exp] = acc0;
+    s_bk1_off[n_exp] = acc1;
+  }
+  aff::lds_barrier();
+
+  // 256 threads / 8 threads per expert covers all 32 experts concurrently.
+  const uint32_t i = tid >> 3;
+  const uint32_t sub = tid & 7u;
+  if (i < n_exp) {
+    const uint32_t c = s_cnt[i];
+    if (c > 0u) {
+      const uint32_t n_tiles_i = (c + eff_wmax - 1u) / eff_wmax;
+      const uint32_t st_col = s_start[i];
+      const uint32_t ld_val = arena_ld | ((c > eff_wmax) ? kExpertTileCachePooledBit : 0u);
+      uint8_t* const base = ring_buf + (size_t)i * stride_al;
+      for (uint32_t t = sub; t < n_tiles_i; t += 8u) {
+        const uint32_t lo = t * eff_wmax;
+        const uint32_t nt = (c - lo < eff_wmax) ? (c - lo) : eff_wmax;
+        const uint32_t col = st_col + lo;
+        uint32_t out_at = UINT32_MAX;
+        if (eff_wmax > 32u) {
+          if (nt <= 32u) {
+            const uint32_t s0 = s_bk0_off[i];
+            if (s0 < cap0) out_at = s0;
+          } else {
+            const uint32_t s1 = s_bk1_off[i] + t;
+            if (s1 < cap1) out_at = cap0 + s1;
+          }
+        } else {
+          const uint32_t s0 = s_bk0_off[i] + t;
+          if (s0 < cap0) out_at = s0;
+        }
+        if (out_at == UINT32_MAX) continue;
+        if (phase == 0u) {
+          ExpertTile& tg = out_tiles[out_at];
+          tg.data = base + shard.data_off[0];
+          tg.fields = base + shard.scale_off[0];
+          tg.rscales = (const uint16_t*)(base + shard.rscale_off[0]);
+          tg.tok = tok_base + col;
+          tg.y = bg + col;
+          tg.nt = nt;
+          tg.ld = ld_val;
+
+          ExpertTile& tu = out_tiles[(size_t)pstride + out_at];
+          tu.data = base + shard.data_off[1];
+          tu.fields = base + shard.scale_off[1];
+          tu.rscales = (const uint16_t*)(base + shard.rscale_off[1]);
+          tu.tok = tok_base + col;
+          tu.y = bu + col;
+          tu.nt = nt;
+          tu.ld = ld_val;
+        } else {
+          ExpertTile& td = out_tiles[(size_t)2u * pstride + out_at];
+          td.data = base;
+          td.fields = base + (shard.scale_off[2] - shard.data_off[2]);
+          td.rscales = (shard.rscale_off[2] >= shard.data_off[2])
+                           ? (const uint16_t*)(base + (shard.rscale_off[2] - shard.data_off[2]))
+                           : nullptr;
+          td.tok = tok_base + arena_ld + col;
+          td.y = dn_slot_major_dim ? (void*)(bydn + (size_t)col * dn_slot_major_dim)
+                                   : (void*)(bydn + col);
+          td.nt = nt;
+          td.ld = ld_val;
+        }
+      }
+    }
+  }
+
+  // Pad unused tail slots in both buckets so empty WMMA CTAs exit immediately.
+  const uint32_t tot0 = s_bk0_off[n_exp] < cap0 ? s_bk0_off[n_exp] : cap0;
+  const uint32_t tot1 = s_bk1_off[n_exp] < cap1 ? s_bk1_off[n_exp] : cap1;
+  for (uint32_t s = tot0 + tid; s < cap0; s += 256u) {
+    if (phase == 0u) {
+      out_tiles[s].nt = 0u;
+      out_tiles[(size_t)pstride + s].nt = 0u;
+    } else {
+      out_tiles[(size_t)2u * pstride + s].nt = 0u;
+    }
+  }
+  for (uint32_t s = tot1 + tid; s < cap1; s += 256u) {
+    if (phase == 0u) {
+      out_tiles[cap0 + s].nt = 0u;
+      out_tiles[(size_t)pstride + cap0 + s].nt = 0u;
+    } else {
+      out_tiles[(size_t)2u * pstride + cap0 + s].nt = 0u;
+    }
+  }
+}
+} // namespace
+
+void moe_patch_pooled_ptrs_hip(ExpertTile* tiles, uint32_t plane_stride, uint32_t group4_off,
+                               uint32_t group4_cap, const uint32_t* counts,
+                               const uint16_t* tile_exp, ExpertShardLayout shard,
+                               const uint32_t* ring_tags, uint8_t* const* ring_ptrs,
+                               uint32_t n_slots, uint32_t seq, uint32_t layer,
+                               uint32_t* hit_counter, void* stream, bool down_only) {
+  if (!tiles || !counts || !tile_exp || !ring_tags || !ring_ptrs || !n_slots || !group4_cap) return;
+  hipLaunchKernelGGL(moe_patch_pooled_ptrs_kernel, dim3(1), dim3(64), 0, (hipStream_t)stream,
+                     tiles, plane_stride, group4_off, group4_cap, counts, tile_exp, shard,
+                     ring_tags, ring_ptrs, n_slots, seq, layer, hit_counter, down_only);
+  AFF_HIP_LAUNCH_CHECK();
+}
+
+void moe_dec_prestage_mark_done_hip(uint32_t* done_seq_dev, uint32_t seq, void* stream) {
+  if (!done_seq_dev) return;
+  hipLaunchKernelGGL(moe_dec_prestage_mark_done_kernel, dim3(1), dim3(1), 0, (hipStream_t)stream,
+                     done_seq_dev, seq);
+  AFF_HIP_LAUNCH_CHECK();
+}
+
+void moe_sdma_build_batch_tiles_hip(
+    SdmaBatchExps batch, const MoePoolPlanOut* d_plan, uint8_t* ring_buf, uint32_t stride_al,
+    ExpertShardLayout shard, const uint32_t* tok_base, uint16_t* bg, uint16_t* bu,
+    uint16_t* bydn, uint32_t arena_ld, uint32_t wmax, uint32_t phase,
+    uint32_t dn_slot_major_dim, ExpertTile* out_tiles, uint32_t cap0, uint32_t cap1,
+    void* stream) {
+  if (!d_plan || !ring_buf || !out_tiles || (cap0 + cap1) == 0u) return;
+  hipLaunchKernelGGL(moe_sdma_build_batch_tiles_kernel, dim3(1), dim3(256), 0, (hipStream_t)stream,
+                     batch, d_plan, ring_buf, stride_al, shard, tok_base, bg, bu, bydn, arena_ld,
+                     wmax, phase, dn_slot_major_dim, out_tiles, cap0, cap1);
   AFF_HIP_LAUNCH_CHECK();
 }
 

@@ -24,6 +24,18 @@ fn dspark_preload_enabled() -> bool {
     *ON.get_or_init(|| env_bool_default_off("AFF_DSPARK_PRELOAD"))
 }
 
+fn dspark_q_e4m3_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        env_bool_default_on("AFF_DSPARK_Q_E4M3") && env_bool_default_on("AFF_DRAFT_FLASH")
+    })
+}
+
+fn dspark_hip_graph_v2_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_DSPARK_HIP_GRAPH_V2"))
+}
+
 fn draft_conf_stop_enabled_str(raw: Option<&str>) -> bool {
     let Some(s) = raw.map(str::trim) else {
         return false;
@@ -296,85 +308,99 @@ impl Model {
         ensure_vec_len(&mut sc.draft_swb, bks);
         ensure_vec_len(&mut sc.draft_handled, bks);
 
+        let allow_q_e4m3 = dspark_q_e4m3_enabled();
+        let full_stage_v2 = dspark_hip_graph_v2_enabled()
+            && self.cfg.sliding > 0
+            && p_pos >= self.cfg.sliding;
+
         for st in 0..ns {
             let w = &d.stage[st as usize];
             let layer = self.cfg.n_layer + st;
             let rd = rope_derive(&w.rope, rot);
 
-            if !unsafe {
-                self.bops.hc_pre.unwrap()(
-                    self.bops.ctx,
-                    w.hc_attn_fn.gpu,
-                    w.hc_attn_scale_gpu,
-                    w.hc_attn_base_gpu,
-                    w.attn_norm_gpu,
-                    e,
-                    hc,
-                    self.cfg.hc_sinkhorn_iters,
-                    self.cfg.hc_eps,
-                    self.cfg.rms_eps,
-                    ptr::null_mut(),
-                )
-            } {
-                return false;
-            }
-            if !unsafe {
-                self.bops.attn_qkv.unwrap()(
-                    self.bops.ctx,
-                    w.wq_a.gpu,
-                    w.wq_b.gpu,
-                    w.q_norm_gpu,
-                    w.wkv.gpu,
-                    w.kv_norm_gpu,
-                    e as u64,
-                    qr as u64,
-                    nh,
-                    w_qk,
-                    rot,
-                    rd,
-                    self.cfg.rms_eps,
-                    ptr::null_mut(),
-                    false,
-                )
-            } {
-                return false;
-            }
-            if !unsafe { self.bops.kv_commit.unwrap()(self.bops.ctx, layer, 0, b_sz, p_pos, w_qk, rot) } {
-                return false;
-            }
-            if !unsafe { self.bops.draft_attend.unwrap()(self.bops.ctx, layer, b_sz, p_pos, win_lo, kq) } {
-                return false;
-            }
-            if !unsafe {
-                self.bops.attn_out.unwrap()(
-                    self.bops.ctx,
-                    w.wo_a.gpu,
-                    w.wo_b.gpu,
-                    nh,
-                    w_qk,
-                    rot,
-                    rd,
-                    8,
-                    or as u64,
-                    e as u64,
-                )
-            } {
-                return false;
-            }
-            if let Some(br) = self.bops.block_reduce {
-                if !unsafe { br(self.bops.ctx, e) } {
+            let run_stage_attn = |pt: &mut PhaseTimer| -> bool {
+                if !unsafe {
+                    self.bops.hc_pre.unwrap()(
+                        self.bops.ctx,
+                        w.hc_attn_fn.gpu,
+                        w.hc_attn_scale_gpu,
+                        w.hc_attn_base_gpu,
+                        w.attn_norm_gpu,
+                        e,
+                        hc,
+                        self.cfg.hc_sinkhorn_iters,
+                        self.cfg.hc_eps,
+                        self.cfg.rms_eps,
+                        ptr::null_mut(),
+                    )
+                } {
                     return false;
                 }
-            }
-            if let Some(ph) = self.bops.prefetch_hint {
-                unsafe { ph(self.bops.ctx, w.shexp_gate.gpu, w.shexp_up.gpu) };
-            }
-            if !unsafe { self.bops.hc_post.unwrap()(self.bops.ctx, w.hc_attn_fn.is_present(), e, hc) } {
-                return false;
-            }
-            if prof_on {
-                pt.record(&mut self.prof.lock().draft_attn);
-            }
+                if !unsafe {
+                    self.bops.attn_qkv.unwrap()(
+                        self.bops.ctx,
+                        w.wq_a.gpu,
+                        w.wq_b.gpu,
+                        w.q_norm_gpu,
+                        w.wkv.gpu,
+                        w.kv_norm_gpu,
+                        e as u64,
+                        qr as u64,
+                        nh,
+                        w_qk,
+                        rot,
+                        rd,
+                        self.cfg.rms_eps,
+                        ptr::null_mut(),
+                        allow_q_e4m3,
+                    )
+                } {
+                    return false;
+                }
+                if !unsafe {
+                    self.bops.kv_commit.unwrap()(self.bops.ctx, layer, 0, b_sz, p_pos, w_qk, rot)
+                } {
+                    return false;
+                }
+                if !unsafe {
+                    self.bops.draft_attend.unwrap()(self.bops.ctx, layer, b_sz, p_pos, win_lo, kq)
+                } {
+                    return false;
+                }
+                if !unsafe {
+                    self.bops.attn_out.unwrap()(
+                        self.bops.ctx,
+                        w.wo_a.gpu,
+                        w.wo_b.gpu,
+                        nh,
+                        w_qk,
+                        rot,
+                        rd,
+                        8,
+                        or as u64,
+                        e as u64,
+                    )
+                } {
+                    return false;
+                }
+                if let Some(br) = self.bops.block_reduce {
+                    if !unsafe { br(self.bops.ctx, e) } {
+                        return false;
+                    }
+                }
+                if let Some(ph) = self.bops.prefetch_hint {
+                    unsafe { ph(self.bops.ctx, w.shexp_gate.gpu, w.shexp_up.gpu) };
+                }
+                if !unsafe {
+                    self.bops.hc_post.unwrap()(self.bops.ctx, w.hc_attn_fn.is_present(), e, hc)
+                } {
+                    return false;
+                }
+                if prof_on {
+                    pt.record(&mut self.prof.lock().draft_attn);
+                }
+                true
+            };
 
             let with_collapse = st + 1 == ns;
             let run_stage_ffn = |sc: &mut crate::model::ModelScratch, pt: &mut PhaseTimer| -> bool {
@@ -564,29 +590,56 @@ impl Model {
             let graph_hook = dev_plan_here
                 && self.bops.draft_graph_begin.is_some()
                 && self.bops.draft_graph_end.is_some();
-            if graph_hook {
+            if graph_hook && full_stage_v2 {
+                let full_st = st | 0x2000;
                 if !unsafe {
-                    self.bops.draft_graph_begin.unwrap()(self.bops.ctx, b_sz, st, with_collapse)
+                    self.bops.draft_graph_begin.unwrap()(self.bops.ctx, b_sz, full_st, with_collapse)
                 } {
-                    let body_ok = run_stage_ffn(&mut sc, &mut pt);
+                    let body_ok = run_stage_attn(&mut pt) && run_stage_ffn(&mut sc, &mut pt);
                     if !unsafe {
                         self.bops.draft_graph_end.unwrap()(
                             self.bops.ctx,
                             b_sz,
-                            st,
+                            full_st,
                             with_collapse,
                             body_ok,
                         )
                     } {
-                        if !run_stage_ffn(&mut sc, &mut pt) {
+                        if !(run_stage_attn(&mut pt) && run_stage_ffn(&mut sc, &mut pt)) {
                             return false;
                         }
                     } else if !body_ok {
                         return false;
                     }
                 }
-            } else if !run_stage_ffn(&mut sc, &mut pt) {
-                return false;
+            } else {
+                if !run_stage_attn(&mut pt) {
+                    return false;
+                }
+                if graph_hook {
+                    if !unsafe {
+                        self.bops.draft_graph_begin.unwrap()(self.bops.ctx, b_sz, st, with_collapse)
+                    } {
+                        let body_ok = run_stage_ffn(&mut sc, &mut pt);
+                        if !unsafe {
+                            self.bops.draft_graph_end.unwrap()(
+                                self.bops.ctx,
+                                b_sz,
+                                st,
+                                with_collapse,
+                                body_ok,
+                            )
+                        } {
+                            if !run_stage_ffn(&mut sc, &mut pt) {
+                                return false;
+                            }
+                        } else if !body_ok {
+                            return false;
+                        }
+                    }
+                } else if !run_stage_ffn(&mut sc, &mut pt) {
+                    return false;
+                }
             }
         }
 

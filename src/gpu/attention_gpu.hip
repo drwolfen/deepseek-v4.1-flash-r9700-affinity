@@ -708,17 +708,26 @@ __device__ __forceinline__ uint32_t kv_lds_swz(uint32_t tk, uint32_t d) {
   return d ^ swz;
 }
 
+// 2-op IEEE-754 power-of-2 bit-ceil for positive normal F32 values (exact match to exp2f(ceilf(log2f(x)))).
+__device__ __forceinline__ float kv_pow2_ceil_pos(float x) {
+  const uint32_t u = __float_as_uint(x);
+  return __uint_as_float((u + 0x007FFFFFu) & 0xFF800000u);
+}
+
 // Coalesced KV norm+rope+FP8R commit for width=512, n_rot=64: 16 tokens per WG read dim-major
 // kv in contiguous 64-byte chunks along the token axis, then each wave owns one token in registers
-// with bit-identical 64-bucket RMS sum, DPP RoPE/QAT, and coalesced 32-byte slot writes.
+// with bit-identical 64-bucket RMS sum, DPP RoPE/QAT, and coalesced 32-byte/128-byte slot writes.
+template <bool FAST>
 __global__ __launch_bounds__(256) void kv_norm_commit_fp8r_coalesced_kernel(
     const float* __restrict__ kv, uint32_t nb, uint32_t b0, uint32_t n, uint8_t* __restrict__ raw,
-    uint64_t rb, uint32_t pos0, uint32_t ring, KvNorm nrm) {
+    uint64_t rb, uint32_t pos0, uint32_t ring, KvNorm nrm,
+    const uint32_t* __restrict__ pos_dev = nullptr) {
   __shared__ float s_buf[16][512];
   const uint32_t t0 = blockIdx.x * 16u;
   const uint32_t tid = threadIdx.x;
   const uint32_t tk_ld = tid & 15u, d0 = tid >> 4;
   const bool tok_live = (t0 + tk_ld) < n;
+  const uint32_t eff_pos0 = pos_dev ? *pos_dev : pos0;
 #pragma unroll
   for (uint32_t step = 0u; step < 32u; ++step) {
     const uint32_t d = step * 16u + d0;
@@ -756,10 +765,10 @@ __global__ __launch_bounds__(256) void kv_norm_commit_fp8r_coalesced_kernel(
       const float p7 = dpp_xor_lane<1u>(v[7]);
       const float p15 = dpp_xor_lane<1u>(v[15]);
       float c0, sn0, c1, sn1;
-      rope_cs(lane >> 1, pos0 + t0 + tk, nrm.freq_scale, nrm.theta_scale, nrm.ext_factor,
+      rope_cs(lane >> 1, eff_pos0 + t0 + tk, nrm.freq_scale, nrm.theta_scale, nrm.ext_factor,
               nrm.lo, nrm.hi, 1.0f, &c0, &sn0);
-      rope_cs(16u + (lane >> 1), pos0 + t0 + tk, nrm.freq_scale, nrm.theta_scale, nrm.ext_factor,
-              nrm.lo, nrm.hi, 1.0f, &c1, &sn1);
+      rope_cs(16u + (lane >> 1), eff_pos0 + t0 + tk, nrm.freq_scale, nrm.theta_scale,
+              nrm.ext_factor, nrm.lo, nrm.hi, 1.0f, &c1, &sn1);
       v[7]  = (lane & 1u) ? (p7  * sn0 + v[7]  * c0) : (v[7]  * c0 - p7  * sn0);
       v[15] = (lane & 1u) ? (p15 * sn1 + v[15] * c1) : (v[15] * c1 - p15 * sn1);
     }
@@ -767,9 +776,24 @@ __global__ __launch_bounds__(256) void kv_norm_commit_fp8r_coalesced_kernel(
     for (int m = 0; m < 7; ++m) {
       float amax = fmaxf(fabsf(v[m]), fabsf(v[8 + m]));
       amax = wave_reduce_max_dpp(amax);
-      const float qsc = exp2f(ceilf(log2f(fmaxf(amax, 1e-4f) / 448.0f)));
-      v[m]     = e4m3_decode(e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[m]     / qsc)))) * qsc;
-      v[8 + m] = e4m3_decode(e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[8 + m] / qsc)))) * qsc;
+      if constexpr (FAST) {
+        const float qsc = kv_pow2_ceil_pos(fmaxf(amax, 1e-4f) / 448.0f);
+        const float inv_qsc = 1.0f / qsc;
+        const float c0 = fminf(448.0f, fmaxf(-448.0f, v[m] * inv_qsc));
+        const float c1 = fminf(448.0f, fmaxf(-448.0f, v[8 + m] * inv_qsc));
+#if __has_builtin(__builtin_amdgcn_cvt_pk_fp8_f32)
+        const uint32_t pk = (uint32_t)__builtin_amdgcn_cvt_pk_fp8_f32(c0, c1, 0, false);
+#else
+        const uint32_t pk = (uint32_t)e4m3_enc_sw(c0) | ((uint32_t)e4m3_enc_sw(c1) << 8);
+#endif
+        const aff_f32x2 dq = e4m3_decode_pk<false>(pk);
+        v[m]     = dq.x * qsc;
+        v[8 + m] = dq.y * qsc;
+      } else {
+        const float qsc = exp2f(ceilf(log2f(fmaxf(amax, 1e-4f) / 448.0f)));
+        v[m]     = e4m3_decode(e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[m]     / qsc)))) * qsc;
+        v[8 + m] = e4m3_decode(e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[8 + m] / qsc)))) * qsc;
+      }
     }
     float lmax = 0.0f;
 #pragma unroll
@@ -778,14 +802,50 @@ __global__ __launch_bounds__(256) void kv_norm_commit_fp8r_coalesced_kernel(
       lmax = fmaxf(lmax, fabsf(v[j]));
     }
     const float rmax = wave_reduce_max_dpp(lmax);
-    const float sc = exp2f(ceilf(log2f(fmaxf(rmax, 1e-4f) / 448.0f)));
+    const float sc = FAST ? kv_pow2_ceil_pos(fmaxf(rmax, 1e-4f) / 448.0f)
+                          : exp2f(ceilf(log2f(fmaxf(rmax, 1e-4f) / 448.0f)));
     if (t0 + tk < n) {
-      uint8_t* const slot = raw + (size_t)((pos0 + t0 + tk) % ring) * rb;
+      uint8_t* const slot = raw + (size_t)((eff_pos0 + t0 + tk) % ring) * rb;
       if (lane == 0u) *(float*)(slot + 512u) = sc;
+      if constexpr (FAST) {
+        const float inv_sc = 1.0f / sc;
+        uint32_t* const slot_u32 = reinterpret_cast<uint32_t*>(slot);
+        const uint32_t seg = lane >> 3;
+        const uint32_t base_l = (lane & 7u) * 4u;
+        const uint32_t shift = seg * 8u;
 #pragma unroll
-      for (int m = 0; m < 8; ++m) {
-        slot[lane + (uint32_t)m * 64u]       = e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[m]     / sc)));
-        slot[lane + 32u + (uint32_t)m * 64u] = e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[8 + m] / sc)));
+        for (uint32_t g = 0u; g < 4u; ++g) {
+          const uint32_t m0 = g * 2u;
+          const uint32_t m1 = m0 + 1u;
+          const float a0 = fminf(448.0f, fmaxf(-448.0f, v[m0] * inv_sc));
+          const float a1 = fminf(448.0f, fmaxf(-448.0f, v[8u + m0] * inv_sc));
+          const float a2 = fminf(448.0f, fmaxf(-448.0f, v[m1] * inv_sc));
+          const float a3 = fminf(448.0f, fmaxf(-448.0f, v[8u + m1] * inv_sc));
+#if __has_builtin(__builtin_amdgcn_cvt_pk_fp8_f32)
+          int pk_i = 0;
+          pk_i = __builtin_amdgcn_cvt_pk_fp8_f32(a0, a1, pk_i, false);
+          pk_i = __builtin_amdgcn_cvt_pk_fp8_f32(a2, a3, pk_i, true);
+          const uint32_t pk = (uint32_t)pk_i;
+#else
+          const uint32_t pk = (uint32_t)e4m3_enc_sw(a0) | ((uint32_t)e4m3_enc_sw(a1) << 8) |
+                              ((uint32_t)e4m3_enc_sw(a2) << 16) | ((uint32_t)e4m3_enc_sw(a3) << 24);
+#endif
+          const uint32_t p0 = (uint32_t)__shfl((int)pk, (int)(base_l + 0u), 32);
+          const uint32_t p1 = (uint32_t)__shfl((int)pk, (int)(base_l + 1u), 32);
+          const uint32_t p2 = (uint32_t)__shfl((int)pk, (int)(base_l + 2u), 32);
+          const uint32_t p3 = (uint32_t)__shfl((int)pk, (int)(base_l + 3u), 32);
+          const uint32_t word = ((p0 >> shift) & 0xFFu) |
+                                (((p1 >> shift) & 0xFFu) << 8) |
+                                (((p2 >> shift) & 0xFFu) << 16) |
+                                (((p3 >> shift) & 0xFFu) << 24);
+          slot_u32[g * 32u + lane] = word;
+        }
+      } else {
+#pragma unroll
+        for (int m = 0; m < 8; ++m) {
+          slot[lane + (uint32_t)m * 64u]       = e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[m]     / sc)));
+          slot[lane + 32u + (uint32_t)m * 64u] = e4m3_enc(fminf(448.0f, fmaxf(-448.0f, v[8 + m] / sc)));
+        }
       }
     }
   }
@@ -847,9 +907,18 @@ bool kv_norm_commit_batch_hip(KvDtype d, const float* latent, const float* nw, f
     const char* const coal_env = std::getenv("AFF_KV_COMMIT_COALESCED");
     return !(coal_env && *coal_env && std::strcmp(coal_env, "0") == 0);
   }());
+  const bool use_fast = AFF_CACHED_ENV_BOOL(kv_commit_fast, []() {
+    const char* const fast_env = std::getenv("AFF_KV_COMMIT_FAST");
+    return !(fast_env && *fast_env && std::strcmp(fast_env, "0") == 0);
+  }());
   if (use_coal && d == KvDtype::FP8R && width == 512u && n_rot == 64u && n >= 1u && nb > 1u) {
-    hipLaunchKernelGGL(kv_norm_commit_fp8r_coalesced_kernel, dim3((n + 15u) / 16u), dim3(256), 0,
-                       st, latent, nb, b0, n, raw, rb, pos0, ring, nrm);
+    if (use_fast) {
+      hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true>), dim3((n + 15u) / 16u),
+                         dim3(256), 0, st, latent, nb, b0, n, raw, rb, pos0, ring, nrm, nullptr);
+    } else {
+      hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<false>), dim3((n + 15u) / 16u),
+                         dim3(256), 0, st, latent, nb, b0, n, raw, rb, pos0, ring, nrm, nullptr);
+    }
     AFF_HIP_CHECK(hipGetLastError());
     return true;
   }
@@ -866,6 +935,32 @@ bool kv_norm_commit_batch_hip(KvDtype d, const float* latent, const float* nw, f
     case KvDtype::FP8R:
       hipLaunchKernelGGL((kv_commit_batch_kernel<4, true>), g, b, lds, st, latent, nb, b0, raw, rb,
                          pos0, ring, width, nope, nrm); break;
+  }
+  AFF_HIP_CHECK(hipGetLastError());
+  return true;
+}
+
+bool kv_norm_commit_batch_dynpos_hip(KvDtype d, const float* latent, const float* nw, float eps,
+                                     uint32_t nb, uint32_t b0, uint32_t n, uint8_t* raw,
+                                     const uint32_t* pos_dev, uint32_t ring, uint32_t width,
+                                     uint32_t n_rot, float freq_scale, float theta_scale,
+                                     float ext_factor, float lo, float hi, void* stream) {
+  if (!n || !nb || !pos_dev || d != KvDtype::FP8R || width != 512u || n_rot != 64u || nb <= 1u) {
+    return false;
+  }
+  const uint64_t rb = kv_row_bytes(d, width, n_rot);
+  const KvNorm nrm{nw, eps, n_rot, 0u, freq_scale, theta_scale, ext_factor, lo, hi};
+  const bool use_fast = AFF_CACHED_ENV_BOOL(kv_commit_fast, []() {
+    const char* const fast_env = std::getenv("AFF_KV_COMMIT_FAST");
+    return !(fast_env && *fast_env && std::strcmp(fast_env, "0") == 0);
+  }());
+  hipStream_t st = (hipStream_t)stream;
+  if (use_fast) {
+    hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true>), dim3((n + 15u) / 16u),
+                       dim3(256), 0, st, latent, nb, b0, n, raw, rb, 0u, ring, nrm, pos_dev);
+  } else {
+    hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<false>), dim3((n + 15u) / 16u),
+                       dim3(256), 0, st, latent, nb, b0, n, raw, rb, 0u, ring, nrm, pos_dev);
   }
   AFF_HIP_CHECK(hipGetLastError());
   return true;

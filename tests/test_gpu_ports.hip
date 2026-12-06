@@ -3204,6 +3204,971 @@ int main() {
     }
   }
 
+  // 32. v6.10.0 A3: AFF_BONUS_EP_FULL parity (Card-0 full 2-shard expert == TP=2 split expert)
+  //     Verifies BOTH decode single-pass (ep_mode=0) AND prefill 2-pass (ep_mode=1 + ep_mode=2).
+  {
+    const uint32_t hidden = 512u, inter_full = 1024u, inter = 512u;
+    const uint32_t n_expert = 16u, k = 4u, layer = 0u;
+    AffLayerDesc L{};
+    L.layer = layer;
+    L.n_experts = n_expert;
+    L.stride = compute_expert_layout({hidden, inter_full, AFF_MXFP4, AFF_MXFP4, AFF_MXFP4},
+                                     L.gate, L.up, L.down);
+    ExpertShardLayout S{};
+    assert(expert_shard_layout(L, 2u, &S));
+
+    // Synthesize 16 deterministic non-zero MXFP4 experts and split into TP=2 shards.
+    std::vector<uint8_t> h_s0((size_t)n_expert * S.stride);
+    std::vector<uint8_t> h_s1((size_t)n_expert * S.stride);
+    std::vector<uint8_t> h_ep((size_t)n_expert * 2u * S.stride);
+    std::vector<uint8_t> whole(L.stride), scratch;
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      std::memset(whole.data(), 0, L.stride);
+      auto fill_mat = [&](const AffMatrixDesc& m, uint32_t salt) {
+        for (size_t i = 0; i < m.data_size; ++i) {
+          const uint8_t lo = (uint8_t)(1u + ((i * 7u + e * 13u + salt) % 6u));
+          const uint8_t hi = (uint8_t)(1u + ((i * 11u + e * 5u + salt + 3u) % 6u));
+          whole[m.data_off + i] = (uint8_t)((hi << 4) | lo);
+        }
+        for (size_t i = 0; i < m.scale_size; ++i) {
+          whole[m.scale_off + i] = (uint8_t)(124u + ((i + e + salt) % 4u));
+        }
+      };
+      fill_mat(L.gate, 1u);
+      fill_mat(L.up, 2u);
+      fill_mat(L.down, 3u);
+      expert_transpose_planes_host(whole.data(), L, scratch, 2u);
+      expert_shard_host(whole.data(), L, S, 2u, 0u, h_s0.data() + (size_t)e * S.stride);
+      expert_shard_host(whole.data(), L, S, 2u, 1u, h_s1.data() + (size_t)e * S.stride);
+      std::memcpy(h_ep.data() + (size_t)e * 2u * S.stride,
+                  h_s0.data() + (size_t)e * S.stride, S.stride);
+      std::memcpy(h_ep.data() + ((size_t)e * 2u + 1u) * S.stride,
+                  h_s1.data() + (size_t)e * S.stride, S.stride);
+    }
+
+    uint8_t *d_s0 = nullptr, *d_s1 = nullptr, *d_ep = nullptr;
+    assert(hipMalloc(&d_s0, h_s0.size()) == hipSuccess);
+    assert(hipMalloc(&d_s1, h_s1.size()) == hipSuccess);
+    assert(hipMalloc(&d_ep, h_ep.size()) == hipSuccess);
+    assert(hipMemcpy(d_s0, h_s0.data(), h_s0.size(), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_s1, h_s1.data(), h_s1.size(), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_ep, h_ep.data(), h_ep.size(), hipMemcpyHostToDevice) == hipSuccess);
+
+    auto is_ep_exp = [](uint32_t e) { return e == 2u || e == 5u || e == 9u || e == 13u; };
+    std::vector<uint64_t> plc_ref0(n_expert), plc_ref1(n_expert),
+                          plc_ep0(n_expert), plc_ep1(n_expert);
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      plc_ref0[e] = (uint64_t)(uintptr_t)(d_s0 + (size_t)e * S.stride) | kPlcResidentBit;
+      plc_ref1[e] = (uint64_t)(uintptr_t)(d_s1 + (size_t)e * S.stride) | kPlcResidentBit;
+      if (is_ep_exp(e)) {
+        plc_ep0[e] = (uint64_t)(uintptr_t)(d_ep + (size_t)e * 2u * S.stride) |
+                     kPlcResidentBit | kPlcEpFullBit;
+        plc_ep1[e] = kPlcSkipPeerBit;
+      } else {
+        plc_ep0[e] = plc_ref0[e];
+        plc_ep1[e] = plc_ref1[e];
+      }
+    }
+    uint64_t *d_plc_ref0 = nullptr, *d_plc_ref1 = nullptr,
+             *d_plc_ep0 = nullptr, *d_plc_ep1 = nullptr;
+    assert(hipMalloc(&d_plc_ref0, n_expert * 8u) == hipSuccess);
+    assert(hipMalloc(&d_plc_ref1, n_expert * 8u) == hipSuccess);
+    assert(hipMalloc(&d_plc_ep0, n_expert * 8u) == hipSuccess);
+    assert(hipMalloc(&d_plc_ep1, n_expert * 8u) == hipSuccess);
+    assert(hipMemcpy(d_plc_ref0, plc_ref0.data(), n_expert * 8u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_plc_ref1, plc_ref1.data(), n_expert * 8u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_plc_ep0, plc_ep0.data(), n_expert * 8u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_plc_ep1, plc_ep1.data(), n_expert * 8u, hipMemcpyHostToDevice) == hipSuccess);
+
+    auto run_ep_case = [&](uint32_t nb_tok, bool all_ep_only, bool two_pass) {
+      const uint32_t total = nb_tok * k;
+      const uint32_t ep_ld = two_pass ? total : (2u * total);
+      std::vector<uint32_t> h_sel(total);
+      std::vector<float> h_wt(total);
+      const uint32_t ep_list[4] = {2u, 5u, 9u, 13u};
+      for (uint32_t t = 0u; t < nb_tok; ++t) {
+        for (uint32_t j = 0u; j < k; ++j) {
+          h_sel[(size_t)t * k + j] = all_ep_only ? ep_list[j] : ((t * 3u + j * 4u + 1u) % n_expert);
+          h_wt[(size_t)t * k + j] = 0.25f + 0.05f * (float)j;
+        }
+      }
+      std::vector<float> h_x((size_t)hidden * nb_tok);
+      for (size_t i = 0; i < h_x.size(); ++i)
+        h_x[i] = 0.35f * std::sin((float)i * 0.07f);
+
+      float *d_x = nullptr, *d_wt = nullptr, *d_wout = nullptr, *d_qs = nullptr, *d_bas = nullptr;
+      uint8_t *d_q8 = nullptr, *d_ba8 = nullptr;
+      uint16_t *d_bg = nullptr, *d_bu = nullptr, *d_bydn = nullptr;
+      uint32_t *d_sel = nullptr, *d_tok = nullptr, *d_ord = nullptr, *d_run = nullptr,
+               *d_scol = nullptr, *d_cnt = nullptr;
+      ExpertTile* d_tiles = nullptr;
+      MoePlanStatus* d_st = nullptr;
+      const uint32_t cap = moe_plan_tile_cap(nb_tok, k, n_expert) + n_expert;
+      assert(hipMalloc(&d_x, h_x.size() * 4u) == hipSuccess);
+      assert(hipMalloc(&d_q8, (size_t)nb_tok * hidden) == hipSuccess);
+      assert(hipMalloc(&d_qs, (size_t)nb_tok * (hidden / 128u) * 4u) == hipSuccess);
+      assert(hipMalloc(&d_sel, total * 4u) == hipSuccess);
+      assert(hipMalloc(&d_wt, total * 4u) == hipSuccess);
+      assert(hipMalloc(&d_tok, 2u * ep_ld * 4u) == hipSuccess);
+      assert(hipMalloc(&d_wout, ep_ld * 4u) == hipSuccess);
+      assert(hipMalloc(&d_ord, ep_ld * 4u) == hipSuccess);
+      assert(hipMalloc(&d_run, (nb_tok + 1u) * 4u) == hipSuccess);
+      assert(hipMalloc(&d_scol, total * 4u) == hipSuccess);
+      assert(hipMalloc(&d_tiles, 3u * 8u * cap * sizeof(ExpertTile)) == hipSuccess);
+      assert(hipMalloc(&d_cnt, 8u * 4u) == hipSuccess);
+      assert(hipMalloc(&d_st, sizeof(MoePlanStatus)) == hipSuccess);
+      assert(hipMalloc(&d_bg, (size_t)inter * ep_ld * 2u) == hipSuccess);
+      assert(hipMalloc(&d_bu, (size_t)inter * ep_ld * 2u) == hipSuccess);
+      assert(hipMalloc(&d_ba8, (size_t)ep_ld * inter) == hipSuccess);
+      assert(hipMalloc(&d_bas, (size_t)ep_ld * (inter / 128u) * 4u) == hipSuccess);
+      assert(hipMalloc(&d_bydn, (size_t)hidden * ep_ld * 2u) == hipSuccess);
+      assert(hipMemcpy(d_x, h_x.data(), h_x.size() * 4u, hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_sel, h_sel.data(), total * 4u, hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_wt, h_wt.data(), total * 4u, hipMemcpyHostToDevice) == hipSuccess);
+      batch_quant_fp8_hip(d_x, d_q8, d_qs, hidden, nb_tok, 0, nullptr);
+
+      auto run_one = [&](const uint64_t* d_plc, uint8_t ep_mode, bool has_ep, uint32_t ld,
+                         float* d_blk, MoePlanStatus* st_out) {
+        assert(hipMemset(d_st, 0, sizeof(MoePlanStatus)) == hipSuccess);
+        MoePlanArgs A;
+        A.sel = d_sel; A.wt = d_wt; A.plc = d_plc;
+        A.layer = layer; A.nb_tok = nb_tok; A.k = k; A.n_expert = n_expert;
+        A.tok = d_tok; A.wt_out = d_wout; A.ord = d_ord; A.run = d_run; A.slot_col = d_scol;
+        A.tiles = d_tiles; A.counts = d_cnt; A.status = d_st;
+        A.shard = S; A.bg = d_bg; A.bu = d_bu; A.bydn = d_bydn;
+        A.tile_cap = cap; A.arena_ld = ld; A.ep_mode = ep_mode; A.has_ep_full = has_ep;
+        assert(moe_plan_hip(A, nullptr));
+        const uint32_t last_b = moe_plan_last_group(nb_tok);
+        for (uint32_t b = 0u; b <= last_b; ++b) {
+          expert_gemm_wmma_hip(d_tiles + b * cap, cap, moe_plan_group_max_nt(b), d_q8, d_qs,
+                               nullptr, inter, hidden, 1.0f, nullptr, true, false,
+                               d_tiles + 8u * cap + b * cap, AFF_MXFP4);
+        }
+        moe_swiglu_quant_split_hip(d_bg, d_bu, d_wout, d_ba8, d_bas, inter, d_st, 2u, 7.0f,
+                                   nullptr, ld, /*allow_hadamard=*/false);
+        for (uint32_t b = 0u; b <= last_b; ++b) {
+          expert_gemm_wmma_hip(d_tiles + 16u * cap + b * cap, cap, moe_plan_group_max_nt(b),
+                               d_ba8, d_bas, nullptr, hidden, inter, 1.0f, nullptr, true, false,
+                               nullptr, AFF_MXFP4);
+        }
+        expert_scatter_slots_hip(d_bydn, d_blk, d_ord, d_run, hidden, nb_tok, nb_tok, ld, nullptr);
+        assert(hipDeviceSynchronize() == hipSuccess);
+        if (st_out) assert(hipMemcpy(st_out, d_st, sizeof(MoePlanStatus), hipMemcpyDeviceToHost) == hipSuccess);
+      };
+
+      float *d_b0_ref = nullptr, *d_b1_ref = nullptr, *d_b0_ep = nullptr, *d_b1_ep = nullptr;
+      const size_t blk_bytes = (size_t)hidden * nb_tok * sizeof(float);
+      assert(hipMalloc(&d_b0_ref, blk_bytes) == hipSuccess);
+      assert(hipMalloc(&d_b1_ref, blk_bytes) == hipSuccess);
+      assert(hipMalloc(&d_b0_ep, blk_bytes) == hipSuccess);
+      assert(hipMalloc(&d_b1_ep, blk_bytes) == hipSuccess);
+      assert(hipMemset(d_b0_ref, 0, blk_bytes) == hipSuccess);
+      assert(hipMemset(d_b1_ref, 0, blk_bytes) == hipSuccess);
+      assert(hipMemset(d_b0_ep, 0, blk_bytes) == hipSuccess);
+      assert(hipMemset(d_b1_ep, 0, blk_bytes) == hipSuccess);
+
+      MoePlanStatus st_ref0{}, st_ref1{}, st_ep0{}, st_ep1{};
+      run_one(d_plc_ref0, 0u, false, total, d_b0_ref, &st_ref0);
+      run_one(d_plc_ref1, 0u, false, total, d_b1_ref, &st_ref1);
+      assert(st_ref0.bad == 0u && st_ref0.over == 0u && st_ref0.taken == total);
+      assert(st_ref1.bad == 0u && st_ref1.over == 0u && st_ref1.taken == total);
+
+      if (!two_pass) {
+        run_one(d_plc_ep0, 0u, true, ep_ld, d_b0_ep, &st_ep0);
+        run_one(d_plc_ep1, 0u, false, total, d_b1_ep, &st_ep1);
+      } else {
+        run_one(d_plc_ep0, 1u, true, total, d_b0_ep, &st_ep0);
+        run_one(d_plc_ep0, 2u, true, total, d_b0_ep, &st_ep0);
+        run_one(d_plc_ep1, 1u, false, total, d_b1_ep, &st_ep1);
+      }
+      assert(st_ep0.bad == 0u && st_ep0.over == 0u);
+      assert(st_ep1.bad == 0u && st_ep1.over == 0u);
+      if (all_ep_only) {
+        assert(st_ep1.taken == 0u && st_ep1.n_tiles == 0u);
+      } else {
+        assert(st_ep1.taken < total);
+      }
+
+      std::vector<float> h_r0(hidden * nb_tok), h_r1(hidden * nb_tok),
+                         h_e0(hidden * nb_tok), h_e1(hidden * nb_tok);
+      assert(hipMemcpy(h_r0.data(), d_b0_ref, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(h_r1.data(), d_b1_ref, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(h_e0.data(), d_b0_ep, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+      assert(hipMemcpy(h_e1.data(), d_b1_ep, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+      float max_diff = 0.0f;
+      float ref_energy = 0.0f;
+      for (size_t i = 0; i < h_r0.size(); ++i) {
+        if (all_ep_only) assert(h_e1[i] == 0.0f);
+        const float r = h_r0[i] + h_r1[i];
+        const float g = h_e0[i] + h_e1[i];
+        ref_energy += std::fabs(r);
+        max_diff = std::max(max_diff, std::fabs(r - g));
+      }
+      assert(ref_energy > 1.0f);
+      assert(max_diff <= 1e-4f);
+
+      for (void* p : {(void*)d_x, (void*)d_q8, (void*)d_qs, (void*)d_sel, (void*)d_wt,
+                      (void*)d_tok, (void*)d_wout, (void*)d_ord, (void*)d_run, (void*)d_scol,
+                      (void*)d_tiles, (void*)d_cnt, (void*)d_st, (void*)d_bg, (void*)d_bu,
+                      (void*)d_ba8, (void*)d_bas, (void*)d_bydn, (void*)d_b0_ref, (void*)d_b1_ref,
+                      (void*)d_b0_ep, (void*)d_b1_ep})
+        (void)hipFree(p);
+    };
+
+    run_ep_case(6u, false, false);   // decode mixed EP-Full + TP=2
+    run_ep_case(6u, true, false);    // decode 100% EP-Full (Card 1 emits 0 tiles)
+    run_ep_case(96u, false, true);   // prefill 2-pass mixed EP-Full + TP=2
+    run_ep_case(96u, true, true);    // prefill 2-pass 100% EP-Full (Card 1 emits 0 tiles)
+
+    for (void* p : {(void*)d_s0, (void*)d_s1, (void*)d_ep,
+                    (void*)d_plc_ref0, (void*)d_plc_ref1, (void*)d_plc_ep0, (void*)d_plc_ep1})
+      (void)hipFree(p);
+    std::printf("PASS: v6.10.0 A3 AFF_BONUS_EP_FULL decode + prefill 2-pass parity\n");
+  }
+
+  // 33. v6.10.0 A1: AFF_PREFILL_SDMA_RING bit-identical parity vs direct UVA pooled reads
+  {
+    const uint32_t hidden = 512u, inter_full = 1024u, inter = 512u;
+    const uint32_t n_expert = 16u, k = 4u, nb_tok = 96u, total = nb_tok * k, layer = 0u;
+    AffLayerDesc L{};
+    L.layer = layer;
+    L.n_experts = n_expert;
+    L.stride = compute_expert_layout({hidden, inter_full, AFF_MXFP4, AFF_MXFP4, AFF_MXFP4},
+                                     L.gate, L.up, L.down);
+    ExpertShardLayout S{};
+    assert(expert_shard_layout(L, 2u, &S));
+    assert(S.data_off[2] > 0u && S.stride > S.data_off[2]);
+
+    void* h_pool_raw = nullptr;
+    void* d_pool_raw = nullptr;
+    assert(hipHostMalloc(&h_pool_raw, (size_t)n_expert * S.stride, hipHostMallocMapped) == hipSuccess);
+    assert(hipHostGetDevicePointer(&d_pool_raw, h_pool_raw, 0) == hipSuccess);
+    auto* h_pool = static_cast<uint8_t*>(h_pool_raw);
+    auto* d_pool = static_cast<uint8_t*>(d_pool_raw);
+
+    std::vector<uint8_t> whole(L.stride), scratch;
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      std::memset(whole.data(), 0, L.stride);
+      auto fill_mat = [&](const AffMatrixDesc& m, uint32_t salt) {
+        for (size_t i = 0; i < m.data_size; ++i) {
+          const uint8_t lo = (uint8_t)(1u + ((i * 5u + e * 17u + salt) % 6u));
+          const uint8_t hi = (uint8_t)(1u + ((i * 9u + e * 7u + salt + 2u) % 6u));
+          whole[m.data_off + i] = (uint8_t)((hi << 4) | lo);
+        }
+        for (size_t i = 0; i < m.scale_size; ++i) {
+          whole[m.scale_off + i] = (uint8_t)(124u + ((i + e + salt) % 4u));
+        }
+      };
+      fill_mat(L.gate, 11u);
+      fill_mat(L.up, 22u);
+      fill_mat(L.down, 33u);
+      expert_transpose_planes_host(whole.data(), L, scratch, 2u);
+      expert_shard_host(whole.data(), L, S, 2u, 0u, h_pool + (size_t)e * S.stride);
+    }
+
+    // Experts 0..5 resident in VRAM; 6..15 in pinned mapped host pool.
+    uint8_t* d_res = nullptr;
+    assert(hipMalloc(&d_res, 6u * S.stride) == hipSuccess);
+    assert(hipMemcpy(d_res, h_pool, 6u * S.stride, hipMemcpyHostToDevice) == hipSuccess);
+    std::vector<uint64_t> h_plc((size_t)(layer + 1u) * n_expert, 0ull);
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      h_plc[(size_t)layer * n_expert + e] =
+          (e < 6u) ? ((uint64_t)(uintptr_t)(d_res + (size_t)e * S.stride) | kPlcResidentBit)
+                   : (uint64_t)(uintptr_t)(d_pool + (size_t)e * S.stride);
+    }
+    uint64_t* d_plc = nullptr;
+    assert(hipMalloc(&d_plc, h_plc.size() * 8u) == hipSuccess);
+    assert(hipMemcpy(d_plc, h_plc.data(), h_plc.size() * 8u, hipMemcpyHostToDevice) == hipSuccess);
+
+    std::vector<uint32_t> h_sel(total);
+    std::vector<float> h_wt(total), h_x((size_t)hidden * nb_tok);
+    for (uint32_t t = 0u; t < nb_tok; ++t) {
+      for (uint32_t j = 0u; j < k; ++j) {
+        h_sel[(size_t)t * k + j] = (t + j * 4u) % n_expert;
+        h_wt[(size_t)t * k + j] = 0.25f;
+      }
+    }
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.4f * std::cos((float)i * 0.05f);
+
+    uint32_t gcap[8] = {}, goff[8] = {};
+    const uint32_t plane_tiles = moe_plan_bucket_caps(nb_tok, k, n_expert, false, gcap, false, false);
+    for (uint32_t g = 1u; g < 8u; ++g) goff[g] = goff[g - 1u] + gcap[g - 1u];
+
+    float *d_x = nullptr, *d_wt = nullptr, *d_wout = nullptr, *d_qs = nullptr, *d_bas = nullptr;
+    float *d_blk_ref = nullptr, *d_blk_ring = nullptr;
+    uint8_t *d_q8 = nullptr, *d_ba8 = nullptr;
+    uint16_t *d_bg = nullptr, *d_bu = nullptr, *d_bydn = nullptr;
+    uint32_t *d_sel = nullptr, *d_tok = nullptr, *d_ord = nullptr, *d_run = nullptr,
+             *d_scol = nullptr, *d_cnt = nullptr;
+    ExpertTile* d_tiles = nullptr;
+    MoePlanStatus* d_st = nullptr;
+    MoePoolPlanOut* d_pp = nullptr;
+    assert(hipMalloc(&d_x, h_x.size() * 4u) == hipSuccess);
+    assert(hipMalloc(&d_q8, (size_t)nb_tok * hidden) == hipSuccess);
+    assert(hipMalloc(&d_qs, (size_t)nb_tok * (hidden / 128u) * 4u) == hipSuccess);
+    assert(hipMalloc(&d_sel, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_wt, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_tok, 2u * total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_wout, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_ord, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_run, (nb_tok + 1u) * 4u) == hipSuccess);
+    assert(hipMalloc(&d_scol, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_tiles, 3u * plane_tiles * sizeof(ExpertTile)) == hipSuccess);
+    assert(hipMalloc(&d_cnt, 8u * 4u) == hipSuccess);
+    assert(hipMalloc(&d_st, sizeof(MoePlanStatus)) == hipSuccess);
+    assert(hipMalloc(&d_pp, sizeof(MoePoolPlanOut)) == hipSuccess);
+    assert(hipMalloc(&d_bg, (size_t)inter * total * 2u) == hipSuccess);
+    assert(hipMalloc(&d_bu, (size_t)inter * total * 2u) == hipSuccess);
+    assert(hipMalloc(&d_ba8, (size_t)total * inter) == hipSuccess);
+    assert(hipMalloc(&d_bas, (size_t)total * (inter / 128u) * 4u) == hipSuccess);
+    assert(hipMalloc(&d_bydn, (size_t)hidden * total * 2u) == hipSuccess);
+    const size_t blk_bytes = (size_t)hidden * nb_tok * sizeof(float);
+    assert(hipMalloc(&d_blk_ref, blk_bytes) == hipSuccess);
+    assert(hipMalloc(&d_blk_ring, blk_bytes) == hipSuccess);
+    assert(hipMemcpy(d_x, h_x.data(), h_x.size() * 4u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_sel, h_sel.data(), total * 4u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_wt, h_wt.data(), total * 4u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemset(d_blk_ref, 0, blk_bytes) == hipSuccess);
+    assert(hipMemset(d_blk_ring, 0, blk_bytes) == hipSuccess);
+    batch_quant_fp8_hip(d_x, d_q8, d_qs, hidden, nb_tok, 0, nullptr);
+
+    // Arm A: direct UVA pooled reads (AFF_PREFILL_SDMA_RING=0).
+    MoePlanArgs A;
+    A.sel = d_sel; A.wt = d_wt; A.plc = d_plc;
+    A.layer = layer; A.nb_tok = nb_tok; A.k = k; A.n_expert = n_expert;
+    A.tok = d_tok; A.wt_out = d_wout; A.ord = d_ord; A.run = d_run; A.slot_col = d_scol;
+    A.tiles = d_tiles; A.counts = d_cnt; A.status = d_st;
+    A.shard = S; A.bg = d_bg; A.bu = d_bu; A.bydn = d_bydn;
+    A.plane_stride = plane_tiles;
+    for (uint32_t g = 0u; g < 8u; ++g) { A.group_off[g] = goff[g]; A.group_cap[g] = gcap[g]; }
+    A.arena_ld = total;
+    assert(hipMemset(d_st, 0, sizeof(MoePlanStatus)) == hipSuccess);
+    assert(moe_plan_hip(A, nullptr));
+    for (uint32_t g = 0u; g < 8u; ++g) {
+      if (!gcap[g]) continue;
+      expert_gemm_wmma_hip(d_tiles + goff[g], gcap[g], moe_plan_group_max_nt(g), d_q8, d_qs,
+                           nullptr, inter, hidden, 1.0f, nullptr, true, false,
+                           d_tiles + plane_tiles + goff[g], AFF_MXFP4);
+    }
+    expert_swiglu_quant_hip(d_bg, d_bu, d_wout, d_ba8, d_bas, inter, total, 7.0f, nullptr, false);
+    for (uint32_t g = 0u; g < 8u; ++g) {
+      if (!gcap[g]) continue;
+      expert_gemm_wmma_hip(d_tiles + 2u * plane_tiles + goff[g], gcap[g], moe_plan_group_max_nt(g),
+                           d_ba8, d_bas, nullptr, hidden, inter, 1.0f, nullptr, true, false,
+                           nullptr, AFF_MXFP4);
+    }
+    expert_scatter_slots_hip(d_bydn, d_blk_ref, d_ord, d_run, hidden, nb_tok, nb_tok, total, nullptr);
+    assert(hipDeviceSynchronize() == hipSuccess);
+
+    // Arm B: A1 v2 zero-sync double-buffered SDMA batch ring in 2 x (2 * gu_stride_al) VRAM ring
+    // on st_mv using GPU moe_sdma_build_batch_tiles_hip (ZERO hipEventSynchronize, ZERO H2D tiles!).
+    hipStream_t st_comp = nullptr, st_mv = nullptr;
+    assert(hipStreamCreateWithFlags(&st_comp, hipStreamNonBlocking) == hipSuccess);
+    assert(hipStreamCreateWithFlags(&st_mv, hipStreamNonBlocking) == hipSuccess);
+    const uint32_t gu_raw = S.data_off[2], dn_raw = S.stride - S.data_off[2];
+    const uint32_t gu_al = (gu_raw + 255u) & ~255u, dn_al = (dn_raw + 255u) & ~255u;
+    const size_t half_b = (size_t)2u * std::max(gu_al, dn_al);  // forces 5 double-buffered GU batches
+    uint8_t* d_ring = nullptr;
+    assert(hipMalloc(&d_ring, 2u * half_b) == hipSuccess);
+    uint8_t* ring_buf[2] = {d_ring, d_ring + half_b};
+    const uint32_t cap0_max = kSdmaBatchMaxExp;
+    const uint32_t cap1_max = (total / 33u) + kSdmaBatchMaxExp;
+    ExpertTile* d_sdma_tiles[2] = {};
+    for (int s = 0; s < 2; ++s) {
+      assert(hipMalloc(&d_sdma_tiles[s], 3u * (cap0_max + cap1_max) * sizeof(ExpertTile)) ==
+             hipSuccess);
+    }
+    hipEvent_t ev_copy[2]{}, ev_comp[2]{};
+    for (int s = 0; s < 2; ++s) {
+      assert(hipEventCreateWithFlags(&ev_copy[s], hipEventDisableTiming) == hipSuccess);
+      assert(hipEventCreateWithFlags(&ev_comp[s], hipEventDisableTiming) == hipSuccess);
+    }
+
+    MoePlanArgs A1 = A;
+    A1.skip_pooled_tiles = true;
+    A1.pool_plan_out = d_pp;
+    assert(hipMemset(d_st, 0, sizeof(MoePlanStatus)) == hipSuccess);
+    assert(moe_plan_hip(A1, st_comp));
+
+    // Host builds static pooled expert list from plc without any GPU sync!
+    std::vector<uint16_t> pool_exps;
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      if (h_plc[e] != 0ull && (h_plc[e] & (kPlcResidentBit | kPlcSkipPeerBit)) == 0ull)
+        pool_exps.push_back((uint16_t)e);
+    }
+    assert(pool_exps.size() == 10u);
+    const uint32_t gu_cap = std::min<uint32_t>(kSdmaBatchMaxExp, (uint32_t)(half_b / gu_al));
+    const uint32_t dn_cap = std::min<uint32_t>(kSdmaBatchMaxExp, (uint32_t)(half_b / dn_al));
+    const uint32_t n_gu = (uint32_t)((pool_exps.size() + gu_cap - 1u) / gu_cap);
+    const uint32_t n_dn = (uint32_t)((pool_exps.size() + dn_cap - 1u) / dn_cap);
+    assert(n_gu >= 3u && n_dn >= 2u);
+
+    // Resident Gate+Up on st_comp
+    for (uint32_t b = 0u; b < 4u; ++b) {
+      if (!gcap[b]) continue;
+      expert_gemm_wmma_hip(d_tiles + goff[b], gcap[b], moe_plan_group_max_nt(b), d_q8, d_qs,
+                           nullptr, inter, hidden, 1.0f, st_comp, true, false,
+                           d_tiles + plane_tiles + goff[b], AFF_MXFP4);
+    }
+
+    auto copy_gu = [&](uint32_t b) {
+      const uint32_t e0 = b * gu_cap, e1 = std::min<uint32_t>((uint32_t)pool_exps.size(), e0 + gu_cap);
+      for (uint32_t i = e0; i < e1; ++i) {
+        assert(hipMemcpyAsync(ring_buf[b & 1u] + (size_t)(i - e0) * gu_al,
+                              h_pool + (size_t)pool_exps[i] * S.stride, gu_raw,
+                              hipMemcpyHostToDevice, st_mv) == hipSuccess);
+      }
+      assert(hipEventRecord(ev_copy[b & 1u], st_mv) == hipSuccess);
+    };
+    auto copy_dn = [&](uint32_t b) {
+      const uint32_t e0 = b * dn_cap, e1 = std::min<uint32_t>((uint32_t)pool_exps.size(), e0 + dn_cap);
+      for (uint32_t i = e0; i < e1; ++i) {
+        assert(hipMemcpyAsync(ring_buf[b & 1u] + (size_t)(i - e0) * dn_al,
+                              h_pool + (size_t)pool_exps[i] * S.stride + S.data_off[2], dn_raw,
+                              hipMemcpyHostToDevice, st_mv) == hipSuccess);
+      }
+      assert(hipEventRecord(ev_copy[b & 1u], st_mv) == hipSuccess);
+    };
+
+    copy_gu(0u);
+    copy_gu(1u);
+    for (uint32_t b = 0u; b < n_gu; ++b) {
+      const uint32_t slot = b & 1u;
+      const uint32_t e0 = b * gu_cap, e1 = std::min<uint32_t>((uint32_t)pool_exps.size(), e0 + gu_cap);
+      SdmaBatchExps bx{};
+      bx.n_exp = e1 - e0;
+      for (uint32_t i = 0u; i < bx.n_exp; ++i) bx.exps[i] = pool_exps[e0 + i];
+      const uint32_t c0 = bx.n_exp, c1 = cap1_max, ps = c0 + c1;
+      ExpertTile* dt = d_sdma_tiles[slot];
+      assert(hipStreamWaitEvent(st_comp, ev_copy[slot], 0) == hipSuccess);
+      moe_sdma_build_batch_tiles_hip(bx, d_pp, ring_buf[slot], gu_al, S, d_tok, d_bg, d_bu, d_bydn,
+                                     total, kExpertWmmaTok, 0u, 0u, dt, c0, c1, st_comp);
+      expert_gemm_wmma_hip(dt, c0, 32u, d_q8, d_qs, nullptr, inter, hidden, 1.0f, st_comp, true,
+                           false, dt + ps, AFF_MXFP4);
+      expert_gemm_wmma_hip(dt + c0, c1, kExpertWmmaTok, d_q8, d_qs, nullptr, inter, hidden, 1.0f,
+                           st_comp, true, false, dt + ps + c0, AFF_MXFP4);
+      assert(hipEventRecord(ev_comp[slot], st_comp) == hipSuccess);
+      if (b + 2u < n_gu) {
+        assert(hipStreamWaitEvent(st_mv, ev_comp[slot], 0) == hipSuccess);
+        copy_gu(b + 2u);
+      }
+    }
+    expert_swiglu_quant_hip(d_bg, d_bu, d_wout, d_ba8, d_bas, inter, total, 7.0f, st_comp, false);
+    assert(hipStreamWaitEvent(st_mv, ev_comp[0], 0) == hipSuccess);
+    copy_dn(0u);
+    assert(hipStreamWaitEvent(st_mv, ev_comp[1], 0) == hipSuccess);
+    copy_dn(1u);
+    for (uint32_t b = 0u; b < 4u; ++b) {
+      if (!gcap[b]) continue;
+      expert_gemm_wmma_hip(d_tiles + 2u * plane_tiles + goff[b], gcap[b], moe_plan_group_max_nt(b),
+                           d_ba8, d_bas, nullptr, hidden, inter, 1.0f, st_comp, true, false,
+                           nullptr, AFF_MXFP4);
+    }
+    for (uint32_t b = 0u; b < n_dn; ++b) {
+      const uint32_t slot = b & 1u;
+      const uint32_t e0 = b * dn_cap, e1 = std::min<uint32_t>((uint32_t)pool_exps.size(), e0 + dn_cap);
+      SdmaBatchExps bx{};
+      bx.n_exp = e1 - e0;
+      for (uint32_t i = 0u; i < bx.n_exp; ++i) bx.exps[i] = pool_exps[e0 + i];
+      const uint32_t c0 = bx.n_exp, c1 = cap1_max, ps = c0 + c1;
+      ExpertTile* dt = d_sdma_tiles[slot];
+      assert(hipStreamWaitEvent(st_comp, ev_copy[slot], 0) == hipSuccess);
+      moe_sdma_build_batch_tiles_hip(bx, d_pp, ring_buf[slot], dn_al, S, d_tok, d_bg, d_bu, d_bydn,
+                                     total, kExpertWmmaTok, 1u, 0u, dt, c0, c1, st_comp);
+      expert_gemm_wmma_hip(dt + 2u * ps, c0, 32u, d_ba8, d_bas, nullptr, hidden, inter, 1.0f,
+                           st_comp, true, false, nullptr, AFF_MXFP4);
+      expert_gemm_wmma_hip(dt + 2u * ps + c0, c1, kExpertWmmaTok, d_ba8, d_bas, nullptr, hidden,
+                           inter, 1.0f, st_comp, true, false, nullptr, AFF_MXFP4);
+      if (b + 2u < n_dn) {
+        assert(hipEventRecord(ev_comp[slot], st_comp) == hipSuccess);
+        assert(hipStreamWaitEvent(st_mv, ev_comp[slot], 0) == hipSuccess);
+        copy_dn(b + 2u);
+      }
+    }
+    expert_scatter_slots_hip(d_bydn, d_blk_ring, d_ord, d_run, hidden, nb_tok, nb_tok, total, st_comp);
+    assert(hipStreamSynchronize(st_comp) == hipSuccess);
+    assert(hipStreamSynchronize(st_mv) == hipSuccess);
+
+    std::vector<float> h_ref(hidden * nb_tok), h_ring(hidden * nb_tok);
+    assert(hipMemcpy(h_ref.data(), d_blk_ref, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(h_ring.data(), d_blk_ring, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    assert(std::memcmp(h_ref.data(), h_ring.data(), blk_bytes) == 0);
+
+    for (int s = 0; s < 2; ++s) {
+      (void)hipFree(d_sdma_tiles[s]);
+      (void)hipEventDestroy(ev_copy[s]);
+      (void)hipEventDestroy(ev_comp[s]);
+    }
+    (void)hipStreamDestroy(st_comp);
+    (void)hipStreamDestroy(st_mv);
+    for (void* p : {(void*)d_ring, (void*)d_res, (void*)d_plc, (void*)d_x, (void*)d_q8, (void*)d_qs,
+                    (void*)d_sel, (void*)d_wt, (void*)d_tok, (void*)d_wout, (void*)d_ord,
+                    (void*)d_run, (void*)d_scol, (void*)d_tiles, (void*)d_cnt, (void*)d_st,
+                    (void*)d_pp, (void*)d_bg, (void*)d_bu, (void*)d_ba8, (void*)d_bas,
+                    (void*)d_bydn, (void*)d_blk_ref, (void*)d_blk_ring})
+      (void)hipFree(p);
+    (void)hipHostFree(h_pool_raw);
+    std::printf("PASS: v6.10.0 A1 v2 zero-sync AFF_PREFILL_SDMA_RING bit-identical parity\n");
+  }
+
+  // 34. v6.10.0 A4: AFF_DECODE_SDMA_PRESTAGE bit-identical parity (MISS/UVA fallback + HIT/VRAM ring)
+  {
+    const uint32_t hidden = 512u, inter_full = 1024u, inter = 512u;
+    const uint32_t n_expert = 16u, k = 4u, nb_tok = 6u, total = nb_tok * k, layer = 2u;
+    AffLayerDesc L{};
+    L.layer = layer;
+    L.n_experts = n_expert;
+    L.stride = compute_expert_layout({hidden, inter_full, AFF_MXFP4, AFF_MXFP4, AFF_MXFP4},
+                                     L.gate, L.up, L.down);
+    ExpertShardLayout S{};
+    assert(expert_shard_layout(L, 2u, &S));
+
+    void* h_pool_raw = nullptr;
+    void* d_pool_raw = nullptr;
+    assert(hipHostMalloc(&h_pool_raw, (size_t)n_expert * S.stride, hipHostMallocMapped) == hipSuccess);
+    assert(hipHostGetDevicePointer(&d_pool_raw, h_pool_raw, 0) == hipSuccess);
+    auto* h_pool = static_cast<uint8_t*>(h_pool_raw);
+    auto* d_pool = static_cast<uint8_t*>(d_pool_raw);
+
+    std::vector<uint8_t> whole(L.stride), scratch;
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      std::memset(whole.data(), 0, L.stride);
+      auto fill_mat = [&](const AffMatrixDesc& m, uint32_t salt) {
+        for (size_t i = 0; i < m.data_size; ++i) {
+          const uint8_t lo = (uint8_t)(1u + ((i * 3u + e * 19u + salt) % 6u));
+          const uint8_t hi = (uint8_t)(1u + ((i * 13u + e * 11u + salt) % 6u));
+          whole[m.data_off + i] = (uint8_t)((hi << 4) | lo);
+        }
+        for (size_t i = 0; i < m.scale_size; ++i) {
+          whole[m.scale_off + i] = (uint8_t)(124u + ((i + e + salt) % 4u));
+        }
+      };
+      fill_mat(L.gate, 5u);
+      fill_mat(L.up, 7u);
+      fill_mat(L.down, 9u);
+      expert_transpose_planes_host(whole.data(), L, scratch, 2u);
+      expert_shard_host(whole.data(), L, S, 2u, 0u, h_pool + (size_t)e * S.stride);
+    }
+
+    uint8_t *d_res = nullptr, *d_ring_slots = nullptr;
+    assert(hipMalloc(&d_res, 6u * S.stride) == hipSuccess);
+    assert(hipMemcpy(d_res, h_pool, 6u * S.stride, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMalloc(&d_ring_slots, (size_t)kDecPrestageRingCap * S.stride) == hipSuccess);
+
+    std::vector<uint64_t> h_plc((size_t)(layer + 1u) * n_expert, 0ull);
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      h_plc[(size_t)layer * n_expert + e] =
+          (e < 6u) ? ((uint64_t)(uintptr_t)(d_res + (size_t)e * S.stride) | kPlcResidentBit)
+                   : (uint64_t)(uintptr_t)(d_pool + (size_t)e * S.stride);
+    }
+    uint64_t* d_plc = nullptr;
+    assert(hipMalloc(&d_plc, h_plc.size() * 8u) == hipSuccess);
+    assert(hipMemcpy(d_plc, h_plc.data(), h_plc.size() * 8u, hipMemcpyHostToDevice) == hipSuccess);
+
+    // Pinned mapped mailbox, tags, done_seq (exact A4 layout).
+    void *h_mail_raw = nullptr, *d_mail_raw = nullptr;
+    void *h_tags_raw = nullptr, *d_tags_raw = nullptr;
+    void *h_done_raw = nullptr, *d_done_raw = nullptr;
+    assert(hipHostMalloc(&h_mail_raw, sizeof(DecPrestageMailbox), hipHostMallocMapped) == hipSuccess);
+    assert(hipHostGetDevicePointer(&d_mail_raw, h_mail_raw, 0) == hipSuccess);
+    std::memset(h_mail_raw, 0, sizeof(DecPrestageMailbox));
+    assert(hipHostMalloc(&h_tags_raw, kDecPrestageRingCap * sizeof(uint32_t), hipHostMallocMapped) == hipSuccess);
+    assert(hipHostGetDevicePointer(&d_tags_raw, h_tags_raw, 0) == hipSuccess);
+    std::memset(h_tags_raw, 0, kDecPrestageRingCap * sizeof(uint32_t));
+    assert(hipHostMalloc(&h_done_raw, sizeof(uint32_t), hipHostMallocMapped) == hipSuccess);
+    assert(hipHostGetDevicePointer(&d_done_raw, h_done_raw, 0) == hipSuccess);
+    *(uint32_t*)h_done_raw = 0u;
+    auto* h_mail = static_cast<DecPrestageMailbox*>(h_mail_raw);
+    auto* d_mail = static_cast<DecPrestageMailbox*>(d_mail_raw);
+    auto* h_tags = static_cast<uint32_t*>(h_tags_raw);
+    auto* d_tags = static_cast<uint32_t*>(d_tags_raw);
+    auto* h_done = static_cast<uint32_t*>(h_done_raw);
+    auto* d_done = static_cast<uint32_t*>(d_done_raw);
+
+    uint8_t* h_ptrs[kDecPrestageRingCap]{};
+    for (uint32_t s = 0u; s < kDecPrestageRingCap; ++s) h_ptrs[s] = d_ring_slots + (size_t)s * S.stride;
+    uint8_t** d_ptrs = nullptr;
+    uint64_t* d_mail_head = nullptr;
+    uint16_t* d_tile_exp = nullptr;
+    uint32_t* d_hits = nullptr;
+    assert(hipMalloc(&d_ptrs, sizeof(h_ptrs)) == hipSuccess);
+    assert(hipMemcpy(d_ptrs, h_ptrs, sizeof(h_ptrs), hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMalloc(&d_mail_head, sizeof(uint64_t)) == hipSuccess);
+    assert(hipMemset(d_mail_head, 0, sizeof(uint64_t)) == hipSuccess);
+    assert(hipMalloc(&d_tile_exp, 256u * sizeof(uint16_t)) == hipSuccess);
+    assert(hipMalloc(&d_hits, sizeof(uint32_t)) == hipSuccess);
+
+    std::vector<uint32_t> h_sel(total);
+    std::vector<float> h_wt(total), h_x((size_t)hidden * nb_tok);
+    for (uint32_t t = 0u; t < nb_tok; ++t) {
+      for (uint32_t j = 0u; j < k; ++j) {
+        h_sel[(size_t)t * k + j] = (t * 2u + j * 4u) % n_expert;
+        h_wt[(size_t)t * k + j] = 0.25f;
+      }
+    }
+    for (size_t i = 0; i < h_x.size(); ++i) h_x[i] = 0.3f * std::sin((float)i * 0.09f);
+
+    uint32_t gcap[8] = {}, goff[8] = {};
+    const uint32_t plane_tiles = moe_plan_bucket_caps(nb_tok, k, n_expert, false, gcap, false, false);
+    for (uint32_t g = 1u; g < 8u; ++g) goff[g] = goff[g - 1u] + gcap[g - 1u];
+
+    float *d_x = nullptr, *d_wt = nullptr, *d_wout = nullptr, *d_qs = nullptr, *d_bas = nullptr;
+    float *d_blk_ref = nullptr, *d_blk_miss = nullptr, *d_blk_hit = nullptr, *d_blk_hit_dn = nullptr;
+    uint8_t *d_q8 = nullptr, *d_ba8 = nullptr;
+    uint16_t *d_bg = nullptr, *d_bu = nullptr, *d_bydn = nullptr;
+    uint32_t *d_sel = nullptr, *d_tok = nullptr, *d_ord = nullptr, *d_run = nullptr,
+             *d_scol = nullptr, *d_cnt = nullptr;
+    ExpertTile* d_tiles = nullptr;
+    MoePlanStatus* d_st = nullptr;
+    const size_t blk_bytes = (size_t)hidden * nb_tok * sizeof(float);
+    assert(hipMalloc(&d_x, h_x.size() * 4u) == hipSuccess);
+    assert(hipMalloc(&d_q8, (size_t)nb_tok * hidden) == hipSuccess);
+    assert(hipMalloc(&d_qs, (size_t)nb_tok * (hidden / 128u) * 4u) == hipSuccess);
+    assert(hipMalloc(&d_sel, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_wt, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_tok, 2u * total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_wout, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_ord, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_run, (nb_tok + 1u) * 4u) == hipSuccess);
+    assert(hipMalloc(&d_scol, total * 4u) == hipSuccess);
+    assert(hipMalloc(&d_tiles, 3u * plane_tiles * sizeof(ExpertTile)) == hipSuccess);
+    assert(hipMalloc(&d_cnt, 8u * 4u) == hipSuccess);
+    assert(hipMalloc(&d_st, sizeof(MoePlanStatus)) == hipSuccess);
+    assert(hipMalloc(&d_bg, (size_t)inter * total * 2u) == hipSuccess);
+    assert(hipMalloc(&d_bu, (size_t)inter * total * 2u) == hipSuccess);
+    assert(hipMalloc(&d_ba8, (size_t)total * inter) == hipSuccess);
+    assert(hipMalloc(&d_bas, (size_t)total * (inter / 128u) * 4u) == hipSuccess);
+    assert(hipMalloc(&d_bydn, (size_t)hidden * total * 2u) == hipSuccess);
+    assert(hipMalloc(&d_blk_ref, blk_bytes) == hipSuccess);
+    assert(hipMalloc(&d_blk_miss, blk_bytes) == hipSuccess);
+    assert(hipMalloc(&d_blk_hit, blk_bytes) == hipSuccess);
+    assert(hipMalloc(&d_blk_hit_dn, blk_bytes) == hipSuccess);
+    assert(hipMemcpy(d_x, h_x.data(), h_x.size() * 4u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_sel, h_sel.data(), total * 4u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemcpy(d_wt, h_wt.data(), total * 4u, hipMemcpyHostToDevice) == hipSuccess);
+    assert(hipMemset(d_blk_ref, 0, blk_bytes) == hipSuccess);
+    assert(hipMemset(d_blk_miss, 0, blk_bytes) == hipSuccess);
+    assert(hipMemset(d_blk_hit, 0, blk_bytes) == hipSuccess);
+    assert(hipMemset(d_blk_hit_dn, 0, blk_bytes) == hipSuccess);
+    batch_quant_fp8_hip(d_x, d_q8, d_qs, hidden, nb_tok, 0, nullptr);
+
+    MoePlanArgs A;
+    A.sel = d_sel; A.wt = d_wt; A.plc = d_plc;
+    A.layer = layer; A.nb_tok = nb_tok; A.k = k; A.n_expert = n_expert;
+    A.tok = d_tok; A.wt_out = d_wout; A.ord = d_ord; A.run = d_run; A.slot_col = d_scol;
+    A.tiles = d_tiles; A.counts = d_cnt; A.status = d_st;
+    A.shard = S; A.bg = d_bg; A.bu = d_bu; A.bydn = d_bydn;
+    A.plane_stride = plane_tiles;
+    for (uint32_t g = 0u; g < 8u; ++g) { A.group_off[g] = goff[g]; A.group_cap[g] = gcap[g]; }
+    A.arena_ld = total;
+
+    // Arm A: OFF reference
+    assert(hipMemset(d_st, 0, sizeof(MoePlanStatus)) == hipSuccess);
+    assert(moe_plan_hip(A, nullptr));
+    for (uint32_t g : {0u, 4u}) {
+      expert_gemm_wmma_hip(d_tiles + goff[g], gcap[g], 16u, d_q8, d_qs, nullptr, inter, hidden,
+                           1.0f, nullptr, true, false, d_tiles + plane_tiles + goff[g], AFF_MXFP4);
+    }
+    expert_swiglu_quant_hip(d_bg, d_bu, d_wout, d_ba8, d_bas, inter, total, 7.0f, nullptr, false);
+    for (uint32_t g : {0u, 4u}) {
+      expert_gemm_wmma_hip(d_tiles + 2u * plane_tiles + goff[g], gcap[g], 16u, d_ba8, d_bas,
+                           nullptr, hidden, inter, 1.0f, nullptr, true, false, nullptr, AFF_MXFP4);
+    }
+    expert_scatter_slots_hip(d_bydn, d_blk_ref, d_ord, d_run, hidden, nb_tok, nb_tok, total, nullptr);
+    assert(hipDeviceSynchronize() == hipSuccess);
+
+    auto run_prestage = [&](uint32_t seq, float* d_blk, uint32_t* hits_out,
+                            bool down_only = false) {
+      assert(hipMemset(d_st, 0, sizeof(MoePlanStatus)) == hipSuccess);
+      assert(hipMemset(d_hits, 0, sizeof(uint32_t)) == hipSuccess);
+      MoePlanArgs Ap = A;
+      Ap.dec_mail = d_mail;
+      Ap.dec_mail_head = d_mail_head;
+      Ap.dec_mail_seq = seq;
+      Ap.pool_tile_exp = d_tile_exp;
+      assert(moe_plan_hip(Ap, nullptr));
+      // Resident first: GU -> SwiGLU(part=0) -> Down
+      expert_gemm_wmma_hip(d_tiles + goff[0], gcap[0], 16u, d_q8, d_qs, nullptr, inter, hidden,
+                           1.0f, nullptr, true, false, d_tiles + plane_tiles + goff[0], AFF_MXFP4);
+      moe_swiglu_quant_split_hip(d_bg, d_bu, d_wout, d_ba8, d_bas, inter, d_st, 0u, 7.0f,
+                                 nullptr, total, false);
+      expert_gemm_wmma_hip(d_tiles + 2u * plane_tiles + goff[0], gcap[0], 16u, d_ba8, d_bas,
+                           nullptr, hidden, inter, 1.0f, nullptr, true, false, nullptr, AFF_MXFP4);
+      if (!down_only) {
+        // Non-spinning check-once patch (0 GPU spins!), full shard (pl=0..2)
+        moe_patch_pooled_ptrs_hip(d_tiles, plane_tiles, goff[4], gcap[4], d_cnt, d_tile_exp, S,
+                                  d_tags, d_ptrs, kDecPrestageRingCap, seq, layer, d_hits, nullptr,
+                                  /*down_only=*/false);
+      }
+      // Pooled second: GU -> SwiGLU(part=1) -> [Down-only patch] -> Down -> mark_done -> scatter
+      expert_gemm_wmma_hip(d_tiles + goff[4], gcap[4], 16u, d_q8, d_qs, nullptr, inter, hidden,
+                           1.0f, nullptr, true, false, d_tiles + plane_tiles + goff[4], AFF_MXFP4);
+      moe_swiglu_quant_split_hip(d_bg, d_bu, d_wout, d_ba8, d_bas, inter, d_st, 1u, 7.0f,
+                                 nullptr, total, false);
+      if (down_only) {
+        moe_patch_pooled_ptrs_hip(d_tiles, plane_tiles, goff[4], gcap[4], d_cnt, d_tile_exp, S,
+                                  d_tags, d_ptrs, kDecPrestageRingCap, seq, layer, d_hits, nullptr,
+                                  /*down_only=*/true);
+      }
+      expert_gemm_wmma_hip(d_tiles + 2u * plane_tiles + goff[4], gcap[4], 16u, d_ba8, d_bas,
+                           nullptr, hidden, inter, 1.0f, nullptr, true, false, nullptr, AFF_MXFP4);
+      moe_dec_prestage_mark_done_hip(d_done, seq, nullptr);
+      expert_scatter_slots_hip(d_bydn, d_blk, d_ord, d_run, hidden, nb_tok, nb_tok, total, nullptr);
+      assert(hipDeviceSynchronize() == hipSuccess);
+      assert(hipMemcpy(hits_out, d_hits, sizeof(uint32_t), hipMemcpyDeviceToHost) == hipSuccess);
+    };
+
+    // Arm B: MISS path (tags=0 -> keeps UVA host pool pointers, 0 hits, bit-identical)
+    uint32_t hits_miss = 99u;
+    run_prestage(1u, d_blk_miss, &hits_miss);
+    assert(hits_miss == 0u);
+    assert(*h_done == 1u);
+    assert(h_mail->head == 1ull);
+    const DecPrestageMailSlot ms0 = h_mail->slot[0];
+    assert(ms0.seq == 1u && ms0.layer == layer && ms0.n_pool > 0u);
+
+    // Arm C: HIT path (stage all mailbox pooled experts into VRAM ring slots & publish tags for seq=2)
+    for (uint32_t i = 0u; i < ms0.n_pool; ++i) {
+      const uint32_t e = ms0.exp[i];
+      assert(hipMemcpy(h_ptrs[i], h_pool + (size_t)e * S.stride, S.stride, hipMemcpyHostToDevice) ==
+             hipSuccess);
+      h_tags[i] = dec_prestage_make_tag(2u, layer, e);
+    }
+    uint32_t hits_hit = 0u;
+    run_prestage(2u, d_blk_hit, &hits_hit);
+    assert(hits_hit == ms0.n_pool);
+    assert(*h_done == 2u);
+
+    // Arm D: Down-only HIT path (stage ONLY Down shard into VRAM ring slots, patch pl=2 after Pooled GU)
+    std::memset(h_tags, 0, kDecPrestageRingCap * sizeof(uint32_t));
+    const size_t dn_off = S.data_off[2];
+    const size_t dn_bytes = S.stride - dn_off;
+    assert(dn_off > 0u && dn_bytes > 0u && S.scale_off[2] >= dn_off);
+    for (uint32_t i = 0u; i < ms0.n_pool; ++i) {
+      const uint32_t e = ms0.exp[i];
+      assert(hipMemcpy(h_ptrs[i], h_pool + (size_t)e * S.stride + dn_off, dn_bytes,
+                       hipMemcpyHostToDevice) == hipSuccess);
+      h_tags[i] = dec_prestage_make_tag(3u, layer, e);
+    }
+    uint32_t hits_dn = 0u;
+    run_prestage(3u, d_blk_hit_dn, &hits_dn, /*down_only=*/true);
+    assert(hits_dn == ms0.n_pool);
+    assert(*h_done == 3u);
+
+    // Verify down_only=true left planes 0 & 1 pointing to host pool and patched ONLY pl=2 offsets.
+    std::vector<ExpertTile> h_tiles_dn(3u * plane_tiles);
+    std::vector<uint16_t> h_tile_exp(ms0.n_pool);
+    uint32_t h_cnt[8]{};
+    assert(hipMemcpy(h_tiles_dn.data(), d_tiles, 3u * plane_tiles * sizeof(ExpertTile),
+                     hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(h_tile_exp.data(), d_tile_exp, ms0.n_pool * sizeof(uint16_t),
+                     hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(h_cnt, d_cnt, sizeof(h_cnt), hipMemcpyDeviceToHost) == hipSuccess);
+    assert(h_cnt[4] == ms0.n_pool);
+    auto find_slot = [&](uint32_t exp) -> uint32_t {
+      for (uint32_t s = 0u; s < ms0.n_pool; ++s) {
+        if (ms0.exp[s] == exp) return s;
+      }
+      return UINT32_MAX;
+    };
+    for (uint32_t t = 0u; t < ms0.n_pool; ++t) {
+      const uint32_t exp = h_tile_exp[t];
+      const uint32_t slot = find_slot(exp);
+      assert(slot < ms0.n_pool);
+      const uint32_t at = goff[4] + t;
+      const uint8_t* const host_base = d_pool + (size_t)exp * S.stride;
+      // Plane 0 (Gate) and Plane 1 (Up) MUST remain untouched host-pool pointers.
+      assert(h_tiles_dn[at].data == host_base + S.data_off[0]);
+      assert(h_tiles_dn[at].fields == host_base + S.scale_off[0]);
+      assert(h_tiles_dn[plane_tiles + at].data == host_base + S.data_off[1]);
+      assert(h_tiles_dn[plane_tiles + at].fields == host_base + S.scale_off[1]);
+      // Plane 2 (Down) MUST point to VRAM ring slot with exact relative scale/rscale offsets.
+      const ExpertTile& td = h_tiles_dn[2u * plane_tiles + at];
+      assert(td.data == h_ptrs[slot]);
+      assert(td.fields == h_ptrs[slot] + (S.scale_off[2] - S.data_off[2]));
+      const uint16_t* const want_rs =
+          (S.rscale_off[2] >= S.data_off[2])
+              ? (const uint16_t*)(h_ptrs[slot] + (S.rscale_off[2] - S.data_off[2]))
+              : nullptr;
+      assert(td.rscales == want_rs);
+    }
+
+    // Also verify down_only=true relative rscale_off[2] - data_off[2] patching for rscale quants (e.g. Q2).
+    ExpertShardLayout S_rs = S;
+    S_rs.rscale_off[2] = S_rs.scale_off[2] + 256u;
+    moe_patch_pooled_ptrs_hip(d_tiles, plane_tiles, goff[4], gcap[4], d_cnt, d_tile_exp, S_rs,
+                              d_tags, d_ptrs, kDecPrestageRingCap, 3u, layer, nullptr, nullptr,
+                              /*down_only=*/true);
+    assert(hipDeviceSynchronize() == hipSuccess);
+    assert(hipMemcpy(h_tiles_dn.data(), d_tiles, 3u * plane_tiles * sizeof(ExpertTile),
+                     hipMemcpyDeviceToHost) == hipSuccess);
+    for (uint32_t t = 0u; t < ms0.n_pool; ++t) {
+      const uint32_t exp = h_tile_exp[t];
+      const uint32_t slot = find_slot(exp);
+      assert(slot < ms0.n_pool);
+      const uint32_t at = goff[4] + t;
+      const uint8_t* const host_base = d_pool + (size_t)exp * S.stride;
+      assert(h_tiles_dn[at].data == host_base + S.data_off[0]);
+      assert(h_tiles_dn[plane_tiles + at].data == host_base + S.data_off[1]);
+      const ExpertTile& td = h_tiles_dn[2u * plane_tiles + at];
+      assert(td.data == h_ptrs[slot]);
+      assert(td.fields == h_ptrs[slot] + (S_rs.scale_off[2] - S_rs.data_off[2]));
+      assert(td.rscales == (const uint16_t*)(h_ptrs[slot] + (S_rs.rscale_off[2] - S_rs.data_off[2])));
+    }
+
+    std::vector<float> h_ref(hidden * nb_tok), h_miss(hidden * nb_tok), h_hit(hidden * nb_tok),
+        h_hit_dn(hidden * nb_tok);
+    assert(hipMemcpy(h_ref.data(), d_blk_ref, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(h_miss.data(), d_blk_miss, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(h_hit.data(), d_blk_hit, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    assert(hipMemcpy(h_hit_dn.data(), d_blk_hit_dn, blk_bytes, hipMemcpyDeviceToHost) == hipSuccess);
+    assert(std::memcmp(h_ref.data(), h_miss.data(), blk_bytes) == 0);
+    assert(std::memcmp(h_ref.data(), h_hit.data(), blk_bytes) == 0);
+    assert(std::memcmp(h_ref.data(), h_hit_dn.data(), blk_bytes) == 0);
+
+    for (void* p : {(void*)d_res, (void*)d_ring_slots, (void*)d_plc, (void*)d_ptrs,
+                    (void*)d_mail_head, (void*)d_tile_exp, (void*)d_hits, (void*)d_x, (void*)d_q8,
+                    (void*)d_qs, (void*)d_sel, (void*)d_wt, (void*)d_tok, (void*)d_wout,
+                    (void*)d_ord, (void*)d_run, (void*)d_scol, (void*)d_tiles, (void*)d_cnt,
+                    (void*)d_st, (void*)d_bg, (void*)d_bu, (void*)d_ba8, (void*)d_bas,
+                    (void*)d_bydn, (void*)d_blk_ref, (void*)d_blk_miss, (void*)d_blk_hit,
+                    (void*)d_blk_hit_dn})
+      (void)hipFree(p);
+    for (void* hp : {h_pool_raw, h_mail_raw, h_tags_raw, h_done_raw}) (void)hipHostFree(hp);
+    std::printf("PASS: v6.10.0 A4 AFF_DECODE_SDMA_PRESTAGE miss + hit + down-only bit-identical parity\n");
+  }
+
+  // 35. v6.10.0 A1 v2: moe_sdma_build_batch_tiles_hip edge-case unit test
+  //     Verifies count=0, count<=32 (bk0), count>128 multi-tile split (bk1 + bk0 tail + MALL bit),
+  //     unused tail zeroing (.nt=0), phase 0 (GU) + phase 1 (Down), and dn_slot_major_dim!
+  {
+    MoePoolPlanOut h_plan{};
+    // 5 experts in one batch exercising every bucket & split combination:
+    //   e=3:   count=0   -> 0 tiles
+    //   e=7:   count=19  -> 1 bk0 tile (nt=19, no MALL bit)
+    //   e=12:  count=64  -> 1 bk1 tile (nt=64, no MALL bit)
+    //   e=25:  count=275 -> 2 bk1 tiles (128, 128) + 1 bk0 tail tile (19), ALL with MALL bit
+    //   e=41:  count=300 -> 3 bk1 tiles (128, 128, 44), ALL with MALL bit
+    h_plan.counts[3] = 0u;    h_plan.start[3] = 0u;
+    h_plan.counts[7] = 19u;   h_plan.start[7] = 100u;
+    h_plan.counts[12] = 64u;  h_plan.start[12] = 119u;
+    h_plan.counts[25] = 275u; h_plan.start[25] = 183u;
+    h_plan.counts[41] = 300u; h_plan.start[41] = 458u;
+
+    MoePoolPlanOut* d_plan = nullptr;
+    assert(hipMalloc(&d_plan, sizeof(MoePoolPlanOut)) == hipSuccess);
+    assert(hipMemcpy(d_plan, &h_plan, sizeof(MoePoolPlanOut), hipMemcpyHostToDevice) == hipSuccess);
+
+    SdmaBatchExps bx{};
+    bx.n_exp = 5u;
+    bx.exps[0] = 3u;
+    bx.exps[1] = 7u;
+    bx.exps[2] = 12u;
+    bx.exps[3] = 25u;
+    bx.exps[4] = 41u;
+
+    ExpertShardLayout S{};
+    S.data_off[0] = 0u;      S.scale_off[0] = 1024u;  S.rscale_off[0] = 1536u;
+    S.data_off[1] = 2048u;   S.scale_off[1] = 3072u;  S.rscale_off[1] = 3584u;
+    S.data_off[2] = 4096u;   S.scale_off[2] = 5120u;  S.rscale_off[2] = 5632u;
+    S.stride = 6144u;
+
+    uint8_t* const fake_ring = reinterpret_cast<uint8_t*>(0x100000000ull);
+    const uint32_t* const fake_tok = reinterpret_cast<const uint32_t*>(0x200000000ull);
+    uint16_t* const fake_bg = reinterpret_cast<uint16_t*>(0x300000000ull);
+    uint16_t* const fake_bu = reinterpret_cast<uint16_t*>(0x400000000ull);
+    uint16_t* const fake_bydn = reinterpret_cast<uint16_t*>(0x500000000ull);
+    const uint32_t arena_ld = 1024u;
+    const uint32_t wmax = 128u;
+    const uint32_t gu_stride = 4096u;
+    const uint32_t dn_stride = 2048u;
+    const uint32_t cap0 = 5u, cap1 = 12u, ps = cap0 + cap1;
+
+    ExpertTile* d_out = nullptr;
+    assert(hipMalloc(&d_out, 3u * ps * sizeof(ExpertTile)) == hipSuccess);
+    assert(hipMemset(d_out, 0x5A, 3u * ps * sizeof(ExpertTile)) == hipSuccess);
+
+    // Phase 0 (Gate + Up)
+    moe_sdma_build_batch_tiles_hip(bx, d_plan, fake_ring, gu_stride, S, fake_tok, fake_bg, fake_bu,
+                                   fake_bydn, arena_ld, wmax, /*phase=*/0u, /*dn_sm=*/0u, d_out,
+                                   cap0, cap1, nullptr);
+    // Phase 1 (Down, dn_slot_major_dim = 2560)
+    const uint32_t hidden_sm = 2560u;
+    moe_sdma_build_batch_tiles_hip(bx, d_plan, fake_ring, dn_stride, S, fake_tok, fake_bg, fake_bu,
+                                   fake_bydn, arena_ld, wmax, /*phase=*/1u, hidden_sm, d_out,
+                                   cap0, cap1, nullptr);
+    assert(hipDeviceSynchronize() == hipSuccess);
+
+    std::vector<ExpertTile> ht(3u * ps);
+    assert(hipMemcpy(ht.data(), d_out, 3u * ps * sizeof(ExpertTile), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+
+    // Expected bk0: 2 tiles (e=7 nt=19 at col=100; e=25 tail nt=19 at col=183+256=439 with MALL)
+    // Expected bk1: 6 tiles (e=12 nt=64; e=25 128,128 with MALL; e=41 128,128,44 with MALL)
+    auto chk_gu = [&](uint32_t idx, uint32_t exp_slot, uint32_t col, uint32_t nt, bool mall) {
+      const uint32_t want_ld = arena_ld | (mall ? kExpertTileCachePooledBit : 0u);
+      const uint8_t* base = fake_ring + (size_t)exp_slot * gu_stride;
+      const ExpertTile& tg = ht[idx];
+      const ExpertTile& tu = ht[ps + idx];
+      assert(tg.nt == nt && tg.ld == want_ld);
+      assert(tg.data == base + S.data_off[0] && tg.fields == base + S.scale_off[0]);
+      assert(tg.tok == fake_tok + col && tg.y == (void*)(fake_bg + col));
+      assert(tu.nt == nt && tu.ld == want_ld);
+      assert(tu.data == base + S.data_off[1] && tu.fields == base + S.scale_off[1]);
+      assert(tu.tok == fake_tok + col && tu.y == (void*)(fake_bu + col));
+    };
+    auto chk_dn = [&](uint32_t idx, uint32_t exp_slot, uint32_t col, uint32_t nt, bool mall) {
+      const uint32_t want_ld = arena_ld | (mall ? kExpertTileCachePooledBit : 0u);
+      const uint8_t* base_dn = fake_ring + (size_t)exp_slot * dn_stride - S.data_off[2];
+      const ExpertTile& td = ht[2u * ps + idx];
+      assert(td.nt == nt && td.ld == want_ld);
+      assert(td.data == base_dn + S.data_off[2] && td.fields == base_dn + S.scale_off[2]);
+      assert(td.tok == fake_tok + arena_ld + col);
+      assert(td.y == (void*)(fake_bydn + (size_t)col * hidden_sm));
+    };
+
+    // bk0 live tiles: [0] = e=7 (slot 1), [1] = e=25 tail (slot 3); [2..4] padded nt=0
+    chk_gu(0u, 1u, 100u, 19u, false);
+    chk_gu(1u, 3u, 439u, 19u, true);
+    chk_dn(0u, 1u, 100u, 19u, false);
+    chk_dn(1u, 3u, 439u, 19u, true);
+    for (uint32_t s = 2u; s < cap0; ++s) {
+      assert(ht[s].nt == 0u && ht[ps + s].nt == 0u && ht[2u * ps + s].nt == 0u);
+    }
+
+    // bk1 live tiles: [0]=e=12 (64), [1..2]=e=25 (128,128), [3..5]=e=41 (128,128,44); [6..11] nt=0
+    chk_gu(cap0 + 0u, 2u, 119u, 64u, false);
+    chk_gu(cap0 + 1u, 3u, 183u, 128u, true);
+    chk_gu(cap0 + 2u, 3u, 311u, 128u, true);
+    chk_gu(cap0 + 3u, 4u, 458u, 128u, true);
+    chk_gu(cap0 + 4u, 4u, 586u, 128u, true);
+    chk_gu(cap0 + 5u, 4u, 714u, 44u, true);
+    chk_dn(cap0 + 0u, 2u, 119u, 64u, false);
+    chk_dn(cap0 + 1u, 3u, 183u, 128u, true);
+    chk_dn(cap0 + 2u, 3u, 311u, 128u, true);
+    chk_dn(cap0 + 3u, 4u, 458u, 128u, true);
+    chk_dn(cap0 + 4u, 4u, 586u, 128u, true);
+    chk_dn(cap0 + 5u, 4u, 714u, 44u, true);
+    for (uint32_t s = 6u; s < cap1; ++s) {
+      assert(ht[cap0 + s].nt == 0u && ht[ps + cap0 + s].nt == 0u &&
+             ht[2u * ps + cap0 + s].nt == 0u);
+    }
+
+    // Also verify non-slot-major Down (`dn_slot_major_dim = 0`)
+    moe_sdma_build_batch_tiles_hip(bx, d_plan, fake_ring, dn_stride, S, fake_tok, fake_bg, fake_bu,
+                                   fake_bydn, arena_ld, wmax, /*phase=*/1u, /*dn_sm=*/0u, d_out,
+                                   cap0, cap1, nullptr);
+    assert(hipDeviceSynchronize() == hipSuccess);
+    assert(hipMemcpy(ht.data(), d_out, 3u * ps * sizeof(ExpertTile), hipMemcpyDeviceToHost) ==
+           hipSuccess);
+    assert(ht[2u * ps + 0u].y == (void*)(fake_bydn + 100u));
+    assert(ht[2u * ps + cap0 + 5u].y == (void*)(fake_bydn + 714u));
+
+    (void)hipFree(d_out);
+    (void)hipFree(d_plan);
+    std::printf("PASS: v6.10.0 A1 v2 moe_sdma_build_batch_tiles_hip edge-case unit test\n");
+  }
+
   std::printf("PASS: test_gpu_ports on gfx1201\n");
   return 0;
 }

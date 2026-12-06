@@ -25,6 +25,8 @@
 #include <cmath>
 #include <thread>
 #include <mutex>
+#include <fstream>
+#include <sched.h>
 #include <unistd.h>
 
 namespace aff {
@@ -141,11 +143,79 @@ inline uint32_t sp_res_tile128_min() {
     return v <= 0 ? 512u : (uint32_t)v;
   }());
 }
+inline bool env_default_off(const char* name) {
+  const char* s = std::getenv(name);
+  return s && *s && std::strcmp(s, "0") != 0 && std::strcmp(s, "false") != 0 &&
+         std::strcmp(s, "FALSE") != 0;
+}
 inline bool sp_lead_gate_nonblock_enabled() {
-  return AFF_CACHED_ENV_BOOL(sp_lead_gate_nonblock, [] {
-    const char* s = std::getenv("AFF_LEAD_GATE_NONBLOCK");
-    return s && *s && std::strcmp(s, "0") != 0;
+  return AFF_CACHED_ENV_BOOL(sp_lead_gate_nonblock, env_default_off("AFF_LEAD_GATE_NONBLOCK"));
+}
+inline bool sp_loan_attn_window_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_loan_attn_window, env_default_off("AFF_LOAN_ATTN_WINDOW"));
+}
+inline bool sp_router_pre_shexp_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_router_pre_shexp, env_default_off("AFF_ROUTER_PRE_SHEXP"));
+}
+inline bool sp_prefill_sdma_ring_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_prefill_sdma_ring, env_default_off("AFF_PREFILL_SDMA_RING"));
+}
+inline uint32_t sp_prefill_sdma_ring_min_tok() {
+  return AFF_CACHED_ENV_U32(sp_prefill_sdma_ring_min_tok, []() -> uint32_t {
+    const char* s = std::getenv("AFF_PREFILL_SDMA_RING_MIN_TOK");
+    if (!s || !*s) return 1024u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 1024u : (uint32_t)v;
   }());
+}
+inline bool sp_bonus_ep_full_enabled() {
+  return env_default_off("AFF_BONUS_EP_FULL");
+}
+// 0 = off (default), 1 = Down-only SDMA + single-stream resident-first (opt-in),
+// 2 = pure single-stream resident-first (0 borrowed loan slots, 0 feeder threads; opt-in).
+inline uint32_t sp_decode_sdma_prestage_mode() {
+  return AFF_CACHED_ENV_U32(sp_decode_sdma_prestage_mode, []() -> uint32_t {
+    const char* s = std::getenv("AFF_DECODE_SDMA_PRESTAGE");
+    if (!s || !*s) return 0u;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 || std::strcmp(s, "FALSE") == 0)
+      return 0u;
+    if (std::strcmp(s, "2") == 0) return 2u;
+    return 1u;
+  }());
+}
+inline bool sp_decode_sdma_prestage_enabled() {
+  return sp_decode_sdma_prestage_mode() > 0u;
+}
+inline bool sp_fast_startup_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_fast_startup, env_default_on("AFF_FAST_STARTUP"));
+}
+
+void pin_feeder_numa0() {
+  std::ifstream f("/sys/devices/system/node/node0/cpulist");
+  std::string line;
+  if (!f || !std::getline(f, line) || line.empty()) return;
+  cpu_set_t set;
+  CPU_ZERO(&set);
+  bool any = false;
+  size_t pos = 0;
+  while (pos < line.size()) {
+    size_t comma = line.find(',', pos);
+    if (comma == std::string::npos) comma = line.size();
+    const std::string tok = line.substr(pos, comma - pos);
+    const size_t dash = tok.find('-');
+    if (dash != std::string::npos) {
+      const int lo = std::atoi(tok.substr(0, dash).c_str());
+      const int hi = std::atoi(tok.substr(dash + 1).c_str());
+      for (int c = lo; c <= hi && c < CPU_SETSIZE; ++c) {
+        if (c >= 0) { CPU_SET(c, &set); any = true; }
+      }
+    } else if (!tok.empty()) {
+      const int c = std::atoi(tok.c_str());
+      if (c >= 0 && c < CPU_SETSIZE) { CPU_SET(c, &set); any = true; }
+    }
+    pos = comma + 1;
+  }
+  if (any) (void)sched_setaffinity(0, sizeof(set), &set);
 }
 inline uint32_t sp_loan_burst_admit() {
   return AFF_CACHED_ENV_U32(sp_loan_burst_admit, []() -> uint32_t {
@@ -434,9 +504,13 @@ struct StaticPlacement::Impl {
   std::vector<uint32_t> stage_claimed;        // slots claimed by the dispatch being built
   std::vector<uint8_t> stage_raw;             // container bytes, reused across fetches
 
-  // Per-card count of pooled experts in each layer (`dev * n_layer + layer`).
+  // Per-card count of pooled / EP-full / skip-peer experts in each layer (`dev * n_layer + layer`).
   std::vector<uint32_t> pooled_layer_cnt;
   std::vector<uint8_t> pooled_mark;
+  std::vector<uint32_t> ep_full_layer_cnt;
+  std::vector<uint8_t> ep_full_mark;
+  std::vector<uint32_t> skip_peer_layer_cnt;
+  std::vector<uint8_t> skip_peer_mark;
   std::vector<uint8_t> ssd_mark;
 
   // Non-blocking async pinned readback state for periodic MoePlanStatus verification.
@@ -444,8 +518,60 @@ struct StaticPlacement::Impl {
   hipEvent_t plan_ev[8] = {};
   bool plan_inflight[8] = {};
   uint32_t plan_expect_total[8] = {};
+  uint32_t plan_expect_min[8] = {};
+  uint32_t plan_expect_max[8] = {};
   bool plan_any_inflight = false;
   std::vector<void*> pool_reg_chunks;
+
+  // A2: MoE completion event for shifting background loan/mover SDMA into next Attention window.
+  std::vector<hipEvent_t> ev_moe_done;
+  std::array<uint8_t, kMaxGpuDevices> ev_moe_done_valid{};
+  std::mutex mv_mu[8];
+
+  // A1 v2: Zero-sync double-buffered hardware SDMA batch ring in D.b_y (`nb_tok >= 1024`).
+  static constexpr uint32_t kSdmaEvRing = 32u;
+  MoePoolPlanOut* sdma_d_pool_plan[8] = {};
+  ExpertTile*     sdma_d_tiles[8][2] = {};
+  size_t          sdma_d_tiles_cap[8] = {};
+  hipEvent_t      sdma_ev_by_ready[8] = {};
+  hipEvent_t      sdma_ev_copy[8][kSdmaEvRing] = {};
+  hipEvent_t      sdma_ev_comp[8][kSdmaEvRing] = {};
+  uint32_t        sdma_ev_seq[8] = {};
+  uint64_t        sdma_ring_layers = 0;
+  uint64_t        sdma_ring_bytes = 0;
+
+  // A4: Decode SDMA prestage ring (borrowed from vram_loan tail) + per-card NUMA-0 feeder threads.
+  struct DecPrestageDev {
+    std::vector<uint8_t*> slot_ptrs;
+    uint64_t slot_bytes = 0;
+    uint32_t n_slots = 0;
+    uint32_t next_slot = 0;
+    uint32_t slot_use_seq[kDecPrestageRingCap] = {};
+    uint32_t* h_tags = nullptr;
+    uint32_t* d_tags = nullptr;
+    uint8_t** d_ptrs = nullptr;
+    uint32_t* h_done_seq = nullptr;
+    uint32_t* d_done_seq = nullptr;
+    uint32_t* d_hits = nullptr;
+    uint16_t* d_tile_exp = nullptr;
+    DecPrestageMailbox* h_mail = nullptr;
+    DecPrestageMailbox* d_mail = nullptr;
+    uint64_t* d_mail_head = nullptr;
+    uint64_t mail_tail = 0;
+    uint32_t next_seq = 0;
+    hipEvent_t ev_copy[kDecPrestageRingCap] = {};
+    uint32_t pending_tag[kDecPrestageRingCap] = {};
+    bool pending_ev[kDecPrestageRingCap] = {};
+    bool write_val_ok = true;
+    std::atomic<bool> used_since_pause{false};
+  };
+  DecPrestageDev dec_ps[8];
+  std::atomic<bool> dec_ps_stop{false};
+  std::atomic<bool> dec_ps_pause_req{false};
+  std::atomic<bool> dec_ps_paused[8] = {};
+  std::atomic<bool> dec_ps_active{false};
+  std::thread dec_ps_threads[8];
+  bool dec_ps_reported = false;
 
   // W4: Decode-only VRAM loan slots carved in idle DenseGpu prefill tails.
   struct LoanSlot {
@@ -548,9 +674,42 @@ StaticPlacement::~StaticPlacement() {
                  (double)estats_.loan_bytes * gib);
     reported_ = true;
   }
+  stop_dec_prestage_feeder();
+  if (impl_ && !impl_->dec_ps_reported) {
+    uint32_t per_card_hits[8] = {};
+    uint32_t dec_slots = 0u;
+    const size_t n_dev = std::min<size_t>(devs_.size(), 8u);
+    HipDeviceGuard dev_guard;
+    for (size_t dv = 0; dv < n_dev; ++dv) {
+      dec_slots += impl_->dec_ps[dv].n_slots;
+      if (impl_->dec_ps[dv].d_hits && aff_set_device_force(devs_[dv]) == hipSuccess) {
+        uint32_t h = 0u;
+        if (hipMemcpy(&h, impl_->dec_ps[dv].d_hits, sizeof(h), hipMemcpyDeviceToHost) == hipSuccess) {
+          per_card_hits[dv] = h;
+        }
+      }
+    }
+    if (dec_slots > 0u) {
+      impl_->dec_ps_reported = true;
+      if (n_dev >= 2u) {
+        aff::ui::err("decode sdma prestage: card 0 %u hits, card 1 %u hits (across %u borrowed slots)\n",
+                     per_card_hits[0], per_card_hits[1], dec_slots);
+      } else if (n_dev == 1u) {
+        aff::ui::err("decode sdma prestage: card 0 %u hits (across %u borrowed slots)\n",
+                     per_card_hits[0], dec_slots);
+      }
+    }
+  }
+  free_dec_prestage();
+  free_sdma_ring();
   drain_prefill_stager();
   free_prefill_stager();
   if (impl_) {
+    for (size_t dv = 0; dv < impl_->ev_moe_done.size(); ++dv) {
+      if (dv < devs_.size()) (void)aff_set_device_force(devs_[dv]);
+      if (impl_->ev_moe_done[dv]) (void)hipEventDestroy(impl_->ev_moe_done[dv]);
+    }
+    impl_->ev_moe_done.clear();
     for (size_t dv = 0; dv < impl_->loan_slots.size(); ++dv) {
       if (dv < devs_.size()) (void)aff_set_device_force(devs_[dv]);
       if (dv < impl_->mv.size() && impl_->mv[dv]) (void)hipStreamSynchronize(impl_->mv[dv]);
@@ -766,10 +925,16 @@ void StaticPlacement::publish_base_card(size_t dv, size_t idx, PlcPatch* patch_d
   // One word rather than an address table plus a tier table, so there is one thing to publish and
   // one thing that can be stale.
   uint64_t boff = UINT64_MAX;
-  if (impl_ && dv < impl_->bonus_slab.size() && impl_->bonus_slab[dv] &&
-      dv * n + idx < bonus_off_.size()) {
+  int8_t ep_owner = -1;
+  if (impl_) {
     std::lock_guard<std::mutex> lk(impl_->bonus_mu);
-    boff = bonus_off_[dv * n + idx];
+    if (dv < impl_->bonus_slab.size() && impl_->bonus_slab[dv] &&
+        dv * n + idx < bonus_off_.size()) {
+      boff = bonus_off_[dv * n + idx];
+    }
+    if (bonus_ep_full_mode_ && idx < bonus_ep_owner_.size()) {
+      ep_owner = bonus_ep_owner_[idx];
+    }
   }
   const uint64_t laddr = (dv * n + idx < loan_addr_.size()) ? loan_addr_[dv * n + idx] : 0ull;
   const uint64_t paddr =
@@ -777,6 +942,10 @@ void StaticPlacement::publish_base_card(size_t dv, size_t idx, PlcPatch* patch_d
   uint64_t a = 0;
   if (is_resident_on_card(dv, (uint32_t)idx))
     a = (uint64_t)(uintptr_t)(impl_->slab[dv] + offset_of_[idx]) | kPlcResident;
+  else if (ep_owner == (int8_t)dv && boff != UINT64_MAX)
+    a = (uint64_t)(uintptr_t)(impl_->bonus_slab[dv] + boff) | kPlcResident | kPlcEpFull;
+  else if (ep_owner >= 0 && ep_owner != (int8_t)dv)
+    a = kPlcSkipPeer;
   else if (boff != UINT64_MAX)
     a = (uint64_t)(uintptr_t)(impl_->bonus_slab[dv] + boff) | kPlcResident;
   else if (laddr != 0ull)
@@ -811,11 +980,32 @@ void StaticPlacement::publish_base_card(size_t dv, size_t idx, PlcPatch* patch_d
       impl_->pooled_mark.assign(n_cards * n, 0u);
     if (impl_->pooled_layer_cnt.size() != n_cards * n_layer_)
       impl_->pooled_layer_cnt.assign(n_cards * n_layer_, 0u);
-    const uint8_t is_pooled = (a != 0ull && (a & kPlcResident) == 0ull) ? 1u : 0u;
+    if (impl_->ep_full_mark.size() != n_cards * n)
+      impl_->ep_full_mark.assign(n_cards * n, 0u);
+    if (impl_->ep_full_layer_cnt.size() != n_cards * n_layer_)
+      impl_->ep_full_layer_cnt.assign(n_cards * n_layer_, 0u);
+    if (impl_->skip_peer_mark.size() != n_cards * n)
+      impl_->skip_peer_mark.assign(n_cards * n, 0u);
+    if (impl_->skip_peer_layer_cnt.size() != n_cards * n_layer_)
+      impl_->skip_peer_layer_cnt.assign(n_cards * n_layer_, 0u);
+    const uint8_t is_pooled =
+        (a != 0ull && (a & (kPlcResident | kPlcSkipPeer)) == 0ull) ? 1u : 0u;
     uint8_t& prev = impl_->pooled_mark[dv * n + idx];
     if (prev != is_pooled) {
       impl_->pooled_layer_cnt[dv * n_layer_ + layer] += is_pooled ? 1u : (uint32_t)-1;
       prev = is_pooled;
+    }
+    const uint8_t is_ep = ((a & kPlcEpFull) != 0ull) ? 1u : 0u;
+    uint8_t& prev_ep = impl_->ep_full_mark[dv * n + idx];
+    if (prev_ep != is_ep) {
+      impl_->ep_full_layer_cnt[dv * n_layer_ + layer] += is_ep ? 1u : (uint32_t)-1;
+      prev_ep = is_ep;
+    }
+    const uint8_t is_skip = ((a & kPlcSkipPeer) != 0ull) ? 1u : 0u;
+    uint8_t& prev_skip = impl_->skip_peer_mark[dv * n + idx];
+    if (prev_skip != is_skip) {
+      impl_->skip_peer_layer_cnt[dv * n_layer_ + layer] += is_skip ? 1u : (uint32_t)-1;
+      prev_skip = is_skip;
     }
   }
   // And the layer's addressless count, maintained here because here is the only place an address
@@ -1244,32 +1434,47 @@ bool StaticPlacement::set_host_pool(const HostExpertPool* p) {
 }
 
 bool StaticPlacement::set_host_pool_view(const HostPoolView& p) {
+  // Fast-startup pre-init stash: caller prepped layout metadata via init_view(budget < 0),
+  // loaded HostExpertPool first, and stashes its view before full init_view() uploads slabs.
+  if (!enabled_ && !impl_ && meta_prepped_ && p.base != nullptr && p.bytes > 0 &&
+      sp_fast_startup_enabled()) {
+    preloaded_pool_view_ = p;
+    has_preloaded_pool_ = true;
+    return true;
+  }
+  const bool reuse_reg =
+      enabled_ && impl_ && pool_registered_ && pool_view_.base == p.base &&
+      pool_view_.bytes == p.bytes && !impl_->pool_reg_chunks.empty();
   pool_view_ = p;
-  pool_registered_ = false;
   pool_dev_ = nullptr;
   pool_mut_ready_ = false;
-  if (impl_) unregister_host_chunks(impl_->pool_reg_chunks);
+  if (!reuse_reg) {
+    pool_registered_ = false;
+    if (impl_) unregister_host_chunks(impl_->pool_reg_chunks);
+  }
   if (!enabled_ || !impl_ || !pool_enabled()) return false;
 
   const auto t0 = std::chrono::steady_clock::now();
-  constexpr size_t kPinChunk = kHipPinChunkBytes;
-  std::vector<void*> reg_chunks;
-  for (size_t off = 0; off < p.bytes; ) {
-    uint8_t* const cptr = const_cast<uint8_t*>(p.base) + off;
-    const size_t to_gib = kPinChunk - ((uintptr_t)cptr & (kPinChunk - 1u));
-    const size_t cur = std::min(p.bytes - off, to_gib);
-    const hipError_t err = hipHostRegister(cptr, cur, hipHostRegisterDefault);
-    if (err != hipSuccess) {
-      (void)hipGetLastError();
-      unregister_host_chunks(reg_chunks);
-      aff::ui::err("expert streaming off: hipHostRegister(%.1f GiB, chunk@%zu MiB=%zu MiB) failed: %s\n",
-                   (double)p.bytes / (1 << 30), off >> 20, cur >> 20, hipGetErrorString(err));
-      return false;
+  if (!reuse_reg) {
+    constexpr size_t kPinChunk = kHipPinChunkBytes;
+    std::vector<void*> reg_chunks;
+    for (size_t off = 0; off < p.bytes; ) {
+      uint8_t* const cptr = const_cast<uint8_t*>(p.base) + off;
+      const size_t to_gib = kPinChunk - ((uintptr_t)cptr & (kPinChunk - 1u));
+      const size_t cur = std::min(p.bytes - off, to_gib);
+      const hipError_t err = hipHostRegister(cptr, cur, hipHostRegisterDefault);
+      if (err != hipSuccess) {
+        (void)hipGetLastError();
+        unregister_host_chunks(reg_chunks);
+        aff::ui::err("expert streaming off: hipHostRegister(%.1f GiB, chunk@%zu MiB=%zu MiB) failed: %s\n",
+                     (double)p.bytes / (1 << 30), off >> 20, cur >> 20, hipGetErrorString(err));
+        return false;
+      }
+      reg_chunks.push_back(cptr);
+      off += cur;
     }
-    reg_chunks.push_back(cptr);
-    off += cur;
+    impl_->pool_reg_chunks = std::move(reg_chunks);
   }
-  impl_->pool_reg_chunks = std::move(reg_chunks);
   const double reg_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 
   {
@@ -1493,9 +1698,14 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
 
   const AffLayerDesc& L0 = layers_[0];
 
-  impl_ = new Impl();
-  Impl& I = *impl_;
-  I.stride = L0.stride;
+  // Metadata-only pre-init (budget_gib < 0): populate layer shard layouts & wire format so
+  // AFF_FAST_STARTUP=1 can load HostExpertPool first (single disk read) and then call init_view
+  // normally to size VRAM identically and upload via batched async dual-PCIe SDMA.
+  const bool meta_only = (budget_gib < 0.0);
+  if (!meta_only) {
+    impl_ = new Impl();
+    impl_->stride = L0.stride;
+  }
 
   const uint32_t hidden = (uint32_t)L0.gate.cols;
   const uint32_t inter = (uint32_t)L0.gate.rows;
@@ -1543,6 +1753,41 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   min_slot_stride_ =
       cls_stride_.empty() ? 0ull : *std::min_element(cls_stride_.begin(), cls_stride_.end());
   n_cls_ = std::max<uint32_t>(1u, (uint32_t)cls_stride_.size());
+  if (meta_only) {
+    bool has_q2_m = false, has_mxfp4_m = false;
+    uint32_t q2_wq = (uint32_t)layers_[0].gate.quant;
+    for (uint32_t l = 0; l < n_layer; ++l) {
+      const AffLayerDesc& L = layers_[l];
+      const uint32_t qs[3] = {(uint32_t)L.gate.quant, (uint32_t)L.up.quant, (uint32_t)L.down.quant};
+      for (uint32_t q : qs) {
+        if (q == (uint32_t)AFF_Q2P875 || q == (uint32_t)AFF_Q2P875_Q4) {
+          if (!has_q2_m || q == (uint32_t)AFF_Q2P875_Q4) q2_wq = q;
+          has_q2_m = true;
+        } else if (q == (uint32_t)AFF_MXFP4) {
+          has_mxfp4_m = true;
+        }
+      }
+    }
+    const uint32_t wire_m = has_q2_m
+        ? aff::expert_wire_format_for_quant(q2_wq)
+        : aff::expert_wire_format_for_quant(has_mxfp4_m ? (uint32_t)AFF_MXFP4 : (uint32_t)layers_[0].gate.quant);
+    if (has_q2_m || aff::expert_wire_format() == 0u) aff::expert_set_wire_format(wire_m);
+    if (has_q2_m && q2_wq == (uint32_t)AFF_Q2P875_Q4) {
+      (void)aff::expert_q2_preshuffle_enabled();
+      (void)aff::expert_q2_direct_b_enabled();
+    }
+    if (has_mxfp4_m) {
+      (void)aff::expert_mxfp4_preshuffle_enabled();
+      (void)aff::expert_mxfp4_ps_direct_b_enabled();
+    }
+    if (!has_q2_m && has_mxfp4_m) {
+      if (const char* hr = std::getenv("AFF_HADAMARD_ROT"); hr && *hr && std::strcmp(hr, "0") != 0)
+        unsetenv("AFF_HADAMARD_ROT");
+    }
+    meta_prepped_ = true;
+    return true;
+  }
+  Impl& I = *impl_;
   if (n_cls_ == 1u) {
     cls_shadow_.assign(1u, shadow_slots_);
   } else if (shadow_slots_ == 0u) {
@@ -1925,6 +2170,9 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
   slab_alloc_bytes_.clear();
 
   const bool bonus_slab_on = AFF_CACHED_ENV_BOOL(bonus_slab, env_default_on("AFF_BONUS_SLAB"));
+  bonus_ep_full_mode_ =
+      bonus_slab_on && sp_bonus_ep_full_enabled() && (tp_parts_ == 2u) && (devs_.size() == 2u);
+  bonus_ep_owner_.assign(order.size(), -1);
   std::vector<std::vector<uint32_t>> bonus_items(devs_.size());
 
   for (size_t i = 0; i < devs_.size(); ++i) {
@@ -1970,17 +2218,20 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
     if (bonus_slab_on && tp_parts_ > 1 && cap_bytes[i] > shared_used_bytes &&
         n_resident < order.size()) {
       const uint64_t bonus_budget = cap_bytes[i] - shared_used_bytes;
+      const uint64_t mult = bonus_ep_full_mode_ ? 2ull : 1ull;
       std::vector<uint64_t> b_cls_cnt(n_cls_, 0ull);
       uint64_t b_used = 0;
       for (uint64_t k = 0; k < order.size(); ++k) {
-        if (b_used + min_cls_stride > bonus_budget) break;
+        if (b_used + min_cls_stride * mult > bonus_budget) break;
         const uint32_t idx = order[k];
         if (shared_taken[idx]) continue;
+        if (bonus_ep_full_mode_ && bonus_ep_owner_[idx] >= 0) continue;
         const uint32_t c = layer_cls_[idx / n_expert];
-        const uint64_t ss = cls_stride_[c];
+        const uint64_t ss = cls_stride_[c] * mult;
         if (b_used + ss > bonus_budget) continue;
         b_used += ss;
         b_cls_cnt[c]++;
+        if (bonus_ep_full_mode_) bonus_ep_owner_[idx] = (int8_t)i;
         bonus_items[i].push_back(idx);
       }
       if (!bonus_items[i].empty()) {
@@ -1995,8 +2246,17 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
             I.bonus_cls_slots[i][c] = b_cls_cnt[c];
             I.bonus_owner[i][c].assign(b_cls_cnt[c], UINT32_MAX);
             I.bonus_busy[i][c].assign(b_cls_cnt[c], 0u);
-            boff += b_cls_cnt[c] * cls_stride_[c];
+            boff += b_cls_cnt[c] * cls_stride_[c] * mult;
           }
+        };
+        auto clear_ep_items = [&] {
+          if (bonus_ep_full_mode_) {
+            for (uint32_t bidx : bonus_items[i]) {
+              if (bidx < bonus_ep_owner_.size() && bonus_ep_owner_[bidx] == (int8_t)i)
+                bonus_ep_owner_[bidx] = -1;
+            }
+          }
+          bonus_items[i].clear();
         };
         if (vram_elastic_) {
           std::string berr;
@@ -2005,22 +2265,26 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
             I.bonus_slab[i] = static_cast<uint8_t*>(I.bonus_span[i].ptr());
             init_bonus_meta();
             bonus_full_bytes_[i] = I.bonus_span[i].committed();
-            aff::ui::err("bonus slab (elastic): card %zu holds %llu asymmetric extra expert shards (%.1f MiB)\n",
-                         i, (unsigned long long)bslots, (double)b_used / 1048576.0);
+            aff::ui::err("bonus slab (%selastic): card %zu holds %llu %s (%.1f MiB)\n",
+                         bonus_ep_full_mode_ ? "EP-full, " : "", i, (unsigned long long)bslots,
+                         bonus_ep_full_mode_ ? "full 2-shard experts" : "asymmetric extra expert shards",
+                         (double)b_used / 1048576.0);
           } else {
             I.bonus_span[i].release();
             I.bonus_slab[i] = nullptr;
-            bonus_items[i].clear();
+            clear_ep_items();
           }
         } else if (hipMalloc(&I.bonus_slab[i], bwant) == hipSuccess) {
           init_bonus_meta();
           bonus_full_bytes_[i] = bwant;
-          aff::ui::err("bonus slab: card %zu holds %llu asymmetric extra expert shards (%.1f MiB)\n",
-                       i, (unsigned long long)bslots, (double)b_used / 1048576.0);
+          aff::ui::err("bonus slab%s: card %zu holds %llu %s (%.1f MiB)\n",
+                       bonus_ep_full_mode_ ? " (EP-full)" : "", i, (unsigned long long)bslots,
+                       bonus_ep_full_mode_ ? "full 2-shard experts" : "asymmetric extra expert shards",
+                       (double)b_used / 1048576.0);
         } else {
           (void)hipGetLastError();
           I.bonus_slab[i] = nullptr;
-          bonus_items[i].clear();
+          clear_ep_items();
         }
       }
     }
@@ -2078,8 +2342,137 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
     };
     size_t verify_every = 0;
     if (const char* v = getenv("AFF_SLAB_VERIFY")) verify_every = (size_t)atoll(v);
+
+    // A5 (`AFF_FAST_STARTUP=1`): if HostExpertPool was already loaded into RAM before init_view,
+    // register it once (after VRAM slab sizing!) and upload every main + bonus slab via batched
+    // async dual-PCIe SDMA directly from RAM without re-reading the .aff container off disk.
+    bool uploaded_from_pool = false;
+    if (has_preloaded_pool_ && sp_fast_startup_enabled() && preloaded_pool_view_.base &&
+        preloaded_pool_view_.bytes > 0) {
+      pool_view_ = preloaded_pool_view_;
+      bool all_present = true;
+      for (const auto& jb : jobs) {
+        if (!pool_resident(jb.first / n_expert, jb.first % n_expert)) { all_present = false; break; }
+      }
+      for (size_t bj = 0; bj < bjobs.size() && all_present; ++bj) {
+        if (!pool_resident(bjobs[bj].first / n_expert, bjobs[bj].first % n_expert)) {
+          all_present = false;
+          break;
+        }
+      }
+      if (all_present) {
+        constexpr size_t kPinChunk = kHipPinChunkBytes;
+        std::vector<void*> reg_chunks;
+        bool reg_ok = true;
+        for (size_t off = 0; off < pool_view_.bytes; ) {
+          uint8_t* const cptr = const_cast<uint8_t*>(pool_view_.base) + off;
+          const size_t to_gib = kPinChunk - ((uintptr_t)cptr & (kPinChunk - 1u));
+          const size_t cur = std::min(pool_view_.bytes - off, to_gib);
+          const hipError_t rerr = hipHostRegister(cptr, cur, hipHostRegisterDefault);
+          if (rerr != hipSuccess) {
+            (void)hipGetLastError();
+            unregister_host_chunks(reg_chunks);
+            reg_ok = false;
+            break;
+          }
+          reg_chunks.push_back(cptr);
+          off += cur;
+        }
+        if (reg_ok) {
+          I.pool_reg_chunks = std::move(reg_chunks);
+          pool_registered_ = true;
+          const auto t_sdma0 = std::chrono::steady_clock::now();
+          std::vector<std::thread> sdma_th;
+          sdma_th.reserve(devs_.size());
+          for (size_t p = 0; p < devs_.size(); ++p) {
+            sdma_th.emplace_back([&, p] {
+              pin_feeder_numa0();
+              hipStream_t st_p = nullptr;
+              note(aff_set_device_force(devs_[p]), "hipSetDevice(sdma)", p, 0);
+              note(hipStreamCreateWithFlags(&st_p, hipStreamNonBlocking),
+                   "hipStreamCreateWithFlags(sdma)", p, 0);
+              std::vector<uint8_t> vrf;
+              uint32_t batch_cnt = 0;
+              constexpr uint32_t kBatchSync = 64u;
+              for (size_t j = 0; j < jobs.size(); ++j) {
+                const uint32_t idx = jobs[j].first;
+                const size_t d = jobs[j].second.first;
+                const uint64_t slot = jobs[j].second.second;
+                if (tp_parts_ <= 1 && d != p) continue;
+                const uint32_t layer = idx / n_expert, e = idx % n_expert;
+                const uint32_t c = layer_cls_[layer];
+                const uint64_t ss = cls_stride_[c];
+                const uint64_t dst_off = cls_base_[p][c] + slot * ss;
+                const uint8_t* src = pool_resident(layer, e);
+                const uint64_t src_off = (tp_parts_ > 1) ? (uint64_t)p * ss : 0ull;
+                note(hip_memcpy_h2d_pinchunk_async(I.slab[p] + dst_off, src + src_off, ss, st_p),
+                     "hipMemcpyAsync(sdma-slab)", p, slot);
+                if (tp_parts_ > 1) {
+                  if (p == 0) {
+                    device_of_[idx] = 0;
+                    offset_of_[idx] = cls_base_[0][c] + slot * ss;
+                  }
+                } else {
+                  device_of_[idx] = (int)p;
+                  offset_of_[idx] = dst_off;
+                }
+                if (++batch_cnt >= kBatchSync || (verify_every && j % verify_every == 0)) {
+                  note(hipStreamSynchronize(st_p), "hipStreamSynchronize(sdma-slab)", p, slot);
+                  batch_cnt = 0;
+                  if (verify_every && j % verify_every == 0) {
+                    if (vrf.size() < ss) vrf.resize(ss);
+                    note(hipMemcpy(vrf.data(), I.slab[p] + dst_off, ss, hipMemcpyDeviceToHost),
+                         "hipMemcpy(sdma-verify)", p, slot);
+                    vrf_n.fetch_add(1);
+                    if (memcmp(vrf.data(), src + src_off, ss)) vrf_bad.fetch_add(1);
+                  }
+                }
+              }
+              for (size_t bj = 0; bj < bjobs.size(); ++bj) {
+                const size_t d = bjobs[bj].second.first;
+                if (d != p) continue;
+                const uint32_t idx = bjobs[bj].first;
+                const uint64_t bslot = bjobs[bj].second.second;
+                const uint32_t layer = idx / n_expert, e = idx % n_expert;
+                const uint32_t c = layer_cls_[layer];
+                const uint64_t ss = cls_stride_[c];
+                const uint64_t mult = bonus_ep_full_mode_ ? 2ull : 1ull;
+                const uint64_t boff = bonus_cls_base_[p][c] + bslot * (ss * mult);
+                const uint8_t* src = pool_resident(layer, e);
+                const uint64_t src_off = bonus_ep_full_mode_ ? 0ull : (uint64_t)p * ss;
+                note(hip_memcpy_h2d_pinchunk_async(I.bonus_slab[p] + boff, src + src_off,
+                                                   ss * mult, st_p),
+                     "hipMemcpyAsync(sdma-bonus)", p, bslot);
+                bonus_off_[p * order.size() + idx] = boff;
+                I.bonus_owner[p][c][bslot] = idx;
+                if (++batch_cnt >= kBatchSync) {
+                  note(hipStreamSynchronize(st_p), "hipStreamSynchronize(sdma-bonus)", p, bslot);
+                  batch_cnt = 0;
+                }
+              }
+              if (st_p) {
+                note(hipStreamSynchronize(st_p), "hipStreamSynchronize(sdma-end)", p, 0);
+                (void)hipStreamDestroy(st_p);
+              }
+            });
+          }
+          for (auto& x : sdma_th) x.join();
+          const double sdma_s =
+              std::chrono::duration<double>(std::chrono::steady_clock::now() - t_sdma0).count();
+          aff::ui::err("fast startup: uploaded %zu slab + %zu bonus experts from HostExpertPool via "
+                       "batched dual-PCIe SDMA in %.2f s\n",
+                       jobs.size(), bjobs.size(), sdma_s);
+          uploaded_from_pool = true;
+        }
+      }
+      if (!uploaded_from_pool) {
+        pool_view_ = HostPoolView{};
+      }
+      has_preloaded_pool_ = false;
+    }
+
     std::vector<std::thread> th;
-    for (int t = 0; t < kReaders; ++t) {
+    for (int t = 0; !uploaded_from_pool && t < kReaders; ++t) {
       th.emplace_back([&, t] {
         // One pinned buffer and one non-blocking loader stream per worker per card so H2D
         // staging and hipStreamSynchronize never serialize behind a per-device mutex.
@@ -2185,7 +2578,8 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
           const ExpertShardLayout& S = layer_shards_[layer];
           const uint32_t c = layer_cls_[layer];
           const uint64_t ss = cls_stride_[c];
-          const uint64_t boff = bonus_cls_base_[d][c] + bslot * ss;
+          const uint64_t mult = bonus_ep_full_mode_ ? 2ull : 1ull;
+          const uint64_t boff = bonus_cls_base_[d][c] + bslot * (ss * mult);
           const uint64_t off = aff.expert_offset(aff.ctx, layer, e);
           uint64_t got = 0;
           while (got < L.stride) {
@@ -2195,11 +2589,21 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
             got += (uint64_t)r;
           }
           if (tr) aff::expert_transpose_planes_host((uint8_t*)pin[0], L, scratch, tp_parts_);
-          aff::expert_shard_host((const uint8_t*)pin[0], L, S, tp_parts_,
-                                 (uint32_t)d, (uint8_t*)pin_sh[d]);
           note(aff_set_device_force(devs_[d]), "hipSetDevice(bonus)", d, bslot);
-          note(hipMemcpyAsync(I.bonus_slab[d] + boff, pin_sh[d], ss,
-                              hipMemcpyHostToDevice, worker_st[d]), "hipMemcpyAsync(bonus)", d, bslot);
+          if (bonus_ep_full_mode_) {
+            for (uint32_t p = 0; p < 2u; ++p) {
+              aff::expert_shard_host((const uint8_t*)pin[0], L, S, tp_parts_, p,
+                                     (uint8_t*)pin_sh[p]);
+              note(hipMemcpyAsync(I.bonus_slab[d] + boff + (uint64_t)p * ss, pin_sh[p], ss,
+                                  hipMemcpyHostToDevice, worker_st[d]),
+                   "hipMemcpyAsync(bonus-ep)", d, bslot);
+            }
+          } else {
+            aff::expert_shard_host((const uint8_t*)pin[0], L, S, tp_parts_,
+                                   (uint32_t)d, (uint8_t*)pin_sh[d]);
+            note(hipMemcpyAsync(I.bonus_slab[d] + boff, pin_sh[d], ss,
+                                hipMemcpyHostToDevice, worker_st[d]), "hipMemcpyAsync(bonus)", d, bslot);
+          }
           note(hipStreamSynchronize(worker_st[d]), "hipStreamSynchronize(bonus)", d, bslot);
           bonus_off_[d * order.size() + idx] = boff;
           I.bonus_owner[d][c][bslot] = idx;
@@ -2437,7 +2841,8 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
     constexpr uint32_t kDecodeSlotCap = kSpecTok * kMoePlanMaxK;
     const bool narrow_ext = cross_alias && (nb_stride <= kSpecTok) && (taken <= kDecodeSlotCap) &&
                             (ext_bydn_[dv] || ext_ba8_narrow_[dv] || ext_ba8_[dv]);
-    const bool single_join_disjoint = sp_moe_single_join_enabled() && narrow_ext;
+    const bool single_join_disjoint =
+        (sp_moe_single_join_enabled() || sp_decode_sdma_prestage_enabled()) && narrow_ext;
     const bool mode_switch = (barena_narrow_[dv] != narrow_ext);
     const bool need_slot_grow = (bcap_slot_[dv] < taken);
     const bool need_nb_grow = (bcap_nb_[dv] < nb_stride);
@@ -2535,6 +2940,22 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
                              tag, (unsigned long long)pa, (unsigned long long)pb,
                              (unsigned long long)la, (unsigned long long)lb, dv);
               std::abort();
+            }
+          }
+          if (dv < 8) {
+            const auto& dps = impl_->dec_ps[dv];
+            const uint64_t lbytes = dps.slot_bytes ? dps.slot_bytes : max_slot_stride_;
+            for (uint8_t* sp : dps.slot_ptrs) {
+              if (!sp || !lbytes) continue;
+              const uintptr_t la = reinterpret_cast<uintptr_t>(sp);
+              const uintptr_t lb = la + lbytes;
+              if (pa < lb && pb > la) {
+                aff::ui::fatal("fatal: decode ext arena %s [0x%llx, 0x%llx) overlaps dec_prestage slot "
+                               "[0x%llx, 0x%llx) on dev %zu\n",
+                               tag, (unsigned long long)pa, (unsigned long long)pb,
+                               (unsigned long long)la, (unsigned long long)lb, dv);
+                std::abort();
+              }
             }
           }
         };
@@ -2860,23 +3281,51 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
 
   struct RankState {
     bool active = false;
+    bool block_waited = false;
+    bool unified_dv = false;
     bool split = false;
     bool single_join = false;
     bool fuse_gu_launch = false;
+    bool fused_res_gu = false;
+    bool fused_pool_gu = false;
     bool by_pref_split = false;
     bool has_pooled = false;
+    bool sdma_ring_on = false;
+    bool dec_prestage_on = false;
+    bool dec_prestage_sdma = false;
+    bool hybrid_tile128 = false;
+    uint8_t ep_mode = 0u;
+    uint32_t ep_cnt = 0u;
+    uint32_t skip_cnt = 0u;
     uint32_t taken = 0u;
+    uint32_t arena_ld = 0u;
+    uint32_t plane_tiles = 0u;
+    uint32_t group4_off = 0u;
+    uint32_t group4_cap = 0u;
+    uint32_t sdma_cap0 = 0u;
+    uint32_t sdma_cap1 = 0u;
+    uint32_t dec_seq = 0u;
+    uint32_t q_gate = 0u;
+    uint32_t q_up = 0u;
+    uint32_t expect_min = 0u;
+    uint32_t expect_max = 0u;
     uint32_t n_miss_tiles = 0u;
     uint32_t es = 0u;
     uint32_t pref_min_tok = 0u;
     uint32_t by_pref_cap = 0u;
     uint32_t by_pref_cap_dn = 0u;
+    uint32_t gu_bytes_raw = 0u;
+    uint32_t dn_bytes_raw = 0u;
+    uint32_t gu_stride_al = 0u;
+    uint32_t dn_stride_al = 0u;
+    size_t sdma_half_bytes = 0u;
     uint8_t* by_pref_slab = nullptr;
     const uint8_t* q8_ptr = nullptr;
     const float* qs_ptr = nullptr;
     hipStream_t st = nullptr;
     hipStream_t hyb = nullptr;
     Groups GRP{};
+    MoePlanArgs plan_args{};
   };
   RankState rs[kMaxGpuDevices];
   bool alloc_failed = false;
@@ -2950,6 +3399,14 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     uint32_t taken = 0, n_res = 0;
     const bool hybrid = hybrid_ready();
     Groups GRP{};
+    const uint32_t ep_cnt =
+        ((dv * n_layer_ + layer) < I.ep_full_layer_cnt.size())
+            ? I.ep_full_layer_cnt[dv * n_layer_ + layer]
+            : 0u;
+    const uint32_t skip_cnt =
+        ((dv * n_layer_ + layer) < I.skip_peer_layer_cnt.size())
+            ? I.skip_peer_layer_cnt[dv * n_layer_ + layer]
+            : 0u;
     if (plan_on) {
       taken = (uint32_t)total;
     }
@@ -2960,6 +3417,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         const uint32_t e = sel[i];
         if (e >= n_expert_ || mark[e]) continue;
         const uint64_t pv = plc_at(dv, layer, e);
+        if ((pv & kPlcSkipPeer) != 0ull) continue;
         const bool res = (pv & kPlcResident) != 0;
         bool want;
         if (pass == 0) want = res;
@@ -2976,10 +3434,20 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       if (dv == 0 && route_trace().on())
         route_trace().dispatch(route_tag_, layer, nb_tok, sel, (uint32_t)total, uniq.data() + n_res,
                                (uint32_t)(uniq.size() - n_res));
+      if (handled && skip_cnt > 0u) {
+        for (size_t i = 0; i < total; ++i) {
+          const uint32_t e = sel[i];
+          if (e < n_expert_ && (plc_at(dv, layer, e) & kPlcSkipPeer) != 0ull) handled[i] = 1;
+        }
+      }
       if (uniq.empty()) { restore_pstage_used(dv); return; }
       for (size_t i = 0; i < total; ++i) {
         const uint32_t e = sel[i];
-        if (e < n_expert_ && mark[e]) { ++counts[e]; ++taken; }
+        if (e < n_expert_ && mark[e]) {
+          ++counts[e];
+          const uint64_t pv = plc_at(dv, layer, e);
+          taken += ((pv & kPlcEpFull) != 0ull) ? 2u : 1u;
+        }
       }
       if (!taken) {
         for (uint32_t e : uniq) { mark[e] = 0u; counts[e] = 0u; }
@@ -2990,19 +3458,41 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
 
     AFF_HIP_CHECK(aff_set_device(devs_[dv]));
     hipStream_t st = (hipStream_t)streams[dv];
+    bool block_waited_early = false;
+    // If AFF_ROUTER_PRE_SHEXP=1 was opted in, join async batch_shexp (D.sstream) onto D.stream
+    // immediately so D.sstream's D.b_y / D.b_q / D.b_block += writes can never race MoE kernels
+    // or expert_scatter_slots.
+    if (block_wait_ev && block_wait_ev[dv] && sp_router_pre_shexp_enabled()) {
+      AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
+      if (block_wait_done) block_wait_done[dv] = 1u;
+      block_waited_early = true;
+    }
     if (plan_on && route[dv].ready && route[dv].ready != aff::p2p_route_done_token())
       AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)route[dv].ready, 0));
 
     if (!plan_on) {
       grp.resize(taken);
       gwt.resize(taken);
-      { uint32_t acc = 0; for (uint32_t e : uniq) { start[e] = acc; fill[e] = 0u; acc += counts[e]; } }
+      {
+        uint32_t acc = 0;
+        for (uint32_t e : uniq) {
+          start[e] = acc;
+          fill[e] = 0u;
+          const bool is_ep = (plc_at(dv, layer, e) & kPlcEpFull) != 0ull;
+          acc += is_ep ? (2u * counts[e]) : counts[e];
+        }
+      }
       for (size_t i = 0; i < total; ++i) {
         const uint32_t e = sel[i];
         if (e >= n_expert_ || !counts[e]) continue;
         const uint32_t at = start[e] + fill[e]++;
         grp[at] = (uint32_t)(i / k);
         gwt[at] = w[i];
+        if ((plc_at(dv, layer, e) & kPlcEpFull) != 0ull) {
+          const uint32_t at2 = at + counts[e];
+          grp[at2] = (uint32_t)(i / k);
+          gwt[at2] = w[i];
+        }
         if (handled) handled[i] = 1;
       }
     } else {
@@ -3010,8 +3500,12 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     }
 
     RankState& Rst = rs[dv];
+    Rst = RankState{};
     Rst.st = st;
     Rst.taken = taken;
+    Rst.arena_ld = taken;
+    Rst.ep_cnt = ep_cnt;
+    Rst.skip_cnt = skip_cnt;
     uint32_t n_miss_tiles = 0;
     uint8_t* by_pref_slab = nullptr;
     uint32_t by_pref_cap = 0u;
@@ -3019,27 +3513,130 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     bool by_pref_split = false;
     bool has_pooled = false;
     uint32_t pref_min_tok = 0u;
+    bool unified_dv = unified_stream;
+    bool sdma_ring_on = false;
+    bool dec_prestage_on = false;
+    bool dec_prestage_sdma = false;
+    bool hybrid_tile128_dv = false;
+    uint8_t ep_mode = 0u;
+    uint32_t arena_ld = taken;
+    uint32_t plane_tiles_dv = 0u;
+    uint32_t group4_off_dv = 0u;
+    uint32_t group4_cap_dv = 0u;
+    uint32_t dec_seq = 0u;
+    uint32_t gu_bytes_raw = 0u;
+    uint32_t dn_bytes_raw = 0u;
+    uint32_t gu_stride_al = 0u;
+    uint32_t dn_stride_al = 0u;
+    size_t sdma_half_bytes = 0u;
+
+    const ExpertShardLayout& Lshard =
+        (tp_parts_ > 1 && layer < layer_shards_.size()) ? layer_shards_[layer] : shard_;
 
     if (plan_on) {
+      has_pooled =
+          I.pooled_layer_cnt.empty() ||
+          ((dv * n_layer_ + layer) < I.pooled_layer_cnt.size() &&
+           I.pooled_layer_cnt[dv * n_layer_ + layer] > 0u);
+
+      // A3 (`AFF_BONUS_EP_FULL=1`): decode (nb_tok<=16, 2*k<=kMoePlanMaxK) runs dual-slot single-pass
+      // (ep_mode=0); prefill runs Pass 1 (ep_mode=1) + Card-0 shard-1 Pass 2 (ep_mode=2).
+      const bool ep_single_pass = (nb_tok <= 16u && (2u * k <= kMoePlanMaxK));
+      ep_mode = ep_single_pass ? 0u : 1u;
+      if (ep_mode == 0u && ep_cnt > 0u) {
+        const uint32_t max_ep_extra = nb_tok * std::min<uint32_t>(k, ep_cnt);
+        arena_ld = std::min<uint32_t>(256u, (uint32_t)total + max_ep_extra);
+      } else {
+        arena_ld = (uint32_t)total;
+      }
+
+      // A1 (`AFF_PREFILL_SDMA_RING=1`): wide prefill double-buffered hardware SDMA ring in D.b_y.
+      gu_bytes_raw = Lshard.data_off[2];
+      dn_bytes_raw =
+          (Lshard.stride > Lshard.data_off[2]) ? (Lshard.stride - Lshard.data_off[2]) : 0u;
+      gu_stride_al = (gu_bytes_raw + 255u) & ~255u;
+      dn_stride_al = (dn_bytes_raw + 255u) & ~255u;
+      sdma_half_bytes = pref_by_ptr_[dv] ? ((pref_by_bytes_[dv] / 2u) & ~size_t(255u)) : 0u;
+      const bool sdma_ring_want =
+          !capturing && !imat_on_ && pref_cap_ == 0u && has_pooled &&
+          nb_tok >= sp_prefill_sdma_ring_min_tok() && sp_prefill_sdma_ring_enabled() &&
+          pool_enabled() && pool_base() != nullptr && dv < 8 &&
+          pref_by_ptr_[dv] != nullptr && gu_bytes_raw > 0u && dn_bytes_raw > 0u &&
+          Lshard.scale_off[2] >= Lshard.data_off[2] &&
+          (Lshard.rscale_off[2] == 0u || Lshard.rscale_off[2] >= Lshard.data_off[2]) &&
+          sdma_half_bytes >= std::max<size_t>(gu_stride_al, dn_stride_al) &&
+          n_expert_ <= kActExperts;
+
+      // A4 (`AFF_DECODE_SDMA_PRESTAGE`):
+      //   mode 1 (default) = Down-only SDMA prestage (6 borrowed slots/card) + single-stream res-first
+      //   mode 2           = pure single-stream res-first (0 borrowed slots, 0 feeder threads)
+      const bool moe_plan_narrow_on = AFF_CACHED_ENV_BOOL(sp_moe_plan_narrow_chk, [] {
+        const char* s = std::getenv("AFF_MOE_PLAN_NARROW");
+        return !s || !*s || std::strcmp(s, "0") != 0;
+      }());
+      const uint32_t dec_ps_mode = sp_decode_sdma_prestage_mode();
+      const bool dec_ps_sdma_ready =
+          (dec_ps_mode == 1u) && loan_eligible_ && dv < 8 && I.dec_ps[dv].n_slots > 0u &&
+          I.dec_ps[dv].d_mail && I.dec_ps[dv].d_tags && I.dec_ps[dv].d_ptrs &&
+          I.dec_ps[dv].d_tile_exp && I.dec_ps[dv].d_done_seq &&
+          Lshard.stride > Lshard.data_off[2] && Lshard.scale_off[2] >= Lshard.data_off[2] &&
+          (Lshard.rscale_off[2] == 0u || Lshard.rscale_off[2] >= Lshard.data_off[2]);
+      const bool dec_prestage_want =
+          !sdma_ring_want && !capturing && !imat_on_ && pref_cap_ == 0u &&
+          nb_tok <= 16u && total <= kMoePlanNarrowMaxSlots && has_pooled &&
+          route_tag_ != 'S' && moe_plan_narrow_on && ep_single_pass &&
+          ((dec_ps_mode == 2u) || dec_ps_sdma_ready);
+
       const bool hybrid_tile128 = hybrid_tile128_enabled();
+      hybrid_tile128_dv = hybrid_tile128;
       const bool res_tile128 = res_tile128_enabled() && (nb_tok >= sp_res_tile128_min());
       const bool use_bucket_caps = moe_bucket_caps_enabled();
+
+      uint32_t sdma_cap0_dv = 0u;
+      uint32_t sdma_cap1_dv = 0u;
+      if (sdma_ring_want) {
+        sdma_cap0_dv = kSdmaBatchMaxExp;
+        sdma_cap1_dv = (uint32_t)(total / 33u) + kSdmaBatchMaxExp;
+        if (ensure_loan_streams_and_stager() &&
+            ensure_sdma_ring(dv, (size_t)sdma_cap0_dv + sdma_cap1_dv)) {
+          sdma_ring_on = true;
+        }
+      }
+      unified_dv = unified_stream && !sdma_ring_on && !dec_prestage_want;
+
       uint32_t gcap[8] = {}, goff[8] = {};
       uint32_t cap = 0, plane_tiles = 0;
       if (use_bucket_caps) {
         plane_tiles = moe_plan_bucket_caps(nb_tok, k, n_expert_, hybrid_tile128, gcap, res_tile128,
-                                           unified_stream);
+                                           unified_dv);
+        if (ep_mode == 0u && ep_cnt > 0u) {
+          const uint32_t ep_extra_tiles = std::min<uint32_t>(gcap[0], ep_cnt);
+          gcap[0] += ep_extra_tiles;
+          plane_tiles += ep_extra_tiles;
+        }
         for (uint32_t g = 1; g < 8u; ++g) goff[g] = goff[g - 1] + gcap[g - 1];
+        group4_off_dv = goff[4];
+        group4_cap_dv = gcap[4];
       } else {
         cap = moe_plan_tile_cap(nb_tok, k, n_expert_);
-        plane_tiles = (unified_stream ? 4u : 8u) * cap;
+        if (ep_mode == 0u && ep_cnt > 0u) {
+          cap += std::min<uint32_t>(cap, ep_cnt);
+        }
+        plane_tiles = (unified_dv ? 4u : 8u) * cap;
+        group4_off_dv = 4u * cap;
+        group4_cap_dv = cap;
       }
-      if (!grow_w8a8(dv, taken, plane_tiles, nb_tok, hidden, inter, nb_stride,
+      plane_tiles_dv = plane_tiles;
+      if (!grow_w8a8(dv, arena_ld, plane_tiles, nb_tok, hidden, inter, nb_stride,
                      /*exact_cap=*/false, /*need_bpin=*/false)) {
         aff::ui::fatal("fatal: the routed arena would not grow to %u slots and %u tiles on "
-                     "card %zu\n", taken, plane_tiles, dv);
+                     "card %zu\n", arena_ld, plane_tiles, dv);
         std::abort();
       }
+      // grow_w8a8 sets single_join_disjoint when barena_narrow_[dv] is true so bydn_ and
+      // (bg_, bu_, bq8_, bqs_) are strictly disjoint even under AFF_BATCH_ARENA_ALIAS=1.
+      dec_prestage_on = dec_prestage_want && (!barena_aliased_[dv] || barena_narrow_[dv]);
+      dec_prestage_sdma = dec_prestage_on && dec_ps_sdma_ready;
       if (!plan_scratch(dv, (uint32_t)total)) {
         aff::ui::fatal("fatal: the plan scratch would not allocate on card %zu\n", dv);
         std::abort();
@@ -3064,10 +3661,11 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       A.act = (!freeze_plc && dv == 0) ? act_dev_ : nullptr;
       A.act_head = (A.act && act_ring_v2) ? act_dev_head_ : nullptr;
       A.sparse_act = act_ring_v2;
-      const ExpertShardLayout& Lshard =
-          (tp_parts_ > 1 && layer < layer_shards_.size()) ? layer_shards_[layer] : shard_;
       A.shard = Lshard;
       A.bg = (uint16_t*)bg_[dv]; A.bu = (uint16_t*)bu_[dv]; A.bydn = (uint16_t*)bydn_[dv];
+      A.arena_ld = arena_ld;
+      A.ep_mode = ep_mode;
+      A.has_ep_full = (ep_cnt > 0u);
       if (use_bucket_caps) {
         A.tile_cap = 0u;
         A.plane_stride = plane_tiles;
@@ -3078,12 +3676,34 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       } else {
         A.tile_cap = cap;
       }
-      has_pooled =
-          I.pooled_layer_cnt.empty() ||
-          ((dv * n_layer_ + layer) < I.pooled_layer_cnt.size() &&
-           I.pooled_layer_cnt[dv * n_layer_ + layer] > 0u);
       const uint32_t by_min_tok = sp_pref_by_min_tok();
-      if (pref_cap_ > 0u && has_pooled) {
+      if (sdma_ring_on) {
+        A.skip_pooled_tiles = true;
+        A.pool_plan_out = I.sdma_d_pool_plan[dv];
+        // Join any pending batch_shexp on D.sstream before recording D.b_y readiness for I.mv[dv].
+        if (!block_waited_early && block_wait_ev && block_wait_ev[dv]) {
+          AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
+          if (block_wait_done) block_wait_done[dv] = 1u;
+          block_waited_early = true;
+        }
+        AFF_HIP_CHECK(hipEventRecord(I.sdma_ev_by_ready[dv], st));
+      } else if (dec_prestage_sdma) {
+        if (dv < I.loan_need_barrier.size() && I.loan_need_barrier[dv]) {
+          std::lock_guard<std::mutex> mv_lk(I.mv_mu[dv]);
+          if (I.loan_prefill_barrier[dv] && dv < I.mv.size() && I.mv[dv]) {
+            AFF_HIP_CHECK(hipEventRecord(I.loan_prefill_barrier[dv], st));
+            AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.loan_prefill_barrier[dv], 0));
+          }
+          I.loan_need_barrier[dv] = 0u;
+        }
+        auto& Dps = I.dec_ps[dv];
+        dec_seq = ++Dps.next_seq;
+        if (dec_seq == 0u) dec_seq = ++Dps.next_seq;
+        A.dec_mail = Dps.d_mail;
+        A.dec_mail_head = Dps.d_mail_head;
+        A.dec_mail_seq = dec_seq;
+        A.pool_tile_exp = Dps.d_tile_exp;
+      } else if (!dec_prestage_on && pref_cap_ > 0u && has_pooled) {
         A.pref_slab = d_pref_slab_[dv];
         A.pref_src  = d_pref_src_[dv];
         A.pref_cap  = pref_cap_;
@@ -3099,8 +3719,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                 : n_expert_;
         const uint32_t n_cand_bound = std::min<uint32_t>(layer_pooled, (uint32_t)total);
         const bool want_split =
-            (unified_stream ? sp_pref_by_split_unified_enabled()
-                            : sp_pref_by_split_phase_enabled()) &&
+            (unified_dv ? sp_pref_by_split_unified_enabled()
+                        : sp_pref_by_split_phase_enabled()) &&
             nb_tok >= sp_pref_by_split_min_tok() && n_cand_bound > single_cap &&
             Lshard.data_off[2] > 0u && Lshard.stride > Lshard.data_off[2];
         if (want_split) {
@@ -3128,21 +3748,29 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
           pref_min_tok = by_min_tok;
         }
       }
+      if (by_pref_slab && !block_waited_early && block_wait_ev && block_wait_ev[dv]) {
+        AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
+        if (block_wait_done) block_wait_done[dv] = 1u;
+        block_waited_early = true;
+      }
       A.hybrid_tile128 = hybrid_tile128;
       A.res_tile128 = res_tile128;
-      A.unified_stream = unified_stream;
+      A.unified_stream = unified_dv;
       A.dn_slot_major_dim = dn_slot_major ? hidden : 0u;
+      Rst.plan_args = A;
       if (!moe_plan_hip(A, st)) {
         aff::ui::fatal("fatal: the plan kernel refused nb_tok %u k %u experts %u on card "
                      "%zu\n", nb_tok, k, n_expert_, dv);
         std::abort();
       }
+      Rst.sdma_cap0 = sdma_cap0_dv;
+      Rst.sdma_cap1 = sdma_cap1_dv;
       const uint32_t w_res = std::min<uint32_t>(nb_tok, res_tile128 ? 128u : kExpertWmmaTok);
       const uint32_t last_res = w_res > 64u ? 3u : moe_plan_last_group(nb_tok);
       const uint32_t w_hyb = std::min<uint32_t>(nb_tok, hybrid_tile128 ? 128u : kExpertWmmaTok);
       const uint32_t last_hyb = w_hyb > 64u ? 3u : moe_plan_last_group(nb_tok);
       uint64_t launched_tiles = 0;
-      if (unified_stream) {
+      if (unified_dv) {
         const uint32_t last_b = has_pooled ? std::max(last_res, last_hyb) : last_res;
         for (uint32_t b = 0; b <= last_b; ++b) {
           const uint32_t gn = use_bucket_caps ? gcap[b] : cap;
@@ -3157,7 +3785,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                            ? (use_bucket_caps ? (gcap[0] + gcap[1] + gcap[2] + gcap[3]) : cap)
                            : 0u;
       } else {
-        const uint32_t n_cls = has_pooled ? 2u : 1u;
+        const uint32_t n_cls = (has_pooled && !sdma_ring_on) ? 2u : 1u;
         for (uint32_t cls = 0; cls < n_cls; ++cls) {
           const uint32_t last_b = (cls == 0u) ? last_res : last_hyb;
           for (uint32_t b = 0; b <= last_b; ++b) {
@@ -3171,7 +3799,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
               GRP.base[g][pl] = Tg + (size_t)pl * plane_tiles + go;
           }
         }
-        n_miss_tiles = has_pooled
+        n_miss_tiles = (has_pooled && !sdma_ring_on)
                            ? (use_bucket_caps ? (gcap[4] + gcap[5] + gcap[6] + gcap[7]) : cap)
                            : 0u;
       }
@@ -3179,13 +3807,19 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       trace::g_xt.taken[dv] += taken;
       trace::g_xt.tiles[dv] += launched_tiles;
     } else {
-      struct Tile { uint32_t e, off, nt; uint32_t miss; };
+      struct Tile { uint32_t e, off, nt; uint32_t miss; uint8_t ep_shard; };
       static thread_local std::vector<Tile> tl;
       tl.clear();
       for (uint32_t j = 0; j < uniq.size(); ++j) {
         const uint32_t e = uniq[j], m = j < n_res ? 0u : 1u;
+        const bool is_ep = (plc_at(dv, layer, e) & kPlcEpFull) != 0ull;
         for (uint32_t off = 0; off < counts[e]; off += kExpertWmmaTok)
-          tl.push_back({e, start[e] + off, std::min<uint32_t>(kExpertWmmaTok, counts[e] - off), m});
+          tl.push_back({e, start[e] + off, std::min<uint32_t>(kExpertWmmaTok, counts[e] - off), m, 0u});
+        if (is_ep) {
+          for (uint32_t off = 0; off < counts[e]; off += kExpertWmmaTok)
+            tl.push_back({e, start[e] + counts[e] + off,
+                          std::min<uint32_t>(kExpertWmmaTok, counts[e] - off), m, 1u});
+        }
       }
       for (uint32_t e : uniq) { counts[e] = 0u; mark[e] = 0u; }
       auto bucket = [](uint32_t nt) { return nt <= 16u ? 0u : nt <= 32u ? 1u : nt <= 64u ? 2u : 3u; };
@@ -3236,6 +3870,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         const uint64_t pv = plc_at(dv, layer, tl[i].e);
         uint8_t* base = (uint8_t*)(uintptr_t)(pv & kPlcAddrMask);
         if (!base) base = const_cast<uint8_t*>(ssd_stage(layer, tl[i].e, dv));
+        if (tl[i].ep_shard == 1u && tp_parts_ > 1) base += layer_shards_[layer].stride;
         const DeviceExpert de =
             tp_parts_ > 1 ? make_shard(base, layer_shards_[layer]) : make_expert(base, layers_[layer]);
         const uint32_t off = tl[i].off, nt = tl[i].nt;
@@ -3296,7 +3931,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     }
 
     const bool split =
-        !unified_stream && ((nb_tok <= 16u) || prefill_hyb_split_enabled()) && n_miss_tiles &&
+        !unified_dv && !sdma_ring_on && !dec_prestage_on &&
+        ((nb_tok <= 16u) || prefill_hyb_split_enabled()) && n_miss_tiles &&
         I.hyb.size() > dv && I.hyb[dv];
     hipStream_t hyb = split ? I.hyb[dv] : st;
     const uint32_t es = split ? (uint32_t)(I.ev_seq[dv]++ % Impl::kEvSlots) : 0u;
@@ -3310,8 +3946,6 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     const uint32_t q_gate = layer < layers_.size() ? (uint32_t)layers_[layer].gate.quant : 0u;
     const uint32_t q_up = layer < layers_.size() ? (uint32_t)layers_[layer].up.quant : 0u;
     const bool gu_mxfp4 = (q_gate == (uint32_t)AFF_MXFP4 || q_up == (uint32_t)AFF_MXFP4);
-    const ExpertShardLayout& Lshard =
-        (tp_parts_ > 1 && layer < layer_shards_.size()) ? layer_shards_[layer] : shard_;
     const uint8_t* q8_ptr = nullptr;
     const float* qs_ptr = nullptr;
     { AFF_XTRACE((int)dv, 2, st);
@@ -3329,41 +3963,82 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       AFF_HIP_CHECK(hipStreamWaitEvent(hyb, I.ev_q[dv][es], 0));
     }
     const bool fuse_gu_launch = sp_moe_fuse_gu_enabled() && (q_gate == q_up);
+    const uint32_t q_down_p1 = layer < layers_.size() ? (uint32_t)layers_[layer].down.quant : 0u;
+    const bool dn_allow_had_p1 = (q_down_p1 != (uint32_t)AFF_MXFP4);
+    const bool had_env_p1 = AFF_CACHED_ENV_BOOL(sp_hadamard_rot, [] {
+      const char* s = std::getenv("AFF_HADAMARD_ROT");
+      return s && *s && *s != '0';
+    }());
+    const bool gu_had_p1 = dn_allow_had_p1 && had_env_p1;
+    const bool try_fuse_gu_sw =
+        fuse_gu_launch && !sdma_ring_on && !imat_on_ && !gu_had_p1 && moe_fuse_gu_swiglu_enabled() &&
+        (inter & 127u) == 0u && (hidden & 127u) == 0u;
+    auto all_buckets_fit_fuse = [&](uint32_t b0, uint32_t b1) -> bool {
+      if (nb_tok <= 16u) return true;
+      const char* s = std::getenv("AFF_MOE_FUSE_GU_SWIGLU");
+      if (s && s[0] == '2' && s[1] == '\0') return true;
+      for (uint32_t b = b0; b < b1; ++b) {
+        if (GRP.n[b] && GRP.max_nt[b] > 16u) return false;
+      }
+      return true;
+    };
+    bool fused_res_gu = try_fuse_gu_sw && all_buckets_fit_fuse(0u, 4u);
+    bool fused_pool_gu = try_fuse_gu_sw && all_buckets_fit_fuse(4u, 8u);
     const bool single_join =
         split && plan_on && !imat_on_ && sp_moe_single_join_enabled() && barena_narrow_[dv];
 
-    { AFF_XTRACE((int)dv, 8, hyb);
-    if (plan_on && has_pooled) {
-      if (pref_cap_ > 0u && d_pref_slab_[dv] && d_pref_src_[dv]) {
-        moe_prefetch_pack_hip(d_pref_slab_[dv], d_pref_src_[dv], plan_st_[dv],
-                              Lshard.stride, pref_cap_, hyb);
-      } else if (nb_tok >= pref_min_tok && by_pref_split && by_pref_cap > 0u && by_pref_slab &&
-                 d_pref_src_[dv]) {
-        moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
-                              Lshard.data_off[2], by_pref_cap, hyb, 0u, Lshard.data_off[2]);
-      } else if (nb_tok >= pref_min_tok && by_pref_cap > 0u && by_pref_slab && d_pref_src_[dv]) {
-        moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
-                              Lshard.stride, by_pref_cap, hyb);
+    if (!sdma_ring_on && !dec_prestage_on) {
+      AFF_XTRACE((int)dv, 8, hyb);
+      if (plan_on && has_pooled) {
+        if (pref_cap_ > 0u && d_pref_slab_[dv] && d_pref_src_[dv]) {
+          moe_prefetch_pack_hip(d_pref_slab_[dv], d_pref_src_[dv], plan_st_[dv],
+                                Lshard.stride, pref_cap_, hyb);
+        } else if (nb_tok >= pref_min_tok && by_pref_split && by_pref_cap > 0u && by_pref_slab &&
+                   d_pref_src_[dv]) {
+          moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
+                                Lshard.data_off[2], by_pref_cap, hyb, 0u, Lshard.data_off[2]);
+        } else if (nb_tok >= pref_min_tok && by_pref_cap > 0u && by_pref_slab && d_pref_src_[dv]) {
+          moe_prefetch_pack_hip(by_pref_slab, d_pref_src_[dv], plan_st_[dv],
+                                Lshard.stride, by_pref_cap, hyb);
+        }
+      }
+      for (uint32_t b = 4; b < 8; ++b) {
+        if (!GRP.n[b]) continue;
+        if (fused_pool_gu &&
+            expert_gemm_gu_swiglu_q8_hip(GRP.base[b][0], GRP.base[b][1], GRP.n[b], GRP.max_nt[b],
+                                         q8_ptr, qs_ptr, I.d_cb[dv], (const uint32_t*)btok_[dv],
+                                         (const float*)bwt_[dv], (uint8_t*)ba8_[dv],
+                                         (float*)bas_[dv], inter, hidden, 1.0f, limit, hyb, q_gate,
+                                         /*hadamard=*/gu_had_p1, /*allow_recon=*/!plan_on)) {
+          continue;
+        }
+        fused_pool_gu = false;
+        if (fuse_gu_launch) {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
+                               /*allow_recon=*/!plan_on, GRP.base[b][1], q_gate);
+        } else {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
+                               /*allow_recon=*/!plan_on, nullptr, q_gate);
+          expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
+                               /*allow_recon=*/!plan_on, nullptr, q_up);
+        }
       }
     }
-    for (uint32_t b = 4; b < 8; ++b) {
-      if (!GRP.n[b]) continue;
-      if (fuse_gu_launch) {
-        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, GRP.base[b][1], q_gate);
-      } else {
-        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, nullptr, q_gate);
-        expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, hyb, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, nullptr, q_up);
-      }
-    } }
     { AFF_XTRACE((int)dv, 3, st);
     for (uint32_t b = 0; b < 4; ++b) {
       if (!GRP.n[b]) continue;
+      if (fused_res_gu &&
+          expert_gemm_gu_swiglu_q8_hip(GRP.base[b][0], GRP.base[b][1], GRP.n[b], GRP.max_nt[b],
+                                       q8_ptr, qs_ptr, I.d_cb[dv], (const uint32_t*)btok_[dv],
+                                       (const float*)bwt_[dv], (uint8_t*)ba8_[dv],
+                                       (float*)bas_[dv], inter, hidden, 1.0f, limit, st, q_gate,
+                                       /*hadamard=*/gu_had_p1, /*allow_recon=*/!plan_on)) {
+        continue;
+      }
+      fused_res_gu = false;
       if (fuse_gu_launch) {
         expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
                              qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
@@ -3379,16 +4054,51 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     } }
 
     Rst.active = true;
+    Rst.block_waited = block_waited_early;
+    Rst.unified_dv = unified_dv;
     Rst.split = split;
     Rst.single_join = single_join;
     Rst.fuse_gu_launch = fuse_gu_launch;
+    Rst.fused_res_gu = fused_res_gu;
+    Rst.fused_pool_gu = fused_pool_gu;
     Rst.by_pref_split = by_pref_split;
     Rst.has_pooled = has_pooled;
+    Rst.sdma_ring_on = sdma_ring_on;
+    Rst.dec_prestage_on = dec_prestage_on;
+    Rst.dec_prestage_sdma = dec_prestage_sdma;
+    Rst.hybrid_tile128 = hybrid_tile128_dv;
+    Rst.ep_mode = ep_mode;
+    Rst.arena_ld = arena_ld;
+    Rst.plane_tiles = plane_tiles_dv;
+    Rst.group4_off = group4_off_dv;
+    Rst.group4_cap = group4_cap_dv;
+    Rst.dec_seq = dec_seq;
+    Rst.q_gate = q_gate;
+    Rst.q_up = q_up;
+    if (ep_cnt == 0u && skip_cnt == 0u) {
+      Rst.expect_min = (uint32_t)total;
+      Rst.expect_max = (uint32_t)total;
+    } else if (ep_mode == 1u && ep_cnt > 0u) {
+      // Pass 2 (`ep_mode == 2`) runs last on plan_st_[dv] and takes 0..total slots.
+      Rst.expect_min = 0u;
+      Rst.expect_max = (uint32_t)total;
+    } else if (ep_mode == 0u && ep_cnt > 0u) {
+      Rst.expect_min = (skip_cnt > 0u) ? 0u : (uint32_t)total;
+      Rst.expect_max = arena_ld;
+    } else {
+      Rst.expect_min = 0u;
+      Rst.expect_max = (uint32_t)total;
+    }
     Rst.n_miss_tiles = n_miss_tiles;
     Rst.es = es;
     Rst.pref_min_tok = pref_min_tok;
     Rst.by_pref_cap = by_pref_cap;
     Rst.by_pref_cap_dn = by_pref_cap_dn;
+    Rst.gu_bytes_raw = gu_bytes_raw;
+    Rst.dn_bytes_raw = dn_bytes_raw;
+    Rst.gu_stride_al = gu_stride_al;
+    Rst.dn_stride_al = dn_stride_al;
+    Rst.sdma_half_bytes = sdma_half_bytes;
     Rst.by_pref_slab = by_pref_slab;
     Rst.q8_ptr = q8_ptr;
     Rst.qs_ptr = qs_ptr;
@@ -3396,25 +4106,258 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     Rst.GRP = GRP;
   };
 
+  auto finish_scatter_and_ep2 = [&](size_t dv) {
+    RankState& Rst = rs[dv];
+    AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+    hipStream_t st = Rst.st;
+    const uint32_t taken = Rst.taken;
+    const uint32_t arena_ld = Rst.arena_ld ? Rst.arena_ld : taken;
+    const Groups& GRP = Rst.GRP;
+    const uint32_t q_down = layer < layers_.size() ? (uint32_t)layers_[layer].down.quant : 0u;
+    const bool dn_allow_had = (q_down != (uint32_t)AFF_MXFP4);
+
+    if (!Rst.block_waited && block_wait_ev && block_wait_ev[dv]) {
+      AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
+      if (block_wait_done) block_wait_done[dv] = 1u;
+    }
+    { AFF_XTRACE((int)dv, 6, st);
+    if (summed_down) {
+      expert_scatter_slots_summed_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
+                                      (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, arena_ld,
+                                      /*first_pass=*/false, st);
+    } else {
+      expert_scatter_slots_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
+                               (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, arena_ld, st,
+                               /*y_slot_major=*/dn_slot_major);
+    } }
+
+    // A3 (`AFF_BONUS_EP_FULL=1`, opt-in): Prefill Pass 2 on EP-Full owner card computes shard 1
+    // of bonus_slab experts in VRAM and accumulates (+=) into d_block[dv].
+    if (plan_on && Rst.ep_mode == 1u && Rst.ep_cnt > 0u) {
+      MoePlanArgs A2 = Rst.plan_args;
+      A2.ep_mode = 2u;
+      A2.has_ep_full = true;
+      A2.act = nullptr;
+      A2.act_head = nullptr;
+      A2.pref_slab = nullptr;
+      A2.pref_src = nullptr;
+      A2.pref_cap = 0u;
+      A2.pref_cap_dn = 0u;
+      A2.skip_pooled_tiles = false;
+      A2.pool_plan_out = nullptr;
+      A2.dec_mail = nullptr;
+      A2.dec_mail_head = nullptr;
+      A2.pool_tile_exp = nullptr;
+      if (!moe_plan_hip(A2, st)) {
+        aff::ui::fatal("fatal: EP-full Pass 2 plan refused on card %zu\n", dv);
+        std::abort();
+      }
+      if (barena_aliased_[dv] && Rst.q8_ptr == (const uint8_t*)bq8_[dv]) {
+        batch_quant_fp8_hip(d_x[dv], (uint8_t*)bq8_[dv], (float*)bqs_[dv], hidden, nb_stride, 0, st);
+      }
+      const bool had_env_ep2 = AFF_CACHED_ENV_BOOL(sp_hadamard_rot_ep2, [] {
+        const char* s = std::getenv("AFF_HADAMARD_ROT");
+        return s && *s && *s != '0';
+      }());
+      const bool gu_had_ep2 = dn_allow_had && had_env_ep2;
+      bool fused_ep2 =
+          Rst.fuse_gu_launch && !Rst.sdma_ring_on && !imat_on_ && !gu_had_ep2 &&
+          moe_fuse_gu_swiglu_enabled() && (inter & 127u) == 0u && (hidden & 127u) == 0u;
+      if (fused_ep2 && nb_tok > 16u) {
+        const char* s = std::getenv("AFF_MOE_FUSE_GU_SWIGLU");
+        if (!(s && s[0] == '2' && s[1] == '\0')) {
+          for (uint32_t b = 0u; b < 4u; ++b) {
+            if (GRP.n[b] && GRP.max_nt[b] > 16u) { fused_ep2 = false; break; }
+          }
+        }
+      }
+      { AFF_XTRACE((int)dv, 3, st);
+      for (uint32_t b = 0; b < 4; ++b) {
+        if (!GRP.n[b]) continue;
+        if (fused_ep2 &&
+            expert_gemm_gu_swiglu_q8_hip(GRP.base[b][0], GRP.base[b][1], GRP.n[b], GRP.max_nt[b],
+                                         Rst.q8_ptr, Rst.qs_ptr, I.d_cb[dv],
+                                         (const uint32_t*)btok_[dv], (const float*)bwt_[dv],
+                                         (uint8_t*)ba8_[dv], (float*)bas_[dv], inter, hidden, 1.0f,
+                                         limit, st, Rst.q_gate, /*hadamard=*/gu_had_ep2,
+                                         /*allow_recon=*/false)) {
+          continue;
+        }
+        fused_ep2 = false;
+        if (Rst.fuse_gu_launch) {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], Rst.q8_ptr, Rst.qs_ptr,
+                               I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/false, GRP.base[b][1], Rst.q_gate);
+        } else {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], Rst.q8_ptr, Rst.qs_ptr,
+                               I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/false, nullptr, Rst.q_gate);
+          expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], Rst.q8_ptr, Rst.qs_ptr,
+                               I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/false, nullptr, Rst.q_up);
+        }
+      } }
+      if (!fused_ep2) {
+        AFF_XTRACE((int)dv, 4, st);
+        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                   (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                   inter, plan_st_[dv], 2u, limit, st, arena_ld, dn_allow_had);
+      }
+      { AFF_XTRACE((int)dv, 5, st);
+      for (uint32_t b = 0; b < 4; ++b) {
+        if (!GRP.n[b]) continue;
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
+      } }
+      { AFF_XTRACE((int)dv, 6, st);
+      if (summed_down) {
+        expert_scatter_slots_summed_hip((const uint16_t*)bydn_[dv], d_block[dv],
+                                        (const uint32_t*)bord_[dv], (const uint32_t*)brun_[dv],
+                                        hidden, nb_tok, nb_stride, arena_ld,
+                                        /*first_pass=*/false, st);
+      } else {
+        expert_scatter_slots_hip((const uint16_t*)bydn_[dv], d_block[dv],
+                                 (const uint32_t*)bord_[dv], (const uint32_t*)brun_[dv], hidden,
+                                 nb_tok, nb_stride, arena_ld, st, /*y_slot_major=*/dn_slot_major);
+      } }
+    }
+
+    // A2 (`AFF_LOAN_ATTN_WINDOW=1`, opt-in): record MoE completion on D.stream so background
+    // vram_loan / mover SDMA execute during the next layer's Attention window.
+    if (!capturing && nb_tok <= 16u && sp_loan_attn_window_enabled() &&
+        dv < I.ev_moe_done.size() && I.ev_moe_done[dv] && dv < kMaxGpuDevices) {
+      AFF_HIP_CHECK(hipEventRecord(I.ev_moe_done[dv], st));
+      I.ev_moe_done_valid[dv] = 1u;
+    }
+
+    taken_all += taken;
+    restore_pstage_used(dv);
+  };
+
   auto run_phase2 = [&](size_t dv) {
     RankState& Rst = rs[dv];
-    if (!Rst.active) return;
+    if (!Rst.active || Rst.sdma_ring_on) return;
     AFF_HIP_CHECK(aff_set_device(devs_[dv]));
     hipStream_t st = Rst.st;
     hipStream_t hyb = Rst.hyb;
     const uint32_t es = Rst.es;
     const uint32_t taken = Rst.taken;
+    const uint32_t arena_ld = Rst.arena_ld ? Rst.arena_ld : taken;
     const Groups& GRP = Rst.GRP;
     const uint32_t q_down = layer < layers_.size() ? (uint32_t)layers_[layer].down.quant : 0u;
     const bool dn_allow_had = (q_down != (uint32_t)AFF_MXFP4);
     const ExpertShardLayout& Lshard =
         (tp_parts_ > 1 && layer < layer_shards_.size()) ? layer_shards_[layer] : shard_;
+    const bool need_split_swiglu = (Rst.ep_cnt > 0u || Rst.skip_cnt > 0u);
 
-    if (Rst.single_join) {
-      { AFF_XTRACE((int)dv, 4, hyb);
-      moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
-                                  (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
-                                  inter, plan_st_[dv], 1u, limit, hyb, taken, dn_allow_had); }
+    auto launch_swiglu_all = [&] {
+      AFF_XTRACE((int)dv, 4, st);
+      if (plan_on && need_split_swiglu) {
+        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                   (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                   inter, plan_st_[dv], 2u, limit, st, arena_ld, dn_allow_had);
+      } else {
+        expert_swiglu_quant_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv], inter,
+                                arena_ld, limit, st, dn_allow_had);
+      }
+    };
+
+    if (Rst.dec_prestage_on) {
+      // A4 (`AFF_DECODE_SDMA_PRESTAGE`):
+      //   mode 1: Resident GU+Down -> Pooled GU+SwiGLU -> non-spinning Down-only check-once patch
+      //           (~1,800-2,500 us window for 165-240 us Down SDMA!) -> Pooled Down -> mark_done.
+      //   mode 2: Pure single-stream Resident-First -> Pooled-Second (0 borrowed slots, 0 mailbox).
+      auto& Dps = I.dec_ps[dv];
+      if (!Rst.fused_res_gu) {
+        AFF_XTRACE((int)dv, 4, st);
+        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                   (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                   inter, plan_st_[dv], 0u, limit, st, arena_ld, dn_allow_had);
+      }
+      { AFF_XTRACE((int)dv, 5, st);
+      for (uint32_t b = 0; b < 4; ++b) {
+        if (!GRP.n[b]) continue;
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
+      } }
+      const bool had_env_dec = AFF_CACHED_ENV_BOOL(sp_hadamard_rot_dec, [] {
+        const char* s = std::getenv("AFF_HADAMARD_ROT");
+        return s && *s && *s != '0';
+      }());
+      const bool gu_had_dec = dn_allow_had && had_env_dec;
+      bool fused_pool_dec =
+          Rst.fuse_gu_launch && !imat_on_ && !gu_had_dec && moe_fuse_gu_swiglu_enabled() &&
+          (inter & 127u) == 0u && (hidden & 127u) == 0u;
+      if (fused_pool_dec && nb_tok > 16u) {
+        const char* s = std::getenv("AFF_MOE_FUSE_GU_SWIGLU");
+        if (!(s && s[0] == '2' && s[1] == '\0')) {
+          for (uint32_t b = 4u; b < 8u; ++b) {
+            if (GRP.n[b] && GRP.max_nt[b] > 16u) { fused_pool_dec = false; break; }
+          }
+        }
+      }
+      { AFF_XTRACE((int)dv, 8, st);
+      for (uint32_t b = 4; b < 8; ++b) {
+        if (!GRP.n[b]) continue;
+        if (fused_pool_dec &&
+            expert_gemm_gu_swiglu_q8_hip(GRP.base[b][0], GRP.base[b][1], GRP.n[b], GRP.max_nt[b],
+                                         Rst.q8_ptr, Rst.qs_ptr, I.d_cb[dv],
+                                         (const uint32_t*)btok_[dv], (const float*)bwt_[dv],
+                                         (uint8_t*)ba8_[dv], (float*)bas_[dv], inter, hidden, 1.0f,
+                                         limit, st, Rst.q_gate, /*hadamard=*/gu_had_dec,
+                                         /*allow_recon=*/false)) {
+          continue;
+        }
+        fused_pool_dec = false;
+        if (Rst.fuse_gu_launch) {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], Rst.q8_ptr, Rst.qs_ptr,
+                               I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/false, GRP.base[b][1], Rst.q_gate);
+        } else {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], Rst.q8_ptr, Rst.qs_ptr,
+                               I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/false, nullptr, Rst.q_gate);
+          expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], Rst.q8_ptr, Rst.qs_ptr,
+                               I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/false, nullptr, Rst.q_up);
+        }
+      } }
+      if (!fused_pool_dec) {
+        AFF_XTRACE((int)dv, 4, st);
+        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                   (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                   inter, plan_st_[dv], 1u, limit, st, arena_ld, dn_allow_had);
+      }
+      if (Rst.dec_prestage_sdma) {
+        moe_patch_pooled_ptrs_hip((ExpertTile*)btiles_[dv], Rst.plane_tiles, Rst.group4_off,
+                                  Rst.group4_cap, plan_cnt_[dv], Dps.d_tile_exp, Lshard,
+                                  Dps.d_tags, Dps.d_ptrs, Dps.n_slots, Rst.dec_seq, layer,
+                                  Dps.d_hits, st, /*down_only=*/true);
+      }
+      { AFF_XTRACE((int)dv, 9, st);
+      for (uint32_t b = 4; b < 8; ++b) {
+        if (!GRP.n[b]) continue;
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
+      } }
+      if (Rst.dec_prestage_sdma) {
+        moe_dec_prestage_mark_done_hip(Dps.d_done_seq, Rst.dec_seq, st);
+      }
+      trace::g_xt.hyb_tiles[dv] += Rst.n_miss_tiles;
+    } else if (Rst.single_join) {
+      if (!Rst.fused_pool_gu) {
+        AFF_XTRACE((int)dv, 4, hyb);
+        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                    (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                    inter, plan_st_[dv], 1u, limit, hyb, arena_ld, dn_allow_had);
+      }
       { AFF_XTRACE((int)dv, 9, hyb);
       if (Rst.has_pooled && nb_tok >= Rst.pref_min_tok && Rst.by_pref_split &&
           Rst.by_pref_cap_dn > 0u && Rst.by_pref_slab && d_pref_src_[dv]) {
@@ -3431,10 +4374,12 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       } }
       AFF_HIP_CHECK(hipEventRecord(I.ev_dn[dv][es], hyb));
       if (dv < I.last_ev_dn.size()) I.last_ev_dn[dv] = I.ev_dn[dv][es];
-      { AFF_XTRACE((int)dv, 4, st);
-      moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
-                                  (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
-                                  inter, plan_st_[dv], 0u, limit, st, taken, dn_allow_had); }
+      if (!Rst.fused_res_gu) {
+        AFF_XTRACE((int)dv, 4, st);
+        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                    (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                    inter, plan_st_[dv], 0u, limit, st, arena_ld, dn_allow_had);
+      }
       { AFF_XTRACE((int)dv, 5, st);
       for (uint32_t b = 0; b < 4; ++b) {
         if (!GRP.n[b]) continue;
@@ -3444,19 +4389,19 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                              /*y_slot_major=*/dn_slot_major);
       } }
       AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_dn[dv][es], 0));
+      trace::g_xt.hyb_tiles[dv] += Rst.n_miss_tiles;
     } else {
       if (Rst.split) {
         AFF_HIP_CHECK(hipEventRecord(I.ev_gu[dv][es], hyb));
         AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_gu[dv][es], 0));
       }
-      { AFF_XTRACE((int)dv, 4, st);
-      expert_swiglu_quant_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
-                              (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv], inter,
-                              taken, limit, st, dn_allow_had); }
+      if (!(Rst.fused_res_gu && (!Rst.has_pooled || Rst.fused_pool_gu))) {
+        launch_swiglu_all();
+      }
       if (imat_on_ && route_tag_ == 'D' && plan_on && dv < 8 && d_imat_w2_[dv]) {
         hipLaunchKernelGGL(imatrix_accum_swiglu_kernel, dim3(nb_tok * k), dim3(256), 0, st,
                            route[dv].sel, plan_col_[dv], (const uint16_t*)bg_[dv],
-                           (const uint16_t*)bu_[dv], nb_tok, k, n_expert_, inter, taken, limit,
+                           (const uint16_t*)bu_[dv], nb_tok, k, n_expert_, inter, arena_ld, limit,
                            d_imat_w2_[dv] + (size_t)layer * n_expert_ * inter);
         AFF_HIP_LAUNCH_CHECK();
       }
@@ -3492,29 +4437,285 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         AFF_HIP_CHECK(hipStreamWaitEvent(st, I.ev_dn[dv][es], 0));
         if (dv < I.last_ev_dn.size()) I.last_ev_dn[dv] = I.ev_dn[dv][es];
       }
+      trace::g_xt.hyb_tiles[dv] += Rst.n_miss_tiles;
     }
-    if (block_wait_ev && block_wait_ev[dv]) {
-      AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
-      if (block_wait_done) block_wait_done[dv] = 1u;
-    }
-    { AFF_XTRACE((int)dv, 6, st);
-    if (summed_down) {
-      expert_scatter_slots_summed_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
-                                      (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken,
-                                      /*first_pass=*/false, st);
-    } else {
-      expert_scatter_slots_hip((const uint16_t*)bydn_[dv], d_block[dv], (const uint32_t*)bord_[dv],
-                               (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, taken, st,
-                               /*y_slot_major=*/dn_slot_major);
-    } }
-    trace::g_xt.hyb_tiles[dv] += Rst.n_miss_tiles;
-
-    taken_all += taken;
-    restore_pstage_used(dv);
+    finish_scatter_and_ep2(dv);
   };
 
-  if (interleave_ranks) {
-    for (size_t dv = 0; dv < R; ++dv) run_phase1(dv);
+  // A1 v2 (`AFF_PREFILL_SDMA_RING=1`, Zero-Sync Interleaved Dual-PCIe3 Prefill SDMA Ring):
+  // Zero hipEventSynchronize, zero D2H readback, zero H2D tile upload! GPU builds per-batch
+  // tiles directly from device `I.sdma_d_pool_plan[dv]` while Card 0 & Card 1 interleave batches.
+  auto run_phase2_sdma_v2 = [&] {
+    const uint32_t q_down = layer < layers_.size() ? (uint32_t)layers_[layer].down.quant : 0u;
+    const bool dn_allow_had = (q_down != (uint32_t)AFF_MXFP4);
+    const ExpertShardLayout& Lshard =
+        (tp_parts_ > 1 && layer < layer_shards_.size()) ? layer_shards_[layer] : shard_;
+    const size_t R_lim = std::min<size_t>(R, 8u);
+
+    static thread_local std::vector<uint16_t> pool_exps[8];
+    uint32_t gu_batch_cap[8] = {}, dn_batch_cap[8] = {};
+    uint32_t n_gu[8] = {}, n_dn[8] = {};
+    uint8_t* ring_buf[8][2] = {};
+    hipEvent_t ev_copy_slot[8][2] = {};
+    hipEvent_t ev_comp_slot[8][2] = {};
+    std::unique_lock<std::mutex> mv_lks[8];
+    uint32_t max_n_gu = 0u, max_n_dn = 0u;
+
+    auto next_copy_ev = [&](size_t dv) -> hipEvent_t {
+      const uint32_t idx = I.sdma_ev_seq[dv]++ & (Impl::kSdmaEvRing - 1u);
+      return I.sdma_ev_copy[dv][idx];
+    };
+    auto next_comp_ev = [&](size_t dv) -> hipEvent_t {
+      const uint32_t idx = I.sdma_ev_seq[dv]++ & (Impl::kSdmaEvRing - 1u);
+      return I.sdma_ev_comp[dv][idx];
+    };
+    auto issue_gu_batch = [&](size_t dv, uint32_t b) {
+      const RankState& Rst = rs[dv];
+      const uint32_t slot = b & 1u;
+      const uint32_t np = (uint32_t)pool_exps[dv].size();
+      const uint32_t e0 = b * gu_batch_cap[dv];
+      const uint32_t e1 = std::min<uint32_t>(np, e0 + gu_batch_cap[dv]);
+      const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * Lshard.stride : 0ull;
+      uint8_t* const dst_base = ring_buf[dv][slot];
+      hipStream_t mst = I.mv[dv];
+      for (uint32_t i = e0; i < e1; ++i) {
+        const uint8_t* src = pool_resident(layer, pool_exps[dv][i]);
+        if (!src) {
+          aff::ui::fatal("fatal: SDMA ring pooled expert (%u, %u) missing from host pool\n",
+                         layer, (uint32_t)pool_exps[dv][i]);
+          std::abort();
+        }
+        AFF_HIP_CHECK(hip_memcpy_h2d_pinchunk_async(
+            dst_base + (size_t)(i - e0) * Rst.gu_stride_al, src + dv_off, Rst.gu_bytes_raw, mst));
+      }
+      hipEvent_t ev = next_copy_ev(dv);
+      AFF_HIP_CHECK(hipEventRecord(ev, mst));
+      sp_stage_kick(ev);
+      if (hipStreamQuery(mst) != hipSuccess) (void)hipGetLastError();
+      ev_copy_slot[dv][slot] = ev;
+    };
+    auto issue_dn_batch = [&](size_t dv, uint32_t b) {
+      const RankState& Rst = rs[dv];
+      const uint32_t slot = b & 1u;
+      const uint32_t np = (uint32_t)pool_exps[dv].size();
+      const uint32_t e0 = b * dn_batch_cap[dv];
+      const uint32_t e1 = std::min<uint32_t>(np, e0 + dn_batch_cap[dv]);
+      const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * Lshard.stride : 0ull;
+      uint8_t* const dst_base = ring_buf[dv][slot];
+      hipStream_t mst = I.mv[dv];
+      for (uint32_t i = e0; i < e1; ++i) {
+        const uint8_t* src = pool_resident(layer, pool_exps[dv][i]);
+        AFF_HIP_CHECK(hip_memcpy_h2d_pinchunk_async(
+            dst_base + (size_t)(i - e0) * Rst.dn_stride_al,
+            src + dv_off + Lshard.data_off[2], Rst.dn_bytes_raw, mst));
+      }
+      hipEvent_t ev = next_copy_ev(dv);
+      AFF_HIP_CHECK(hipEventRecord(ev, mst));
+      sp_stage_kick(ev);
+      if (hipStreamQuery(mst) != hipSuccess) (void)hipGetLastError();
+      ev_copy_slot[dv][slot] = ev;
+    };
+
+    // 1. Collect static pooled expert lists from host plc_at() and prime Batch 0+1 on ALL cards!
+    for (size_t dv = 0; dv < R_lim; ++dv) {
+      const RankState& Rst = rs[dv];
+      if (!Rst.active || !Rst.sdma_ring_on) continue;
+      pool_exps[dv].clear();
+      for (uint32_t e = 0u; e < n_expert_; ++e) {
+        const uint64_t pv = plc_at(dv, layer, e);
+        if (pv != 0ull && (pv & (kPlcResident | kPlcSkipPeer)) == 0ull) {
+          pool_exps[dv].push_back((uint16_t)e);
+        }
+      }
+      const uint32_t np = (uint32_t)pool_exps[dv].size();
+      if (np == 0u) continue;
+      ring_buf[dv][0] = (uint8_t*)pref_by_ptr_[dv];
+      ring_buf[dv][1] = (uint8_t*)pref_by_ptr_[dv] + Rst.sdma_half_bytes;
+      gu_batch_cap[dv] = std::min<uint32_t>(
+          kSdmaBatchMaxExp,
+          std::max<uint32_t>(1u, (uint32_t)(Rst.sdma_half_bytes / Rst.gu_stride_al)));
+      dn_batch_cap[dv] = std::min<uint32_t>(
+          kSdmaBatchMaxExp,
+          std::max<uint32_t>(1u, (uint32_t)(Rst.sdma_half_bytes / Rst.dn_stride_al)));
+      n_gu[dv] = (np + gu_batch_cap[dv] - 1u) / gu_batch_cap[dv];
+      n_dn[dv] = (np + dn_batch_cap[dv] - 1u) / dn_batch_cap[dv];
+      max_n_gu = std::max(max_n_gu, n_gu[dv]);
+      max_n_dn = std::max(max_n_dn, n_dn[dv]);
+
+      mv_lks[dv] = std::unique_lock<std::mutex>(I.mv_mu[dv]);
+      AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+      AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.sdma_ev_by_ready[dv], 0));
+      issue_gu_batch(dv, 0u);
+      if (n_gu[dv] > 1u) issue_gu_batch(dv, 1u);
+    }
+
+    // 2. Interleaved Phase-1 Gate+Up across Card 0 and Card 1 (unfused WMMA, 0 host syncs!).
+    for (uint32_t b = 0u; b < max_n_gu; ++b) {
+      for (size_t dv = 0; dv < R_lim; ++dv) {
+        if (b >= n_gu[dv]) continue;
+        const RankState& Rst = rs[dv];
+        AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+        hipStream_t st = Rst.st;
+        const uint32_t slot = b & 1u;
+        const uint32_t arena_ld = Rst.arena_ld ? Rst.arena_ld : Rst.taken;
+        const uint32_t wmax = Rst.hybrid_tile128 ? 128u : kExpertWmmaTok;
+        const uint32_t np = (uint32_t)pool_exps[dv].size();
+        const uint32_t e0 = b * gu_batch_cap[dv];
+        const uint32_t e1 = std::min<uint32_t>(np, e0 + gu_batch_cap[dv]);
+        SdmaBatchExps bx{};
+        bx.n_exp = e1 - e0;
+        for (uint32_t i = 0u; i < bx.n_exp; ++i) bx.exps[i] = pool_exps[dv][e0 + i];
+        const uint32_t cap0 = bx.n_exp;
+        const uint32_t cap1 = Rst.sdma_cap1;
+        const uint32_t pstride = cap0 + cap1;
+        ExpertTile* const d_t = I.sdma_d_tiles[dv][slot];
+        ExpertTile* const d_tg = d_t;
+        ExpertTile* const d_tu = d_t + pstride;
+
+        AFF_HIP_CHECK(hipStreamWaitEvent(st, ev_copy_slot[dv][slot], 0));
+        { AFF_XTRACE((int)dv, 8, st);
+        moe_sdma_build_batch_tiles_hip(
+            bx, I.sdma_d_pool_plan[dv], ring_buf[dv][slot], Rst.gu_stride_al, Lshard,
+            (const uint32_t*)btok_[dv], (uint16_t*)bg_[dv], (uint16_t*)bu_[dv],
+            (uint16_t*)bydn_[dv], arena_ld, wmax, /*phase=*/0u,
+            dn_slot_major ? hidden : 0u, d_t, cap0, cap1, st);
+        auto launch_gu_bk = [&](uint32_t off, uint32_t cnt, uint32_t mnt) {
+          if (!cnt) return;
+          if (Rst.fuse_gu_launch) {
+            expert_gemm_wmma_hip(d_tg + off, cnt, mnt, Rst.q8_ptr, Rst.qs_ptr, I.d_cb[dv], inter,
+                                 hidden, 1.0f, st, /*y_bf16=*/true, /*allow_recon=*/false,
+                                 d_tu + off, Rst.q_gate);
+          } else {
+            expert_gemm_wmma_hip(d_tg + off, cnt, mnt, Rst.q8_ptr, Rst.qs_ptr, I.d_cb[dv], inter,
+                                 hidden, 1.0f, st, /*y_bf16=*/true, /*allow_recon=*/false,
+                                 nullptr, Rst.q_gate);
+            expert_gemm_wmma_hip(d_tu + off, cnt, mnt, Rst.q8_ptr, Rst.qs_ptr, I.d_cb[dv], inter,
+                                 hidden, 1.0f, st, /*y_bf16=*/true, /*allow_recon=*/false,
+                                 nullptr, Rst.q_up);
+          }
+        };
+        launch_gu_bk(0u, cap0, 32u);
+        launch_gu_bk(cap0, cap1, wmax);
+        }
+        hipEvent_t cev = next_comp_ev(dv);
+        AFF_HIP_CHECK(hipEventRecord(cev, st));
+        ev_comp_slot[dv][slot] = cev;
+        if (b + 2u < n_gu[dv]) {
+          AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], cev, 0));
+          issue_gu_batch(dv, b + 2u);
+        }
+      }
+    }
+
+    // 3. SwiGLU + Prime Phase-2 Batch 0+1 Down SDMA + Resident Down on ALL cards!
+    for (size_t dv = 0; dv < R_lim; ++dv) {
+      const RankState& Rst = rs[dv];
+      if (!Rst.active || !Rst.sdma_ring_on) continue;
+      AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+      hipStream_t st = Rst.st;
+      const uint32_t arena_ld = Rst.arena_ld ? Rst.arena_ld : Rst.taken;
+      const bool need_split_swiglu = (Rst.ep_cnt > 0u || Rst.skip_cnt > 0u);
+      { AFF_XTRACE((int)dv, 4, st);
+      if (plan_on && need_split_swiglu) {
+        moe_swiglu_quant_split_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                   (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv],
+                                   inter, plan_st_[dv], 2u, limit, st, arena_ld, dn_allow_had);
+      } else {
+        expert_swiglu_quant_hip((const uint16_t*)bg_[dv], (const uint16_t*)bu_[dv],
+                                (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv], inter,
+                                arena_ld, limit, st, dn_allow_had);
+      } }
+      if (n_dn[dv] > 0u) {
+        if (ev_comp_slot[dv][0]) AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], ev_comp_slot[dv][0], 0));
+        issue_dn_batch(dv, 0u);
+      }
+      if (n_dn[dv] > 1u) {
+        if (ev_comp_slot[dv][1]) AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], ev_comp_slot[dv][1], 0));
+        issue_dn_batch(dv, 1u);
+      }
+      { AFF_XTRACE((int)dv, 5, st);
+      const Groups& GRP = Rst.GRP;
+      for (uint32_t b = 0; b < 4; ++b) {
+        if (!GRP.n[b]) continue;
+        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                             /*y_slot_major=*/dn_slot_major);
+      } }
+    }
+
+    // 4. Interleaved Phase-2 Down across Card 0 and Card 1 (0 host syncs!).
+    for (uint32_t b = 0u; b < max_n_dn; ++b) {
+      for (size_t dv = 0; dv < R_lim; ++dv) {
+        if (b >= n_dn[dv]) continue;
+        const RankState& Rst = rs[dv];
+        AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+        hipStream_t st = Rst.st;
+        const uint32_t slot = b & 1u;
+        const uint32_t arena_ld = Rst.arena_ld ? Rst.arena_ld : Rst.taken;
+        const uint32_t wmax = Rst.hybrid_tile128 ? 128u : kExpertWmmaTok;
+        const uint32_t np = (uint32_t)pool_exps[dv].size();
+        const uint32_t e0 = b * dn_batch_cap[dv];
+        const uint32_t e1 = std::min<uint32_t>(np, e0 + dn_batch_cap[dv]);
+        SdmaBatchExps bx{};
+        bx.n_exp = e1 - e0;
+        for (uint32_t i = 0u; i < bx.n_exp; ++i) bx.exps[i] = pool_exps[dv][e0 + i];
+        const uint32_t cap0 = bx.n_exp;
+        const uint32_t cap1 = Rst.sdma_cap1;
+        const uint32_t pstride = cap0 + cap1;
+        ExpertTile* const d_t = I.sdma_d_tiles[dv][slot];
+        ExpertTile* const d_td = d_t + (size_t)2u * pstride;
+
+        AFF_HIP_CHECK(hipStreamWaitEvent(st, ev_copy_slot[dv][slot], 0));
+        { AFF_XTRACE((int)dv, 9, st);
+        moe_sdma_build_batch_tiles_hip(
+            bx, I.sdma_d_pool_plan[dv], ring_buf[dv][slot], Rst.dn_stride_al, Lshard,
+            (const uint32_t*)btok_[dv], (uint16_t*)bg_[dv], (uint16_t*)bu_[dv],
+            (uint16_t*)bydn_[dv], arena_ld, wmax, /*phase=*/1u,
+            dn_slot_major ? hidden : 0u, d_t, cap0, cap1, st);
+        if (cap0) {
+          expert_gemm_wmma_hip(d_td, cap0, 32u, (const uint8_t*)ba8_[dv],
+                               (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                               /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                               /*y_slot_major=*/dn_slot_major);
+        }
+        if (cap1) {
+          expert_gemm_wmma_hip(d_td + cap0, cap1, wmax, (const uint8_t*)ba8_[dv],
+                               (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                               /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                               /*y_slot_major=*/dn_slot_major);
+        } }
+        if (b + 2u < n_dn[dv]) {
+          hipEvent_t cev = next_comp_ev(dv);
+          AFF_HIP_CHECK(hipEventRecord(cev, st));
+          AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], cev, 0));
+          issue_dn_batch(dv, b + 2u);
+        }
+      }
+    }
+
+    // 5. Finalize scatter + stats across all SDMA-ring cards.
+    for (size_t dv = 0; dv < R_lim; ++dv) {
+      const RankState& Rst = rs[dv];
+      if (!Rst.active || !Rst.sdma_ring_on) continue;
+      if (!pool_exps[dv].empty()) {
+        ++I.sdma_ring_layers;
+        I.sdma_ring_bytes += (uint64_t)pool_exps[dv].size() * Lshard.stride;
+      }
+      finish_scatter_and_ep2(dv);
+    }
+  };
+
+  const bool sdma_ring_possible =
+      plan_on && !capturing && !imat_on_ && pref_cap_ == 0u &&
+      nb_tok >= sp_prefill_sdma_ring_min_tok() && sp_prefill_sdma_ring_enabled();
+  if (interleave_ranks || sdma_ring_possible) {
+    bool any_sdma_ring = false;
+    for (size_t dv = 0; dv < R; ++dv) {
+      run_phase1(dv);
+      if (rs[dv].active && rs[dv].sdma_ring_on) any_sdma_ring = true;
+    }
+    if (any_sdma_ring) run_phase2_sdma_v2();
     for (size_t dv = 0; dv < R; ++dv) run_phase2(dv);
   } else {
     for (size_t dv = 0; dv < R; ++dv) {
@@ -3564,6 +4765,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
           const uint64_t ss = slot_stride(next_l);
           const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
           AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+          std::unique_lock<std::mutex> mv_lk;
+          if (dv < 8) mv_lk = std::unique_lock<std::mutex>(I.mv_mu[dv]);
           size_t ci = 0;
           for (auto& s : I.pstage_slots[dv]) {
             if (s.staged || ci >= cands.size()) continue;
@@ -3597,8 +4800,14 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     if (prefill_freeze_plc && nb_tok > 16u) {
       engine_retire(streams);
       if (plan_on) act_drain();
-    } else if (!pstage_active_ && lead_ok) {
-      engine_tick(layer, sel, total, streams, plan_on);
+    } else if (!pstage_active_) {
+      if (lead_ok) {
+        engine_tick(layer, sel, total, streams, plan_on);
+      } else {
+        // A2 (`AFF_LEAD_GATE_NONBLOCK=1`): lazily retire completed moves via non-blocking
+        // hipEventQuery without issuing new moves while lead exceeds max_lead_blocks.
+        engine_retire(streams);
+      }
     }
   }
   if (!capturing && nb_tok <= 16u && loan_eligible_ && pool_full_ && sp_vram_loan_enabled() &&
@@ -3606,6 +4815,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     loan_tick_admit(streams);
   }
   std::fill_n(I.last_ev_dn.begin(), R, nullptr);
+  I.ev_moe_done_valid.fill(0u);
 
   // ---- what the card says about the plan, read BEHIND the issue frontier -------------------------
   //
@@ -3645,10 +4855,10 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                                        : "--host-pool-mib");
         std::abort();
       }
-      if (S.taken != impl_->plan_expect_total[dv]) {
-        aff::ui::fatal("fatal: the device dispatch took %u of %u slots on card %zu; the "
-                     "arena width the host launched with is wrong.\n", S.taken,
-                     impl_->plan_expect_total[dv], dv);
+      if (S.taken < impl_->plan_expect_min[dv] || S.taken > impl_->plan_expect_max[dv]) {
+        aff::ui::fatal("fatal: the device dispatch took %u slots (expected [%u, %u]) on card %zu; "
+                     "the arena width the host launched with is wrong.\n", S.taken,
+                     impl_->plan_expect_min[dv], impl_->plan_expect_max[dv], dv);
         std::abort();
       }
     }
@@ -3656,7 +4866,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
   }
   if (plan_on && !capturing && (++plan_calls_ & 511u) == 0u) {
     for (size_t dv = 0; dv < R && dv < 8; ++dv) {
-      if (impl_->plan_inflight[dv] || !plan_st_[dv]) continue;
+      if (impl_->plan_inflight[dv] || !plan_st_[dv] || !rs[dv].active) continue;
       if (aff_set_device(devs_[dv]) != hipSuccess) continue;
       if (!impl_->plan_h_st[dv] &&
           hipHostMalloc((void**)&impl_->plan_h_st[dv], sizeof(MoePlanStatus),
@@ -3667,6 +4877,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         continue;
       hipStream_t st = (hipStream_t)streams[dv];
       impl_->plan_expect_total[dv] = (uint32_t)total;
+      impl_->plan_expect_min[dv] = rs[dv].expect_min;
+      impl_->plan_expect_max[dv] = rs[dv].expect_max;
       if (hipMemcpyAsync(impl_->plan_h_st[dv], plan_st_[dv], sizeof(MoePlanStatus),
                          hipMemcpyDeviceToHost, st) == hipSuccess &&
           hipEventRecord(impl_->plan_ev[dv], st) == hipSuccess) {
@@ -4031,6 +5243,7 @@ bool StaticPlacement::pick_hint_same_class(uint32_t idx, uint32_t* demote,
   const Impl& I = *impl_;
   const uint32_t n_total = n_layer_ * n_expert_;
   if (idx >= n_total || heat_.tier(idx) != ExpertTier::Pool) return false;
+  if (is_decode_vram_resident_all_cards(idx)) return false;
   if (idx < I.mv_busy.size() && I.mv_busy[idx]) return false;
   const uint32_t c = layer_class(idx / n_expert_);
   static thread_local std::vector<uint32_t> res_cnt;
@@ -4251,7 +5464,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
     const int64_t ps = pool_slot_of(l, e);
     const uint8_t* src = pool_resident(l, e);
     if (!src) return false;                       // on the ssd tier: not ours to move, see pick()
-    const bool bonus_d2d = bonus_d2d_enabled();
+    const bool bonus_d2d = bonus_d2d_enabled() && !bonus_ep_full_mode_;
     const size_t n_total = (size_t)n_layer_ * n_expert_;
     bool any_h2d = false;
     for (size_t dv = 0; dv < R; ++dv) {
@@ -4282,6 +5495,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
     for (size_t dv = 0; dv < R; ++dv) {
       AFF_HIP_CHECK(aff_set_device(devs_[dv]));
       const uint64_t dst_off = cls_base_[dv][c] + M.slab_slot * ss;
+      std::lock_guard<std::mutex> mv_lk(I.mv_mu[dv]);
       if (M.bonus_src[dv] >= 0) {
         const uint64_t bs = (uint64_t)M.bonus_src[dv];
         const uint64_t bsrc_off = bonus_cls_base_[dv][c] + bs * ss;
@@ -4290,7 +5504,11 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
         ++estats_.bonus_d2d_promotes;
         estats_.bonus_d2d_bytes += ss;
       } else {
-        if (mover_ev_wait) {
+        if (sp_loan_attn_window_enabled() && dv < I.ev_moe_done.size() && I.ev_moe_done[dv] &&
+            I.ev_moe_done_valid[dv]) {
+          AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.ev_moe_done[dv], 0));
+          I.ev_moe_done_valid[dv] = 0u;
+        } else if (mover_ev_wait) {
           if (I.last_ev_dn[dv])
             AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.last_ev_dn[dv], 0));
         } else {
@@ -4307,7 +5525,7 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
       if (M.bonus_src[dv] < 0) sp_stage_kick(M.ev[dv]);
     }
   } else {
-    const bool bonus_d2d = bonus_d2d_enabled();
+    const bool bonus_d2d = bonus_d2d_enabled() && !bonus_ep_full_mode_;
     int64_t g = -1;
     uint8_t* dst = nullptr;
     if (pool_full_) {
@@ -4353,8 +5571,15 @@ bool StaticPlacement::engine_issue(uint32_t idx, bool promote, void* const* stre
       const bool do_d2d = M.bonus_dst[dv] >= 0;
       if (!do_d2h && !do_d2d) continue;
       AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+      std::lock_guard<std::mutex> mv_lk(I.mv_mu[dv]);
       if (do_d2h) {
-        AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.ev_layer[dv], 0));
+        if (sp_loan_attn_window_enabled() && dv < I.ev_moe_done.size() && I.ev_moe_done[dv] &&
+            I.ev_moe_done_valid[dv]) {
+          AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.ev_moe_done[dv], 0));
+          I.ev_moe_done_valid[dv] = 0u;
+        } else {
+          AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], I.ev_layer[dv], 0));
+        }
         const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
         for (uint32_t rep = 0; rep < mover_dup(false); ++rep)
           AFF_HIP_CHECK(hip_memcpy_d2h_pinchunk_async(dst + dv_off,
@@ -4504,6 +5729,16 @@ void StaticPlacement::engine_retire(void* const* streams) {
         {
           std::lock_guard<std::mutex> lk(I.bonus_mu);
           bool touched = false;
+          if (bonus_ep_full_mode_ && M.idx < bonus_ep_owner_.size() && bonus_ep_owner_[M.idx] >= 0) {
+            const size_t ep_d = (size_t)bonus_ep_owner_[M.idx];
+            if (ep_d * n_total + M.idx < bonus_off_.size()) bonus_off_[ep_d * n_total + M.idx] = UINT64_MAX;
+            bonus_ep_owner_[M.idx] = -1;
+            if (ep_d < I.bonus_owner.size() && c < I.bonus_owner[ep_d].size()) {
+              for (uint32_t& o : I.bonus_owner[ep_d][c]) {
+                if (o == M.idx) { o = UINT32_MAX; touched = true; }
+              }
+            }
+          }
           for (size_t dv = 0; dv < R; ++dv) {
             if (M.bonus_src[dv] >= 0) {
               const uint64_t bs = (uint64_t)M.bonus_src[dv];
@@ -4924,6 +6159,36 @@ void StaticPlacement::engine_report() const {
                  (unsigned long long)estats_.prefill_stage_hits,
                  (double)estats_.prefill_stage_bytes * gib, pstage_cap_);
   }
+  if (impl_ && (impl_->sdma_ring_layers || impl_->sdma_ring_bytes)) {
+    aff::ui::err("  prefill sdma ring: %llu layer-ranks (%.2f GiB SDMA via D.b_y)\n",
+                 (unsigned long long)impl_->sdma_ring_layers,
+                 (double)impl_->sdma_ring_bytes * gib);
+  }
+  if (impl_ && !impl_->dec_ps_reported) {
+    uint32_t per_card_hits[8] = {};
+    uint32_t dec_slots = 0u;
+    const size_t n_dev = std::min<size_t>(devs_.size(), 8u);
+    HipDeviceGuard dev_guard;
+    for (size_t dv = 0; dv < n_dev; ++dv) {
+      dec_slots += impl_->dec_ps[dv].n_slots;
+      if (impl_->dec_ps[dv].d_hits && aff_set_device_force(devs_[dv]) == hipSuccess) {
+        uint32_t h = 0u;
+        if (hipMemcpy(&h, impl_->dec_ps[dv].d_hits, sizeof(h), hipMemcpyDeviceToHost) == hipSuccess) {
+          per_card_hits[dv] = h;
+        }
+      }
+    }
+    if (dec_slots > 0u) {
+      impl_->dec_ps_reported = true;
+      if (n_dev >= 2u) {
+        aff::ui::err("  decode sdma prestage: card 0 %u hits, card 1 %u hits (across %u borrowed slots)\n",
+                     per_card_hits[0], per_card_hits[1], dec_slots);
+      } else if (n_dev == 1u) {
+        aff::ui::err("  decode sdma prestage: card 0 %u hits (across %u borrowed slots)\n",
+                     per_card_hits[0], dec_slots);
+      }
+    }
+  }
   aff::ui::err("  %llu ticks declined on hysteresis, %llu starved of a slab slot, %llu of a pool "
               "slot; %llu resident now against %llu at load\n",
               (unsigned long long)estats_.refused, (unsigned long long)estats_.starved_slab,
@@ -5039,6 +6304,7 @@ bool StaticPlacement::ensure_loan_streams_and_stager() {
   const size_t R = devs_.size();
   if (I.mv.size() < R) I.mv.resize(R, nullptr);
   if (I.ev_layer.size() < R) I.ev_layer.resize(R, nullptr);
+  if (I.ev_moe_done.size() < R) I.ev_moe_done.resize(R, nullptr);
   if (I.compute_streams.size() < R) I.compute_streams.resize(R, nullptr);
   if (I.loan_prefill_barrier.size() < R) I.loan_prefill_barrier.resize(R, nullptr);
   if (I.loan_need_barrier.size() < R) I.loan_need_barrier.resize(R, 0u);
@@ -5051,10 +6317,444 @@ bool StaticPlacement::ensure_loan_streams_and_stager() {
       }
     }
     if (!I.ev_layer[dv]) (void)hipEventCreateWithFlags(&I.ev_layer[dv], hipEventDisableTiming);
+    if (!I.ev_moe_done[dv]) (void)hipEventCreateWithFlags(&I.ev_moe_done[dv], hipEventDisableTiming);
     if (!I.loan_prefill_barrier[dv])
       (void)hipEventCreateWithFlags(&I.loan_prefill_barrier[dv], hipEventDisableTiming);
   }
   return true;
+}
+
+bool StaticPlacement::ensure_sdma_ring(size_t dv, size_t max_tiles) {
+  if (!impl_ || dv >= devs_.size() || dv >= 8) return false;
+  Impl& I = *impl_;
+  HipDeviceGuard dev_guard;
+  if (aff_set_device_force(devs_[dv]) != hipSuccess) return false;
+  if (!I.sdma_d_pool_plan[dv]) {
+    if (hipMalloc((void**)&I.sdma_d_pool_plan[dv], sizeof(MoePoolPlanOut)) != hipSuccess) {
+      I.sdma_d_pool_plan[dv] = nullptr;
+      (void)hipGetLastError();
+      return false;
+    }
+  }
+  const size_t need_tiles = std::max<size_t>(max_tiles, 256u);
+  if (I.sdma_d_tiles_cap[dv] < need_tiles) {
+    if (I.sdma_d_tiles[dv][0] || I.sdma_d_tiles[dv][1]) {
+      // Wait for any in-flight async layer reading the previous ring tile buffers before freeing.
+      if (dv < I.compute_streams.size() && I.compute_streams[dv]) {
+        (void)hipStreamSynchronize(I.compute_streams[dv]);
+      } else {
+        (void)hipDeviceSynchronize();
+      }
+      for (int s = 0; s < 2; ++s) {
+        if (I.sdma_d_tiles[dv][s]) {
+          (void)hipFree(I.sdma_d_tiles[dv][s]);
+          I.sdma_d_tiles[dv][s] = nullptr;
+        }
+      }
+      I.sdma_d_tiles_cap[dv] = 0u;
+    }
+    const size_t bytes = 3u * need_tiles * sizeof(ExpertTile);
+    for (int s = 0; s < 2; ++s) {
+      if (hipMalloc((void**)&I.sdma_d_tiles[dv][s], bytes) != hipSuccess) {
+        for (int j = 0; j < s; ++j) {
+          if (I.sdma_d_tiles[dv][j]) {
+            (void)hipFree(I.sdma_d_tiles[dv][j]);
+            I.sdma_d_tiles[dv][j] = nullptr;
+          }
+        }
+        I.sdma_d_tiles[dv][s] = nullptr;
+        (void)hipGetLastError();
+        return false;
+      }
+    }
+    I.sdma_d_tiles_cap[dv] = need_tiles;
+  }
+  auto mk_ev = [](hipEvent_t& ev) -> bool {
+    if (ev) return true;
+    return hipEventCreateWithFlags(&ev, hipEventDisableTiming) == hipSuccess;
+  };
+  if (!mk_ev(I.sdma_ev_by_ready[dv])) {
+    (void)hipGetLastError();
+    return false;
+  }
+  for (uint32_t i = 0; i < Impl::kSdmaEvRing; ++i) {
+    if (!mk_ev(I.sdma_ev_copy[dv][i]) || !mk_ev(I.sdma_ev_comp[dv][i])) {
+      (void)hipGetLastError();
+      return false;
+    }
+  }
+  return true;
+}
+
+void StaticPlacement::free_sdma_ring() {
+  if (!impl_) return;
+  Impl& I = *impl_;
+  HipDeviceGuard dev_guard;
+  for (size_t dv = 0; dv < devs_.size() && dv < 8; ++dv) {
+    (void)aff_set_device_force(devs_[dv]);
+    if (I.sdma_d_pool_plan[dv]) { (void)hipFree(I.sdma_d_pool_plan[dv]); I.sdma_d_pool_plan[dv] = nullptr; }
+    for (int s = 0; s < 2; ++s) {
+      if (I.sdma_d_tiles[dv][s]) { (void)hipFree(I.sdma_d_tiles[dv][s]); I.sdma_d_tiles[dv][s] = nullptr; }
+    }
+    I.sdma_d_tiles_cap[dv] = 0u;
+    if (I.sdma_ev_by_ready[dv]) { (void)hipEventDestroy(I.sdma_ev_by_ready[dv]); I.sdma_ev_by_ready[dv] = nullptr; }
+    for (uint32_t i = 0; i < Impl::kSdmaEvRing; ++i) {
+      if (I.sdma_ev_copy[dv][i]) { (void)hipEventDestroy(I.sdma_ev_copy[dv][i]); I.sdma_ev_copy[dv][i] = nullptr; }
+      if (I.sdma_ev_comp[dv][i]) { (void)hipEventDestroy(I.sdma_ev_comp[dv][i]); I.sdma_ev_comp[dv][i] = nullptr; }
+    }
+  }
+}
+
+bool StaticPlacement::init_dec_prestage_ring(size_t dv) {
+  if (!impl_ || dv >= devs_.size() || dv >= 8) return false;
+  Impl& I = *impl_;
+  auto& D = I.dec_ps[dv];
+  if (D.n_slots == 0u || D.slot_ptrs.empty()) return false;
+  HipDeviceGuard dev_guard;
+  if (aff_set_device_force(devs_[dv]) != hipSuccess) return false;
+  if (!D.h_tags) {
+    void* hp = nullptr;
+    void* dp = nullptr;
+    if (hipHostMalloc(&hp, kDecPrestageRingCap * sizeof(uint32_t),
+                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess &&
+        hipHostMalloc(&hp, kDecPrestageRingCap * sizeof(uint32_t), hipHostMallocMapped) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    std::memset(hp, 0, kDecPrestageRingCap * sizeof(uint32_t));
+    if (hipHostGetDevicePointer(&dp, hp, 0) != hipSuccess || !dp) {
+      (void)hipHostFree(hp);
+      (void)hipGetLastError();
+      return false;
+    }
+    D.h_tags = (uint32_t*)hp;
+    D.d_tags = (uint32_t*)dp;
+  } else {
+    std::memset(D.h_tags, 0, kDecPrestageRingCap * sizeof(uint32_t));
+  }
+  if (!D.h_done_seq) {
+    void* hp = nullptr;
+    void* dp = nullptr;
+    if (hipHostMalloc(&hp, sizeof(uint32_t),
+                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess &&
+        hipHostMalloc(&hp, sizeof(uint32_t), hipHostMallocMapped) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    *(uint32_t*)hp = 0u;
+    if (hipHostGetDevicePointer(&dp, hp, 0) != hipSuccess || !dp) {
+      (void)hipHostFree(hp);
+      (void)hipGetLastError();
+      return false;
+    }
+    D.h_done_seq = (uint32_t*)hp;
+    D.d_done_seq = (uint32_t*)dp;
+  } else {
+    __atomic_store_n(D.h_done_seq, 0u, __ATOMIC_RELEASE);
+  }
+  if (!D.h_mail) {
+    void* hp = nullptr;
+    void* dp = nullptr;
+    if (hipHostMalloc(&hp, sizeof(DecPrestageMailbox),
+                      hipHostMallocMapped | hipHostMallocCoherent) != hipSuccess &&
+        hipHostMalloc(&hp, sizeof(DecPrestageMailbox), hipHostMallocMapped) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    std::memset(hp, 0, sizeof(DecPrestageMailbox));
+    if (hipHostGetDevicePointer(&dp, hp, 0) != hipSuccess || !dp) {
+      (void)hipHostFree(hp);
+      (void)hipGetLastError();
+      return false;
+    }
+    D.h_mail = (DecPrestageMailbox*)hp;
+    D.d_mail = (DecPrestageMailbox*)dp;
+  }
+  if (!D.d_mail_head) {
+    if (hipMalloc((void**)&D.d_mail_head, sizeof(uint64_t)) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+    (void)hipMemset(D.d_mail_head, 0, sizeof(uint64_t));
+  }
+  if (!D.d_ptrs) {
+    if (hipMalloc((void**)&D.d_ptrs, kDecPrestageRingCap * sizeof(uint8_t*)) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+  }
+  uint8_t* h_ptrs[kDecPrestageRingCap] = {};
+  for (uint32_t s = 0; s < D.n_slots && s < kDecPrestageRingCap; ++s) {
+    h_ptrs[s] = D.slot_ptrs[s];
+    D.slot_use_seq[s] = 0u;
+    D.pending_ev[s] = false;
+    D.pending_tag[s] = 0u;
+    if (!D.ev_copy[s]) (void)hipEventCreateWithFlags(&D.ev_copy[s], hipEventDisableTiming);
+  }
+  if (hipMemcpy(D.d_ptrs, h_ptrs, kDecPrestageRingCap * sizeof(uint8_t*), hipMemcpyHostToDevice) !=
+      hipSuccess) {
+    (void)hipGetLastError();
+    return false;
+  }
+  if (!D.d_tile_exp) {
+    if (hipMalloc((void**)&D.d_tile_exp, 256u * sizeof(uint16_t)) != hipSuccess) {
+      (void)hipGetLastError();
+      return false;
+    }
+  }
+  if (!D.d_hits) {
+    if (hipMalloc((void**)&D.d_hits, sizeof(uint32_t)) == hipSuccess) {
+      (void)hipMemset(D.d_hits, 0, sizeof(uint32_t));
+    } else {
+      D.d_hits = nullptr;
+      (void)hipGetLastError();
+    }
+  }
+  return true;
+}
+
+void StaticPlacement::start_dec_prestage_feeder() {
+  if (!impl_ || sp_decode_sdma_prestage_mode() != 1u || !pool_full_ || !pool_enabled()) return;
+  Impl& I = *impl_;
+  const size_t R = std::min<size_t>(devs_.size(), 8u);
+  bool any_ring = false;
+  for (size_t dv = 0; dv < R; ++dv) {
+    if (I.dec_ps[dv].n_slots > 0u && I.dec_ps[dv].h_mail && I.dec_ps[dv].h_tags) {
+      any_ring = true;
+      break;
+    }
+  }
+  if (!any_ring) return;
+  if (!ensure_loan_streams_and_stager()) return;
+  I.dec_ps_stop.store(false, std::memory_order_release);
+  I.dec_ps_pause_req.store(!loan_eligible_, std::memory_order_release);
+  I.dec_ps_active.store(true, std::memory_order_release);
+
+  // Per-card dedicated NUMA-0 SDMA feeder threads: both PCIe 3.0 x16 SDMA engines fire in
+  // true parallel at t = 0 us with zero cross-card polling or hipSetDevice switching.
+  for (size_t dv = 0; dv < R; ++dv) {
+    auto& D0 = I.dec_ps[dv];
+    if (I.dec_ps_threads[dv].joinable()) continue;
+    if (!D0.n_slots || !D0.h_mail || !D0.h_tags || !D0.h_done_seq) continue;
+    I.dec_ps_paused[dv].store(false, std::memory_order_release);
+    I.dec_ps_threads[dv] = std::thread([this, dv] {
+      pin_feeder_numa0();
+      Impl& I2 = *impl_;
+      auto& D = I2.dec_ps[dv];
+      (void)aff_set_device_force(devs_[dv]);
+      uint32_t idle_spins = 0u;
+      bool was_paused = false;
+      while (!I2.dec_ps_stop.load(std::memory_order_acquire)) {
+        if (I2.dec_ps_pause_req.load(std::memory_order_acquire)) {
+          if (!was_paused) {
+            if (D.h_mail) {
+              D.mail_tail = __atomic_load_n(&D.h_mail->head, __ATOMIC_ACQUIRE);
+            }
+            if (D.h_tags) {
+              for (uint32_t s = 0; s < D.n_slots && s < kDecPrestageRingCap; ++s) {
+                __atomic_store_n(&D.h_tags[s], 0u, __ATOMIC_RELEASE);
+                D.pending_ev[s] = false;
+              }
+            }
+            was_paused = true;
+          }
+          I2.dec_ps_paused[dv].store(true, std::memory_order_release);
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          idle_spins = 0u;
+          continue;
+        }
+        if (was_paused) {
+          (void)aff_set_device_force(devs_[dv]);
+          was_paused = false;
+        }
+        if (dv >= I2.mv.size() || !I2.mv[dv]) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          continue;
+        }
+        bool did_work = false;
+        // Complete any fallback event-based tag writes.
+        if (!D.write_val_ok) {
+          for (uint32_t s = 0; s < D.n_slots && s < kDecPrestageRingCap; ++s) {
+            if (!D.pending_ev[s] || !D.ev_copy[s]) continue;
+            if (hipEventQuery(D.ev_copy[s]) == hipSuccess) {
+              __atomic_store_n(&D.h_tags[s], D.pending_tag[s], __ATOMIC_RELEASE);
+              D.pending_ev[s] = false;
+              did_work = true;
+            } else {
+              (void)hipGetLastError();
+            }
+          }
+        }
+        const uint64_t head = __atomic_load_n(&D.h_mail->head, __ATOMIC_ACQUIRE);
+        if (head > D.mail_tail) {
+          did_work = true;
+          if (head - D.mail_tail > kDecPrestageMailSlots) {
+            D.mail_tail = head - kDecPrestageMailSlots;
+          }
+          const uint64_t latest = head - 1ull;
+          D.mail_tail = head;
+          const DecPrestageMailSlot ms = D.h_mail->slot[latest % kDecPrestageMailSlots];
+          const uint64_t ss = (ms.layer < n_layer_) ? slot_stride(ms.layer) : 0ull;
+          const ExpertShardLayout& Lsh =
+              (tp_parts_ > 1 && ms.layer < layer_shards_.size()) ? layer_shards_[ms.layer] : shard_;
+          const uint64_t dn_off = Lsh.data_off[2];
+          const uint64_t dn_bytes = (ss > dn_off) ? (ss - dn_off) : 0ull;
+          const bool dn_ok =
+              (dn_bytes > 0ull && dn_bytes <= D.slot_bytes && Lsh.scale_off[2] >= dn_off &&
+               (Lsh.rscale_off[2] == 0u || Lsh.rscale_off[2] >= dn_off));
+          const uint32_t done_seq = __atomic_load_n(D.h_done_seq, __ATOMIC_ACQUIRE);
+          if (ms.seq && ms.n_pool && ss && dn_ok && (int32_t)(done_seq - ms.seq) < 0) {
+            std::unique_lock<std::mutex> mv_lk(I2.mv_mu[dv], std::try_to_lock);
+            if (mv_lk.owns_lock()) {
+              const uint64_t dv_off = (tp_parts_ > 1) ? (uint64_t)dv * ss : 0ull;
+              constexpr uint32_t kMaxCopy = 4u;
+              const uint32_t np =
+                  std::min<uint32_t>(std::min<uint32_t>(ms.n_pool, kDecPrestageMaxExp), kMaxCopy);
+              for (uint32_t i = 0; i < np; ++i) {
+                if (I2.dec_ps_pause_req.load(std::memory_order_acquire) ||
+                    I2.dec_ps_stop.load(std::memory_order_acquire))
+                  break;
+                const uint32_t exp = ms.exp[i];
+                if (exp >= n_expert_) continue;
+                const uint8_t* src = pool_resident(ms.layer, exp);
+                if (!src) continue;
+                uint32_t chosen = UINT32_MAX;
+                for (uint32_t probe = 0; probe < D.n_slots; ++probe) {
+                  const uint32_t s = (D.next_slot + probe) % D.n_slots;
+                  if (D.pending_ev[s]) continue;
+                  if (D.slot_use_seq[s] == 0u ||
+                      (int32_t)(done_seq - D.slot_use_seq[s]) >= 0) {
+                    chosen = s;
+                    D.next_slot = (s + 1u) % D.n_slots;
+                    break;
+                  }
+                }
+                if (chosen == UINT32_MAX) break;
+                __atomic_store_n(&D.h_tags[chosen], 0u, __ATOMIC_RELEASE);
+                D.slot_use_seq[chosen] = ms.seq;
+                D.used_since_pause.store(true, std::memory_order_release);
+                if (hip_memcpy_h2d_pinchunk_async(D.slot_ptrs[chosen], src + dv_off + dn_off,
+                                                  dn_bytes, I2.mv[dv]) != hipSuccess) {
+                  (void)hipGetLastError();
+                  break;
+                }
+                const uint32_t tag = dec_prestage_make_tag(ms.seq, ms.layer, exp);
+                if (D.write_val_ok) {
+                  const hipError_t werr = hipStreamWriteValue32(I2.mv[dv], &D.d_tags[chosen], tag, 0);
+                  if (werr != hipSuccess) {
+                    (void)hipGetLastError();
+                    D.write_val_ok = false;
+                    if (D.ev_copy[chosen] && hipEventRecord(D.ev_copy[chosen], I2.mv[dv]) == hipSuccess) {
+                      D.pending_tag[chosen] = tag;
+                      D.pending_ev[chosen] = true;
+                    }
+                  }
+                } else if (D.ev_copy[chosen]) {
+                  if (hipEventRecord(D.ev_copy[chosen], I2.mv[dv]) == hipSuccess) {
+                    D.pending_tag[chosen] = tag;
+                    D.pending_ev[chosen] = true;
+                  }
+                }
+                // Flush ROCm SDMA command queue immediately to avoid 50-150 us batching latency.
+                if (hipStreamQuery(I2.mv[dv]) != hipSuccess) (void)hipGetLastError();
+              }
+            }
+          }
+        }
+        if (did_work) {
+          idle_spins = 0u;
+        } else {
+          if (++idle_spins < 800u) {
+            std::this_thread::yield();
+          } else {
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+          }
+        }
+      }
+      I2.dec_ps_paused[dv].store(true, std::memory_order_release);
+    });
+  }
+}
+
+void StaticPlacement::pause_dec_prestage_feeder(bool pause) {
+  if (!impl_) return;
+  Impl& I = *impl_;
+  const size_t R = std::min<size_t>(devs_.size(), 8u);
+  bool any_thread = false;
+  for (size_t dv = 0; dv < R; ++dv) any_thread |= I.dec_ps_threads[dv].joinable();
+  if (!any_thread) {
+    I.dec_ps_pause_req.store(pause, std::memory_order_release);
+    return;
+  }
+  if (pause) {
+    I.dec_ps_pause_req.store(true, std::memory_order_release);
+    for (size_t dv = 0; dv < R; ++dv) {
+      if (!I.dec_ps_threads[dv].joinable()) continue;
+      while (!I.dec_ps_paused[dv].load(std::memory_order_acquire) &&
+             !I.dec_ps_stop.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+    }
+    // Drain any in-flight SDMA copies issued into borrowed vram_loan tail slots before returning.
+    HipDeviceGuard dev_guard;
+    for (size_t dv = 0; dv < R; ++dv) {
+      auto& D = I.dec_ps[dv];
+      if (!D.used_since_pause.exchange(false, std::memory_order_acq_rel)) continue;
+      if (dv < I.mv.size() && I.mv[dv]) {
+        std::lock_guard<std::mutex> mv_lk(I.mv_mu[dv]);
+        if (aff_set_device_force(devs_[dv]) == hipSuccess) (void)hipStreamSynchronize(I.mv[dv]);
+      }
+      if (D.h_tags) {
+        for (uint32_t s = 0; s < D.n_slots && s < kDecPrestageRingCap; ++s) {
+          __atomic_store_n(&D.h_tags[s], 0u, __ATOMIC_RELEASE);
+          D.slot_use_seq[s] = 0u;
+          D.pending_ev[s] = false;
+        }
+      }
+    }
+  } else {
+    // Clear paused flags BEFORE releasing pause_req so a subsequent pause(true) never observes
+    // a stale paused==true from the previous pause cycle.
+    for (size_t dv = 0; dv < R; ++dv) {
+      I.dec_ps_paused[dv].store(false, std::memory_order_release);
+    }
+    I.dec_ps_pause_req.store(false, std::memory_order_release);
+  }
+}
+
+void StaticPlacement::stop_dec_prestage_feeder() {
+  if (!impl_) return;
+  Impl& I = *impl_;
+  I.dec_ps_pause_req.store(true, std::memory_order_release);
+  I.dec_ps_stop.store(true, std::memory_order_release);
+  for (size_t dv = 0; dv < 8u; ++dv) {
+    if (I.dec_ps_threads[dv].joinable()) I.dec_ps_threads[dv].join();
+  }
+  I.dec_ps_active.store(false, std::memory_order_release);
+}
+
+void StaticPlacement::free_dec_prestage() {
+  if (!impl_) return;
+  stop_dec_prestage_feeder();
+  Impl& I = *impl_;
+  HipDeviceGuard dev_guard;
+  for (size_t dv = 0; dv < devs_.size() && dv < 8; ++dv) {
+    (void)aff_set_device_force(devs_[dv]);
+    auto& D = I.dec_ps[dv];
+    if (D.h_tags) { (void)hipHostFree(D.h_tags); D.h_tags = nullptr; D.d_tags = nullptr; }
+    if (D.h_done_seq) { (void)hipHostFree(D.h_done_seq); D.h_done_seq = nullptr; D.d_done_seq = nullptr; }
+    if (D.h_mail) { (void)hipHostFree(D.h_mail); D.h_mail = nullptr; D.d_mail = nullptr; }
+    if (D.d_mail_head) { (void)hipFree(D.d_mail_head); D.d_mail_head = nullptr; }
+    if (D.d_ptrs) { (void)hipFree(D.d_ptrs); D.d_ptrs = nullptr; }
+    if (D.d_tile_exp) { (void)hipFree(D.d_tile_exp); D.d_tile_exp = nullptr; }
+    if (D.d_hits) { (void)hipFree(D.d_hits); D.d_hits = nullptr; }
+    for (uint32_t s = 0; s < kDecPrestageRingCap; ++s) {
+      if (D.ev_copy[s]) { (void)hipEventDestroy(D.ev_copy[s]); D.ev_copy[s] = nullptr; }
+    }
+    D.slot_ptrs.clear();
+    D.n_slots = 0u;
+    D.slot_bytes = 0u;
+  }
 }
 
 void StaticPlacement::init_prefill_stager() {
@@ -5171,6 +6871,7 @@ void StaticPlacement::set_compute_streams(void* const* streams, size_t n) {
 
 bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, size_t n) {
   if (!enabled_ || !impl_ || dv >= devs_.size()) return false;
+  pause_dec_prestage_feeder(true);
   if (loan_any_active_) reclaim_vram_loan();
   Impl& I = *impl_;
   const size_t R = devs_.size();
@@ -5184,6 +6885,11 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
     if (ls.ev_use) (void)hipEventDestroy(ls.ev_use);
   }
   I.loan_slots[dv].clear();
+  if (dv < 8) {
+    I.dec_ps[dv].slot_ptrs.clear();
+    I.dec_ps[dv].n_slots = 0u;
+    I.dec_ps[dv].slot_bytes = 0u;
+  }
   if (dv < kMaxGpuDevices) {
     I.loan_cand_cls_t1[dv].clear();
     I.loan_cand_cls_t2[dv].clear();
@@ -5271,6 +6977,7 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
         for (uint32_t e = 0; e < n_expert_; ++e) {
           const uint32_t idx = l * n_expert_ + e;
           if (is_resident_on_card(dv, idx)) continue;
+          if (bonus_ep_full_mode_ && idx < bonus_ep_owner_.size() && bonus_ep_owner_[idx] >= 0) continue;
           if (chk_bonus && bonus_off_[dv * n_total + idx] != UINT64_MAX) continue;
           if (!pool_resident(l, e)) continue;
           ++cls_w[c];
@@ -5376,8 +7083,63 @@ bool StaticPlacement::set_vram_loan_ranges(size_t dv, const LoanRange* ranges, s
       cur += slot_bytes;
     }
   }
+  // A4 (`AFF_DECODE_SDMA_PRESTAGE=1`): borrow ONLY 6 slots/card from vram_loan tail for Down-only
+  // SDMA prestaging (mode 2 borrows 0 slots; keeps 400/412 vram_loan slots!).
+  if (sp_decode_sdma_prestage_mode() == 1u && route_tag_ != 'S' && dv < 8 &&
+      I.loan_slots[dv].size() >= 48u && max_ss > 0ull) {
+    constexpr uint32_t kDecPrestageBorrowCap = 6u;
+    uint64_t max_dn_bytes = 0ull;
+    if (tp_parts_ > 1) {
+      for (const auto& S : layer_shards_) {
+        if (S.stride > S.data_off[2])
+          max_dn_bytes = std::max<uint64_t>(max_dn_bytes, S.stride - S.data_off[2]);
+      }
+    } else if (shard_.stride > shard_.data_off[2]) {
+      max_dn_bytes = shard_.stride - shard_.data_off[2];
+    }
+    const uint64_t want_bytes = max_dn_bytes ? ((max_dn_bytes + 255ull) & ~255ull) : max_ss;
+    auto& D = I.dec_ps[dv];
+    D.slot_ptrs.clear();
+    D.slot_bytes = UINT64_MAX;
+    std::vector<size_t> borrow_idx;
+    borrow_idx.reserve(kDecPrestageBorrowCap);
+    for (size_t idx = I.loan_slots[dv].size();
+         idx-- > 0 && borrow_idx.size() < kDecPrestageBorrowCap;) {
+      const auto& ls = I.loan_slots[dv][idx];
+      const uint64_t lbytes = ls.bytes ? ls.bytes : max_ss;
+      if (ls.ptr && lbytes >= want_bytes) {
+        borrow_idx.push_back(idx);
+      }
+    }
+    if (!borrow_idx.empty()) {
+      for (size_t bi : borrow_idx) {
+        auto& ls = I.loan_slots[dv][bi];
+        const uint64_t lbytes = ls.bytes ? ls.bytes : max_ss;
+        D.slot_ptrs.push_back(ls.ptr);
+        D.slot_bytes = std::min<uint64_t>(D.slot_bytes, lbytes);
+        if (ls.ev_copy) (void)hipEventDestroy(ls.ev_copy);
+        if (ls.ev_use) (void)hipEventDestroy(ls.ev_use);
+        I.loan_slots[dv].erase(I.loan_slots[dv].begin() + (ptrdiff_t)bi);
+      }
+      D.n_slots = (uint32_t)D.slot_ptrs.size();
+      if (init_dec_prestage_ring(dv)) {
+        aff::ui::err("decode sdma prestage (down-only): card %zu borrowed %u ring slots from "
+                     "vram_loan tail (remaining loan=%zu)\n",
+                     dv, D.n_slots, I.loan_slots[dv].size());
+      } else {
+        D.slot_ptrs.clear();
+        D.n_slots = 0u;
+        D.slot_bytes = 0u;
+      }
+    } else {
+      D.slot_bytes = 0u;
+    }
+  }
   ensure_loan_streams_and_stager();
   if (dv + 1 == R) {
+    if (sp_decode_sdma_prestage_mode() == 1u && route_tag_ != 'S') {
+      start_dec_prestage_feeder();
+    }
     size_t tot_slots = 0;
     uint64_t tot_bytes = 0ull;
     std::vector<size_t> tot_cls(n_cls_, 0u);
@@ -5497,6 +7259,7 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
     return false;
   const uint32_t idx = layer * n_expert_ + expert;
   if (is_resident_on_card(dv, idx)) return false;
+  if (bonus_ep_full_mode_ && idx < bonus_ep_owner_.size() && bonus_ep_owner_[idx] >= 0) return false;
   const size_t n_total = (size_t)n_layer_ * n_expert_;
   if (dv * n_total + idx < loan_addr_.size() && loan_addr_[dv * n_total + idx] != 0ull)
     return true;
@@ -5537,6 +7300,10 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
   if (!mst) {
     return false;
   }
+  std::unique_lock<std::mutex> mv_lk;
+  if (dv < 8 && mst == I.mv[dv]) {
+    mv_lk = std::unique_lock<std::mutex>(I.mv_mu[dv]);
+  }
   if (dv < I.loan_need_barrier.size() && I.loan_need_barrier[dv]) {
     hipStream_t cst = (dv < I.compute_streams.size()) ? I.compute_streams[dv] : nullptr;
     if (cst && I.loan_prefill_barrier[dv]) {
@@ -5544,6 +7311,11 @@ bool StaticPlacement::loan_admit_slot(size_t dv, uint32_t layer, uint32_t expert
       AFF_HIP_CHECK(hipStreamWaitEvent(mst, I.loan_prefill_barrier[dv], 0));
     }
     I.loan_need_barrier[dv] = 0u;
+  }
+  if (sp_loan_attn_window_enabled() && mst == I.mv[dv] && dv < I.ev_moe_done.size() &&
+      I.ev_moe_done[dv] && I.ev_moe_done_valid[dv]) {
+    AFF_HIP_CHECK(hipStreamWaitEvent(mst, I.ev_moe_done[dv], 0));
+    I.ev_moe_done_valid[dv] = 0u;
   }
   if (slot->use_pending && slot->ev_use) {
     AFF_HIP_CHECK(hipStreamWaitEvent(mst, slot->ev_use, 0));
@@ -5767,11 +7539,14 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
   auto has_vram_pre_unlocked = [&](size_t d, uint32_t idx) -> bool {
     const size_t bpos = d * n_total + idx;
     if (is_resident_on_card(d, idx) || loan_addr_[bpos] != 0ull) return true;
+    if (bonus_ep_full_mode_ && idx < bonus_ep_owner_.size() && bonus_ep_owner_[idx] >= 0) return true;
     if (bpos < bonus_limit && bonus_off_[bpos] != UINT64_MAX) return true;
     return pre_copying[bpos] != 0u || copying_cur[bpos] != 0u;
   };
   auto classify_cand_unlocked = [&](size_t card, uint32_t idx, bool* out_peer) -> bool {
     if (idx >= n_total) return false;
+    if (bonus_ep_full_mode_ && idx < bonus_ep_owner_.size() && bonus_ep_owner_[idx] >= 0)
+      return false;
     const size_t bpos = card * n_total + idx;
     if (is_resident_on_card(card, idx) || loan_addr_[bpos] != 0ull ||
         (bpos < bonus_limit && bonus_off_[bpos] != UINT64_MAX) || copying_cur[bpos])
@@ -6097,6 +7872,7 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
 
 void StaticPlacement::reclaim_vram_loan() {
   loan_eligible_ = false;
+  pause_dec_prestage_feeder(true);
   if (!impl_) return;
   Impl& I = *impl_;
   const size_t R = devs_.size();
@@ -6171,6 +7947,7 @@ void StaticPlacement::reclaim_vram_loan() {
 void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* const* used_per_rank,
                                              const size_t* counts_per_rank) {
   loan_eligible_ = false;
+  pause_dec_prestage_feeder(true);
   if (!impl_) return;
   Impl& I = *impl_;
   const size_t R = devs_.size();
@@ -6278,6 +8055,7 @@ void StaticPlacement::reclaim_vram_loan_used(size_t n_ranks, const LoanRange* co
 
 void StaticPlacement::mark_vram_loan_eligible(bool on) {
   if (!sp_vram_loan_enabled() || !pool_full_) {
+    pause_dec_prestage_feeder(true);
     if (loan_any_active_) reclaim_vram_loan();
     loan_eligible_ = false;
     return;
@@ -6287,6 +8065,7 @@ void StaticPlacement::mark_vram_loan_eligible(bool on) {
     return;
   }
   loan_eligible_ = true;
+  pause_dec_prestage_feeder(false);
 }
 
 void StaticPlacement::set_vram_elastic(bool on, size_t seg_mib) {
@@ -6314,6 +8093,7 @@ bool StaticPlacement::is_resident_on_card(size_t dv, uint32_t idx) const {
 bool StaticPlacement::is_decode_vram_resident_all_cards(uint32_t idx) const {
   if (idx >= device_of_.size()) return false;
   if (device_of_[idx] >= 0) return true;
+  if (bonus_ep_full_mode_ && idx < bonus_ep_owner_.size() && bonus_ep_owner_[idx] >= 0) return true;
   if (!sp_mover_skip_loaned_enabled()) return false;
   const size_t R = devs_.size();
   if (!R) return false;
@@ -6692,7 +8472,8 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
     if (d >= bonus_cls_base_.size() || c >= bonus_cls_base_[d].size() || !cls_stride_[c]) return 0ull;
     const uint64_t base = bonus_cls_base_[d][c];
     if (bytes <= base + 4096u) return 0ull;
-    return std::min<uint64_t>(bonus_cls_full_slots_[d][c], (bytes - 4096u - base) / cls_stride_[c]);
+    const uint64_t bstride = bonus_ep_full_mode_ ? (2ull * cls_stride_[c]) : cls_stride_[c];
+    return std::min<uint64_t>(bonus_cls_full_slots_[d][c], (bytes - 4096u - base) / bstride);
   };
 
   auto reconcile_resident = [&]() {
@@ -6773,7 +8554,13 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
               if (bidx != UINT32_MAX) {
                 if (d * n_total + bidx < bonus_off_.size()) bonus_off_[d * n_total + bidx] = UINT64_MAX;
                 I.bonus_owner[d][c][bs] = UINT32_MAX;
-                plc_edits.emplace_back(d, bidx);
+                if (bonus_ep_full_mode_ && bidx < bonus_ep_owner_.size() &&
+                    bonus_ep_owner_[bidx] == (int8_t)d) {
+                  bonus_ep_owner_[bidx] = -1;
+                  for (size_t p = 0; p < R; ++p) plc_edits.emplace_back(p, bidx);
+                } else {
+                  plc_edits.emplace_back(d, bidx);
+                }
               }
               if (d < I.bonus_busy.size() && c < I.bonus_busy[d].size() && bs < I.bonus_busy[d][c].size())
                 I.bonus_busy[d][c][bs] = 0u;
@@ -7361,6 +9148,8 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             while (cand_pos > 0u) {
               const uint32_t cand = fallback_cands_cls[c][--cand_pos];
               if (cand >= n_total || device_of_[cand] >= 0) continue;
+              if (bonus_ep_full_mode_ && cand < bonus_ep_owner_.size() && bonus_ep_owner_[cand] >= 0)
+                continue;
               if (d * n_total + cand < bonus_off_.size() &&
                   bonus_off_[d * n_total + cand] != UINT64_MAX)
                 continue;
@@ -7373,9 +9162,11 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
               continue;
             }
             const uint8_t* src = pool_resident(bidx / n_expert_, bidx % n_expert_);
-            const uint64_t boff = bonus_cls_base_[d][c] + bs * ssc;
+            const uint64_t mult = bonus_ep_full_mode_ ? 2ull : 1ull;
+            const uint64_t boff = bonus_cls_base_[d][c] + bs * (ssc * mult);
+            const uint64_t src_off = bonus_ep_full_mode_ ? 0ull : d * ssc;
             if (aff_set_device_force(devs_[d]) != hipSuccess ||
-                hip_memcpy_h2d_pinchunk_async(I.bonus_slab[d] + boff, src + d * ssc, ssc,
+                hip_memcpy_h2d_pinchunk_async(I.bonus_slab[d] + boff, src + src_off, ssc * mult,
                                               I.mv[d]) != hipSuccess) {
               if (err && refill_ok) *err = "elastic grow H2D bonus refill failed";
               if (d < I.free_bonus.size() && c < I.free_bonus[d].size()) I.free_bonus[d][c].push_back(bs);
@@ -7385,10 +9176,16 @@ bool StaticPlacement::vram_elastic_resize(int64_t reserve_mib, int device, VramE
             {
               std::lock_guard<std::mutex> lk(I.bonus_mu);
               if (d * n_total + bidx < bonus_off_.size()) bonus_off_[d * n_total + bidx] = boff;
+              if (bonus_ep_full_mode_ && bidx < bonus_ep_owner_.size())
+                bonus_ep_owner_[bidx] = (int8_t)d;
               I.bonus_owner[d][c][bs] = bidx;
             }
             copied_dev[d] = true;
-            plc_edits.emplace_back(d, bidx);
+            if (bonus_ep_full_mode_) {
+              for (size_t p = 0; p < R; ++p) plc_edits.emplace_back(p, bidx);
+            } else {
+              plc_edits.emplace_back(d, bidx);
+            }
           }
         }
       }
@@ -7458,21 +9255,24 @@ void aff::StaticPlacement::verify_plc(const char* tag) const {
     (void)hipDeviceSynchronize();
     auto decode = [&](size_t idx, uint64_t v, char* out, size_t cap) {
       if (v == 0) { snprintf(out, cap, "ssd(0)"); return; }
+      if (v & kPlcSkipPeer) { snprintf(out, cap, "skip-peer"); return; }
       const uint32_t l = (uint32_t)(idx / n_expert_);
       const uint32_t c = layer_class(l);
       const uint64_t ss = slot_stride(l);
+      const uint64_t bss = bonus_ep_full_mode_ ? (2ull * ss) : ss;
       const uint64_t a = v & kPlcAddrMask;
       if (v & kPlcResident) {
         if (dv < impl_->bonus_slab.size() && impl_->bonus_slab[dv] &&
-            dv < impl_->bonus_slots.size() && impl_->bonus_slots[dv] && ss &&
+            dv < impl_->bonus_slots.size() && impl_->bonus_slots[dv] && bss &&
             a >= (uintptr_t)impl_->bonus_slab[dv] + bonus_cls_base_[dv][c] &&
             c < impl_->bonus_cls_slots[dv].size() &&
             a < (uintptr_t)impl_->bonus_slab[dv] + bonus_cls_base_[dv][c] +
-                    impl_->bonus_cls_slots[dv][c] * ss) {
+                    impl_->bonus_cls_slots[dv][c] * bss) {
           const int64_t boff =
               (int64_t)((uintptr_t)a - ((uintptr_t)impl_->bonus_slab[dv] + bonus_cls_base_[dv][c]));
-          snprintf(out, cap, "bonus[c%u]+%lld(slot %lld%s)", c, (long long)boff,
-                   (long long)(boff / (int64_t)ss), (boff % (int64_t)ss) ? " UNALIGNED" : "");
+          snprintf(out, cap, "bonus%s[c%u]+%lld(slot %lld%s)",
+                   (v & kPlcEpFull) ? "-ep" : "", c, (long long)boff,
+                   (long long)(boff / (int64_t)bss), (boff % (int64_t)bss) ? " UNALIGNED" : "");
         } else {
           const uint64_t cbase = (dv < cls_base_.size() && c < cls_base_[dv].size()) ? cls_base_[dv][c] : 0ull;
           const int64_t off = (int64_t)((uintptr_t)a - ((uintptr_t)impl_->slab[dv] + cbase));

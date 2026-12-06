@@ -265,6 +265,39 @@ bool expert_q2_direct_b_enabled();
 bool moe_gu_z_outer_enabled();
 bool swiglu_narrow_tok_enabled();
 
+// Track 610B (v6.10.0) GFX1201 MoE kernel & PCIe pipeline runtime toggles (all default ON;
+// set AFF_*=0 for A/B ablation).
+bool expert_halftr_dedup_enabled();
+bool expert_buf_v2_enabled();
+bool expert_mxfp4_ps_v2_enabled();
+bool moe_fuse_gu_swiglu_enabled();
+bool moe_lowm_splitk_enabled();
+
+// Single-pass fused Gate + Up + SwiGLU + E4M3-requant kernel (`AFF_MOE_FUSE_GU_SWIGLU=1`).
+// Each 256-thread (8-wave) CTA covers 128 output rows = exactly one 128-element E4M3 quantization
+// block (`rows % 128 == 0`, `cols % 128 == 0`), loading `x8`/`xs` (and `s_lut` for Q2P875) once,
+// holding both Gate and Up accumulators in registers, applying the asymmetric SwiGLU clamp (`limit`)
+// and optional per-slot router weight `slot_w`, and writing quantized E4M3 `out_q8` (`[total][rows]`)
+// and F32 scales `out_scales` (`[total][rows/128]`) directly to VRAM without `bg_`/`bu_` traffic.
+//
+// `tok_base` is the base pointer of the slot token table (`btok_`) so each tile's starting arena slot
+// is `tile_gate.tok ? (tile_gate.tok - tok_base) : 0` (pass nullptr for single-tile identity tests).
+// Supports MXFP4 PS (`AFF_MXFP4`) and Q2P875_Q4 (`AFF_Q2P875_Q4` / `kFmtQuad2S`) across narrow
+// (`NT=1`, `max_nt <= 16`) and wide (`NT=2, 4`, and arbitrary `max_nt > 64` via 64-tok sub-tiles).
+// Composes cleanly with `AFF_MOE_LOWM_SPLITK=1` (`m_eff <= 2` scalar wave-broadcast + `Split-K=4`
+// when `n_tiles <= 48 && max_nt <= 16 && cols >= 2560`).
+//
+// Returns false (having launched nothing) when disabled by `AFF_MOE_FUSE_GU_SWIGLU=0`, when
+// `hadamard` is true, or when the quant/shape is unsupported; caller falls back to unfused path.
+bool expert_gemm_gu_swiglu_q8_hip(const ExpertTile* tiles_gate, const ExpertTile* tiles_up,
+                                  uint32_t n_tiles, uint32_t max_nt,
+                                  const uint8_t* x8, const float* xs, const float* cb,
+                                  const uint32_t* tok_base, const float* slot_w,
+                                  uint8_t* out_q8, float* out_scales,
+                                  uint32_t rows, uint32_t cols, float wscale, float limit,
+                                  void* stream = nullptr, uint32_t quant = 0,
+                                  bool hadamard = false, bool allow_recon = true);
+
 void expert_scatter_slots_summed_hip(const uint16_t* y, float* block, const uint32_t* ord,
                                      const uint32_t* run, uint32_t dim, uint32_t nb_tok,
                                      uint32_t nb_stride, uint32_t total, bool first_pass,

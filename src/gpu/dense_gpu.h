@@ -361,6 +361,7 @@ private:
     bool     ps = false;
     void*    fp8_data = nullptr;    // device, group-128 E4M3 copy for `output` head
     uint16_t* fp8_scales = nullptr; // device, [nrows][ncols/128] bf16 scales for `output` head
+    bool     fp8_ps = false;        // true when fp8_data/fp8_scales are WMMA-preshuffled at load
     uint8_t* w4_data = nullptr;     // device, group-128 int4 copy for `output` head
     uint16_t* w4_scales = nullptr;  // device, [nrows][ncols/128] bf16 scales for `output` head
     uint8_t*  b12_sm = nullptr;     // device, bf16x12 sign+mantissa for `output` head

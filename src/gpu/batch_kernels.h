@@ -187,8 +187,10 @@ void batch_gemm_fp8_hip(const uint8_t* W, const uint8_t* Sw, const uint8_t* X, c
                         float* Y, uint32_t rows, uint32_t cols, uint32_t nb, uint32_t x_off,
                         uint32_t w_row_off, void* stream, bool preshuffled = true,
                         uint32_t x_ld = 0, uint32_t sx_ld = 0, bool accum = false,
-                        uint32_t mw = 0, const char* aff_file = __builtin_FILE(),
-                        uint32_t aff_line = __builtin_LINE());
+                        uint32_t mw = 0,
+                        const char* aff_file = __builtin_FILE(),
+                        uint32_t aff_line = __builtin_LINE(),
+                        int cache_mode_override = -1);
 uint32_t fp8_narrow_mw(uint32_t rows);
 
 // Grouped form, for wo_a: Y[g*rank + r][b] = sum_c W[(g*rank+r)*group_dim + c] * X[g*group_dim+c][b].
@@ -218,7 +220,7 @@ bool batch_gemm_fp8_grouped_b32_q8_hip(const uint8_t* W, const uint8_t* Ws, cons
 void batch_gemm_fp8_b32_hip(const uint8_t* W, const uint8_t* S, const uint8_t* X, const uint8_t* Sx,
                             float* Y, uint32_t rows, uint32_t cols, uint32_t nb,
                             uint32_t w_row_off, uint32_t x_ld, uint32_t sx_ld, void* stream,
-                            bool preshuffled = true);
+                            bool preshuffled = true, int cache_mode = -1);
 
 // Pre-allocates the per-device Split-K scratch buffer (plus its 4 KiB arrival counter header) on
 // the current device for `stream`, eliminating mid-run hipMalloc + hipDeviceSynchronize pauses.
@@ -255,13 +257,15 @@ bool batch_rms_norm_q8_hip(const float* x, const float* w32, const uint16_t* wbf
 // `qrms` false (V4.1) skips the per-head RMS: `inv` is filled with 1.0 and only rope + transpose run.
 bool batch_head_rms_rope_tr_hip(const float* x, uint16_t* dst, float* inv, uint32_t n_head,
                                 uint32_t head_dim, uint32_t n_rot, uint32_t pos0, RopeDerived rope,
-                                float eps, uint32_t nb, void* stream, bool qrms = true);
+                                float eps, uint32_t nb, void* stream, bool qrms = true,
+                                const uint32_t* pos_dev = nullptr);
 
 // Direct E4M3 emission + RoPE tail + transpose [n_head * head_dim][nb] f32 -> [nb][n_head * head_dim]
 // E4M3 with per-(token, head) scale [nb][n_head] when head_dim == 512 and (n_rot % 64) == 0.
 bool batch_head_rope_q8_tr_hip(const float* x, uint8_t* dst_q8, float* dst_qs,
                                uint32_t n_head, uint32_t head_dim, uint32_t n_rot,
-                               uint32_t pos0, RopeDerived rope, uint32_t nb, void* stream);
+                               uint32_t pos0, RopeDerived rope, uint32_t nb, void* stream,
+                               const uint32_t* pos_dev = nullptr);
 
 // Learned RMS then the RoPE tail — the KV path.
 void batch_rms_norm_rope_hip(const float* x, const float* w, float* out, uint32_t n, uint32_t n_rot,
@@ -280,7 +284,8 @@ void o_fp8_qdq_f32_hip(float* x, uint32_t n_blocks32, void* stream);
 // optional Wave32 E4M3 block-32 QDQ. Returns false when alignment preconditions are not met.
 bool batch_attn_out_prep_hip(const float* src, uint16_t* dst, uint32_t n_head, uint32_t head_dim,
                              uint32_t n_rot, uint32_t pos0, RopeDerived rope, float sin_sign,
-                             uint32_t nb, bool o_qdq, void* stream);
+                             uint32_t nb, bool o_qdq, void* stream,
+                             const uint32_t* pos_dev = nullptr);
 
 // Direct E4M3 emission fused attn_out prep: reads [nb][ng * group_dim] f32, converts to BF16 in
 // LDS, applies inverse RoPE tail when rope_dim > 0, quantises per-32 via o_fp8_qdq_wave32 UE8M0
@@ -292,7 +297,8 @@ bool batch_attn_out_prep_fp8_hip(const float* src, uint8_t* dst_q8, uint8_t* dst
 bool batch_attn_out_prep_fp8_hip(const float* src, uint8_t* dst_q8, uint8_t* dst_sc,
                                  uint32_t ng, uint32_t group_dim, uint32_t head_dim,
                                  uint32_t rope_dim, uint32_t pos0, RopeDerived rope,
-                                 float sin_sign, uint32_t nb, void* stream);
+                                 float sin_sign, uint32_t nb, void* stream,
+                                 const uint32_t* pos_dev = nullptr);
 
 // Cross-module registry allowing StaticPlacement to reuse D.q8/D.qs when batch_hc_pre already
 // quantised D.b_norm with matching geometry and AFF_HADAMARD_ROT == 0.
@@ -594,6 +600,26 @@ bool lmhead_fp8_g128_wmma_bf16_hip(const uint8_t* fp8_data, const uint16_t* fp8_
                                    const float* x_tm, uint16_t* y, uint32_t rows, uint32_t cols,
                                    uint32_t nt, uint32_t out_col_stride, int out_token_major,
                                    void* stream);
+
+// Load-time preshuffle of group-128 BF16 scales [rows][n_groups] -> [rows/16][n_groups][16]
+// (paired with preshuffle_fp8_hip for weights) and zero-LDS/zero-barrier preshuffled LM-head
+// kernels with pre-converted activations (W8A16 exact for target, FP8 WMMA for DSpark draft_head,
+// and exact F32-X T=1 matvec).
+void preshuffle_fp8_g128_scales_hip(const uint16_t* src, uint16_t* dst, uint32_t rows,
+                                    uint32_t n_groups, void* stream);
+bool lmhead_fp8_g128_ps_bf16_wmma_hip(const uint8_t* fp8_ps, const uint16_t* sc_ps,
+                                      const float* x_tm, void* y, uint32_t rows, uint32_t cols,
+                                      uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                                      bool out_bf16, void* stream);
+bool lmhead_fp8_g128_ps_fp8_wmma_hip(const uint8_t* fp8_ps, const uint16_t* sc_ps,
+                                     const float* x_tm, void* y, uint32_t rows, uint32_t cols,
+                                     uint32_t nt, uint32_t out_col_stride, int out_token_major,
+                                     bool out_bf16, void* stream);
+bool matvec_fp8_g128_ps_f32x_hip(const uint8_t* fp8_ps, const uint16_t* sc_ps,
+                                 const float* x_tm, void* y, uint32_t rows, uint32_t cols,
+                                 uint32_t out_col_stride, int out_token_major, bool out_bf16,
+                                 void* stream);
+uint32_t lmhead_bf16_wmma_min_t_hip();
 
 // Lossless 12.25-bit bf16x12 (32-elem K-block SoA + host CSR escapes) packing and bit-identical
 // decode kernels.
