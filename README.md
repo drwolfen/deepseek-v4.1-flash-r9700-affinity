@@ -1,5 +1,12 @@
 # deepseek-v4.1-flash-r9700-affinity
 
+> [!IMPORTANT]
+> **Project Milestone Reached (PCIe 3.0 x16 Bus Ceiling):** The current version (`v6.10.0`) has reached its goal of accelerating DeepSeek-V4.1-Flash up to the physical limits of the server's PCIe bus. The current measured data rate on the server is **28.7 GT/s**, matching the full-duplex bandwidth of two **PCIe 3.0 x16** slots.
+>
+> - **Hardware-bound development** will resume as soon as the server has **PCIe 4.0 x16** or **PCIe 5.0 x16** slots available.
+> - **Hardware donations welcome:** Please get in touch via GitHub (`@drwolfen` / open an issue) if you have a machine to donate. **No PCs** — only **workstations or servers** with enough PCIe lanes (for dual PCIe 4.0/5.0 x16 GPUs) and support for **at least 512 GB system RAM (minimum 8 DIMM slots)**.
+> - **New model releases:** Development will also continue as soon as a newer **DeepSeek Flash** model is publicly available.
+
 A production setup for serving **DeepSeek-V4.1-Flash** (uncensored / abliterated `MoonMath-1017` build) on **dual AMD Radeon AI PRO R9700 GPUs** (`gfx1201`, RDNA 4, Wave32, TP=2), built on a **19-crate Rust host engine** paired with custom RDNA 4 HIP kernels (`aff_gpu_capi` C ABI) derived from a tuned fork of [affinity](https://codeberg.org/StillDeadcode/affinity) and locally quantized `.aff` model containers (`2.875-bpw` `q2p875q4` speed-first or selective `4.25-bpw` `AFF_MXFP4` `mxfp4mix` quality-first).
 
 This repository captures the full stack: 19-crate Rust host engine & CLI suite, RDNA 4 HIP kernels behind a clean C ABI, `Dockerfile` (`ROCm 10.1.0-full` + Rust `1.99.0`), systemd/Docker deployment manifests, quantization recipes, unit/kernel regressions, and paired benchmarks measured on dual R9700 hardware.
