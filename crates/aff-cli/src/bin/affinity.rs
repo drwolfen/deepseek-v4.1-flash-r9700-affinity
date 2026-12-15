@@ -147,7 +147,8 @@ fn main() -> ExitCode {
         match ViT::load(&vision_dir) {
             Ok(v) => {
                 aff_ui::log::out(&format!(
-                    "vision: DeepSeek ViT loaded from {vision_dir} (32 layers, BF16)\n"
+                    "vision: DeepSeek ViT loaded from {vision_dir} (32 layers, BF16, {} shard(s))\n",
+                    v.shard_count()
                 ));
                 Some(v)
             }

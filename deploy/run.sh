@@ -1,14 +1,68 @@
 #!/bin/bash
-# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.10.0.
+# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.11.0.
 # Set STORAGE_DIR (root holding both model directories) OR override MODELS_DIR /
-# ENGRAM_TABLES_DIR / PCACHE_DIR / TOKENIZER with host paths; this script mounts
-# those host directories into /data/{aff,fp8,pcache} inside Docker.
+# ENGRAM_TABLES_DIR / PCACHE_DIR / TOKENIZER / MODEL_PROFILE with host paths; this script
+# mounts those host directories into /data/{aff,fp8,pcache} inside Docker.
 set -euo pipefail
 
 STORAGE_DIR=${STORAGE_DIR:-/models}
-MODELS_DIR=${MODELS_DIR:-${MODELS:-$STORAGE_DIR/DeepSeek-V4.1-Flash-1017-MoonMath-aff}}
-ENGRAM_TABLES_DIR=${ENGRAM_TABLES_DIR:-${ENGRAM_TABLES:-$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8}}
-IMAGE=${IMAGE:-deepseek-affinity:v6.10.0}
+MODEL_PROFILE=${MODEL_PROFILE:-1214-mxfp4mix}
+
+case "$MODEL_PROFILE" in
+  1214-mxfp4mix)
+    DEFAULT_MODELS_DIR="$STORAGE_DIR/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff"
+    DEFAULT_ENGRAM_DIR="$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8"
+    DEFAULT_MODEL_FILE="model-uc-1214-mxfp4mix.aff"
+    DEFAULT_DSPARK_FILE="model-uc-1214.dspark.aff"
+    DEFAULT_ENGRAM_FILE="model-uc-1214.engram"
+    DEFAULT_PCACHE_SUBDIR="pcache-1214-mxfp4mix"
+    DEFAULT_PLACEMENT_FILE="placement-1214-mxfp4mix.affprof"
+    DEFAULT_HOST_POOL_MIB=240000
+    ;;
+  1214-q2)
+    DEFAULT_MODELS_DIR="$STORAGE_DIR/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff"
+    DEFAULT_ENGRAM_DIR="$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8"
+    DEFAULT_MODEL_FILE="model-uc-1214.aff"
+    DEFAULT_DSPARK_FILE="model-uc-1214.dspark.aff"
+    DEFAULT_ENGRAM_FILE="model-uc-1214.engram"
+    DEFAULT_PCACHE_SUBDIR="pcache-1214"
+    DEFAULT_PLACEMENT_FILE="placement-1214.affprof"
+    DEFAULT_HOST_POOL_MIB=200000
+    ;;
+  1017-mxfp4mix)
+    DEFAULT_MODELS_DIR="$STORAGE_DIR/DeepSeek-V4.1-Flash-1017-MoonMath-aff"
+    DEFAULT_ENGRAM_DIR="$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8"
+    DEFAULT_MODEL_FILE="model-moonmath-1017-mxfp4mix.aff"
+    DEFAULT_DSPARK_FILE="model-moonmath-1017.dspark.aff"
+    DEFAULT_ENGRAM_FILE="model-moonmath-1017.engram"
+    DEFAULT_PCACHE_SUBDIR="pcache-mxfp4mix"
+    DEFAULT_PLACEMENT_FILE="placement-mxfp4mix.affprof"
+    DEFAULT_HOST_POOL_MIB=240000
+    ;;
+  1017-q2)
+    DEFAULT_MODELS_DIR="$STORAGE_DIR/DeepSeek-V4.1-Flash-1017-MoonMath-aff"
+    DEFAULT_ENGRAM_DIR="$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8"
+    DEFAULT_MODEL_FILE="model-moonmath-1017.aff"
+    DEFAULT_DSPARK_FILE="model-moonmath-1017.dspark.aff"
+    DEFAULT_ENGRAM_FILE="model-moonmath-1017.engram"
+    DEFAULT_PCACHE_SUBDIR="pcache"
+    DEFAULT_PLACEMENT_FILE="placement.affprof"
+    DEFAULT_HOST_POOL_MIB=200000
+    ;;
+  *)
+    printf 'error: unknown MODEL_PROFILE=%s (expected 1214-mxfp4mix, 1214-q2, 1017-mxfp4mix, or 1017-q2)\n' "$MODEL_PROFILE" >&2
+    exit 1
+    ;;
+esac
+
+MODELS_DIR=${MODELS_DIR:-${MODELS:-$DEFAULT_MODELS_DIR}}
+ENGRAM_TABLES_DIR=${ENGRAM_TABLES_DIR:-${ENGRAM_TABLES:-$DEFAULT_ENGRAM_DIR}}
+MODEL_FILE=${MODEL_FILE:-$DEFAULT_MODEL_FILE}
+DSPARK_FILE=${DSPARK_FILE:-$DEFAULT_DSPARK_FILE}
+ENGRAM_FILE=${ENGRAM_FILE:-$DEFAULT_ENGRAM_FILE}
+PLACEMENT_FILE=${PLACEMENT_FILE:-$DEFAULT_PLACEMENT_FILE}
+HOST_POOL_MIB=${HOST_POOL_MIB:-$DEFAULT_HOST_POOL_MIB}
+IMAGE=${IMAGE:-deepseek-affinity:v6.11.0}
 NAME=${NAME:-deepseek-affinity}
 CPUSET_CPUS=${CPUSET_CPUS:-}
 
@@ -22,7 +76,7 @@ remap_models_prefix() {
 
 MODELS_DIR=$(remap_models_prefix "$MODELS_DIR")
 ENGRAM_TABLES_DIR=$(remap_models_prefix "$ENGRAM_TABLES_DIR")
-PCACHE_DIR=${PCACHE_DIR:-$MODELS_DIR/pcache}
+PCACHE_DIR=${PCACHE_DIR:-$MODELS_DIR/$DEFAULT_PCACHE_SUBDIR}
 PCACHE_DIR=$(remap_models_prefix "$PCACHE_DIR")
 TOKENIZER_FILE=${TOKENIZER:-$ENGRAM_TABLES_DIR/tokenizer.json}
 TOKENIZER_FILE=$(remap_models_prefix "$TOKENIZER_FILE")
@@ -35,15 +89,15 @@ die() {
 [ -d "$MODELS_DIR" ] || die "MODELS_DIR does not exist on host: $MODELS_DIR"
 [ -d "$ENGRAM_TABLES_DIR" ] || die "ENGRAM_TABLES_DIR does not exist on host: $ENGRAM_TABLES_DIR"
 
-if [ ! -f "$MODELS_DIR/model-moonmath-1017.aff" ]; then
-  if [ -f "$MODELS_DIR/model-moonmath-1017.aff.part-00" ]; then
-    die "missing reassembled $MODELS_DIR/model-moonmath-1017.aff; run:
-  (cd \"$MODELS_DIR\" && sha256sum -c SHA256SUMS.parts && cat model-moonmath-1017.aff.part-* > model-moonmath-1017.aff)"
+if [ ! -f "$MODELS_DIR/$MODEL_FILE" ]; then
+  if [ -f "$MODELS_DIR/$MODEL_FILE.part-00" ]; then
+    die "missing reassembled $MODELS_DIR/$MODEL_FILE; run:
+  (cd \"$MODELS_DIR\" && sha256sum -c SHA256SUMS.parts && cat $MODEL_FILE.part-* > $MODEL_FILE)"
   fi
-  die "missing required model file on host: $MODELS_DIR/model-moonmath-1017.aff"
+  die "missing required model file on host: $MODELS_DIR/$MODEL_FILE"
 fi
 
-for req in model-moonmath-1017.dspark.aff model-moonmath-1017.engram; do
+for req in "$DSPARK_FILE" "$ENGRAM_FILE"; do
   [ -f "$MODELS_DIR/$req" ] || die "missing required file on host: $MODELS_DIR/$req"
 done
 
@@ -54,14 +108,8 @@ for shard in model-00047-of-00048.safetensors model-00048-of-00048.safetensors; 
 done
 if [ ${#missing_fp8[@]} -gt 0 ]; then
   die "missing required tokenizer/Engram file(s): ${missing_fp8[*]}
-Download them into \"$ENGRAM_TABLES_DIR\" via:
-  hf download MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored \\
-    tokenizer.json \\
-    model-00047-of-00048.safetensors \\
-    model-00048-of-00048.safetensors \\
-    model-00001-of-00048.safetensors \\
-    model-00002-of-00048.safetensors \\
-    --local-dir \"$ENGRAM_TABLES_DIR\""
+Ensure tokenizer.json, model-00047-of-00048.safetensors, and model-00048-of-00048.safetensors
+(plus vision shards referenced by model.safetensors.index.json, or vision.safetensors) are in \"$ENGRAM_TABLES_DIR\"."
 fi
 
 mkdir -p "$PCACHE_DIR"
@@ -108,24 +156,24 @@ exec docker run "${DOCKER_ARGS[@]}" \
   -v "$ENGRAM_TABLES_DIR":/data/fp8 \
   -v "$PCACHE_DIR":/data/pcache \
   "$IMAGE" \
-    -m /data/aff/model-moonmath-1017.aff \
+    -m "/data/aff/$MODEL_FILE" \
     --tokenizer "$TOKENIZER_CONTAINER" \
     --host 0.0.0.0 --port 8000 \
     --raw-completions \
     --gpu-headroom-mib 384 \
     --dspark on \
-    --dspark-model /data/aff/model-moonmath-1017.dspark.aff \
-    --engram /data/aff/model-moonmath-1017.engram \
+    --dspark-model "/data/aff/$DSPARK_FILE" \
+    --engram "/data/aff/$ENGRAM_FILE" \
     --engram-tables /data/fp8 \
     --prefix-cache-dir /data/pcache \
     --prefix-cache-gib 64 \
     --persistent-prefix-cache \
     --kv-size 327680 \
     --kv-commit 262144 \
-    --host-pool-mib 200000 --host-pool-reserve-mib 1024 \
+    --host-pool-mib "$HOST_POOL_MIB" --host-pool-reserve-mib 1024 \
     --placement-strategy demand \
     --placement-hysteresis 1.6 --placement-min-gain 3.0 \
-    --placement-save /data/aff/placement.affprof \
+    --placement-save "/data/aff/$PLACEMENT_FILE" \
     --prefill-chunk-size 8192 \
     --vram-elastic --vram-segment-mib 512 \
     --default-effort 75 \

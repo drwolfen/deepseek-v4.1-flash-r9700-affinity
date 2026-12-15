@@ -1,5 +1,5 @@
 [Unit]
-Description=Affinity Server (DeepSeek-V4.1-Flash-1017 MoonMath, 512k ctx, Dual R9700 ROCm 10.1 v6.10.0)
+Description=Affinity Server (DeepSeek-V4.1-Flash-1214-UNCENSORED mxfp4mix, 320k/256k kv, Dual R9700 ROCm 10.1 v6.11.0)
 After=network.target
 
 [Service]
@@ -34,26 +34,27 @@ ExecStart=/usr/bin/docker run --name deepseek-affinity \
     -e AFF_PCACHE_DELTA=1 \
     -p 8000:8000 \
     -v /models:/models \
-    deepseek-affinity:v6.10.0 \
-    -m /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017.aff \
-    --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8/tokenizer.json \
+    deepseek-affinity:v6.11.0 \
+    -m /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/model-uc-1214-mxfp4mix.aff \
+    --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8/tokenizer.json \
     --host 0.0.0.0 --port 8000 \
     --raw-completions \
     --gpu-headroom-mib 384 \
     --dspark on \
-    --dspark-model /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017.dspark.aff \
-    --engram /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/model-moonmath-1017.engram \
-    --engram-tables /models/LLM-Models/DeepSeek-V4.1-Flash-1017-MoonMath-FP8 \
-    --prefix-cache-dir /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/pcache \
+    --dspark-model /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/model-uc-1214.dspark.aff \
+    --engram /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/model-uc-1214.engram \
+    --engram-tables /models/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8 \
+    --prefix-cache-dir /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/pcache-1214-mxfp4mix \
     --prefix-cache-gib 64 \
     --persistent-prefix-cache \
     --kv-size 327680 \
     --kv-commit 262144 \
-    --host-pool-mib 200000 --host-pool-reserve-mib 1024 \
+    --host-pool-mib 240000 --host-pool-reserve-mib 1024 \
     --placement-strategy demand \
     --placement-hysteresis 1.6 --placement-min-gain 3.0 \
-    --placement-save /models/DeepSeek-V4.1-Flash-1017-MoonMath-aff/placement.affprof \
+    --placement-save /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/placement-1214-mxfp4mix.affprof \
     --prefill-chunk-size 8192 \
+    --vram-elastic --vram-segment-mib 512 \
     --default-effort 75 \
     --repeat-penalty 1.1 \
     --repeat-last-n 96 \
