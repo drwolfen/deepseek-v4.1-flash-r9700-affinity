@@ -3,8 +3,30 @@
 All notable changes to this fork. Format follows [Keep a Changelog](https://keepachangelog.com/),
 versions follow [Semantic Versioning](https://semver.org/).
 
-The engine serves DeepSeek-V4.1-Flash-1017 (`.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram)
+The engine serves DeepSeek-V4.1-Flash (`1214-UNCENSORED` and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
+
+## [6.11.0] - 2026-12-15 — "DeepSeek-V4.1-Flash-1214-UNCENSORED Support & Index-Aware DeepSeek ViT Loader (`34`-Shard SafeTensors Resolution, `1.9813` PPL, `40.84` `l64k tg2`, `19/19` CTests)"
+
+> [!IMPORTANT]
+> **New `1214` Model Support + Backward-Compatible `1017` Serving:** Adds native multi-shard DeepSeek ViT loading for **DeepSeek-V4.1-Flash-1214-UNCENSORED** (whose `266` vision/aligner/`image_*` tensors are spread across `34` shards `00001..00034` instead of `00001..00002`), parameterizes [`deploy/run.sh`](deploy/run.sh) (`MODEL_PROFILE=1214-q2|1214-mxfp4mix|1017-q2|1017-mxfp4mix`), and preserves 100% compatibility with existing `1017` `.aff` / `.dspark.aff` / `.engram` / `.affprof` artifacts and `2`-shard ViT checkpoints.
+
+### Added & Changed
+- **Index-Aware Multi-Shard DeepSeek ViT Loader (`crates/aff-vision/src/vit.rs`, `crates/aff-cli/src/bin/affinity.rs`):**
+  - Replaced hardcoded `model-00001`/`00002-of-00048.safetensors` handles in `ViT` with `shards: Vec<SafeTensorsFile>` and `LocatedTensor { shard_idx, tensor }`.
+  - `ViT::load()` now resolves the `266` required BF16 vision/aligner/`image_*` tensors via three tiers: (1) standalone `vision.safetensors` (+ optional `00002`), (2) `model.safetensors.index.json` filtered strictly to the `266` ViT tensors and opened in parallel via Rayon (opening `34` shards on `1214`, never touching `188.8 GiB` Engram shards `00047`/`00048`), and (3) legacy `00001`/`00002` two-shard fallback.
+  - Added `ViT::shard_count()`, updated startup log (`vision: DeepSeek ViT loaded from ... (32 layers, BF16, 34 shard(s))`), and added synthetic tests `vit_sharded_index_load_and_forward_synthetic` and `vit_standalone_safetensors_load` (`5/5` `aff-vision` tests pass).
+- **Deployment Profiles & `1214` Quantization Validation (`deploy/run.sh`, `deploy/deepseek-v41-affinity.service`, `VERSION`, `Cargo.toml`, `CMakeLists.txt`, `Dockerfile`):**
+  - Parameterized `deploy/run.sh` with `MODEL_PROFILE` (`1214-q2` default, plus `1214-mxfp4mix`, `1017-mxfp4mix`, `1017-q2`) and updated `deploy/deepseek-v41-affinity.service` to serve `DeepSeek-V4.1-Flash-1214-UNCENSORED` (`model-uc-1214.aff`, `--host-pool-mib 200000`, `--vram-elastic --vram-segment-mib 512`) on `deepseek-affinity:v6.11.0`.
+  - Built and compared both `1214` containers (`model-uc-1214.aff` `191.32 GiB` `q2p875q4` vs `model-uc-1214-mxfp4mix.aff` `213.72 GiB` via `aff-quantize --reuse-aff`), proving `1214 q2p875q4` matches `mxfp4mix` in `--kl-eval` perplexity (`1.981312` vs `1.981472`) while delivering `+6–10%` faster prefill and `+15–36%` faster decode with `22.3 GiB` less host RAM.
+
+### Benchmarks & Verification (`v6.11.0`, Dual R9700, `c8192`)
+- **Side-by-Side `1214` Sweep (`bench_pp_tg.py`, `CKPT=1`):**
+  - `1214 q2p875q4` (`model-uc-1214.aff`, `71.3 s` boot, `1.72 s` SDMA slabs, `3,477 + 159 = 3,636` resident + `464` loan, `371.2 GiB` `AnonHugePages`): `p4k` (`NGEN=16`) `1,020.0 / 33,881.6 pp` (`19.89 / 25.72 tg`), `l4k` (`NGEN=64`) `1,134.3 / 32,769.5 pp` (`28.36 / 37.21 tg`), `l16k` `2,316.1 / 143,755.7 pp` (`31.80 / 38.32 tg`), `l64k` `2,558.7 / 544,120.7 pp` (`35.79 / 40.84 tg`), `code_edit` `1,557.9 / 43,309.8 pp` (`24.80 / 36.80 tg`), 4-prompt DSpark `44.20 s` (`23.17 tok/s` agg, `569/944 = 60.28%` acc, `0/4` refusals).
+  - `1214 mxfp4mix` (`model-uc-1214-mxfp4mix.aff`, `73.2 s` boot, `1.71 s` SDMA slabs, `3,090 + 144 = 3,234` resident + `412` loan, `393.5 GiB` `AnonHugePages`): `p4k` `928.6 / 22,763.8 pp` (`17.58 / 22.43 tg`), `l4k` `1,029.4 / 29,982.9 pp` (`24.19 / 31.11 tg`), `l16k` `2,172.2 / 146,523.4 pp` (`27.29 / 31.83 tg`), `l64k` `2,419.3 / 503,006.2 pp` (`27.97 / 30.13 tg`), `code_edit` `1,422.4 / 38,894.7 pp` (`21.01 / 30.18 tg`), 4-prompt DSpark `51.42 s` (`19.91 tok/s` agg, `553/914 = 60.50%` acc, `0/4` refusals).
+- **Quality (`--kl-eval`, `8,183` pos, `l16k.txt`, `--dspark off`):** `1214 q2p875q4` **`ppl = 1.981312`** (`mean_nll = 0.683759`) vs `1214 mxfp4mix` `ppl = 1.981472` (`mean_nll = 0.683840`, `ppl_ratio = 1.000081`, `median_top64_kl = 0.000012`, `92.57%` top-1 agreement).
+- **Verification Gates (`100% PASS`, `0` `hipError`):** **`137/137` Cargo** (`48` suites), **`6/6` CPU CTests (`0.12 s`)**, **`19/19` GPU+CPU CTests (`89.47 s`)**, `audit_elf.py` (`57,419` `gfx1201` kernels across `7` ELFs / `14` code objects, `0` spills/scratch, `0` flash2 violations, `buffer_load_b96 count: 86`), `audit_cpu_isa.py --mode avx` (`0` violations across `12` targets), `aff-vitcheck` PASS on both raw `1214` (`145.5 ms`, `92` tokens, `0` NaNs) and `1017` (`71.0 ms`, `0` NaNs), `aff-cfgcheck` (`rc=0`), `aff-fp8check` (`330` tensors, worst rel `4.32e-06`, `0` bad), `aff-exphash` (`15,360`), `aff-engramcheck --gather` (`188.8 GiB`), `aff-gpucheck --dq` on `model-uc-1214.aff` (`988` matrices, worst rel L2 `2.183e-07`), live E2E PNG vision (`btn_docs.png` + red/blue PNG), tool calling, arithmetic (`17*23 -> 391`), elastic `/v1/vram` (`3,477 -> 1,484 -> 3,477` and `3,090 -> 1,504 -> 3,090`), and `100%` 2 MiB THP (`0` `hipError`).
+- Report: [v6.11.0 DeepSeek-V4.1-Flash-1214 & Index-Aware ViT Loader](docs/v6.11.0-deepseek-1214-vision-benchmark.md).
 
 ## [6.10.0] - 2026-12-06 — "Dual-PCIe3 SDMA Fast Startup (`-23.6%` Boot / `~8.3×` Slabs), Decode-Only Fused GU+SwiGLU, MXFP4 PS V2 & `gfx1201` Track C (`43.58` `+9.6%` Cold `l4k`, `20.88` `+31.5%` / `22.88` `+22.2%` `p4k`, `43.90★` `CKPT=1` `l16k`, `1.9693` PPL, `19/19` CTests)"
 

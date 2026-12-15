@@ -5,8 +5,9 @@
 use crate::image_decode::{base64_decode, decode_image_bytes, DecodedImage, ImageDecodeError};
 use aff_core::{active_cpu_isa, CpuIsa};
 use aff_quant::bf16_to_float;
-use aff_safetensors::{SafeTensorsFile, StDType, StError, StTensor};
+use aff_safetensors::{load_safetensors_index, SafeTensorsFile, StDType, StError, StTensor};
 use rayon::prelude::*;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use thiserror::Error;
 
@@ -603,29 +604,35 @@ fn gemm_nt(w_bytes: &[u8], x: &[f32], n: usize, r_total: usize, c_total: usize, 
 }
 
 #[derive(Clone)]
+struct LocatedTensor {
+    shard_idx: usize,
+    tensor: StTensor,
+}
+
+#[derive(Clone)]
 struct ViTBlockWeights {
-    norm1_w: StTensor,
-    attn_wqkv_w: StTensor,
-    attn_wqkv_b: StTensor,
-    attn_wo_w: StTensor,
-    attn_wo_b: StTensor,
-    norm2_w: StTensor,
-    mlp_w1_w: StTensor,
-    mlp_w2_w: StTensor,
+    norm1_w: LocatedTensor,
+    attn_wqkv_w: LocatedTensor,
+    attn_wqkv_b: LocatedTensor,
+    attn_wo_w: LocatedTensor,
+    attn_wo_b: LocatedTensor,
+    norm2_w: LocatedTensor,
+    mlp_w1_w: LocatedTensor,
+    mlp_w2_w: LocatedTensor,
 }
 
 struct ViTWeights {
-    patch_proj_w: StTensor,
-    patch_proj_b: StTensor,
+    patch_proj_w: LocatedTensor,
+    patch_proj_b: LocatedTensor,
     blocks: Vec<ViTBlockWeights>,
-    final_norm_w: StTensor,
-    aligner_w1_w: StTensor,
-    aligner_w1_b: StTensor,
-    aligner_w2_w: StTensor,
-    aligner_w2_b: StTensor,
-    image_start: StTensor,
-    image_end: StTensor,
-    image_newline: StTensor,
+    final_norm_w: LocatedTensor,
+    aligner_w1_w: LocatedTensor,
+    aligner_w1_b: LocatedTensor,
+    aligner_w2_w: LocatedTensor,
+    aligner_w2_b: LocatedTensor,
+    image_start: LocatedTensor,
+    image_end: LocatedTensor,
+    image_newline: LocatedTensor,
 }
 
 struct AttnScratch {
@@ -635,68 +642,197 @@ struct AttnScratch {
 
 /// 32-layer DeepSeek ViT visual encoder.
 pub struct ViT {
-    shard1: SafeTensorsFile,
-    shard2: SafeTensorsFile,
+    shards: Vec<SafeTensorsFile>,
     weights: ViTWeights,
 }
 
+struct TensorSpec {
+    name: String,
+    min_elems: usize,
+}
+
+fn required_vit_tensor_specs() -> Vec<TensorSpec> {
+    let mut specs = Vec::with_capacity(266);
+    let mut push = |name: String, min_elems: usize| {
+        specs.push(TensorSpec { name, min_elems });
+    };
+    push("vision.patch_embed.proj.weight".into(), 1024 * 588);
+    push("vision.patch_embed.proj.bias".into(), 1024);
+    for i in 0..32usize {
+        let p = format!("vision.blocks.{i}.");
+        push(format!("{p}norm1.weight"), 1024);
+        push(format!("{p}attn.wqkv.weight"), 3072 * 1024);
+        push(format!("{p}attn.wqkv.bias"), 3072);
+        push(format!("{p}attn.wo.weight"), 1024 * 1024);
+        push(format!("{p}attn.wo.bias"), 1024);
+        push(format!("{p}norm2.weight"), 1024);
+        push(format!("{p}mlp.w1.weight"), 5632 * 1024);
+        push(format!("{p}mlp.w2.weight"), 1024 * 2816);
+    }
+    push("vision.norm.weight".into(), 1024);
+    push("aligner.w1.weight".into(), 5120 * 9216);
+    push("aligner.w1.bias".into(), 5120);
+    push("aligner.w2.weight".into(), 5120 * 5120);
+    push("aligner.w2.bias".into(), 5120);
+    push("image_start".into(), 5120);
+    push("image_end".into(), 5120);
+    push("image_newline".into(), 5120);
+    specs
+}
+
+fn validate_bf16_tensor(st: &SafeTensorsFile, name: &str, min_elems: usize) -> Result<StTensor, VisionError> {
+    let t = st
+        .find(name)
+        .ok_or_else(|| VisionError::Invalid(format!("missing tensor {name}")))?;
+    if t.dtype != StDType::BF16 || (t.nbytes as usize) < min_elems * 2 {
+        return Err(VisionError::Invalid(format!(
+            "tensor {name} has unexpected dtype/size"
+        )));
+    }
+    Ok(t.clone())
+}
+
+fn open_legacy_two_shards(dir: &Path) -> Result<Vec<SafeTensorsFile>, VisionError> {
+    let s1_path = dir.join("model-00001-of-00048.safetensors");
+    let s2_path = dir.join("model-00002-of-00048.safetensors");
+    let (r1, r2) = rayon::join(
+        || SafeTensorsFile::open(&s1_path),
+        || SafeTensorsFile::open(&s2_path),
+    );
+    Ok(vec![r1?, r2?])
+}
+
+fn open_vit_shards(dir: &Path, specs: &[TensorSpec]) -> Result<(Vec<SafeTensorsFile>, Option<Vec<usize>>), VisionError> {
+    let standalone = dir.join("vision.safetensors");
+    if standalone.is_file() {
+        let st = SafeTensorsFile::open(&standalone)?;
+        let has_image_tokens = st.find("image_start").is_some()
+            && st.find("image_end").is_some()
+            && st.find("image_newline").is_some();
+        if has_image_tokens {
+            return Ok((vec![st], None));
+        }
+        let s2_path = dir.join("model-00002-of-00048.safetensors");
+        if s2_path.is_file() {
+            let s2 = SafeTensorsFile::open(&s2_path)?;
+            return Ok((vec![st, s2], None));
+        }
+        return Ok((vec![st], None));
+    }
+
+    let idx_path = dir.join("model.safetensors.index.json");
+    if idx_path.is_file() {
+        let weight_map = load_safetensors_index(&idx_path)?;
+        let mut unique_shards = BTreeSet::new();
+        let mut spec_shards = Vec::with_capacity(specs.len());
+        let mut index_complete = true;
+
+        for spec in specs {
+            if let Some(rel) = weight_map.get(&spec.name) {
+                if dir.join(rel).is_file() {
+                    unique_shards.insert(rel.clone());
+                    spec_shards.push(rel.clone());
+                } else {
+                    index_complete = false;
+                    break;
+                }
+            } else {
+                index_complete = false;
+                break;
+            }
+        }
+
+        if index_complete {
+            let shard_list: Vec<String> = unique_shards.into_iter().collect();
+            let shard_idx_map: HashMap<&str, usize> = shard_list
+                .iter()
+                .enumerate()
+                .map(|(i, rel)| (rel.as_str(), i))
+                .collect();
+            let shards = shard_list
+                .par_iter()
+                .map(|rel| SafeTensorsFile::open(dir.join(rel)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mapped_indices: Vec<usize> = spec_shards
+                .iter()
+                .map(|rel| shard_idx_map[rel.as_str()])
+                .collect();
+            return Ok((shards, Some(mapped_indices)));
+        }
+
+        // Fall back to canonical 2-shard layout if present alongside a partial checkpoint dir.
+        let s1 = dir.join("model-00001-of-00048.safetensors");
+        let s2 = dir.join("model-00002-of-00048.safetensors");
+        if s1.is_file() && s2.is_file() {
+            return Ok((open_legacy_two_shards(dir)?, None));
+        }
+    }
+
+    Ok((open_legacy_two_shards(dir)?, None))
+}
+
 impl ViT {
-    /// Parallel-loads shards 1 and 2 (`model-00001-of-00048.safetensors` & `00002`).
+    /// Returns the number of SafeTensors shard files opened for this ViT instance.
+    #[inline]
+    pub fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    #[inline]
+    fn tensor_bytes(&self, lt: &LocatedTensor) -> &[u8] {
+        self.shards[lt.shard_idx].tensor_bytes(&lt.tensor)
+    }
+
+    /// Loads ViT weights from `vision.safetensors`, `model.safetensors.index.json`,
+    /// or the legacy `model-00001`/`00002-of-00048.safetensors` two-shard layout.
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<Self, VisionError> {
         let dir = model_dir.as_ref();
-        let s1_path = dir.join("model-00001-of-00048.safetensors");
-        let s2_path = dir.join("model-00002-of-00048.safetensors");
+        let specs = required_vit_tensor_specs();
+        let (shards, mapped_indices) = open_vit_shards(dir, &specs)?;
 
-        let (r1, r2) = rayon::join(
-            || SafeTensorsFile::open(&s1_path),
-            || SafeTensorsFile::open(&s2_path),
-        );
-        let shard1 = r1?;
-        let shard2 = r2?;
+        let mut located = Vec::with_capacity(specs.len());
+        for (i, spec) in specs.iter().enumerate() {
+            let shard_idx = if let Some(ref map) = mapped_indices {
+                map[i]
+            } else {
+                shards
+                    .iter()
+                    .position(|st| st.find(&spec.name).is_some())
+                    .ok_or_else(|| VisionError::Invalid(format!("missing tensor {}", spec.name)))?
+            };
+            let tensor = validate_bf16_tensor(&shards[shard_idx], &spec.name, spec.min_elems)?;
+            located.push(LocatedTensor { shard_idx, tensor });
+        }
 
-        let req = |st: &SafeTensorsFile, name: &str, min_elems: usize| -> Result<StTensor, VisionError> {
-            let t = st
-                .find(name)
-                .ok_or_else(|| VisionError::Invalid(format!("missing tensor {name}")))?;
-            if t.dtype != StDType::BF16 || (t.nbytes as usize) < min_elems * 2 {
-                return Err(VisionError::Invalid(format!(
-                    "tensor {name} has unexpected dtype/size"
-                )));
-            }
-            Ok(t.clone())
-        };
-
-        let patch_proj_w = req(&shard1, "vision.patch_embed.proj.weight", 1024 * 588)?;
-        let patch_proj_b = req(&shard1, "vision.patch_embed.proj.bias", 1024)?;
+        let mut it = located.into_iter();
+        let patch_proj_w = it.next().unwrap();
+        let patch_proj_b = it.next().unwrap();
 
         let mut blocks = Vec::with_capacity(32);
-        for i in 0..32usize {
-            let p = format!("vision.blocks.{i}.");
+        for _ in 0..32usize {
             blocks.push(ViTBlockWeights {
-                norm1_w: req(&shard1, &format!("{p}norm1.weight"), 1024)?,
-                attn_wqkv_w: req(&shard1, &format!("{p}attn.wqkv.weight"), 3072 * 1024)?,
-                attn_wqkv_b: req(&shard1, &format!("{p}attn.wqkv.bias"), 3072)?,
-                attn_wo_w: req(&shard1, &format!("{p}attn.wo.weight"), 1024 * 1024)?,
-                attn_wo_b: req(&shard1, &format!("{p}attn.wo.bias"), 1024)?,
-                norm2_w: req(&shard1, &format!("{p}norm2.weight"), 1024)?,
-                mlp_w1_w: req(&shard1, &format!("{p}mlp.w1.weight"), 5632 * 1024)?,
-                mlp_w2_w: req(&shard1, &format!("{p}mlp.w2.weight"), 1024 * 2816)?,
+                norm1_w: it.next().unwrap(),
+                attn_wqkv_w: it.next().unwrap(),
+                attn_wqkv_b: it.next().unwrap(),
+                attn_wo_w: it.next().unwrap(),
+                attn_wo_b: it.next().unwrap(),
+                norm2_w: it.next().unwrap(),
+                mlp_w1_w: it.next().unwrap(),
+                mlp_w2_w: it.next().unwrap(),
             });
         }
 
-        let final_norm_w = req(&shard1, "vision.norm.weight", 1024)?;
-        let aligner_w1_w = req(&shard1, "aligner.w1.weight", 5120 * 9216)?;
-        let aligner_w1_b = req(&shard1, "aligner.w1.bias", 5120)?;
-        let aligner_w2_w = req(&shard1, "aligner.w2.weight", 5120 * 5120)?;
-        let aligner_w2_b = req(&shard1, "aligner.w2.bias", 5120)?;
-
-        let image_start = req(&shard2, "image_start", 5120)?;
-        let image_end = req(&shard2, "image_end", 5120)?;
-        let image_newline = req(&shard2, "image_newline", 5120)?;
+        let final_norm_w = it.next().unwrap();
+        let aligner_w1_w = it.next().unwrap();
+        let aligner_w1_b = it.next().unwrap();
+        let aligner_w2_w = it.next().unwrap();
+        let aligner_w2_b = it.next().unwrap();
+        let image_start = it.next().unwrap();
+        let image_end = it.next().unwrap();
+        let image_newline = it.next().unwrap();
 
         Ok(Self {
-            shard1,
-            shard2,
+            shards,
             weights: ViTWeights {
                 patch_proj_w,
                 patch_proj_b,
@@ -754,14 +890,14 @@ impl ViT {
 
         let mut x = vec![0.0f32; n * D];
         gemm_nt(
-            self.shard1.tensor_bytes(&self.weights.patch_proj_w),
+            self.tensor_bytes(&self.weights.patch_proj_w),
             &patch_in,
             n,
             D,
             588,
             &mut x,
         );
-        let patch_b = self.shard1.tensor_bytes(&self.weights.patch_proj_b);
+        let patch_b = self.tensor_bytes(&self.weights.patch_proj_b);
         x.par_chunks_exact_mut(D).for_each(|row| {
             for d in 0..D {
                 row[d] += bf16_at(patch_b, d);
@@ -821,7 +957,7 @@ impl ViT {
             let bw = &self.weights.blocks[blk];
 
             // a. Pre-norm 1 (RMSNorm)
-            let norm1_w = self.shard1.tensor_bytes(&bw.norm1_w);
+            let norm1_w = self.tensor_bytes(&bw.norm1_w);
             x_norm
                 .par_chunks_exact_mut(D)
                 .enumerate()
@@ -839,14 +975,14 @@ impl ViT {
 
             // b. QKV projection + bias + 2D RoPE
             gemm_nt(
-                self.shard1.tensor_bytes(&bw.attn_wqkv_w),
+                self.tensor_bytes(&bw.attn_wqkv_w),
                 &x_norm,
                 n,
                 3072,
                 D,
                 &mut qkv,
             );
-            let wqkv_b = self.shard1.tensor_bytes(&bw.attn_wqkv_b);
+            let wqkv_b = self.tensor_bytes(&bw.attn_wqkv_b);
             q.par_chunks_exact_mut(D)
                 .zip(k.par_chunks_exact_mut(D))
                 .zip(v.par_chunks_exact_mut(D))
@@ -960,14 +1096,14 @@ impl ViT {
 
             // d. Attention out projection + bias + residual
             gemm_nt(
-                self.shard1.tensor_bytes(&bw.attn_wo_w),
+                self.tensor_bytes(&bw.attn_wo_w),
                 &attn_out,
                 n,
                 D,
                 D,
                 &mut tmp,
             );
-            let wo_b = self.shard1.tensor_bytes(&bw.attn_wo_b);
+            let wo_b = self.tensor_bytes(&bw.attn_wo_b);
             x.par_chunks_exact_mut(D)
                 .enumerate()
                 .for_each(|(i, xi)| {
@@ -978,7 +1114,7 @@ impl ViT {
                 });
 
             // e. Pre-norm 2
-            let norm2_w = self.shard1.tensor_bytes(&bw.norm2_w);
+            let norm2_w = self.tensor_bytes(&bw.norm2_w);
             x_norm
                 .par_chunks_exact_mut(D)
                 .enumerate()
@@ -996,7 +1132,7 @@ impl ViT {
 
             // f. SwiGLU MLP + residual
             gemm_nt(
-                self.shard1.tensor_bytes(&bw.mlp_w1_w),
+                self.tensor_bytes(&bw.mlp_w1_w),
                 &x_norm,
                 n,
                 5632,
@@ -1013,7 +1149,7 @@ impl ViT {
                     }
                 });
             gemm_nt(
-                self.shard1.tensor_bytes(&bw.mlp_w2_w),
+                self.tensor_bytes(&bw.mlp_w2_w),
                 &h_buf,
                 n,
                 D,
@@ -1031,7 +1167,7 @@ impl ViT {
         }
 
         // 3. Final RMSNorm
-        let final_norm_w = self.shard1.tensor_bytes(&self.weights.final_norm_w);
+        let final_norm_w = self.tensor_bytes(&self.weights.final_norm_w);
         let mut x_final = vec![0.0f32; n * D];
         x_final
             .par_chunks_exact_mut(D)
@@ -1081,14 +1217,14 @@ impl ViT {
         // 5. Aligner MLP
         let mut a1 = vec![0.0f32; m * LLM_DIM];
         gemm_nt(
-            self.shard1.tensor_bytes(&self.weights.aligner_w1_w),
+            self.tensor_bytes(&self.weights.aligner_w1_w),
             &x_down,
             m,
             LLM_DIM,
             IN_DIM,
             &mut a1,
         );
-        let aw1_b = self.shard1.tensor_bytes(&self.weights.aligner_w1_b);
+        let aw1_b = self.tensor_bytes(&self.weights.aligner_w1_b);
         a1.par_chunks_exact_mut(LLM_DIM).for_each(|row| {
             for d in 0..LLM_DIM {
                 row[d] = gelu(row[d] + bf16_at(aw1_b, d));
@@ -1097,14 +1233,14 @@ impl ViT {
 
         let mut aligned = vec![0.0f32; m * LLM_DIM];
         gemm_nt(
-            self.shard1.tensor_bytes(&self.weights.aligner_w2_w),
+            self.tensor_bytes(&self.weights.aligner_w2_w),
             &a1,
             m,
             LLM_DIM,
             LLM_DIM,
             &mut aligned,
         );
-        let aw2_b = self.shard1.tensor_bytes(&self.weights.aligner_w2_b);
+        let aw2_b = self.tensor_bytes(&self.weights.aligner_w2_b);
         aligned.par_chunks_exact_mut(LLM_DIM).for_each(|row| {
             for d in 0..LLM_DIM {
                 row[d] += bf16_at(aw2_b, d);
@@ -1114,9 +1250,9 @@ impl ViT {
         // 6. Rayon-parallel BF16 special token dequant & packaging
         let total_tokens = 1 + hd * (wd + 1) + 1;
         let mut out_embeddings = vec![0.0f32; total_tokens * LLM_DIM];
-        let img_start_b = self.shard2.tensor_bytes(&self.weights.image_start);
-        let img_newline_b = self.shard2.tensor_bytes(&self.weights.image_newline);
-        let img_end_b = self.shard2.tensor_bytes(&self.weights.image_end);
+        let img_start_b = self.tensor_bytes(&self.weights.image_start);
+        let img_newline_b = self.tensor_bytes(&self.weights.image_newline);
+        let img_end_b = self.tensor_bytes(&self.weights.image_end);
 
         for d in 0..LLM_DIM {
             out_embeddings[d] = bf16_at(img_start_b, d);
@@ -1256,6 +1392,130 @@ mod tests {
         assert_eq!(emb.len(), (n_tok as usize) * 5120);
         assert!(emb.iter().all(|v| v.is_finite()));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vit_sharded_index_load_and_forward_synthetic() {
+        let dir = std::env::temp_dir().join(format!("aff_vit_idx_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let small = float_to_bf16(0.01f32);
+        let one = float_to_bf16(1.0f32);
+        let zero = float_to_bf16(0.0f32);
+
+        let s1_specs: Vec<(String, Vec<usize>, u16)> = vec![
+            ("vision.patch_embed.proj.weight".into(), vec![1024, 588], small),
+            ("vision.patch_embed.proj.bias".into(), vec![1024], zero),
+            ("vision.norm.weight".into(), vec![1024], one),
+            ("aligner.w1.weight".into(), vec![5120, 9216], small),
+            ("aligner.w1.bias".into(), vec![5120], zero),
+            ("aligner.w2.weight".into(), vec![5120, 5120], small),
+            ("aligner.w2.bias".into(), vec![5120], zero),
+        ];
+        let s2_specs: Vec<(String, Vec<usize>, u16)> = vec![
+            ("image_start".into(), vec![5120], one),
+            ("image_end".into(), vec![5120], one),
+            ("image_newline".into(), vec![5120], one),
+        ];
+
+        let mut weight_map_entries = Vec::new();
+        let write_specs = |fname: &str, specs: &[(String, Vec<usize>, u16)], wm: &mut Vec<String>| {
+            let refs: Vec<(&str, &[usize], u16)> = specs
+                .iter()
+                .map(|(n, sh, v)| {
+                    wm.push(format!("\"{n}\":\"{fname}\""));
+                    (n.as_str(), sh.as_slice(), *v)
+                })
+                .collect();
+            write_bf16_safetensors(&dir.join(fname), &refs);
+        };
+
+        write_specs("model-00001-of-00048.safetensors", &s1_specs, &mut weight_map_entries);
+        write_specs("model-00002-of-00048.safetensors", &s2_specs, &mut weight_map_entries);
+
+        for i in 0..32usize {
+            let p = format!("vision.blocks.{i}.");
+            let bspecs = vec![
+                (format!("{p}norm1.weight"), vec![1024], one),
+                (format!("{p}attn.wqkv.weight"), vec![3072, 1024], small),
+                (format!("{p}attn.wqkv.bias"), vec![3072], zero),
+                (format!("{p}attn.wo.weight"), vec![1024, 1024], small),
+                (format!("{p}attn.wo.bias"), vec![1024], zero),
+                (format!("{p}norm2.weight"), vec![1024], one),
+                (format!("{p}mlp.w1.weight"), vec![5632, 1024], small),
+                (format!("{p}mlp.w2.weight"), vec![1024, 2816], small),
+            ];
+            let fname = format!("model-{:05}-of-00048.safetensors", i + 3);
+            write_specs(&fname, &bspecs, &mut weight_map_entries);
+        }
+        // Unreferenced Engram shard should never be opened by ViT::load.
+        weight_map_entries.push("\"layers.1.engram.weight\":\"model-00047-of-00048.safetensors\"".into());
+
+        let index_json = format!("{{\"weight_map\":{{{}}}}}", weight_map_entries.join(","));
+        fs::write(dir.join("model.safetensors.index.json"), index_json).unwrap();
+
+        let vit = ViT::load(&dir).unwrap();
+        assert_eq!(vit.shard_count(), 34);
+        let img = DecodedImage {
+            width: 84,
+            height: 84,
+            h_patches: 6,
+            w_patches: 6,
+            h_down: 2,
+            w_down: 2,
+            data: vec![0.1f32; 84 * 84 * 3],
+        };
+        let (emb, n_tok) = vit.forward(&img).unwrap();
+        assert_eq!(n_tok, 1 + 2 * (2 + 1) + 1);
+        assert_eq!(emb.len(), (n_tok as usize) * 5120);
+        assert!(emb.iter().all(|v| v.is_finite()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vit_standalone_safetensors_load() {
+        let dir = std::env::temp_dir().join(format!("aff_vit_standalone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let small = float_to_bf16(0.01f32);
+        let one = float_to_bf16(1.0f32);
+        let zero = float_to_bf16(0.0f32);
+
+        let mut all_specs: Vec<(String, Vec<usize>, u16)> = vec![
+            ("vision.patch_embed.proj.weight".into(), vec![1024, 588], small),
+            ("vision.patch_embed.proj.bias".into(), vec![1024], zero),
+            ("vision.norm.weight".into(), vec![1024], one),
+            ("aligner.w1.weight".into(), vec![5120, 9216], small),
+            ("aligner.w1.bias".into(), vec![5120], zero),
+            ("aligner.w2.weight".into(), vec![5120, 5120], small),
+            ("aligner.w2.bias".into(), vec![5120], zero),
+            ("image_start".into(), vec![5120], one),
+            ("image_end".into(), vec![5120], one),
+            ("image_newline".into(), vec![5120], one),
+        ];
+        for i in 0..32usize {
+            let p = format!("vision.blocks.{i}.");
+            all_specs.push((format!("{p}norm1.weight"), vec![1024], one));
+            all_specs.push((format!("{p}attn.wqkv.weight"), vec![3072, 1024], small));
+            all_specs.push((format!("{p}attn.wqkv.bias"), vec![3072], zero));
+            all_specs.push((format!("{p}attn.wo.weight"), vec![1024, 1024], small));
+            all_specs.push((format!("{p}attn.wo.bias"), vec![1024], zero));
+            all_specs.push((format!("{p}norm2.weight"), vec![1024], one));
+            all_specs.push((format!("{p}mlp.w1.weight"), vec![5632, 1024], small));
+            all_specs.push((format!("{p}mlp.w2.weight"), vec![1024, 2816], small));
+        }
+        let refs: Vec<(&str, &[usize], u16)> = all_specs
+            .iter()
+            .map(|(n, sh, v)| (n.as_str(), sh.as_slice(), *v))
+            .collect();
+        write_bf16_safetensors(&dir.join("vision.safetensors"), &refs);
+
+        let vit = ViT::load(&dir).unwrap();
+        assert_eq!(vit.shard_count(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
