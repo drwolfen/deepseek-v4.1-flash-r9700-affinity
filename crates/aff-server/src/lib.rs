@@ -220,4 +220,44 @@ mod tests {
 
         srv.stop();
     }
+
+    #[test]
+    fn parse_tool_images_and_repeat_penalty() {
+        let body = r#"{
+            "model": "DeepSeek-V4.1-Flash",
+            "repeat_penalty": 1.0,
+            "messages": [
+                {"role": "user", "content": "check these screenshots"},
+                {"role": "tool", "tool_call_id": "c1", "content": [
+                    {"type": "text", "text": "first image"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,BBB"}}
+                ]},
+                {"role": "tool", "tool_call_id": "c2", "content": [
+                    {"type": "text", "text": "second tool"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,CCC"}}
+                ]}
+            ]
+        }"#;
+        let req = parse_completion_request(body.as_bytes(), true).unwrap();
+        assert!(req.has_repeat_penalty);
+        assert_eq!(req.repeat_penalty, 1.0);
+        assert_eq!(req.messages.len(), 3);
+
+        assert!(!req.messages[0].has_image);
+        assert!(req.messages[0].images.is_empty());
+
+        assert_eq!(req.messages[1].role, "tool");
+        assert!(req.messages[1].has_image);
+        assert_eq!(req.messages[1].content, "first image");
+        assert_eq!(req.messages[1].image_data, "data:image/png;base64,AAA");
+        assert_eq!(
+            req.messages[1].images,
+            vec!["data:image/png;base64,AAA", "data:image/png;base64,BBB"]
+        );
+
+        assert_eq!(req.messages[2].role, "tool");
+        assert!(req.messages[2].has_image);
+        assert_eq!(req.messages[2].images, vec!["data:image/png;base64,CCC"]);
+    }
 }

@@ -6,6 +6,22 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`1214-UNCENSORED` and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.11.1] - 2026-12-15 — "Multi-Image `role == \"tool\"` Vision, Prefix-Cached `pos0` Alignment & Remove `--repeat-penalty 1.1` (`138/138` Cargo, `0` ISA Violations)"
+
+> [!IMPORTANT]
+> **Hotfix Release (`v6.11.1`, Backward-Compatible with All `1214` & `1017` Artifacts):** Fixes two live-serving bugs caught in production Hermes Agent monitoring on `v6.11.0`: (1) `image_url` attachments sent in `role == "tool"` messages (or multiple images per turn, or following a prefix-cached text prefix at `s.pos > 0`) were dropped or misaligned in ViT prefill; (2) `--repeat-penalty 1.1 --repeat-last-n 96` caused numeric/path drift on repeated local paths (`fm1530 -> fm1543/fm1630/fm1830/fm1930`, `36.0.0 -> 36.0.1/36.6.0/36.12.0`). Zero model re-quantization required.
+
+### Fixed & Changed
+- **Multi-Image `role == "tool"` & `pos0`-Aligned ViT Prefill (`crates/aff-server/src/json.rs`, `crates/aff-engine/src/prefill.rs`, `crates/aff-cli/src/server_mode.rs`, `crates/aff-cli/src/bin/affinity.rs`, `crates/aff-engine/src/spec_decode.rs`):**
+  - Extended `ChatMessage` with `images: Vec<String>` and updated `parse_chat_request` to extract all `image_url` blocks (and `<｜deepseek_image｜>` `data:image/...` strings) from both `role == "user"` and `role == "tool"` messages in exact request order (`image_data` preserved from the first image).
+  - Updated `handle_request` to encode all user/tool images via `ViT::process_base64_image()`, log `vision: encoded N image(s) (M visual tokens in ... ms)`, prepend missing `<｜deepseek_image｜>` sentinels, expand all `129264` spans into `vision_spans: Vec<PrefillVision<'_>>`, and restore prefix cache only up to the first vision span (`first.start.min(n_pre)`) while keeping `pv_count == 0` guards on all prefix-cache writes.
+  - Changed `forward_prefill` and `forward_prefill_simple` (`crates/aff-engine/src/prefill.rs`) from `Option<&PrefillVision<'_>>` to `&[PrefillVision<'_>]`, comparing global `init_pos + cur_base` / `pos0` (instead of chunk-relative `base`) against `vis.start..vis.start + vis.count` so vision embeddings align identically after prefix-cache restoration (`s.pos > 0`) or across multi-chunk prefill.
+- **Remove `--repeat-penalty 1.1` Default & Respect Explicit Request `repeat_penalty: 1.0` (`crates/aff-server/src/json.rs`, `crates/aff-cli/src/server_mode.rs`, `deploy/run.sh`, `deploy/deepseek-v41-affinity.service`):**
+  - Added `CompletionRequest::has_repeat_penalty` so an explicit request `"repeat_penalty": 1.0` overrides any non-1.0 CLI default instead of falling back.
+  - Removed `--repeat-penalty 1.1 --repeat-last-n 96` from `deploy/run.sh` and `deploy/deepseek-v41-affinity.service` (keeping `--dry-delta 40` and all `--default-effort 75` / CACTUS flags). Paired 5-condition live A/B probes on `model-uc-1214.aff` (`temperature=1.0, top_p=0.95, top_k=0`) proved `--repeat-penalty 1.1` corrupted paths in every trial (`fm1543`/`fm1630`/`fm1930`, `36.0.1`/`36.6.0`/`36.12.0`), whereas `--repeat-penalty` off + `--dry-delta 40` produced `100%` exact literals (`6/6` `fm1530`, `4/4` `36.0.0`, `0` mutations).
+- **Release Packaging & Tests (`VERSION`, `Cargo.toml`, `Dockerfile`, `CMakeLists.txt`, `crates/aff-server/src/lib.rs`):**
+  - Bumped version to `6.11.1`, added unit test `parse_tool_images_and_repeat_penalty`, and verified **`138/138`** Cargo release tests across `48` suites with `0` AVX ISA violations.
+
 ## [6.11.0] - 2026-12-15 — "DeepSeek-V4.1-Flash-1214-UNCENSORED Support & Index-Aware DeepSeek ViT Loader (`34`-Shard SafeTensors Resolution, `1.9813` PPL, `40.84` `l64k tg2`, `19/19` CTests)"
 
 > [!IMPORTANT]

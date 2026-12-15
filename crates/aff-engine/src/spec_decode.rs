@@ -1236,7 +1236,7 @@ where
             None,
             !no_routed,
             Some(&mut vb),
-            None,
+            &[],
         ) {
             aff_ui::log::fatal(&format!(
                 "fatal: the verify block refused {} tokens at {p_pos}\n",

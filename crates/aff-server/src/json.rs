@@ -634,6 +634,7 @@ pub struct ChatMessage {
     pub tool_call_id: String,
     pub tool_calls: Vec<ToolCallIO>,
     pub image_data: String,
+    pub images: Vec<String>,
     pub has_image: bool,
 }
 
@@ -650,6 +651,7 @@ pub struct CompletionRequest {
     pub top_k: u32,
     pub min_p: f32,
     pub repeat_penalty: f32,
+    pub has_repeat_penalty: bool,
     pub repeat_last_n: u32,
     pub dry_delta: f32,
     pub raw_prompt: bool,
@@ -684,6 +686,7 @@ impl Default for CompletionRequest {
             top_k: 0,
             min_p: 0.0,
             repeat_penalty: 1.0,
+            has_repeat_penalty: false,
             repeat_last_n: 0,
             dry_delta: 0.0,
             raw_prompt: false,
@@ -756,8 +759,10 @@ pub fn parse_completion_request(body: &[u8], chat: bool) -> Option<CompletionReq
     }
     if let Some(p) = field_slice("repeat_penalty") {
         out.repeat_penalty = parse_f32_prefix(p);
+        out.has_repeat_penalty = true;
     } else if let Some(p) = field_slice("repetition_penalty") {
         out.repeat_penalty = parse_f32_prefix(p);
+        out.has_repeat_penalty = true;
     }
     if let Some(p) = field_slice("repeat_last_n") {
         out.repeat_last_n = parse_u32_prefix(p);
@@ -928,15 +933,23 @@ pub fn parse_completion_request(body: &[u8], chat: bool) -> Option<CompletionReq
                                     joined.push_str(&piece);
                                 }
                             }
-                            if m.role == "user" && find_top_key(blk, "image_url").is_some() {
+                            if (m.role == "user" || m.role == "tool")
+                                && find_top_key(blk, "image_url").is_some()
+                            {
                                 let mut img_obj = raw_value(blk, "image_url");
                                 if img_obj.is_empty() {
                                     img_obj = blk.to_vec();
                                 }
                                 if let Some(u) = find_top_key(&img_obj, "url") {
                                     let mut w = u;
-                                    m.image_data = read_json_string(&img_obj, &mut w);
-                                    m.has_image = !m.image_data.is_empty();
+                                    let url = read_json_string(&img_obj, &mut w);
+                                    if !url.is_empty() {
+                                        if m.image_data.is_empty() {
+                                            m.image_data = url.clone();
+                                        }
+                                        m.images.push(url);
+                                        m.has_image = true;
+                                    }
                                 }
                             }
                         }
@@ -944,17 +957,27 @@ pub fn parse_completion_request(body: &[u8], chat: bool) -> Option<CompletionReq
                     } else if sub[csp.start] == b'"' {
                         let mut w = csp.start;
                         m.content = read_json_string(sub, &mut w);
-                        if m.role == "user" {
-                            if let Some(sent_pos) = m.content.find("<｜deepseek_image｜>") {
-                                if let Some(rel_b64) = m.content[sent_pos..].find("data:image/") {
-                                    let b64_pos = sent_pos + rel_b64;
-                                    let rest = &m.content[b64_pos..];
-                                    let end_rel = rest
-                                        .find([' ', '\t', '\r', '\n', ')', ']', '}', '"'])
-                                        .unwrap_or(rest.len());
-                                    m.image_data = rest[..end_rel].to_string();
-                                    m.has_image = !m.image_data.is_empty();
+                        if m.role == "user" || m.role == "tool" {
+                            let mut scan = 0usize;
+                            while let Some(rel_sent) = m.content[scan..].find("<｜deepseek_image｜>") {
+                                let sent_pos = scan + rel_sent;
+                                let Some(rel_b64) = m.content[sent_pos..].find("data:image/") else {
+                                    break;
+                                };
+                                let b64_pos = sent_pos + rel_b64;
+                                let rest = &m.content[b64_pos..];
+                                let end_rel = rest
+                                    .find([' ', '\t', '\r', '\n', ')', ']', '}', '"'])
+                                    .unwrap_or(rest.len());
+                                let url = rest[..end_rel].to_string();
+                                if !url.is_empty() {
+                                    if m.image_data.is_empty() {
+                                        m.image_data = url.clone();
+                                    }
+                                    m.images.push(url);
+                                    m.has_image = true;
                                 }
+                                scan = b64_pos + end_rel;
                             }
                         }
                     }

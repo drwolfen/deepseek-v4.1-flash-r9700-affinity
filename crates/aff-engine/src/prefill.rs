@@ -614,7 +614,7 @@ impl Model {
         logits: Option<&mut Vec<f32>>,
         routed_experts: bool,
         mut blk: Option<&mut BlockOut>,
-        vision: Option<&PrefillVision<'_>>,
+        vision: &[PrefillVision<'_>],
     ) -> bool
     where
         F: Fn(u32, u32, usize) -> ExpertMatrixView<'a>,
@@ -723,7 +723,7 @@ impl Model {
         let mut replay_cut = self.cfg.n_layer;
         let mut replay_from = 0u32;
         let mut replay_floor_pos = 0u32;
-        let has_vision = vision.is_some_and(|v| v.count > 0 && !v.embeddings.is_empty());
+        let has_vision = vision.iter().any(|v| v.count > 0 && !v.embeddings.is_empty());
         let per_pos_head = blk.as_ref().is_some_and(|b| b.per_position_head);
         if bounded_replay_enabled()
             && self.cfg.v41
@@ -805,19 +805,21 @@ impl Model {
         }
         let async_min_live = if engram_async_dec_enabled() { 1 } else { 64 };
 
+        let init_pos = s.pos;
         let chunk_span = |cur_base: u32| -> (u32, u32, bool) {
             let mut limit = n;
             if replay_cut < self.cfg.n_layer && cur_base < replay_from && !can_fold_tail {
                 limit = limit.min(replay_from);
             }
-            if let Some(vis) = vision {
+            let g_base = init_pos + cur_base;
+            for vis in vision {
                 if vis.count > 0 && !vis.embeddings.is_empty() {
                     let v_start = vis.start;
                     let v_end = vis.start + vis.count;
-                    if cur_base < v_start {
-                        limit = limit.min(v_start);
-                    } else if cur_base < v_end {
-                        limit = limit.min(v_end);
+                    if g_base < v_start {
+                        limit = limit.min(v_start - init_pos);
+                    } else if g_base < v_end {
+                        limit = limit.min(v_end - init_pos);
                     }
                 }
             }
@@ -839,8 +841,11 @@ impl Model {
                 limit = limit.min(replay_from);
                 cur_live = compute_live(limit);
             }
-            let is_img = vision.is_some_and(|vis| {
-                vis.count > 0 && cur_base >= vis.start && cur_base < vis.start + vis.count
+            let is_img = vision.iter().any(|vis| {
+                vis.count > 0
+                    && !vis.embeddings.is_empty()
+                    && g_base >= vis.start
+                    && g_base < vis.start + vis.count
             });
             (cur_live, limit, is_img)
         };
@@ -885,11 +890,11 @@ impl Model {
             }
 
             let mut pos0 = s.pos;
-            let chunk_has_vision = vision.is_some_and(|vis| {
+            let chunk_has_vision = vision.iter().any(|vis| {
                 vis.count > 0
                     && !vis.embeddings.is_empty()
-                    && base < vis.start + vis.count
-                    && base + live > vis.start
+                    && pos0 < vis.start + vis.count
+                    && pos0 + live > vis.start
             });
             let src_emb = if !self.embed_uva.is_null() {
                 self.embed_uva
@@ -938,10 +943,9 @@ impl Model {
             }
             if !began {
                 let src_p = SendConstPtr(src_emb);
-                let vis_copy = vision.copied();
                 let gather_row = |b: usize, dst: &mut [f32]| {
-                    let g = base + (b as u32);
-                    if let Some(vis) = vis_copy {
+                    let g = pos0 + (b as u32);
+                    for vis in vision {
                         if vis.count > 0
                             && !vis.embeddings.is_empty()
                             && g >= vis.start
@@ -3014,7 +3018,7 @@ impl Model {
         logits: Option<&mut Vec<f32>>,
         routed_experts: bool,
         blk: Option<&mut BlockOut>,
-        vision: Option<&PrefillVision<'_>>,
+        vision: &[PrefillVision<'_>],
     ) -> bool {
         let none: Option<&fn(u32, u32, usize) -> ExpertMatrixView<'a>> = None;
         self.forward_prefill(ids, s, none, logits, routed_experts, blk, vision)
@@ -3062,7 +3066,7 @@ impl Model {
         for pos in 0..(n - 1) {
             let tok_in = ids[pos as usize];
             let target_tok = ids[(pos + 1) as usize];
-            if !self.forward_prefill_simple(&[tok_in], &mut st, Some(&mut logits), true, None, None)
+            if !self.forward_prefill_simple(&[tok_in], &mut st, Some(&mut logits), true, None, &[])
             {
                 aff_ui::log::err(&format!("fatal: forward_prefill failed at pos {pos}\n"));
                 return false;

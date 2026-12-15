@@ -342,7 +342,10 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
                     ) {
                         return format!("unsupported message role \"{}\"", m_in.role);
                     }
-                    if m_in.role == "user" && m_in.has_image && !m_in.image_data.is_empty() {
+                    if (m_in.role == "user" || m_in.role == "tool")
+                        && m_in.has_image
+                        && !m_in.images.is_empty()
+                    {
                         has_image = true;
                     }
                     let mut m = ChatMsg {
@@ -514,29 +517,43 @@ fn handle_request(
     let mut res = GenResult::new();
     let c = rt.model.config();
 
-    let mut req_image_b64 = String::new();
-    for m_in in &req.messages {
-        if m_in.role == "user" && m_in.has_image && !m_in.image_data.is_empty() {
-            req_image_b64 = m_in.image_data.clone();
-            break;
-        }
-    }
-    let mut vision_embeddings: Vec<f32> = Vec::new();
-    let mut n_vision_tokens = 0u32;
-    if !req_image_b64.is_empty() {
-        if let Some(ref vit) = rt.vit {
-            match vit.process_base64_image(&req_image_b64) {
-                Ok((embs, ntok)) => {
-                    vision_embeddings = embs;
-                    n_vision_tokens = ntok;
-                }
-                Err(e) => {
-                    aff_ui::log::err(&format!(
-                        "warning: vision processing failed ({e}) — continuing as text-only\n"
-                    ));
-                    req_image_b64.clear();
+    let mut encoded_imgs: Vec<(Vec<f32>, u32)> = Vec::new();
+    let mut msg_img_counts: Vec<usize> = vec![0; req.messages.len()];
+    if let Some(ref vit) = rt.vit {
+        let t_vit0 = Instant::now();
+        for (mi, m_in) in req.messages.iter().enumerate() {
+            if (m_in.role == "user" || m_in.role == "tool")
+                && m_in.has_image
+                && !m_in.images.is_empty()
+            {
+                for img_url in &m_in.images {
+                    match vit.process_base64_image(img_url) {
+                        Ok((embs, ntok)) if ntok > 0 => {
+                            encoded_imgs.push((embs, ntok));
+                            msg_img_counts[mi] += 1;
+                        }
+                        Ok((_, ntok)) => {
+                            aff_ui::log::err(&format!(
+                                "warning: vision produced {ntok} tokens — skipping image\n"
+                            ));
+                        }
+                        Err(e) => {
+                            aff_ui::log::err(&format!(
+                                "warning: vision processing failed ({e}) — skipping image\n"
+                            ));
+                        }
+                    }
                 }
             }
+        }
+        if !encoded_imgs.is_empty() {
+            let total_vis: u32 = encoded_imgs.iter().map(|(_, n)| *n).sum();
+            aff_ui::log::err(&format!(
+                "vision: encoded {} image(s) ({} visual tokens in {:.1} ms)\n",
+                encoded_imgs.len(),
+                total_vis,
+                t_vit0.elapsed().as_secs_f64() * 1000.0
+            ));
         }
     }
 
@@ -544,14 +561,21 @@ fn handle_request(
     if req.messages.is_empty() {
         msgs.push(ChatMsg::new("user", req.prompt.as_str()));
     } else {
-        for m_in in &req.messages {
-            let content: Cow<'_, str> = if m_in.role == "user"
-                && m_in.has_image
-                && !req_image_b64.is_empty()
-                && n_vision_tokens > 0
-                && !m_in.content.contains("<\u{FF5C}deepseek_image\u{FF5C}>")
-            {
-                Cow::Owned(format!("<\u{FF5C}deepseek_image\u{FF5C}>\n{}", m_in.content))
+        for (mi, m_in) in req.messages.iter().enumerate() {
+            let need_imgs = msg_img_counts[mi];
+            let content: Cow<'_, str> = if need_imgs > 0 {
+                let existing = m_in.content.matches("<\u{FF5C}deepseek_image\u{FF5C}>").count();
+                if existing < need_imgs {
+                    let add = need_imgs - existing;
+                    let mut prefix = String::with_capacity(add * 24 + m_in.content.len());
+                    for _ in 0..add {
+                        prefix.push_str("<\u{FF5C}deepseek_image\u{FF5C}>\n");
+                    }
+                    prefix.push_str(&m_in.content);
+                    Cow::Owned(prefix)
+                } else {
+                    Cow::Borrowed(m_in.content.as_str())
+                }
             } else {
                 Cow::Borrowed(m_in.content.as_str())
             };
@@ -618,7 +642,7 @@ fn handle_request(
     }
 
     let raw_mode = rt.args.raw_completions && req.raw_prompt;
-    let use_preencoded = req_image_b64.is_empty() && req.has_preencoded_ids;
+    let use_preencoded = encoded_imgs.is_empty() && req.has_preencoded_ids;
     let mut owned_ids = if use_preencoded {
         Vec::new()
     } else if let Some(ref tok) = rt.tok {
@@ -635,18 +659,30 @@ fn handle_request(
         vec![1]
     };
 
-    let mut pv_start = 0u32;
-    let mut pv_count = 0u32;
-    if !req_image_b64.is_empty() && n_vision_tokens > 0 && rt.vit.is_some() {
-        if let Some(img_idx) = owned_ids.iter().position(|&id| id == 129264) {
-            let mut new_ids = Vec::with_capacity(owned_ids.len() + (n_vision_tokens as usize) - 1);
-            new_ids.extend_from_slice(&owned_ids[..img_idx]);
-            new_ids.resize(new_ids.len() + (n_vision_tokens as usize), 129264);
-            new_ids.extend_from_slice(&owned_ids[img_idx + 1..]);
-            owned_ids = new_ids;
-            pv_start = img_idx as u32;
-            pv_count = n_vision_tokens;
+    let mut vision_spans: Vec<PrefillVision<'_>> = Vec::new();
+    if !encoded_imgs.is_empty() && rt.vit.is_some() {
+        let extra_tokens: usize = encoded_imgs
+            .iter()
+            .map(|(_, n)| (*n as usize).saturating_sub(1))
+            .sum();
+        let mut new_ids = Vec::with_capacity(owned_ids.len() + extra_tokens);
+        let mut img_i = 0usize;
+        for &tid in &owned_ids {
+            if tid == 129264 && img_i < encoded_imgs.len() {
+                let ntok = encoded_imgs[img_i].1;
+                let start = new_ids.len() as u32;
+                new_ids.resize(new_ids.len() + (ntok as usize), 129264);
+                vision_spans.push(PrefillVision {
+                    embeddings: &encoded_imgs[img_i].0,
+                    start,
+                    count: ntok,
+                });
+                img_i += 1;
+            } else {
+                new_ids.push(tid);
+            }
         }
+        owned_ids = new_ids;
     }
     let ids: &[u32] = if use_preencoded {
         &req.preencoded_ids
@@ -654,15 +690,7 @@ fn handle_request(
         &owned_ids
     };
     let prompt_len = ids.len();
-    let pv_opt = if pv_count > 0 {
-        Some(PrefillVision {
-            embeddings: &vision_embeddings,
-            start: pv_start,
-            count: pv_count,
-        })
-    } else {
-        None
-    };
+    let pv_count: u32 = vision_spans.iter().map(|v| v.count).sum();
 
     let max_kv = rt.args.max_kv_positions;
     if (prompt_len as u64) + 32 >= max_kv {
@@ -710,7 +738,12 @@ fn handle_request(
 
     let pcache_ready = rt.prefix_cache.lock().ready();
     let pcache_block_tokens = rt.prefix_cache.lock().block_tokens();
-    if pcache_ready && n_pre != 0 && pv_count == 0 {
+    let pcache_lookup_end = if let Some(first) = vision_spans.first() {
+        first.start.min(n_pre)
+    } else {
+        n_pre
+    };
+    if pcache_ready && pcache_lookup_end != 0 {
         let mut rerr = String::new();
         let hit;
         {
@@ -719,10 +752,13 @@ fn handle_request(
                 rt.dense_mut().set_slot(slot);
             }
             let mut pc = rt.prefix_cache.lock();
-            hit = pc.lookup(&ids[..n_pre as usize], Some(&mut matched_blocks));
+            hit = pc.lookup(
+                &ids[..pcache_lookup_end as usize],
+                Some(&mut matched_blocks),
+            );
             if hit != 0 {
                 rt.kv_reserve_for((hit as u64) + 2);
-                match pc.restore(&ids[..n_pre as usize], hit) {
+                match pc.restore(&ids[..pcache_lookup_end as usize], hit) {
                     Ok(()) => {
                         rt.model.restore_state(&mut st, hit, Some(ids));
                         from = hit;
@@ -804,7 +840,7 @@ fn handle_request(
                     None,
                     true,
                     None,
-                    None,
+                    &[],
                 )
             };
             unsafe {
@@ -903,10 +939,10 @@ fn handle_request(
                     None,
                     true,
                     if target == n_pre { Some(&mut blk) } else { None },
-                    pv_opt.as_ref(),
+                    &vision_spans,
                 )
             };
-            let will_publish = ok && target < n_pre && pcache_ready;
+            let will_publish = ok && target < n_pre && pcache_ready && pv_count == 0;
             unsafe {
                 if rt.dense_ref().n_slots() > 1 {
                     rt.dense_mut().sync_devices();
@@ -1129,7 +1165,7 @@ fn handle_request(
         top_p: if req.has_top_p { req.top_p } else { 0.95 },
         top_k: req.top_k,
         min_p: req.min_p,
-        repeat_penalty: if req.repeat_penalty > 0.0 && req.repeat_penalty != 1.0 {
+        repeat_penalty: if req.has_repeat_penalty && req.repeat_penalty > 0.0 {
             req.repeat_penalty
         } else {
             rt.args.sample_cfg.repeat_penalty

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.11.0.
+# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.11.1.
 # Set STORAGE_DIR (root holding both model directories) OR override MODELS_DIR /
 # ENGRAM_TABLES_DIR / PCACHE_DIR / TOKENIZER / MODEL_PROFILE with host paths; this script
 # mounts those host directories into /data/{aff,fp8,pcache} inside Docker.
@@ -62,7 +62,7 @@ DSPARK_FILE=${DSPARK_FILE:-$DEFAULT_DSPARK_FILE}
 ENGRAM_FILE=${ENGRAM_FILE:-$DEFAULT_ENGRAM_FILE}
 PLACEMENT_FILE=${PLACEMENT_FILE:-$DEFAULT_PLACEMENT_FILE}
 HOST_POOL_MIB=${HOST_POOL_MIB:-$DEFAULT_HOST_POOL_MIB}
-IMAGE=${IMAGE:-deepseek-affinity:v6.11.0}
+IMAGE=${IMAGE:-deepseek-affinity:v6.11.1}
 NAME=${NAME:-deepseek-affinity}
 CPUSET_CPUS=${CPUSET_CPUS:-}
 
@@ -177,7 +177,5 @@ exec docker run "${DOCKER_ARGS[@]}" \
     --prefill-chunk-size 8192 \
     --vram-elastic --vram-segment-mib 512 \
     --default-effort 75 \
-    --repeat-penalty 1.1 \
-    --repeat-last-n 96 \
     --dry-delta 40 \
     --max-tokens-floor 0

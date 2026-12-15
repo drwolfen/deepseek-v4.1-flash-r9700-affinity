@@ -1533,7 +1533,7 @@ fn main() -> ExitCode {
             Some(&mut logits),
             !rt.args.no_routed,
             None,
-            None,
+            &[],
         );
         if !ok {
             for &id in &ids {
@@ -1680,7 +1680,7 @@ fn main() -> ExitCode {
             rt.model.init_state(&mut st, (csz as u64) + 16);
             if !rt
                 .model
-                .forward_prefill_simple(&chunk, &mut st, Some(&mut logits), true, None, None)
+                .forward_prefill_simple(&chunk, &mut st, Some(&mut logits), true, None, &[])
             {
                 aff_ui::log::err(&format!(
                     "fatal: forward_prefill failed at calibration chunk {ci}\n"
@@ -1788,7 +1788,7 @@ fn main() -> ExitCode {
                 None,
                 !rt.args.no_routed,
                 if spec { Some(&mut blk) } else { None },
-                None,
+                &[],
             );
             if !ok {
                 rt.watch_prefill(false);
@@ -1888,7 +1888,7 @@ fn main() -> ExitCode {
                     Some(&mut logits),
                     !rt.args.no_routed,
                     if spec { Some(&mut blk) } else { None },
-                    None,
+                    &[],
                 );
                 rt.watch_prefill(false);
                 let a1 = Instant::now();
