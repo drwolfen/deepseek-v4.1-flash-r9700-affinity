@@ -3,9 +3,9 @@
 use crate::cli::{gcd_u64, AFF_BUILD_STAMP, AFF_GIT_SHA, AFF_VERSION};
 use crate::runtime::{kv_part_from_u8, EngineRuntime, RunView};
 use aff_chat::{
-    encode_chat_with_cache, encode_messages, parse_completion, split_thinking_fallback, ChatMsg,
-    EncodeOpts, ReasoningEffort, RenderTokenCache, ThinkingMode, ToolBlockScanState, ToolCall,
-    ToolDef, K_EOS_STR, K_THINK_END, RENDER_TOKEN_CACHE_CAP,
+    encode_chat_guarded_with_cache, parse_completion, split_thinking_fallback, ChatMsg, EncodeOpts,
+    ReasoningEffort, RenderTokenCache, ThinkingMode, ToolBlockScanState, ToolCall, ToolDef,
+    K_EOS_STR, K_THINK_END, RENDER_TOKEN_CACHE_CAP,
 };
 use aff_core::SamplerConfig;
 use aff_draft::{reply_reserve_within, BudgetHook, ThinkingBudget};
@@ -13,12 +13,14 @@ use aff_engine::{launch_suffix_acquire, spec_decode, BlockOut, PrefillVision, Se
 use aff_gpu::{
     free_vram_checked, gfx12_devices, pci_bus_id, AffKvPart, AFF_GPU_MAX_DEVICES,
 };
+use aff_pcache::sha256_bytes;
 use aff_server::{
     sanitize_utf8, utf8_safe_end, CompletionRequest, Delta, GenResult, GenerateFn, Server,
     ServerContext, ToolCallIO,
 };
 use aff_ui::{Dashboard, Stage};
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{self, BufRead};
@@ -64,11 +66,106 @@ fn encode_chat_tokens(
     msgs: &[ChatMsg<'_>],
     eo: &EncodeOpts,
 ) -> Vec<u32> {
-    if let Some(c) = cache {
-        encode_chat_with_cache(c, msgs, eo, |seg| tok.encode(seg, false))
-    } else {
-        tok.encode(&encode_messages(msgs, eo), false)
+    encode_chat_guarded_with_cache(
+        cache,
+        msgs,
+        eo,
+        |seg| tok.encode(seg, false),
+        |seg| tok.encode_literal(seg),
+    )
+}
+
+struct VitCacheEntry {
+    last_use: u64,
+    val: Arc<(Vec<f32>, u32)>,
+}
+
+struct VitCacheInner {
+    cap: usize,
+    tick: u64,
+    map: HashMap<[u8; 32], VitCacheEntry>,
+}
+
+/// Bounded LRU cache of CPU-encoded DeepSeek ViT embeddings keyed by image URL/data SHA-256.
+pub(crate) struct VitEmbedCache {
+    inner: parking_lot::Mutex<VitCacheInner>,
+}
+
+impl VitEmbedCache {
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            inner: parking_lot::Mutex::new(VitCacheInner {
+                cap,
+                tick: 0,
+                map: HashMap::with_capacity(cap.min(64)),
+            }),
+        }
     }
+
+    pub(crate) fn get(&self, key: &[u8; 32]) -> Option<Arc<(Vec<f32>, u32)>> {
+        let mut g = self.inner.lock();
+        if g.cap == 0 {
+            return None;
+        }
+        g.tick = g.tick.wrapping_add(1);
+        let tick = g.tick;
+        let entry = g.map.get_mut(key)?;
+        entry.last_use = tick;
+        Some(Arc::clone(&entry.val))
+    }
+
+    pub(crate) fn insert(&self, key: [u8; 32], val: Arc<(Vec<f32>, u32)>) {
+        let mut g = self.inner.lock();
+        if g.cap == 0 {
+            return;
+        }
+        if !g.map.contains_key(&key) && g.map.len() >= g.cap {
+            if let Some(evict) = g
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.last_use)
+                .map(|(k, _)| *k)
+            {
+                g.map.remove(&evict);
+            }
+        }
+        g.tick = g.tick.wrapping_add(1);
+        let tick = g.tick;
+        g.map.insert(
+            key,
+            VitCacheEntry {
+                last_use: tick,
+                val,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.inner.lock().map.len()
+    }
+}
+
+/// Produces vision-keyed virtual token IDs for `aff-pcache` block hashing without mutating real model tokens.
+pub(crate) fn build_pcache_ids(ids: &[u32], spans: &[(u32, u32, [u8; 32])]) -> Vec<u32> {
+    let mut out = ids.to_vec();
+    for &(start, count, ref digest) in spans {
+        for j in 0..count {
+            let idx = (start as usize).saturating_add(j as usize);
+            if idx >= out.len() {
+                break;
+            }
+            let off = ((j as usize) % 8) * 4;
+            let w = u32::from_le_bytes([
+                digest[off],
+                digest[off + 1],
+                digest[off + 2],
+                digest[off + 3],
+            ]);
+            out[idx] = 0x8000_0000 | ((w ^ j.wrapping_mul(0x9E37_79B1)) & 0x7FFF_FFFF);
+        }
+    }
+    out
 }
 
 struct DeferredPrefillCkpt {
@@ -287,6 +384,9 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
     let render_cache = Arc::new(RenderTokenCache::new(RENDER_TOKEN_CACHE_CAP));
     let render_cache_pre = Arc::clone(&render_cache);
     let render_cache_gen = Arc::clone(&render_cache);
+    let vit_cache_cap = env_int("AFF_VIT_CACHE_CAP", 64).max(0) as usize;
+    let vit_cache = Arc::new(VitEmbedCache::new(vit_cache_cap));
+    let vit_cache_gen = Arc::clone(&vit_cache);
 
     let srv_ctx = ServerContext {
         status: "ok".into(),
@@ -438,8 +538,9 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
     srv.set_context(srv_ctx);
 
     let rt_gen = Arc::clone(&rt);
-    let gen: GenerateFn =
-        Arc::new(move |req, sink, slot| handle_request(&rt_gen, &render_cache_gen, req, sink, slot));
+    let gen: GenerateFn = Arc::new(move |req, sink, slot| {
+        handle_request(&rt_gen, &render_cache_gen, &vit_cache_gen, req, sink, slot)
+    });
 
     if let Err(e) = srv.start(&rt.args.host, rt.args.port, gen) {
         aff_ui::log::err(&format!("server: {e}\n"));
@@ -510,6 +611,7 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
 fn handle_request(
     rt: &Arc<EngineRuntime>,
     render_cache: &RenderTokenCache,
+    vit_cache: &VitEmbedCache,
     req: &CompletionRequest,
     sink: &mut dyn FnMut(&str, Delta, bool) -> bool,
     slot: u32,
@@ -517,19 +619,31 @@ fn handle_request(
     let mut res = GenResult::new();
     let c = rt.model.config();
 
-    let mut encoded_imgs: Vec<(Vec<f32>, u32)> = Vec::new();
+    let mut encoded_imgs: Vec<([u8; 32], Arc<(Vec<f32>, u32)>)> = Vec::new();
     let mut msg_img_counts: Vec<usize> = vec![0; req.messages.len()];
     if let Some(ref vit) = rt.vit {
         let t_vit0 = Instant::now();
+        let mut vit_hits = 0usize;
         for (mi, m_in) in req.messages.iter().enumerate() {
             if (m_in.role == "user" || m_in.role == "tool")
                 && m_in.has_image
                 && !m_in.images.is_empty()
             {
                 for img_url in &m_in.images {
+                    let digest = sha256_bytes(img_url.as_bytes());
+                    if let Some(cached) = vit_cache.get(&digest) {
+                        if cached.1 > 0 {
+                            encoded_imgs.push((digest, cached));
+                            msg_img_counts[mi] += 1;
+                            vit_hits += 1;
+                            continue;
+                        }
+                    }
                     match vit.process_base64_image(img_url) {
                         Ok((embs, ntok)) if ntok > 0 => {
-                            encoded_imgs.push((embs, ntok));
+                            let arc = Arc::new((embs, ntok));
+                            vit_cache.insert(digest, Arc::clone(&arc));
+                            encoded_imgs.push((digest, arc));
                             msg_img_counts[mi] += 1;
                         }
                         Ok((_, ntok)) => {
@@ -547,10 +661,11 @@ fn handle_request(
             }
         }
         if !encoded_imgs.is_empty() {
-            let total_vis: u32 = encoded_imgs.iter().map(|(_, n)| *n).sum();
+            let total_vis: u32 = encoded_imgs.iter().map(|(_, v)| v.1).sum();
             aff_ui::log::err(&format!(
-                "vision: encoded {} image(s) ({} visual tokens in {:.1} ms)\n",
+                "vision: encoded {} image(s) ({} cached, {} visual tokens in {:.1} ms)\n",
                 encoded_imgs.len(),
+                vit_hits,
                 total_vis,
                 t_vit0.elapsed().as_secs_f64() * 1000.0
             ));
@@ -584,6 +699,7 @@ fn handle_request(
                 content,
                 reasoning_content: Cow::Borrowed(m_in.reasoning_content.as_str()),
                 tool_call_id: Cow::Borrowed(m_in.tool_call_id.as_str()),
+                image_count: need_imgs,
                 ..ChatMsg::default()
             };
             for t in &m_in.tool_calls {
@@ -660,23 +776,25 @@ fn handle_request(
     };
 
     let mut vision_spans: Vec<PrefillVision<'_>> = Vec::new();
+    let mut vis_meta: Vec<(u32, u32, [u8; 32])> = Vec::new();
     if !encoded_imgs.is_empty() && rt.vit.is_some() {
         let extra_tokens: usize = encoded_imgs
             .iter()
-            .map(|(_, n)| (*n as usize).saturating_sub(1))
+            .map(|(_, v)| (v.1 as usize).saturating_sub(1))
             .sum();
         let mut new_ids = Vec::with_capacity(owned_ids.len() + extra_tokens);
         let mut img_i = 0usize;
         for &tid in &owned_ids {
             if tid == 129264 && img_i < encoded_imgs.len() {
-                let ntok = encoded_imgs[img_i].1;
+                let ntok = encoded_imgs[img_i].1 .1;
                 let start = new_ids.len() as u32;
                 new_ids.resize(new_ids.len() + (ntok as usize), 129264);
                 vision_spans.push(PrefillVision {
-                    embeddings: &encoded_imgs[img_i].0,
+                    embeddings: &encoded_imgs[img_i].1 .0,
                     start,
                     count: ntok,
                 });
+                vis_meta.push((start, ntok, encoded_imgs[img_i].0));
                 img_i += 1;
             } else {
                 new_ids.push(tid);
@@ -689,8 +807,12 @@ fn handle_request(
     } else {
         &owned_ids
     };
+    let vis_pcache_ids: Option<Vec<u32>> = if vis_meta.is_empty() {
+        None
+    } else {
+        Some(build_pcache_ids(ids, &vis_meta))
+    };
     let prompt_len = ids.len();
-    let pv_count: u32 = vision_spans.iter().map(|v| v.count).sum();
 
     let max_kv = rt.args.max_kv_positions;
     if (prompt_len as u64) + 32 >= max_kv {
@@ -738,11 +860,7 @@ fn handle_request(
 
     let pcache_ready = rt.prefix_cache.lock().ready();
     let pcache_block_tokens = rt.prefix_cache.lock().block_tokens();
-    let pcache_lookup_end = if let Some(first) = vision_spans.first() {
-        first.start.min(n_pre)
-    } else {
-        n_pre
-    };
+    let pcache_lookup_end = n_pre;
     if pcache_ready && pcache_lookup_end != 0 {
         let mut rerr = String::new();
         let hit;
@@ -751,14 +869,15 @@ fn handle_request(
             unsafe {
                 rt.dense_mut().set_slot(slot);
             }
+            let cache_slice = vis_pcache_ids.as_deref().unwrap_or(ids);
             let mut pc = rt.prefix_cache.lock();
             hit = pc.lookup(
-                &ids[..pcache_lookup_end as usize],
+                &cache_slice[..pcache_lookup_end as usize],
                 Some(&mut matched_blocks),
             );
             if hit != 0 {
                 rt.kv_reserve_for((hit as u64) + 2);
-                match pc.restore(&ids[..pcache_lookup_end as usize], hit) {
+                match pc.restore(&cache_slice[..pcache_lookup_end as usize], hit) {
                     Ok(()) => {
                         rt.model.restore_state(&mut st, hit, Some(ids));
                         from = hit;
@@ -808,7 +927,7 @@ fn handle_request(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(512);
     let mut promote = 0u32;
-    if pcache_ready && pv_count == 0 {
+    if pcache_ready {
         let b = (matched_blocks as u64) * (pcache_block_tokens as u64);
         if b > (from as u64) && b + (c.sliding.max(promote_min_rem) as u64) <= (n_pre as u64) {
             promote = b as u32;
@@ -840,7 +959,7 @@ fn handle_request(
                     None,
                     true,
                     None,
-                    &[],
+                    &vision_spans,
                 )
             };
             unsafe {
@@ -855,8 +974,9 @@ fn handle_request(
             }
             rt.watch_prefill(false);
             if ok {
+                let cache_slice = vis_pcache_ids.as_deref().unwrap_or(ids);
                 let mut pc = rt.prefix_cache.lock();
-                if let Err(e) = pc.publish(&ids[..promote as usize]) {
+                if let Err(e) = pc.publish(&cache_slice[..promote as usize]) {
                     aff_ui::log::err(&format!("prefix cache: {e}\n"));
                 } else {
                     last_ckpt_pos = promote;
@@ -881,7 +1001,7 @@ fn handle_request(
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(64);
     let prefill_ckpt_on = env_bool_default_on("AFF_PCACHE_PREFILL_CKPT");
-    let prefill_ckpt_pos = if prefill_ckpt_on && pcache_ready && pv_count == 0 {
+    let prefill_ckpt_pos = if prefill_ckpt_on && pcache_ready {
         n_pre
     } else {
         0
@@ -889,7 +1009,7 @@ fn handle_request(
 
     while n_pre > from {
         let mut target = n_pre;
-        if pcache_ready && pv_count == 0 && stride_blocks > 0 {
+        if pcache_ready && stride_blocks > 0 {
             let b_tok = pcache_block_tokens as u64;
             let raw_stride = (stride_blocks as u64) * b_tok;
             let mut step = raw_stride;
@@ -942,7 +1062,7 @@ fn handle_request(
                     &vision_spans,
                 )
             };
-            let will_publish = ok && target < n_pre && pcache_ready && pv_count == 0;
+            let will_publish = ok && target < n_pre && pcache_ready;
             unsafe {
                 if rt.dense_ref().n_slots() > 1 {
                     rt.dense_mut().sync_devices();
@@ -955,8 +1075,9 @@ fn handle_request(
             }
             rt.watch_prefill(false);
             if will_publish {
+                let cache_slice = vis_pcache_ids.as_deref().unwrap_or(ids);
                 let mut pc = rt.prefix_cache.lock();
-                if let Err(e) = pc.publish(&ids[..target as usize]) {
+                if let Err(e) = pc.publish(&cache_slice[..target as usize]) {
                     aff_ui::log::err(&format!("prefix cache: {e}\n"));
                 } else {
                     last_ckpt_pos = target;
@@ -980,7 +1101,6 @@ fn handle_request(
     let mut deferred_pre_ckpt = DeferredPrefillCkptGuard::default();
     if prefill_ckpt_pos == n_pre
         && pcache_ready
-        && pv_count == 0
         && n_pre != 0
         && (n_pre as u64) >= (last_ckpt_pos as u64) + (pcache_block_tokens as u64)
     {
@@ -1006,6 +1126,7 @@ fn handle_request(
                 }
             }
         }
+        let cache_slice = vis_pcache_ids.as_deref().unwrap_or(ids);
         let mut pc = rt.prefix_cache.lock();
         if defer_ckpt_on {
             let t_snap0 = Instant::now();
@@ -1017,7 +1138,7 @@ fn handle_request(
                     deferred_pre_ckpt.inner = Some(DeferredPrefillCkpt {
                         rt: Arc::clone(rt),
                         slot,
-                        ids: ids[..n_pre as usize].to_vec(),
+                        ids: cache_slice[..n_pre as usize].to_vec(),
                         snap,
                     });
                     aff_ui::log::err(&format!(
@@ -1029,7 +1150,7 @@ fn handle_request(
                     aff_ui::log::err(&format!("prefix cache: {e}\n"));
                 }
             }
-        } else if let Err(e) = pc.publish(&ids[..n_pre as usize]) {
+        } else if let Err(e) = pc.publish(&cache_slice[..n_pre as usize]) {
             aff_ui::log::err(&format!("prefix cache: {e}\n"));
         } else {
             last_ckpt_pos = n_pre;
@@ -1238,7 +1359,7 @@ fn handle_request(
     };
     let think_ckpt_on = env_bool_default_on("AFF_PCACHE_THINK_CKPT");
     let mut think_ckpt_armed =
-        think_ckpt_on && pcache_ready && !raw_mode && gen_tm == ThinkingMode::Thinking && pv_count == 0;
+        think_ckpt_on && pcache_ready && !raw_mode && gen_tm == ThinkingMode::Thinking;
     let think_ckpt_was_armed = think_ckpt_armed;
     let think_ckpt_pending = Arc::new(AtomicBool::new(false));
     let think_ckpt_pending_chk = Arc::clone(&think_ckpt_pending);
@@ -1276,7 +1397,7 @@ fn handle_request(
     let hist_for_ckpt_emit = Arc::clone(&hist_for_ckpt);
     let rt_ckpt = Arc::clone(rt);
     let base_ids_for_ckpt: Option<Arc<[u32]>> = if think_ckpt_was_armed {
-        Some(Arc::from(ids))
+        Some(Arc::from(vis_pcache_ids.as_deref().unwrap_or(ids)))
     } else {
         None
     };
@@ -1513,6 +1634,14 @@ fn handle_request(
         .as_ref()
         .map_or(counted_think_tokens, |b| b.thought_tokens() as u32);
     Dashboard::global().stage(Stage::Serve, &rt.serve_addr.lock(), -1.0);
+
+    // Replace vision-token placeholders in `hist[..prompt_len]` with their SHA-keyed virtual IDs
+    // before publishing to `aff-pcache`, keeping generated tokens past `prompt_len` verbatim.
+    if let Some(ref cids) = vis_pcache_ids {
+        if hist.len() >= prompt_len && cids.len() == prompt_len {
+            hist[..prompt_len].copy_from_slice(cids);
+        }
+    }
 
     // Prefix cache post-turn publish (or deferred post_send after SSE flush).
     if pcache_ready && !hist.is_empty() {
@@ -1983,5 +2112,175 @@ mod tests {
             encode_chat_tokens(Some(&cache), &tok, &msgs, &eo),
             encode_chat_tokens(None, &tok, &msgs, &eo)
         );
+    }
+
+    #[test]
+    fn vit_cache_lru_hit_and_eviction() {
+        let cache = VitEmbedCache::new(2);
+        let k1 = sha256_bytes(b"img-1");
+        let k2 = sha256_bytes(b"img-2");
+        let k3 = sha256_bytes(b"img-3");
+        let v1 = Arc::new((vec![1.0f32; 8], 2));
+        let v2 = Arc::new((vec![2.0f32; 8], 2));
+        let v3 = Arc::new((vec![3.0f32; 8], 2));
+
+        cache.insert(k1, Arc::clone(&v1));
+        cache.insert(k2, Arc::clone(&v2));
+        assert_eq!(cache.len(), 2);
+        // Touch k1 so k2 becomes least-recently-used.
+        let hit = cache.get(&k1).unwrap();
+        assert_eq!(hit.0[0], 1.0);
+
+        cache.insert(k3, Arc::clone(&v3));
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k3).is_some());
+
+        let disabled = VitEmbedCache::new(0);
+        disabled.insert(k1, v1);
+        assert_eq!(disabled.len(), 0);
+        assert!(disabled.get(&k1).is_none());
+    }
+
+    #[test]
+    fn vision_pcache_ids_distinct_and_deterministic() {
+        let base_ids: Vec<u32> = (0..1024).map(|i| 10 + i).collect();
+        let d1 = sha256_bytes(b"png-alpha");
+        let d2 = sha256_bytes(b"png-beta");
+
+        let c1_a = build_pcache_ids(&base_ids, &[(100, 92, d1)]);
+        let c1_b = build_pcache_ids(&base_ids, &[(100, 92, d1)]);
+        let c2 = build_pcache_ids(&base_ids, &[(100, 92, d2)]);
+
+        assert_eq!(c1_a, c1_b);
+        assert_eq!(c1_a[..100], base_ids[..100]);
+        assert_eq!(c1_a[192..], base_ids[192..]);
+        assert_ne!(c1_a[100..192], c2[100..192]);
+        for &tid in &c1_a[100..192] {
+            assert_ne!(tid & 0x8000_0000, 0);
+        }
+    }
+
+    #[test]
+    fn vision_pcache_roundtrip_restore_past_image() {
+        struct Sim {
+            ring: Vec<u8>,
+            app: Vec<u8>,
+        }
+        unsafe extern "C" fn save(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            dst: *mut c_void,
+        ) -> bool {
+            let s = &*(ctx as *const Sim);
+            if part == 0 {
+                std::ptr::copy_nonoverlapping(s.ring.as_ptr(), dst as *mut u8, 4096);
+            } else {
+                let off = (row0 * 256) as usize;
+                let len = (nrows * 256) as usize;
+                std::ptr::copy_nonoverlapping(s.app.as_ptr().add(off), dst as *mut u8, len);
+            }
+            true
+        }
+        unsafe extern "C" fn load(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            src: *const c_void,
+        ) -> bool {
+            let s = &mut *(ctx as *mut Sim);
+            if part == 0 {
+                std::ptr::copy_nonoverlapping(src as *const u8, s.ring.as_mut_ptr(), 4096);
+            } else {
+                let off = (row0 * 256) as usize;
+                let len = (nrows * 256) as usize;
+                std::ptr::copy_nonoverlapping(src as *const u8, s.app.as_mut_ptr().add(off), len);
+            }
+            true
+        }
+
+        let dir = std::env::temp_dir().join(format!("aff_cli_vis_pcache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sim = Box::new(Sim {
+            ring: vec![0x5Au8; 4096],
+            app: (0..256 * 256).map(|i| ((i * 13 + 7) & 0xFF) as u8).collect(),
+        });
+        let regions = [
+            KvRegion {
+                part: 0,
+                layer: 0,
+                row_bytes: 4096,
+                rows: 1,
+                ratio: 0,
+            },
+            KvRegion {
+                part: 1,
+                layer: 0,
+                row_bytes: 256,
+                rows: 256,
+                ratio: 1,
+            },
+        ];
+        let io = KvIo {
+            save: Some(save),
+            load: Some(load),
+            ctx: &mut *sim as *mut Sim as *mut c_void,
+            ..KvIo::default()
+        };
+        let opt = PrefixCacheOptions {
+            dir: dir.to_string_lossy().into_owned(),
+            budget_bytes: 32 << 20,
+            block_tokens: 64,
+            persistent: false,
+            queue_depth: 2,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let mut pc = PrefixCache::new();
+        pc.open(opt, &regions, io, 0xCAFE_0000_0000_0012).unwrap();
+
+        let mut base = vec![42u32; 192];
+        for (i, t) in base.iter_mut().enumerate() {
+            *t = 100 + i as u32;
+        }
+        // Place image span inside block 1 (tokens 80..120) so blocks 0, 1, 2 exist after image.
+        pc.publish(&base[..64]).unwrap();
+        let vis_a = build_pcache_ids(&base, &[(80, 40, sha256_bytes(b"screenshot-A"))]);
+        let vis_b = build_pcache_ids(&base, &[(80, 40, sha256_bytes(b"screenshot-B"))]);
+        pc.publish(&vis_a).unwrap();
+        pc.drain();
+
+        // Turn 2 with same screenshot restores ALL 192 tokens (including post-image block 2).
+        let mut turn2_same = vis_a.clone();
+        turn2_same.extend(500..520);
+        let mut blks = 0u32;
+        let hit_same = pc.lookup(&turn2_same, Some(&mut blks));
+        assert_eq!(hit_same, 192);
+        assert_eq!(blks, 3);
+        sim.app.fill(0);
+        pc.restore(&turn2_same, hit_same).unwrap();
+        for i in 0..192 * 256 {
+            assert_eq!(sim.app[i], ((i * 13 + 7) & 0xFF) as u8);
+        }
+
+        // Turn 3 swapping screenshot at same span stops at pre-image block 0 (64 tokens), zero false hit!
+        let mut turn3_diff = vis_b;
+        turn3_diff.extend(500..520);
+        let mut blks_diff = 0u32;
+        let hit_diff = pc.lookup(&turn3_diff, Some(&mut blks_diff));
+        assert_eq!(hit_diff, 64);
+        assert_eq!(blks_diff, 1);
+
+        pc.close();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

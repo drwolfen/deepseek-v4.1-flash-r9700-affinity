@@ -671,6 +671,7 @@ pub unsafe extern "C" fn aff_rust_chat_encode_messages(
                 rm.response_format_ptr,
                 rm.response_format_len,
             )),
+            ..ChatMsg::default()
         });
     }
 

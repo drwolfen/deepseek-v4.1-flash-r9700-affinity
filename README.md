@@ -1,7 +1,7 @@
 # deepseek-v4.1-flash-r9700-affinity
 
 > [!IMPORTANT]
-> **Project Milestone Reached (PCIe 3.0 x16 Bus Ceiling & `1214` Release Support):** Starting in `v6.10.0`, the engine reached the physical full-duplex ceiling of dual **PCIe 3.0 x16** slots (**28.7 GT/s**), and **`v6.11.0` / `v6.11.1`** add native **DeepSeek-V4.1-Flash-1214-UNCENSORED** serving with index-aware `34`-shard DeepSeek ViT loading (`role == "user"` and `role == "tool"` multi-image support, prefix-cached `pos0`-aligned vision injection, and `--repeat-penalty` removed from defaults).
+> **Project Milestone Reached (PCIe 3.0 x16 Bus Ceiling & `1214-v2` Agentic Support):** Starting in `v6.10.0`, the engine reached the physical full-duplex ceiling of dual **PCIe 3.0 x16** slots (**28.7 GT/s**), and **`v6.12.0`** pairs **DeepSeek-V4.1-Flash-1214-UNCENSORED (`1214-v2` native imatrix, `1.9636` PPL, `+28.7%` `l16k tg2`, `12/12` `high` eval)** with a **SHA-256 ViT embedding cache (`0.0 ms` hit)**, **vision-aware prefix caching past images**, a **literal user/tool control-token guard**, and **tuned placement hysteresis (`2.2 / 4.5`)**.
 >
 > - **Hardware-bound development** will resume as soon as the server has **PCIe 4.0 x16** or **PCIe 5.0 x16** slots available.
 > - **Hardware donations welcome:** Please get in touch via GitHub (`@drwolfen` / open an issue) if you have a machine to donate. **No PCs** — only **workstations or servers** with enough PCIe lanes (for dual PCIe 4.0/5.0 x16 GPUs) and support for **at least 512 GB system RAM (minimum 8 DIMM slots)**.
@@ -18,7 +18,7 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 ### Model Weights & Artifacts
 
 > [!IMPORTANT]
-> **`v6.11.1` DeepSeek-V4.1-Flash-1214-UNCENSORED Hotfix (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.11.1`):** Builds on `v6.11.0` (`34`-shard + standalone `vision.safetensors` `1214` ViT loader, parameterized [`deploy/run.sh`](deploy/run.sh), `1.9813` `--kl-eval` PPL on `q2p875q4`, backward-compatible with `1017` and `0925` checkpoints), fixes multi-image `role == "tool"` vision attachments (`vision_analyze`) and prefix-cached `pos0` ViT embedding alignment (`s.pos > 0`), honors explicit request `"repeat_penalty": 1.0`, and removes `--repeat-penalty 1.1 --repeat-last-n 96` from default deploy flags (preserving `--dry-delta 40`, eliminating numeric/path drift).
+> **`v6.12.0` ViT Cache, Vision Prefix Cache, Literal Guard & Native `1214-v2` (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.12.0`):** Caches repeated ViT encodes by SHA-256 (`7,185.6 ms -> 0.0 ms`), restores & checkpoints prefix cache past images (`1,487/1,499` restored, `16.9×` Turn-2 speedup), blocks raw `<｜User｜>`/`<|dsml|>` control-token injection (`AFF_LITERAL_USER_TOKENS=1`), cuts placement churn from `97%` to `59–62%` (`2.2 / 4.5`), and updates **`1214`** to native-imatrix **`1214-v2`** (`model-uc-1214.aff`, `191.32 GiB`, **`1.9636` `--kl-eval` PPL**, `49.30` `l16k tg2`, `44.08` `l64k tg2`, **`12/12` `reasoning_effort="high"`** in `274.1 s`). Backward-compatible with all `1017` and `0925` artifacts.
 
 - **`1214-UNCENSORED` (Recommended for `v6.11.0+` — `.aff` + `.dspark.aff` + `.engram` + standalone `vision.safetensors`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff)
 - **`1017-MoonMath` (`q2p875q4` + `mxfp4mix` + `.dspark.aff` + `.engram`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff)
@@ -29,7 +29,8 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 
 | Engine Version / Image | Supported Checkpoints & `.aff` Formats | Required Base FP8 Files (`--tokenizer` / `--engram-tables`) | DeepSeek ViT Vision Files | Key Behavioral Notes |
 |---|---|---|---|---|
-| **[`v6.11.1`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.1)** *(Latest, recommended)* | **[`1214-UNCENSORED`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff)** (`q2p875q4`, default; custom `1214 mxfp4mix`), **[`1017-MoonMath`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff)** (`q2p875q4` + `mxfp4mix`), **[`1017-UNCENSORED`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw)**, **[`0925`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw)** | Matching checkpoint's `tokenizer.json`, `model-00047-of-00048.safetensors`, `model-00048-of-00048.safetensors` | **Any of 3 paths:**<br>1) Standalone **`vision.safetensors`** (`925.6 MiB`, Tier 1 — included in [`1214-UNCENSORED-aff`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff))<br>2) `model.safetensors.index.json` + shards `00001..00034` (`221.2 GiB` on `1214`)<br>3) `1017`/`0925` shards `00001` + `00002` *(optional)* | Zero weight changes from `v6.11.0`; fixes multi-image `role == "tool"` vision, prefix-cached `pos0 > 0` alignment, and removes `--repeat-penalty 1.1` from default flags |
+| **[`v6.12.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.12.0)** *(Latest, recommended)* | **[`1214-UNCENSORED` (`v2` native imatrix, recommended)](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff)** (`q2p875q4`, `1.9636` PPL), `1214-v1`/`mxfp4mix`, **[`1017-MoonMath`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff)**, **[`1017-UNCENSORED`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw)**, **[`0925`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw)** | Same (`tokenizer.json`, `model-00047-of-00048.safetensors`, `model-00048-of-00048.safetensors`) | Same 3 paths (standalone **`vision.safetensors`** recommended, `0.7 ms` load) + **SHA-256 LRU ViT cache (`0.0 ms` hits)** | Adds vision prefix cache past images, `AFF_LITERAL_USER_TOKENS=1` control-token guard, & `--placement-hysteresis 2.2 --placement-min-gain 4.5` (`97% -> 59–62%` churn) |
+| **[`v6.11.1`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.1)** | Same checkpoints as `v6.12.0` (`1214` + `1017` + `0925`) | Same | Same 3 paths (no SHA-256 ViT embedding cache) | Multi-image `role == "tool"` vision, `pos0 > 0` alignment, & `--repeat-penalty` removed from defaults |
 | **[`v6.11.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.0)** | Same as `v6.11.1` (`1214` + `1017` + `0925`; `q2p875q4` & `mxfp4mix`) | Same as `v6.11.1` | Same 3 paths as `v6.11.1` *(3-tier `ViT::load()` introduced in `v6.11.0`)* | Single-image `role == "user"` ViT only at `pos0 = 0`; upgrade to `v6.11.1` for tool vision & clean numeric output |
 | **[`v6.6.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.6.0)** – **[`v6.10.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.10.0)** | `1017-MoonMath` (`q2p875q4` + `mxfp4mix/`), `1017-UNCENSORED`, `0925`; text-only `1214` `.aff` possible without `1214` ViT | Matching checkpoint's `tokenizer.json`, `model-00047-of-00048.safetensors`, `model-00048-of-00048.safetensors` | **`1017`/`0925` `00001` + `00002` only** (`1214` `34`-shard index and standalone `vision.safetensors` **not supported**) | First release series supporting selective `4.25 bpw` **`mxfp4mix`** (`--host-pool-mib 240000`) |
 | **[`v5.0.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.3.0)** – **[`v6.5.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.5.0)** | `2.875 bpw` **`q2p875q4` ONLY** (`1017-MoonMath` root, `1017-UNCENSORED`, `0925`) | Matching checkpoint's `tokenizer.json`, `model-00047-of-00048.safetensors`, `model-00048-of-00048.safetensors` | `1017`/`0925` `00001` + `00002` only *(optional)* | **Cannot load `mxfp4mix` (`v6.6.0+`) or `1214` ViT (`v6.11.0+`)** |
@@ -47,7 +48,7 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 > [!WARNING]
 > **Checkpoint Pairing Rule:** Never mix `.aff`, `.dspark.aff`, `.engram`, `model-00047`/`model-00048` Engram tables, or ViT shards across different model revisions (`1214` vs `1017-MoonMath` vs `1017-UNCENSORED` vs `0925`). For example, `model-uc-1214.engram` happens to share its `518,148 B` header hash table with `model-moonmath-1017.engram`, **but the actual `188.8 GiB` MXFP8 lookup values live in each checkpoint's own `00047`/`00048` shards**. Always give each model profile its own `--prefix-cache-dir` and `--placement-save`.
 
-**Documentation & Release Links:** [**`CHANGELOG.md`**](CHANGELOG.md) | **Releases:** [**`v6.11.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.1) (Latest) · [**`v6.11.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.0) · [**`v6.10.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.10.0) · [**`v6.9.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.9.0) · [**`v6.8.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.8.0) · [**`v6.7.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.7.0) · [**`v6.6.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.6.0) · [**`v6.5.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.5.0) · [**`v6.4.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.4.0) · [**`v6.3.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.3.0) · [**`v6.2.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.2.0) · [**`v6.1.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.1.0) · [**`v6.0.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.0.0) · [**`v5.13.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.13.0) · [**`v5.12.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.1) · [**`v5.12.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.0) · [**`v5.11.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.11.0) · [**`v5.10.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.10.0) · [**`v5.9.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.9.0) · [**`v5.8.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.8.0) · [**`v5.7.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.7.0) · [**`v5.6.2`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.2) · [**`v5.6.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.1) · [**`v5.6.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.0) · [**`v5.5.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.5.0) · [**`v5.4.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.4.0) · [**`v5.3.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.3.0) | **Benchmark Reports:** [**`v6.11.0 DeepSeek-1214 & ViT`**](docs/v6.11.0-deepseek-1214-vision-benchmark.md) · [**`v6.10.0 Dual-PCIe3 SDMA & gfx1201`**](docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md) · [**`v6.9.0 ROCm CLR Bypass`**](docs/v6.9.0-rocm-bypass-r9700-benchmark.md) · [**`v6.8.0 Holistic Speedup`**](docs/v6.8.0-holistic-speedup-benchmark.md) · [**`v6.7.0 MXFP4 Speedup`**](docs/v6.7.0-mxfp4-speedup-benchmark.md) · [**`v6.6.0 Selective MXFP4`**](docs/v6.6.0-mxfp4-selective-benchmark.md) · [**`v6.5.0 Dual-gfx1201, THP Engram & DSpark`**](docs/v6.5.0-design-engram-dspark-benchmark.md) · [**`v6.4.0 Radiance 2.4.1 & Dual-gfx1201`**](docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md) · [**`v6.3.0 PCIe Prefill & N1 Engram`**](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md) · [**`v6.2.0 Holistic & Engram N1`**](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md) · [**`v6.1.0 gfx1201 Cache & Rust Opt`**](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md) · [**`v6.0.0 Rust Engine Rewrite`**](docs/v6.0.0-rust-engine-rewrite-benchmark.md) · [**`v5.13.0 Prefill & Elastic VRAM`**](docs/v5.13.0-prefill-elastic-vram-benchmark.md) · [**`v5.12.0/v5.12.1 Decode/Prefill/Radiance2.3`**](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md) · [**`v5.11.0 gfx1201 Slab/Cache/AVX`**](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md) · [**`v5.10.0 KV/Radiance2.2/DSpark`**](docs/v5.10.0-kv-radiance22-dspark-benchmark.md) · [**`v5.9.0 gfx1201 Transfer/VRAM & code_edit`**](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md) · [**`v5.8.0 gfx1201 Rust/ASM/Cache`**](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md) · [**`v5.7.0 Wave 2 DSpark, FP8 & PCIe`**](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md) · [**`v5.6.2 DSpark Bugfix & Quick Wins`**](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md) · [**`v5.6.1 SuffixGate 4-Arm`**](docs/v5.6.1-suffix-gate-benchmark.md) · [**`v5.6.0 FP8 E4M3 Optimization`**](docs/v5.6.0-fp8-e4m3-benchmark.md) · [**`v5.5.0 Radiance Ports`**](docs/v5.5.0-radiance-port-benchmark.md) · [**`v5.4.0 Optimization & Engine Assessment`**](docs/v5.4.0-optimization-and-engine-assessment.md) · [**`v5.3.0 HIP Optimization`**](docs/v5.3.0-hip-kernel-optimization-benchmark.md) · [**`v5.2.0 Optimization`**](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md) · [**`v5.1.0 & MoonMath-1017`**](docs/benchmarks/2026-11-16-v5.1-and-moonmath-1017-bakeoff.md) · [**`v5.0.0 & Radiance v2.1`**](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md)
+**Documentation & Release Links:** [**`CHANGELOG.md`**](CHANGELOG.md) | **Releases:** [**`v6.12.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.12.0) (Latest) · [**`v6.11.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.1) · [**`v6.11.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.0) · [**`v6.10.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.10.0) · [**`v6.9.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.9.0) · [**`v6.8.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.8.0) · [**`v6.7.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.7.0) · [**`v6.6.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.6.0) · [**`v6.5.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.5.0) · [**`v6.4.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.4.0) · [**`v6.3.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.3.0) · [**`v6.2.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.2.0) · [**`v6.1.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.1.0) · [**`v6.0.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.0.0) · [**`v5.13.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.13.0) · [**`v5.12.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.1) · [**`v5.12.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.12.0) · [**`v5.11.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.11.0) · [**`v5.10.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.10.0) · [**`v5.9.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.9.0) · [**`v5.8.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.8.0) · [**`v5.7.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.7.0) · [**`v5.6.2`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.2) · [**`v5.6.1`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.1) · [**`v5.6.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.6.0) · [**`v5.5.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.5.0) · [**`v5.4.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.4.0) · [**`v5.3.0`**](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v5.3.0) | **Benchmark Reports:** [**`v6.12.0` ViT/Prefix Cache & `1214-v2` vs `1017`**](docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md) · [**`v6.11.0` DeepSeek-1214 & ViT**](docs/v6.11.0-deepseek-1214-vision-benchmark.md) · [**`v6.10.0 Dual-PCIe3 SDMA & gfx1201`**](docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md) · [**`v6.9.0 ROCm CLR Bypass`**](docs/v6.9.0-rocm-bypass-r9700-benchmark.md) · [**`v6.8.0 Holistic Speedup`**](docs/v6.8.0-holistic-speedup-benchmark.md) · [**`v6.7.0 MXFP4 Speedup`**](docs/v6.7.0-mxfp4-speedup-benchmark.md) · [**`v6.6.0 Selective MXFP4`**](docs/v6.6.0-mxfp4-selective-benchmark.md) · [**`v6.5.0 Dual-gfx1201, THP Engram & DSpark`**](docs/v6.5.0-design-engram-dspark-benchmark.md) · [**`v6.4.0 Radiance 2.4.1 & Dual-gfx1201`**](docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md) · [**`v6.3.0 PCIe Prefill & N1 Engram`**](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md) · [**`v6.2.0 Holistic & Engram N1`**](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md) · [**`v6.1.0 gfx1201 Cache & Rust Opt`**](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md) · [**`v6.0.0 Rust Engine Rewrite`**](docs/v6.0.0-rust-engine-rewrite-benchmark.md) · [**`v5.13.0 Prefill & Elastic VRAM`**](docs/v5.13.0-prefill-elastic-vram-benchmark.md) · [**`v5.12.0/v5.12.1 Decode/Prefill/Radiance2.3`**](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md) · [**`v5.11.0 gfx1201 Slab/Cache/AVX`**](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md) · [**`v5.10.0 KV/Radiance2.2/DSpark`**](docs/v5.10.0-kv-radiance22-dspark-benchmark.md) · [**`v5.9.0 gfx1201 Transfer/VRAM & code_edit`**](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md) · [**`v5.8.0 gfx1201 Rust/ASM/Cache`**](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md) · [**`v5.7.0 Wave 2 DSpark, FP8 & PCIe`**](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md) · [**`v5.6.2 DSpark Bugfix & Quick Wins`**](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md) · [**`v5.6.1 SuffixGate 4-Arm`**](docs/v5.6.1-suffix-gate-benchmark.md) · [**`v5.6.0 FP8 E4M3 Optimization`**](docs/v5.6.0-fp8-e4m3-benchmark.md) · [**`v5.5.0 Radiance Ports`**](docs/v5.5.0-radiance-port-benchmark.md) · [**`v5.4.0 Optimization & Engine Assessment`**](docs/v5.4.0-optimization-and-engine-assessment.md) · [**`v5.3.0 HIP Optimization`**](docs/v5.3.0-hip-kernel-optimization-benchmark.md) · [**`v5.2.0 Optimization`**](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md) · [**`v5.1.0 & MoonMath-1017`**](docs/benchmarks/2026-11-16-v5.1-and-moonmath-1017-bakeoff.md) · [**`v5.0.0 & Radiance v2.1`**](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md)
 
 ---
 
@@ -56,7 +57,7 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 1. [Engine Version to Model File Compatibility](#engine-version-to-model-file-compatibility)
 2. [Measured Performance Progression (`v4.2` → `v6.11.1`)](#measured-performance-progression-v42--v6110)
 3. [Step-by-Step Quickstart: Download & Run via Docker](#step-by-step-quickstart-download--run-via-docker)
-4. [Release Highlights (`v4.3` → `v6.11.1`)](#release-highlights-v43--v6111)
+4. [Release Highlights (`v4.3` → `v6.12.0`)](#release-highlights-v43--v6120)
 4. [Architecture, Memory Topology & Hardware Platform](#architecture-memory-topology--hardware-platform)
 5. [What's New in `v6.10.0`, `v6.9.0`, `v6.8.0`, `v6.7.0`, `v6.6.0`, `v6.5.0`, `v6.4.0`, `v6.3.0`, `v6.2.0`, `v6.1.0`, `v6.0.0`, `v5.13.0`, `v5.12.0`, `v5.11.0`, `v5.10.0` & `v5.9.0`](#whats-new-in-v6100-dual-pcie3-sdma-fast-startup-decode-only-fused-guswiglu-mxfp4-ps-v2--gfx1201-track-c)
    - [`v6.9.0`: ROCm CLR Bypass, Direct Signal Drain, DSpark HIP Graph V2 & Staged LM-Head WMMA](#whats-new-in-v690-rocm-clr-bypass-direct-signal-drain-dspark-hip-graph-v2--staged-lm-head-wmma)
@@ -257,7 +258,7 @@ hf download MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored \
 
 ### 3. Run the Docker Container
 
-Launch `v6.11.1` on port `8000` with `DeepSeek-V4.1-Flash-1214-UNCENSORED`, chunked `8192` prefill, NUMA Node 0 pinning (`--cap-add SYS_NICE`), and live Elastic VRAM (`--vram-elastic --vram-segment-mib 512`):
+Launch `v6.12.0` on port `8000` with `DeepSeek-V4.1-Flash-1214-UNCENSORED`, chunked `8192` prefill, NUMA Node 0 pinning (`--cap-add SYS_NICE`), and live Elastic VRAM (`--vram-elastic --vram-segment-mib 512`):
 
 ```sh
 docker run -d --name deepseek-affinity \
@@ -324,7 +325,13 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ---
 
-## Release Highlights (`v4.3` → `v6.11.1`)
+## Release Highlights (`v4.3` → `v6.12.0`)
+
+- **[`v6.12.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.12.0)** (ViT SHA-256 LRU Cache, Vision-Aware Prefix Cache, Literal Control-Token Guard, Placement Hysteresis & Native `1214-v2` — `ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.12.0` — **backward-compatible with all `1214`, `1017` & `0925` artifacts**):
+  - **ViT SHA-256 LRU Cache (`VitEmbedCache`, `AFF_VIT_CACHE_CAP=64`):** Caches normalized ViT outputs by raw image SHA-256 (`crates/aff-cli/src/server_mode.rs`, `crates/aff-pcache/src/lib.rs::sha256_bytes`), cutting repeated image encodes from `7,185.6 ms` to **`0.0 ms` (`1 cached`)** on `:8000` E2E.
+  - **Vision-Aware Prefix Caching (`build_pcache_ids`):** Tags image-span tokens uniquely (`0x8000_0000`) and lifts `first.start.min(n_pre)` / `pv_count == 0` publish guards so prefix restoration and checkpointing span **past images** (`1,487/1,499` tokens restored past image, Turn 2 `15.91 s -> 0.94 s`, **`16.9×` speedup**).
+  - **Literal User/Tool Control-Token Guard (`AFF_LITERAL_USER_TOKENS=1`):** Uses `Tokenizer::encode_literal` and `SegmentKind::{Delim, Literal}` (`crates/aff-tokenizer`, `crates/aff-chat`) so untrusted user/tool strings (`<｜User｜>`, `<｜Assistant｜>`, `<|dsml|>`) cannot hijack roles or tool calls (`finish=stop` verified live).
+  - **Placement Hysteresis (`2.2 / 4.5`) & Native `1214-v2` (`model-uc-1214.aff`, `191.32 GiB`):** Cuts re-promotion thrash from `97%` to `59–62%`, and re-quantizes `1214` with native GPU calibration (`512×512 = 262,144` tokens at `166.0 tok/s`) to **`1.963556` `--kl-eval` PPL** (`-0.90%` vs `1214-v1` `1.981312` and `-0.90%` vs `1214 mxfp4mix` `1.981472`), **`49.30` `l16k tg2` (`+28.7%` vs `v1`)**, **`44.08` `l64k tg2` (`+7.9%` vs `v1`)**, and **`12/12` `reasoning_effort="high"`** in `274.1 s` (vs `1017-MoonMath` `12/12` in `290.5 s`, `-17.0%` reasoning tokens). Verified `143/143` Cargo tests (`48` suites), `0` AVX leaks (`9` targets), `6/6` CPU (`0.10 s`) + `19/19` GPU+CPU CTests (`86.95 s`), `57,419` ELF (`0` spills/`0` flash2), `aff-gpucheck --dq` (`988` matrices, `2.183e-07`), and `0` `hipError`. See [`docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md`](docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md).
 
 - **[`v6.11.1`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.11.1)** (Multi-Image `role == "tool"` Vision, `pos0` Alignment & Remove `--repeat-penalty 1.1` — `ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.11.1` — **no weight changes from `v6.11.0`**): Fixes `crates/aff-server/src/json.rs`, `crates/aff-cli/src/server_mode.rs`, and `crates/aff-engine/src/prefill.rs` so `image_url` attachments inside `role == "tool"` messages (single or multi-image, including prefix-cached turns where `s.pos > 0`) encode and align properly without polluting prefix cache writes, honors explicit request `"repeat_penalty": 1.0`, and drops `--repeat-penalty 1.1 --repeat-last-n 96` from `deploy/run.sh` and `deploy/deepseek-v41-affinity.service` while keeping `--dry-delta 40` (verified `138/138` Cargo release tests across `48` suites).
 
@@ -1467,11 +1474,11 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 
 ### Pulling the Prebuilt Docker Image (GHCR)
 
-A full sanitized container image containing engine source (`/opt/affinity-src`), ROCm `10.1.0-full` runtime, prebuilt `gfx1201` + portable **`AFF_CPU_ARCH=avx`** binaries, and all unit/GPU test suites (with zero credentials, API keys, host paths, or non-code local docs) is published on GitHub Container Registry (`v6.11.1` / `:latest` `sha256:458dce06569aaab4f4eec69726fd3ded7ec4032c68f52a1f1db6123d03c502fb`):
+A full sanitized container image containing engine source (`/opt/affinity-src`), ROCm `10.1.0-full` runtime, prebuilt `gfx1201` + portable **`AFF_CPU_ARCH=avx`** binaries, and all unit/GPU test suites (with zero credentials, API keys, host paths, or non-code local docs) is published on GitHub Container Registry (`v6.12.0` / `:latest` `sha256:2dd3dfb63f0792d162db9a6f94bb7ba1f66ad5d7355b5553665d66cc001eace9`):
 
 ```sh
-docker pull ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.11.1
-docker tag ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.11.1 deepseek-affinity:v6.11.1
+docker pull ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.12.0
+docker tag ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.12.0 deepseek-affinity:v6.12.0
 ```
 
 ### Building the Docker Image & Portable CPU ISA Selection
@@ -1481,9 +1488,9 @@ Default production toolchain is **`docker.io/rocm/dev-ubuntu-24.04:10.1.0-full`*
 ```sh
 SHORT_SHA=$(git rev-parse --short HEAD)
 docker build -f Dockerfile \
-  --build-arg AFF_VERSION=v6.11.1 \
+  --build-arg AFF_VERSION=v6.12.0 \
   --build-arg AFF_GIT_SHA="$SHORT_SHA" \
-  -t deepseek-affinity:v6.11.1 .
+  -t deepseek-affinity:v6.12.0 .
 ```
 
 Optional non-AVX (`portable` x86-64 SSE2) offline CMake build:
@@ -1500,29 +1507,29 @@ Optional ROCm `10.2.0-full` comparison build:
 ```sh
 docker build -f Dockerfile \
   --build-arg BASE_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full \
-  --build-arg AFF_VERSION=v6.11.1 \
+  --build-arg AFF_VERSION=v6.12.0 \
   --build-arg AFF_GIT_SHA="$SHORT_SHA" \
-  -t deepseek-affinity:v6.11.1-rocm10.2 .
+  -t deepseek-affinity:v6.12.0-rocm10.2 .
 ```
 
 ### Verification Commands
 
-Rust workspace tests on host (`138/138` tests across `48` suites) and CPU / offline container `ctest` (`6/6` CPU tests + ELF link audit, no GPU required):
+Rust workspace tests on host (`143/143` tests across `48` suites) and CPU / offline container `ctest` (`6/6` CPU tests + ELF link audit, no GPU required):
 
 ```sh
 cargo test --workspace --release
-docker run --rm --security-opt label=disable --entrypoint bash deepseek-affinity:v6.11.1 -c '
-  ldd /usr/local/bin/affinity | grep -i "not found" && exit 1 || true
+docker run --rm --security-opt label=disable --entrypoint bash deepseek-affinity:v6.12.0 -c '
+  ldd /opt/affinity-src/build/affinity | grep -i "not found" && exit 1 || true
   ctest --test-dir /opt/affinity-src/build -R "^(expert_heat|server|o_fp8_qdq|w4_head|suffix_draft|cpu_dispatch)$" --output-on-failure
 '
 ```
 
-Full GPU+CPU kernel test suite (`19/19` CTests in `deepseek-affinity:v6.11.1`, requires exclusive GPU access):
+Full GPU+CPU kernel test suite (`19/19` CTests in `deepseek-affinity:v6.12.0`, requires exclusive GPU access):
 
 ```sh
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
   --security-opt label=disable --entrypoint bash -e HSA_ENABLE_COREDUMP=0 \
-  deepseek-affinity:v6.11.1 -c '
+  deepseek-affinity:v6.12.0 -c '
     ctest --test-dir /opt/affinity-src/build --output-on-failure
   '
 ```
@@ -1547,7 +1554,7 @@ docker run --name deepseek-affinity \
   -e AFF_DRAFT_SKIP_MASKED=1 -e AFF_ATTN_LOOKAHEAD=0 -e AFF_PCACHE_DELTA=1 \
   -p 8000:8000 \
   -v /models:/models \
-  deepseek-affinity:v6.11.1 \
+  deepseek-affinity:v6.12.0 \
     -m /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/model-uc-1214.aff \
     --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8/tokenizer.json \
     --host 0.0.0.0 --port 8000 \
@@ -1564,7 +1571,7 @@ docker run --name deepseek-affinity \
     --kv-commit 262144 \
     --host-pool-mib 200000 --host-pool-reserve-mib 1024 \
     --placement-strategy demand \
-    --placement-hysteresis 1.6 --placement-min-gain 3.0 \
+    --placement-hysteresis 2.2 --placement-min-gain 4.5 \
     --placement-save /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/placement-1214-q2.affprof \
     --prefill-chunk-size 8192 \
     --vram-elastic --vram-segment-mib 512 \

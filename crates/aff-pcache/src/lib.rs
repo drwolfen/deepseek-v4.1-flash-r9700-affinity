@@ -242,6 +242,12 @@ fn next_pow2(v: u32) -> u32 {
     p
 }
 
+/// Computes a raw SHA-256 digest of `data`.
+#[inline]
+pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
+    Sha256::digest(data).into()
+}
+
 #[inline]
 pub fn block_key(fp: u64, parent: Option<&[u8; 32]>, ids: &[u32]) -> [u8; 32] {
     let mut s = Sha256::new();

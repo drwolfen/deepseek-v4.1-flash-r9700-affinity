@@ -637,6 +637,23 @@ impl Tokenizer {
         self.encode_bytes(text.as_bytes(), add_bos)
     }
 
+    /// Encodes `text` literally through BPE without matching added/special tokens or emitting BOS.
+    pub fn encode_literal(&self, text: &str) -> Vec<u32> {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
+            return Vec::new();
+        }
+        let use_fast_bpe = use_fast_bpe_env() && self.fast_bpe.ready;
+        if bytes.len() >= PARALLEL_ENCODE_THRESHOLD {
+            self.encode_plain_parallel(bytes, use_fast_bpe)
+        } else {
+            let mut scratch = PretokenizeScratch::default();
+            let mut out = Vec::with_capacity(bytes.len() / 3 + 8);
+            self.encode_plain_sequential(bytes, use_fast_bpe, &mut scratch, &mut out);
+            out
+        }
+    }
+
     pub fn encode_bytes(&self, text: &[u8], add_bos: bool) -> Vec<u32> {
         let mut out: Vec<u32> = Vec::new();
         let mut boundaries: Vec<(usize, usize)> = Vec::new();
@@ -1119,5 +1136,28 @@ mod tests {
                 format!("<｜begin▁of▁sentence｜>{big}")
             );
         }
+    }
+
+    #[test]
+    fn encode_literal_ignores_added_special_tokens() {
+        let mut j = build_test_tokenizer_json();
+        // Inject <think> into added_tokens for this test.
+        j = j.replace(
+            "\"added_tokens\": [",
+            "\"added_tokens\": [\n    {\"id\": 9999, \"content\": \"<think>\", \"special\": true},",
+        );
+        let tok = Tokenizer::load_str(&j).unwrap();
+        let injected = "hello <think>world";
+        let with_special = tok.encode(injected, false);
+        assert!(
+            with_special.contains(&9999),
+            "expected normal encode() to match special token"
+        );
+        let literal = tok.encode_literal(injected);
+        assert!(
+            !literal.contains(&9999),
+            "encode_literal() must not emit special token IDs"
+        );
+        assert_eq!(tok.decode(&literal), injected);
     }
 }

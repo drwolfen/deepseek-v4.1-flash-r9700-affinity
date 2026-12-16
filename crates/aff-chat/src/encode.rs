@@ -19,9 +19,28 @@ pub fn render_token_cache_enabled() -> bool {
     }
 }
 
+/// Returns whether literal-only encoding of untrusted user/tool spans is enabled (`AFF_LITERAL_USER_TOKENS`, default `1`).
+#[inline]
+pub fn literal_user_tokens_enabled() -> bool {
+    match std::env::var_os("AFF_LITERAL_USER_TOKENS") {
+        Some(v) => v != "0" && !v.is_empty(),
+        None => true,
+    }
+}
+
+/// Classification of a prompt segment for special-token resolution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SegmentKind {
+    /// Template delimiter or genuine vision/grounding control token.
+    Delim,
+    /// User/tool/schema text that must tokenize literally without added-token matching.
+    Literal,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PromptSegment {
     pub text: String,
+    pub kind: SegmentKind,
     pub cacheable: bool,
 }
 
@@ -211,6 +230,8 @@ pub struct ChatMsg<'a> {
     pub tool_calls: Vec<ToolCall<'a>>,
     pub tools: Vec<ToolDef<'a>>,
     pub response_format: Cow<'a, str>,
+    /// Number of genuine `<｜deepseek_image｜>` placeholders carried by this message.
+    pub image_count: usize,
 }
 
 impl<'a> ChatMsg<'a> {
@@ -345,81 +366,99 @@ fn apply_tool_namespace<'a>(td: &'a ToolDef<'a>) -> Cow<'a, str> {
     Cow::Owned(out)
 }
 
-fn append_tools_block(out: &mut String, tools: &[ToolDef<'_>], v41: bool) {
+const K_IMAGE_PLACEHOLDER: &str = "<｜deepseek_image｜>";
+
+const GROUNDING_TOKENS: [&str; 8] = [
+    "<｜/polygon｜>",
+    "<｜polygon｜>",
+    "<｜/point｜>",
+    "<｜point｜>",
+    "<｜/box｜>",
+    "<｜box｜>",
+    "<｜/ref｜>",
+    "<｜ref｜>",
+];
+
+fn append_tools_block_sink<S: TurnSink>(sink: &mut S, tools: &[ToolDef<'_>], v41: bool) {
     let (tag_calls, tag_inv, tag_param) = if v41 {
         (" calls", " invoke", " parameter")
     } else {
         ("tool_calls", "invoke", "parameter")
     };
-    out.push_str("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<");
-    out.push_str(K_DSML);
-    out.push_str(tag_calls);
-    out.push_str(">\" block like the following:\n\n<");
-    out.push_str(K_DSML);
-    out.push_str(tag_calls);
-    out.push_str(">\n<");
-    out.push_str(K_DSML);
-    out.push_str(tag_inv);
-    out.push_str(" name=\"$TOOL_NAME\">\n<");
-    out.push_str(K_DSML);
-    out.push_str(tag_param);
-    out.push_str(" name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</");
-    out.push_str(K_DSML);
-    out.push_str(tag_param);
-    out.push_str(">\n...\n</");
-    out.push_str(K_DSML);
-    out.push_str(tag_inv);
-    out.push_str(">\n<");
-    out.push_str(K_DSML);
-    out.push_str(tag_inv);
-    out.push_str(" name=\"$TOOL_NAME2\">\n...\n</");
-    out.push_str(K_DSML);
-    out.push_str(tag_inv);
-    out.push_str(">\n</");
-    out.push_str(K_DSML);
-    out.push_str(tag_calls);
-    out.push_str(">\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ");
-    out.push_str(K_THINK_START);
-    out.push_str("), you MUST output your complete reasoning inside ");
-    out.push_str(K_THINK_START);
-    out.push_str("...");
-    out.push_str(K_THINK_END);
-    out.push_str(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ");
-    out.push_str(K_THINK_END);
-    out.push_str(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+    let mut hdr = String::with_capacity(768);
+    hdr.push_str("## Tools\n\nYou have access to a set of tools to help answer the user's question. You can invoke tools by writing a \"<");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_calls);
+    hdr.push_str(">\" block like the following:\n\n<");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_calls);
+    hdr.push_str(">\n<");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_inv);
+    hdr.push_str(" name=\"$TOOL_NAME\">\n<");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_param);
+    hdr.push_str(" name=\"$PARAMETER_NAME\" string=\"true|false\">$PARAMETER_VALUE</");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_param);
+    hdr.push_str(">\n...\n</");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_inv);
+    hdr.push_str(">\n<");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_inv);
+    hdr.push_str(" name=\"$TOOL_NAME2\">\n...\n</");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_inv);
+    hdr.push_str(">\n</");
+    hdr.push_str(K_DSML);
+    hdr.push_str(tag_calls);
+    hdr.push_str(">\n\nString parameters should be specified as is and set `string=\"true\"`. For all other types (numbers, booleans, arrays, objects), pass the value in JSON format and set `string=\"false\"`.\n\nIf thinking_mode is enabled (triggered by ");
+    hdr.push_str(K_THINK_START);
+    hdr.push_str("), you MUST output your complete reasoning inside ");
+    hdr.push_str(K_THINK_START);
+    hdr.push_str("...");
+    hdr.push_str(K_THINK_END);
+    hdr.push_str(" BEFORE any tool calls or final response.\n\nOtherwise, output directly after ");
+    hdr.push_str(K_THINK_END);
+    hdr.push_str(" with tool calls or final response.\n\n### Available Tool Schemas\n\n");
+    sink.push_delim(&hdr);
+
+    let mut schemas = String::with_capacity(tools.len() * 192);
     for (i, td) in tools.iter().enumerate() {
         if i > 0 {
-            out.push('\n');
+            schemas.push('\n');
         }
-        out.push_str(&apply_tool_namespace(td));
+        schemas.push_str(&apply_tool_namespace(td));
     }
-    out.push_str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    schemas.push_str("\n\nYou MUST strictly follow the above defined tool name and parameter schemas to invoke tool calls.\n");
+    sink.push_body(true, false, schemas);
 }
 
-fn append_render_tool_calls(out: &mut String, tcs: &[ToolCall<'_>], v41: bool) {
+fn append_render_tool_calls_sink<S: TurnSink>(sink: &mut S, tcs: &[ToolCall<'_>], v41: bool) {
     let (tag_calls, tag_inv, tag_param) = if v41 {
         (" calls", " invoke", " parameter")
     } else {
         ("tool_calls", "invoke", "parameter")
     };
-    out.push_str("\n\n<");
-    out.push_str(K_DSML);
-    out.push_str(tag_calls);
-    out.push_str(">\n");
+    sink.push_lit_str("\n\n<");
+    sink.push_delim(K_DSML);
+    sink.push_lit_str(tag_calls);
+    sink.push_lit_str(">\n");
     for (i, tc) in tcs.iter().enumerate() {
         if i > 0 {
-            out.push('\n');
+            sink.push_lit_str("\n");
         }
-        out.push('<');
-        out.push_str(K_DSML);
-        out.push_str(tag_inv);
-        out.push_str(" name=\"");
+        sink.push_lit_str("<");
+        sink.push_delim(K_DSML);
+        sink.push_lit_str(tag_inv);
+        sink.push_lit_str(" name=\"");
         if !tc.ns.is_empty() && !tc.name.contains("::") {
-            out.push_str(tc.ns.as_ref());
-            out.push_str("::");
+            sink.push_lit_str(tc.ns.as_ref());
+            sink.push_lit_str("::");
         }
-        out.push_str(tc.name.as_ref());
-        out.push_str("\">\n");
+        sink.push_lit_str(tc.name.as_ref());
+        sink.push_lit_str("\">\n");
 
         let arg_str = tc.arguments.as_ref();
         let mut members = json_members(arg_str);
@@ -430,36 +469,36 @@ fn append_render_tool_calls(out: &mut String, tcs: &[ToolCall<'_>], v41: bool) {
         }
         for (m, (k, v)) in members.iter().enumerate() {
             if m > 0 {
-                out.push('\n');
+                sink.push_lit_str("\n");
             }
             let is_str = json_is_string(v);
-            out.push('<');
-            out.push_str(K_DSML);
-            out.push_str(tag_param);
-            out.push_str(" name=\"");
-            out.push_str(k.as_ref());
-            out.push_str("\" string=\"");
-            out.push_str(if is_str { "true" } else { "false" });
-            out.push_str("\">");
+            sink.push_lit_str("<");
+            sink.push_delim(K_DSML);
+            sink.push_lit_str(tag_param);
+            sink.push_lit_str(" name=\"");
+            sink.push_lit_str(k.as_ref());
+            sink.push_lit_str("\" string=\"");
+            sink.push_lit_str(if is_str { "true" } else { "false" });
+            sink.push_lit_str("\">");
             if is_str {
-                out.push_str(&json_unquote(v));
+                emit_assistant_grounding_sink(sink, false, false, &json_unquote(v));
             } else {
-                out.push_str(&json_compact(v));
+                emit_assistant_grounding_sink(sink, false, false, &json_compact(v));
             }
-            out.push_str("</");
-            out.push_str(K_DSML);
-            out.push_str(tag_param);
-            out.push('>');
+            sink.push_lit_str("</");
+            sink.push_delim(K_DSML);
+            sink.push_lit_str(tag_param);
+            sink.push_lit_str(">");
         }
-        out.push_str("\n</");
-        out.push_str(K_DSML);
-        out.push_str(tag_inv);
-        out.push('>');
+        sink.push_lit_str("\n</");
+        sink.push_delim(K_DSML);
+        sink.push_lit_str(tag_inv);
+        sink.push_lit_str(">");
     }
-    out.push_str("\n</");
-    out.push_str(K_DSML);
-    out.push_str(tag_calls);
-    out.push('>');
+    sink.push_lit_str("\n</");
+    sink.push_delim(K_DSML);
+    sink.push_lit_str(tag_calls);
+    sink.push_lit_str(">");
 }
 
 #[inline]
@@ -489,11 +528,13 @@ fn merge_tool_messages<'a>(in_msgs: &'a [ChatMsg<'a>]) -> Cow<'a, [ChatMsg<'a>]>
                     let s = last.content.to_mut();
                     s.push_str("\n\n");
                     s.push_str(&block);
+                    last.image_count += m.image_count;
                 }
             } else {
                 out.push(ChatMsg {
                     role: Cow::Borrowed("user"),
                     content: Cow::Owned(block),
+                    image_count: m.image_count,
                     ..Default::default()
                 });
                 last_was_merged = true;
@@ -509,6 +550,7 @@ fn merge_tool_messages<'a>(in_msgs: &'a [ChatMsg<'a>]) -> Cow<'a, [ChatMsg<'a>]>
             s.push_str("\n\n");
             s.push_str(m.content.as_ref());
             last.task = m.task.clone();
+            last.image_count += m.image_count;
             continue;
         }
         out.push(m.clone());
@@ -519,6 +561,7 @@ fn merge_tool_messages<'a>(in_msgs: &'a [ChatMsg<'a>]) -> Cow<'a, [ChatMsg<'a>]>
 
 trait TurnSink {
     fn push_delim(&mut self, s: &str);
+    fn push_lit_str(&mut self, s: &str);
     fn push_body(&mut self, left_special: bool, right_special: bool, s: String);
 }
 
@@ -527,6 +570,11 @@ struct StringSink<'a>(&'a mut String);
 impl TurnSink for StringSink<'_> {
     #[inline]
     fn push_delim(&mut self, s: &str) {
+        self.0.push_str(s);
+    }
+
+    #[inline]
+    fn push_lit_str(&mut self, s: &str) {
         self.0.push_str(s);
     }
 
@@ -546,27 +594,119 @@ impl SegmentSink {
             segs: Vec::with_capacity(cap),
         }
     }
+
+    fn push_seg(&mut self, kind: SegmentKind, cacheable: bool, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        if !cacheable {
+            if let Some(last) = self.segs.last_mut() {
+                if !last.cacheable && last.kind == kind {
+                    last.text.push_str(&text);
+                    return;
+                }
+            }
+        }
+        self.segs.push(PromptSegment {
+            text,
+            kind,
+            cacheable,
+        });
+    }
 }
 
 impl TurnSink for SegmentSink {
     #[inline]
     fn push_delim(&mut self, s: &str) {
         if !s.is_empty() {
-            self.segs.push(PromptSegment {
-                text: s.to_owned(),
-                cacheable: false,
-            });
+            self.push_seg(SegmentKind::Delim, false, s.to_owned());
+        }
+    }
+
+    #[inline]
+    fn push_lit_str(&mut self, s: &str) {
+        if !s.is_empty() {
+            self.push_seg(SegmentKind::Literal, false, s.to_owned());
         }
     }
 
     #[inline]
     fn push_body(&mut self, left_special: bool, right_special: bool, s: String) {
-        if !s.is_empty() {
-            self.segs.push(PromptSegment {
-                text: s,
-                cacheable: left_special && right_special,
-            });
+        self.push_seg(SegmentKind::Literal, left_special && right_special, s);
+    }
+}
+
+fn find_next_grounding(s: &str) -> Option<(usize, &'static str)> {
+    let mut best: Option<(usize, &'static str)> = None;
+    for tok in GROUNDING_TOKENS {
+        if let Some(pos) = s.find(tok) {
+            if best.is_none_or(|(bpos, _)| pos < bpos) {
+                best = Some((pos, tok));
+            }
         }
+    }
+    best
+}
+
+fn emit_assistant_grounding_sink<S: TurnSink>(
+    sink: &mut S,
+    left_special: bool,
+    right_special: bool,
+    text: &str,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if !text.contains("<｜") {
+        sink.push_body(left_special, right_special, text.to_owned());
+        return;
+    }
+    let mut rest = text;
+    let mut cur_left = left_special;
+    while let Some((pos, gtok)) = find_next_grounding(rest) {
+        if pos > 0 {
+            sink.push_body(cur_left, true, rest[..pos].to_owned());
+        }
+        sink.push_delim(gtok);
+        rest = &rest[pos + gtok.len()..];
+        cur_left = true;
+    }
+    if !rest.is_empty() {
+        sink.push_body(cur_left, right_special, rest.to_owned());
+    }
+}
+
+fn emit_user_with_images_sink<S: TurnSink>(
+    sink: &mut S,
+    left_special: bool,
+    right_special: bool,
+    text: &str,
+    mut image_count: usize,
+) {
+    if text.is_empty() {
+        return;
+    }
+    if image_count == 0 || !text.contains(K_IMAGE_PLACEHOLDER) {
+        sink.push_body(left_special, right_special, text.to_owned());
+        return;
+    }
+    let mut rest = text;
+    let mut cur_left = left_special;
+    while image_count > 0 {
+        if let Some(pos) = rest.find(K_IMAGE_PLACEHOLDER) {
+            if pos > 0 {
+                sink.push_body(cur_left, true, rest[..pos].to_owned());
+            }
+            sink.push_delim(K_IMAGE_PLACEHOLDER);
+            rest = &rest[pos + K_IMAGE_PLACEHOLDER.len()..];
+            cur_left = true;
+            image_count -= 1;
+        } else {
+            break;
+        }
+    }
+    if !rest.is_empty() {
+        sink.push_body(cur_left, right_special, rest.to_owned());
     }
 }
 
@@ -656,13 +796,21 @@ fn format_turn_sink<S: TurnSink>(
             body.push_str(m.content.as_ref());
             if !m.tools.is_empty() {
                 body.push_str("\n\n");
-                append_tools_block(&mut body, &m.tools, opts.v41);
+                sink.push_body(prefix_left_special, false, body);
+                append_tools_block_sink(sink, &m.tools, opts.v41);
+                if !m.response_format.is_empty() {
+                    let mut rf = String::with_capacity(m.response_format.len() + 96);
+                    rf.push_str("\n\n");
+                    response_format_block(&mut rf, m.response_format.as_ref());
+                    sink.push_body(false, tail_is_special || right_turn_special, rf);
+                }
+            } else {
+                if !m.response_format.is_empty() {
+                    body.push_str("\n\n");
+                    response_format_block(&mut body, m.response_format.as_ref());
+                }
+                sink.push_body(prefix_left_special, tail_is_special || right_turn_special, body);
             }
-            if !m.response_format.is_empty() {
-                body.push_str("\n\n");
-                response_format_block(&mut body, m.response_format.as_ref());
-            }
-            sink.push_body(prefix_left_special, tail_is_special || right_turn_special, body);
         }
         "developer" => {
             if !prefix_plain.is_empty() {
@@ -673,23 +821,33 @@ fn format_turn_sink<S: TurnSink>(
             body.push_str(m.content.as_ref());
             if !m.tools.is_empty() {
                 body.push_str("\n\n");
-                append_tools_block(&mut body, &m.tools, opts.v41);
+                sink.push_body(true, false, body);
+                append_tools_block_sink(sink, &m.tools, opts.v41);
+                if !m.response_format.is_empty() {
+                    let mut rf = String::with_capacity(m.response_format.len() + 96);
+                    rf.push_str("\n\n");
+                    response_format_block(&mut rf, m.response_format.as_ref());
+                    sink.push_body(false, tail_is_special || right_turn_special, rf);
+                }
+            } else {
+                if !m.response_format.is_empty() {
+                    body.push_str("\n\n");
+                    response_format_block(&mut body, m.response_format.as_ref());
+                }
+                sink.push_body(true, tail_is_special || right_turn_special, body);
             }
-            if !m.response_format.is_empty() {
-                body.push_str("\n\n");
-                response_format_block(&mut body, m.response_format.as_ref());
-            }
-            sink.push_body(true, tail_is_special || right_turn_special, body);
         }
         "user" => {
             if !prefix_plain.is_empty() {
                 sink.push_body(prefix_left_special, true, prefix_plain);
             }
             sink.push_delim(K_USER);
-            sink.push_body(
+            emit_user_with_images_sink(
+                sink,
                 true,
                 tail_is_special || right_turn_special,
-                m.content.as_ref().to_owned(),
+                m.content.as_ref(),
+                m.image_count,
             );
         }
         "latest_reminder" => {
@@ -706,21 +864,23 @@ fn format_turn_sink<S: TurnSink>(
         "assistant" => {
             let prev_task = idx > 0 && !msgs[idx - 1].task.is_empty();
             let mut body_left_special = prefix_left_special;
-            let mut body = if thinking && !prev_task && (!drop || (idx as isize) > last_user) {
+            if thinking && !prev_task && (!drop || (idx as isize) > last_user) {
                 let mut think_body = prefix_plain;
                 think_body.push_str(m.reasoning_content.as_ref());
-                sink.push_body(prefix_left_special, true, think_body);
+                emit_assistant_grounding_sink(sink, prefix_left_special, true, &think_body);
                 sink.push_delim(K_THINK_END);
                 body_left_special = true;
-                String::with_capacity(m.content.len() + 64)
+                emit_assistant_grounding_sink(sink, body_left_special, m.tool_calls.is_empty(), m.content.as_ref());
             } else {
-                prefix_plain
-            };
-            body.push_str(m.content.as_ref());
-            if !m.tool_calls.is_empty() {
-                append_render_tool_calls(&mut body, &m.tool_calls, opts.v41);
+                if !prefix_plain.is_empty() {
+                    sink.push_lit_str(&prefix_plain);
+                    body_left_special = false;
+                }
+                emit_assistant_grounding_sink(sink, body_left_special, m.tool_calls.is_empty(), m.content.as_ref());
             }
-            sink.push_body(body_left_special, true, body);
+            if !m.tool_calls.is_empty() {
+                append_render_tool_calls_sink(sink, &m.tool_calls, opts.v41);
+            }
             sink.push_delim(K_EOS_STR);
         }
         _ => {
@@ -803,6 +963,7 @@ pub fn encode_messages_segments(in_msgs: &[ChatMsg<'_>], opts: &EncodeOpts) -> V
     if opts.add_bos {
         segs.push(PromptSegment {
             text: K_BOS.to_owned(),
+            kind: SegmentKind::Delim,
             cacheable: false,
         });
     }
@@ -868,6 +1029,94 @@ where
     if !plain_run.is_empty() {
         out.extend_from_slice(&encode_fn(&plain_run));
     }
+    out
+}
+
+/// Tokenizes rendered chat messages with strict separation between template delimiters (`encode_delim`)
+/// and user/tool/schema text (`encode_literal`), controlled by `AFF_LITERAL_USER_TOKENS` (default ON).
+pub fn encode_chat_guarded_with_cache<FD, FL>(
+    cache: Option<&RenderTokenCache>,
+    in_msgs: &[ChatMsg<'_>],
+    opts: &EncodeOpts,
+    mut encode_delim: FD,
+    mut encode_literal: FL,
+) -> Vec<u32>
+where
+    FD: FnMut(&str) -> Vec<u32>,
+    FL: FnMut(&str) -> Vec<u32>,
+{
+    if !literal_user_tokens_enabled() {
+        return match cache {
+            Some(c) => encode_chat_with_cache(c, in_msgs, opts, encode_delim),
+            None => encode_delim(&encode_messages(in_msgs, opts)),
+        };
+    }
+
+    let segs = encode_messages_segments(in_msgs, opts);
+    let rc_on = cache.is_some() && render_token_cache_enabled();
+    let mut out = Vec::new();
+    let mut run = String::new();
+    let mut run_kind: Option<SegmentKind> = None;
+
+    let flush = |out: &mut Vec<u32>,
+                 run: &mut String,
+                 rk: &mut Option<SegmentKind>,
+                 ed: &mut FD,
+                 el: &mut FL| {
+        if !run.is_empty() {
+            match rk.take() {
+                Some(SegmentKind::Delim) => out.extend_from_slice(&ed(run)),
+                Some(SegmentKind::Literal) => out.extend_from_slice(&el(run)),
+                None => {}
+            }
+            run.clear();
+        } else {
+            *rk = None;
+        }
+    };
+
+    for seg in segs {
+        if rc_on
+            && seg.cacheable
+            && seg.kind == SegmentKind::Literal
+            && seg.text.len() >= RENDER_TOKEN_CACHE_MIN_BYTES
+        {
+            flush(
+                &mut out,
+                &mut run,
+                &mut run_kind,
+                &mut encode_delim,
+                &mut encode_literal,
+            );
+            let c = cache.unwrap();
+            if let Some(cached) = c.get(&seg.text) {
+                out.extend_from_slice(&cached);
+            } else {
+                let ids: Arc<[u32]> = Arc::from(encode_literal(&seg.text));
+                c.insert(&seg.text, Arc::clone(&ids));
+                out.extend_from_slice(&ids);
+            }
+        } else {
+            if run_kind.is_some() && run_kind != Some(seg.kind) {
+                flush(
+                    &mut out,
+                    &mut run,
+                    &mut run_kind,
+                    &mut encode_delim,
+                    &mut encode_literal,
+                );
+            }
+            run_kind = Some(seg.kind);
+            run.push_str(&seg.text);
+        }
+    }
+    flush(
+        &mut out,
+        &mut run,
+        &mut run_kind,
+        &mut encode_delim,
+        &mut encode_literal,
+    );
     out
 }
 

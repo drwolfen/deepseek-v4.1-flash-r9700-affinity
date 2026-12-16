@@ -6,6 +6,31 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`1214-UNCENSORED` and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.12.0] - 2026-12-16 — "ViT SHA-256 LRU Cache, Vision-Aware Prefix Cache, Literal User Control-Token Guard, Placement Hysteresis & Native `1214-v2` (`1.9636` PPL, `49.30` `l16k tg2`, `143/143` Cargo)"
+
+> [!IMPORTANT]
+> **Performance & Agentic Serving Release (`v6.12.0`, Backward-Compatible with `1214`, `1017` & `0925`):** Eliminates repeated `7–15 s` ViT vision re-encoding and post-image prefix-cache stalls in multi-turn agentic loops, protects prompt roles and DSML tool boundaries against raw user/tool control tokens, cuts placement re-promotion thrash (`97% -> 59–62%`), and pairs with a **native-imatrix `1214-v2` container** (`191.32 GiB` `q2p875q4`, `1.963556` PPL, beating prior `1214-v1` and `1214 mxfp4mix` by `-0.90%` PPL and lifting `l16k tg2` by `+28.7%`).
+
+### Added & Changed
+- **SHA-256 LRU ViT Embedding Cache (`crates/aff-cli/src/server_mode.rs`, `crates/aff-pcache/src/lib.rs`):**
+  - Exported `aff_pcache::sha256_bytes` and added `VitEmbedCache` (`AFF_VIT_CACHE_CAP` env var, default `64` entries), keying normalized raw image bytes by SHA-256 to skip redundant ViT encodes (`7,185.6 ms` -> **`0.0 ms`** cached hit on `:8000` E2E; `vit_cache_lru_hit_and_eviction` unit test).
+- **Vision-Aware Prefix Cache Restoration & Checkpointing Past Images (`crates/aff-cli/src/server_mode.rs`):**
+  - Added `build_pcache_ids()` tagging visual-span token positions with unique bit-31 `0x8000_0000` hashed identifiers, removing `first.start.min(n_pre)` lookup caps and `pv_count == 0` publish blocks across lookup, restore, promote, stride checkpoints, deferred snapshots, think-close checkpoints, and post-send publishes while retaining exact block uniqueness past image turns (live E2E: `1,487/1,499` prompt tokens restored across `2` blocks past image, Turn 2 `15.91 s -> 0.94 s`, **`16.9×` speedup**; unit tests `vision_pcache_ids_distinct_and_deterministic`, `vision_pcache_roundtrip_restore_past_image`).
+- **Literal Control-Token Guard (`crates/aff-tokenizer/src/lib.rs`, `crates/aff-chat/src/encode.rs`, `crates/aff-chat/src/lib.rs`, `crates/aff-ffi/src/text_draft.rs`):**
+  - Added `Tokenizer::encode_literal` (ignores `added_special_tokens`), `SegmentKind::{Delim, Literal}`, `ChatMsg::image_count`, and `encode_chat_guarded_with_cache` (`AFF_LITERAL_USER_TOKENS=1` default) so untrusted user/tool content cannot forge `<｜User｜>`, `<｜Assistant｜>`, or `<|dsml|>` role/tool delimiters while preserving prompt formatting delimiters and grounding spans (`encode_literal_ignores_added_special_tokens`, `guarded_encoding_neutralizes_user_and_tool_control_tokens_but_keeps_grounding_and_images`, live E2E `finish=stop`).
+- **Placement Hysteresis & Native `1214-v2` Re-Quantization (`deploy/run.sh`, `deploy/deepseek-v41-affinity.service`, `VERSION`, `Cargo.toml`, `Dockerfile`, `CMakeLists.txt`):**
+  - Updated `--placement-hysteresis 2.2 --placement-min-gain 4.5` (from `1.6 / 3.0`), reducing re-promotion churn from `97%` (`192` moves / `1,000` ticks, `2.28 GiB` H2D) in live monitoring down to `59–62%` (`143–148` moves / `1,000` ticks, `1.69–1.76 GiB` H2D).
+  - Calibrated `imatrix-1214-native.gguf` (`512 × 512 = 262,144` tokens at `166.0 tok/s` on `model-uc-1214-mxfp4mix.aff`), re-quantized all `40` layers of `model-uc-1214.aff` (`1214-v2`, `205,428,621,312 B`, `flags profile`), and extracted standalone `vision.safetensors` (`925.6 MiB`, `0.7 ms` `1`-shard load vs `128.7 ms` `34`-shard raw).
+
+### Benchmarks & Verification (`v6.12.0`, Dual R9700, `c8192`)
+- **Quality (`--kl-eval`, `8,183` pos, `l16k.txt`, `--dspark off`):** `1214-v2` **`ppl = 1.963556`** (`mean_nll = 0.674757`), improving by **`-0.90%` PPL** (`-0.009002` NLL) over `1214-v1` (`1.981312`) and `-0.90%` (`-0.009083` NLL) over proxy-calibrated `1214 mxfp4mix` (`1.981472`).
+- **Paired `bench_pp_tg.py` (`1214-v2` vs `1017-MoonMath` on `v6.12.0`, `hysteresis=2.2/4.5`):**
+  - `1214-v2`: `p4k` (`NGEN=16`) `682.8 / 24,592.1 pp` (`3.17 /` **`25.50` `tg2`**), `l4k` `752.0 / 9,926.0` (`18.17 / 31.45`), `l16k` `1,810.7 / 138,929.9` (`37.02 /` **`49.30` `+28.7%` vs `v1`**), `l64k` `2,621.3 / 594,659.6` (`39.60 /` **`44.08` `+7.9%` vs `v1`**), `code_edit` `1,571.1 / 38,685.2` (`24.41 /` **`34.32`**).
+  - `1017-MoonMath`: `p4k` `736.9 / 19,446.3` (`3.06 / 18.24`), `l4k` `385.1 / 25,238.5` (`24.15 / 36.33`), `l16k` `1,404.1 / 102,260.9` (`28.63 / 40.95`), `l64k` `2,549.7 / 531,335.0` (`40.28 / 51.14`), `code_edit` `1,533.3 / 38,320.1` (`23.98 / 32.24`).
+- **Paired `reasoning_effort="high"` (`75`) Intelligence (`12` Objective Tasks):** `1214-v2` **`12/12`** in **`274.1 s`** (`9,148` tok / `7,887` reasoning) vs `1017-MoonMath` **`12/12`** in `290.5 s` (`10,951` tok / `9,505` reasoning).
+- **Verification Gates (`100% PASS`, `0` `hipError`):** **`143/143` Cargo** (`48` suites), **`6/6` CPU CTests (`0.10 s`)**, **`19/19` GPU+CPU CTests (`86.95 s`)**, `audit_elf.py` (`57,419` kernels, `0` spills/scratch, `0` flash2), `audit_cpu_isa.py --mode avx` (`0` violations across `9` targets), `aff-cfgcheck` (`rc=0`), `aff-fp8check` (`330` tensors, worst rel `4.32e-06`, `0` bad), `aff-exphash` (`15,360`), `aff-gpucheck --dq` (`988` matrices, worst rel L2 `2.183e-07`), and live `:8000` ViT/pcache/literal-guard E2E PASS.
+- Report: [v6.12.0 ViT Cache, Vision Prefix Cache, Literal Guard & Native 1214-v2 Benchmarks](docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md).
+
 ## [6.11.1] - 2026-12-15 — "Multi-Image `role == \"tool\"` Vision, Prefix-Cached `pos0` Alignment & Remove `--repeat-penalty 1.1` (`138/138` Cargo, `0` ISA Violations)"
 
 > [!IMPORTANT]
