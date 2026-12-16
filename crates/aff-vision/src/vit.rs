@@ -640,6 +640,52 @@ struct AttnScratch {
     acc: Vec<f32>,
 }
 
+/// Raw pointer and BF16 element count for a single mmapped ViT weight tensor.
+///
+/// # Safety
+/// The pointer remains valid only as long as the parent [`ViT`] is alive.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ViTTensorView {
+    pub ptr: *const u16,
+    pub elems: usize,
+}
+
+/// Raw BF16 weight views for one ViT transformer block.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ViTBlockWeightsView {
+    pub norm1_w: ViTTensorView,
+    pub wqkv_w: ViTTensorView,
+    pub wqkv_b: ViTTensorView,
+    pub wo_w: ViTTensorView,
+    pub wo_b: ViTTensorView,
+    pub norm2_w: ViTTensorView,
+    pub mlp_w1_w: ViTTensorView,
+    pub mlp_w2_w: ViTTensorView,
+}
+
+/// Raw BF16 weight views for all 266 mmapped DeepSeek ViT tensors.
+///
+/// # Safety
+/// All pointers borrow from the parent [`ViT`]'s mmapped SafeTensors shards and
+/// must not outlive it.
+#[repr(C)]
+#[derive(Clone, Debug)]
+pub struct ViTWeightsView {
+    pub patch_w: ViTTensorView,
+    pub patch_b: ViTTensorView,
+    pub blocks: [ViTBlockWeightsView; 32],
+    pub post_norm_w: ViTTensorView,
+    pub align_w1_w: ViTTensorView,
+    pub align_w1_b: ViTTensorView,
+    pub align_w2_w: ViTTensorView,
+    pub align_w2_b: ViTTensorView,
+    pub image_start: ViTTensorView,
+    pub image_end: ViTTensorView,
+    pub image_nl: ViTTensorView,
+}
+
 /// 32-layer DeepSeek ViT visual encoder.
 pub struct ViT {
     shards: Vec<SafeTensorsFile>,
@@ -783,12 +829,67 @@ impl ViT {
         self.shards[lt.shard_idx].tensor_bytes(&lt.tensor)
     }
 
+    #[inline]
+    fn tensor_view(&self, lt: &LocatedTensor) -> ViTTensorView {
+        let bytes = self.tensor_bytes(lt);
+        ViTTensorView {
+            ptr: bytes.as_ptr() as *const u16,
+            elems: bytes.len() / 2,
+        }
+    }
+
+    /// Returns raw BF16 pointers and element counts for all 266 mmapped ViT tensors.
+    pub fn weights_view(&self) -> ViTWeightsView {
+        let empty = ViTTensorView {
+            ptr: std::ptr::null(),
+            elems: 0,
+        };
+        let mut blocks = [ViTBlockWeightsView {
+            norm1_w: empty,
+            wqkv_w: empty,
+            wqkv_b: empty,
+            wo_w: empty,
+            wo_b: empty,
+            norm2_w: empty,
+            mlp_w1_w: empty,
+            mlp_w2_w: empty,
+        }; 32];
+        for (dst, src) in blocks.iter_mut().zip(self.weights.blocks.iter()) {
+            *dst = ViTBlockWeightsView {
+                norm1_w: self.tensor_view(&src.norm1_w),
+                wqkv_w: self.tensor_view(&src.attn_wqkv_w),
+                wqkv_b: self.tensor_view(&src.attn_wqkv_b),
+                wo_w: self.tensor_view(&src.attn_wo_w),
+                wo_b: self.tensor_view(&src.attn_wo_b),
+                norm2_w: self.tensor_view(&src.norm2_w),
+                mlp_w1_w: self.tensor_view(&src.mlp_w1_w),
+                mlp_w2_w: self.tensor_view(&src.mlp_w2_w),
+            };
+        }
+        ViTWeightsView {
+            patch_w: self.tensor_view(&self.weights.patch_proj_w),
+            patch_b: self.tensor_view(&self.weights.patch_proj_b),
+            blocks,
+            post_norm_w: self.tensor_view(&self.weights.final_norm_w),
+            align_w1_w: self.tensor_view(&self.weights.aligner_w1_w),
+            align_w1_b: self.tensor_view(&self.weights.aligner_w1_b),
+            align_w2_w: self.tensor_view(&self.weights.aligner_w2_w),
+            align_w2_b: self.tensor_view(&self.weights.aligner_w2_b),
+            image_start: self.tensor_view(&self.weights.image_start),
+            image_end: self.tensor_view(&self.weights.image_end),
+            image_nl: self.tensor_view(&self.weights.image_newline),
+        }
+    }
+
     /// Loads ViT weights from `vision.safetensors`, `model.safetensors.index.json`,
     /// or the legacy `model-00001`/`00002-of-00048.safetensors` two-shard layout.
     pub fn load<P: AsRef<Path>>(model_dir: P) -> Result<Self, VisionError> {
         let dir = model_dir.as_ref();
         let specs = required_vit_tensor_specs();
         let (shards, mapped_indices) = open_vit_shards(dir, &specs)?;
+        for s in &shards {
+            s.advise_willneed();
+        }
 
         let mut located = Vec::with_capacity(specs.len());
         for (i, spec) in specs.iter().enumerate() {
@@ -1378,6 +1479,29 @@ mod tests {
         );
 
         let vit = ViT::load(&dir).unwrap();
+        let wv = vit.weights_view();
+        assert!(!wv.patch_w.ptr.is_null());
+        assert_eq!(wv.patch_w.elems, 1024 * 588);
+        assert_eq!(wv.patch_b.elems, 1024);
+        assert_eq!(wv.post_norm_w.elems, 1024);
+        assert_eq!(wv.align_w1_w.elems, 5120 * 9216);
+        assert_eq!(wv.align_w1_b.elems, 5120);
+        assert_eq!(wv.align_w2_w.elems, 5120 * 5120);
+        assert_eq!(wv.align_w2_b.elems, 5120);
+        assert_eq!(wv.image_start.elems, 5120);
+        assert_eq!(wv.image_end.elems, 5120);
+        assert_eq!(wv.image_nl.elems, 5120);
+        for b in &wv.blocks {
+            assert!(!b.norm1_w.ptr.is_null() && b.norm1_w.elems == 1024);
+            assert!(!b.wqkv_w.ptr.is_null() && b.wqkv_w.elems == 3072 * 1024);
+            assert!(!b.wqkv_b.ptr.is_null() && b.wqkv_b.elems == 3072);
+            assert!(!b.wo_w.ptr.is_null() && b.wo_w.elems == 1024 * 1024);
+            assert!(!b.wo_b.ptr.is_null() && b.wo_b.elems == 1024);
+            assert!(!b.norm2_w.ptr.is_null() && b.norm2_w.elems == 1024);
+            assert!(!b.mlp_w1_w.ptr.is_null() && b.mlp_w1_w.elems == 5632 * 1024);
+            assert!(!b.mlp_w2_w.ptr.is_null() && b.mlp_w2_w.elems == 1024 * 2816);
+        }
+
         let img = DecodedImage {
             width: 84,
             height: 84,

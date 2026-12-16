@@ -53,6 +53,87 @@ fn env_f32(k: &str, def: f32) -> f32 {
         .unwrap_or(def)
 }
 
+fn vit_gpu_enabled() -> bool {
+    match std::env::var("AFF_VIT_GPU") {
+        Ok(v) => {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => true,
+    }
+}
+
+fn to_aff_vit_weights(wv: &aff_vision::ViTWeightsView) -> aff_gpu::AffVitWeights {
+    let mut blocks = [aff_gpu::AffVitBlockWeights {
+        norm1_w: std::ptr::null(),
+        wqkv_w: std::ptr::null(),
+        wqkv_b: std::ptr::null(),
+        wo_w: std::ptr::null(),
+        wo_b: std::ptr::null(),
+        norm2_w: std::ptr::null(),
+        mlp_w1_w: std::ptr::null(),
+        mlp_w2_w: std::ptr::null(),
+    }; 32];
+    for (dst, src) in blocks.iter_mut().zip(wv.blocks.iter()) {
+        *dst = aff_gpu::AffVitBlockWeights {
+            norm1_w: src.norm1_w.ptr,
+            wqkv_w: src.wqkv_w.ptr,
+            wqkv_b: src.wqkv_b.ptr,
+            wo_w: src.wo_w.ptr,
+            wo_b: src.wo_b.ptr,
+            norm2_w: src.norm2_w.ptr,
+            mlp_w1_w: src.mlp_w1_w.ptr,
+            mlp_w2_w: src.mlp_w2_w.ptr,
+        };
+    }
+    aff_gpu::AffVitWeights {
+        patch_w: wv.patch_w.ptr,
+        patch_b: wv.patch_b.ptr,
+        blocks,
+        post_norm_w: wv.post_norm_w.ptr,
+        align_w1_w: wv.align_w1_w.ptr,
+        align_w1_b: wv.align_w1_b.ptr,
+        align_w2_w: wv.align_w2_w.ptr,
+        align_w2_b: wv.align_w2_b.ptr,
+        image_start: wv.image_start.ptr,
+        image_end: wv.image_end.ptr,
+        image_nl: wv.image_nl.ptr,
+    }
+}
+
+fn encode_image_with_vit(
+    rt: &Arc<EngineRuntime>,
+    vit: &aff_vision::ViT,
+    img_url: &str,
+) -> Result<(Vec<f32>, u32, &'static str), aff_vision::VisionError> {
+    let raw = aff_vision::base64_decode(img_url)?;
+    let img = aff_vision::decode_image_bytes(&raw, 576)?;
+    if vit_gpu_enabled() {
+        if let (Ok(w), Ok(h)) = (u32::try_from(img.width), u32::try_from(img.height)) {
+            let aff_w = to_aff_vit_weights(&vit.weights_view());
+            let gpu_res = {
+                let _step = rt.engine_mu.lock();
+                aff_gpu::vit_forward_bf16(
+                    Some(unsafe { rt.dense_mut() }),
+                    &aff_w,
+                    &img.data,
+                    w,
+                    h,
+                )
+            };
+            match gpu_res {
+                Ok((embs, ntok)) => return Ok((embs, ntok, "gpu")),
+                Err(e) => {
+                    aff_ui::log::err(&format!(
+                        "warning: GPU ViT failed ({e}) — falling back to CPU\n"
+                    ));
+                }
+            }
+        }
+    }
+    vit.forward(&img).map(|(embs, ntok)| (embs, ntok, "cpu"))
+}
+
 fn env_bool_default_on(k: &str) -> bool {
     match std::env::var(k) {
         Ok(v) if !v.is_empty() && v == "0" => false,
@@ -542,6 +623,13 @@ pub fn run_server(rt: Arc<EngineRuntime>) -> i32 {
         handle_request(&rt_gen, &render_cache_gen, &vit_cache_gen, req, sink, slot)
     });
 
+    if rt.vit.is_some() && vit_gpu_enabled() {
+        let _step = rt.engine_mu.lock();
+        if let Err(e) = aff_gpu::vit_warmup(Some(unsafe { rt.dense_mut() })) {
+            aff_ui::log::err(&format!("warning: GPU ViT warmup failed ({e})\n"));
+        }
+    }
+
     if let Err(e) = srv.start(&rt.args.host, rt.args.port, gen) {
         aff_ui::log::err(&format!("server: {e}\n"));
         return 1;
@@ -624,6 +712,8 @@ fn handle_request(
     if let Some(ref vit) = rt.vit {
         let t_vit0 = Instant::now();
         let mut vit_hits = 0usize;
+        let mut vit_gpu_enc = 0usize;
+        let mut vit_cpu_enc = 0usize;
         for (mi, m_in) in req.messages.iter().enumerate() {
             if (m_in.role == "user" || m_in.role == "tool")
                 && m_in.has_image
@@ -639,14 +729,19 @@ fn handle_request(
                             continue;
                         }
                     }
-                    match vit.process_base64_image(img_url) {
-                        Ok((embs, ntok)) if ntok > 0 => {
+                    match encode_image_with_vit(rt, vit, img_url) {
+                        Ok((embs, ntok, backend)) if ntok > 0 => {
+                            if backend == "gpu" {
+                                vit_gpu_enc += 1;
+                            } else {
+                                vit_cpu_enc += 1;
+                            }
                             let arc = Arc::new((embs, ntok));
                             vit_cache.insert(digest, Arc::clone(&arc));
                             encoded_imgs.push((digest, arc));
                             msg_img_counts[mi] += 1;
                         }
-                        Ok((_, ntok)) => {
+                        Ok((_, ntok, _)) => {
                             aff_ui::log::err(&format!(
                                 "warning: vision produced {ntok} tokens — skipping image\n"
                             ));
@@ -662,10 +757,18 @@ fn handle_request(
         }
         if !encoded_imgs.is_empty() {
             let total_vis: u32 = encoded_imgs.iter().map(|(_, v)| v.1).sum();
+            let backend_tag = match (vit_gpu_enc, vit_cpu_enc) {
+                (g, 0) if g > 0 => "gpu",
+                (0, c) if c > 0 => "cpu",
+                (0, 0) => "cache",
+                _ => "gpu+cpu",
+            };
             aff_ui::log::err(&format!(
-                "vision: encoded {} image(s) ({} cached, {} visual tokens in {:.1} ms)\n",
+                "vision: encoded {} image(s) ({} cached, {} {}, {} visual tokens in {:.1} ms)\n",
                 encoded_imgs.len(),
                 vit_hits,
+                vit_gpu_enc + vit_cpu_enc,
+                backend_tag,
                 total_vis,
                 t_vit0.elapsed().as_secs_f64() * 1000.0
             ));

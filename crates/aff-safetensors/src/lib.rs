@@ -246,6 +246,11 @@ impl SafeTensorsFile {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    #[inline]
+    pub fn advise_willneed(&self) {
+        let _ = self.mmap.advise(Advice::WillNeed);
+    }
 }
 
 #[derive(Deserialize)]

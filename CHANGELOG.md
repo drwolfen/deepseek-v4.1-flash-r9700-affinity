@@ -6,6 +6,32 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`1214-UNCENSORED` and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.13.0] - 2026-12-16
+
+### Added
+- **Opt 1 — Zero-VRAM Pure `gfx1201` Wave32 WMMA GPU ViT (`AFF_VIT_GPU=1`, default ON):**
+  - Added [`src/gpu/vit_gpu.h`](src/gpu/vit_gpu.h), [`src/gpu/vit_gpu.hip`](src/gpu/vit_gpu.hip), `DenseGpu::vit_scratch_view`, `aff_gpu_vit_warmup`, and `aff_gpu_vit_forward_bf16` (`src/gpu/aff_gpu_capi.{h,hip}`, `crates/aff-gpu/src/{sys.rs,lib.rs}`). Borrows GPU 0's idle prefill `b_q` buffer (`159.25 MiB` max scratch at `96×96`) plus `2 × 25 MiB` double-buffered pinned host staging — **`0` permanent VRAM impact** (`resident_experts=3,621` unchanged).
+  - Added `SafeTensorsFile::advise_willneed()` (`Advice::WillNeed`) across all shards in `ViT::load`, zero-copy `ViTWeightsView` (`crates/aff-safetensors/src/lib.rs`, `crates/aff-vision/src/{vit.rs,lib.rs}`), eager `vit_warmup` at server start, and lock-free image decode + `VitEmbedCache` hit handling (`crates/aff-cli/src/server_mode.rs`) with automatic CPU fallback on error or `AFF_VIT_GPU=0`.
+  - Cuts live uncached `560×518` (197 visual tokens) ViT encode from **`5,788.5 ms` CPU (`10.031 s` wall)** to **`1,051.0 ms` GPU (`4.195 s` wall, `5.51×` faster ViT, `-58.2%` E2E Turn-1 wall)**, and `546×546` (184 tokens) to **`217.6–224.1 ms` GPU** (`208.51–223.29 ms` warm kernel in `test_vit_gpu`; `4.4–5.4 ms` on SHA-256 cache hit).
+- **Opt 2 — Mapped DSpark Input & Row-0 Engram Prefetch Overlap (`AFF_DSPARK_MAPPED_INPUT=1`, `AFF_DSPARK_ENGRAM_OVERLAP=1`, `AFF_UVA_EMBED_MIN_LIVE=64`):**
+  - Eliminated D2H+H2D dynamic-position staging roundtrip across draft blocks via coherent host-mapped `DraftMappedStagePod` (`batch_hc_seed_draft_mapped_hip`, `draft_dyn_pos_staged` skip in `draft_graph_begin`, `src/gpu/{batch_kernels.h,batch_kernels.hip,dense_gpu.h,dense_gpu.hip}`).
+  - Added `EngramTables::peek_prev_hash` / `peek_single` (`crates/aff-engram/src/lib.rs`) and `prepare_engram_row0` (`crates/aff-engine/src/{model.rs,dspark.rs,prefill.rs}`) to overlap row-0 `n`-gram Engram host gather with DSpark draft seeding (`launch_engram_chunk(..., t_start)`). Improves TTFT across all 4 `suite_c` prompts live (`-1.7%` to `-13.2%`).
+- **Opt 3 — Two-Pass Coarse+Fine In-LDS Indexer Top-K V3 (`AFF_IDX_TOPK_V3=1`, default ON):**
+  - Implemented 2-pass coarse 11-bit histogram + in-LDS boundary-bin refinement (`kTieCap=1024`, `kTieStride=2049`, `8196 B/tok`, automatic V2 fallback >1024) in `src/gpu/indexer_gpu.{h,hip}`. Verified bit-exact parity (`memcmp == 0`) against V2 with `-6.4%` single-token kernel latency (`0.656 ms -> 0.614 ms`).
+- **Opt 4 — Fused Shared-Expert `gate+up+SwiGLU+FP8 Quant` & LDS `hc_expand` (`AFF_SHEXP_FUSE_GU_SWIGLU=1`, `AFF_HC_EXPAND_LDS=1`, default ON):**
+  - Enabled `batch_gemm_fp8_gu_swiglu_quant_hip` across sync and async paths of `DenseGpu::batch_shexp` and promoted `batch_hc_expand_reg_vec4_lds_kernel<NH>` (`hc_expand_lds_enabled`) to default ON (`src/gpu/{batch_kernels.h,batch_kernels.hip,dense_gpu.hip}`). Boosts live `code_edit tg2` by **`+9.9%`** (`34.32 -> 37.71 tok/s`) and restores `l16k pp1` (`1,810.7 -> 2,295.3 tok/s`, **`+26.8%`**).
+
+### Changed & Fixed (Pass-2 Re-Iteration)
+- Replaced over-strict `% 3 == 0` ViT grid guard in `crates/aff-gpu/src/lib.rs` with `hp.div_ceil(3)` / `wp.div_ceil(3)` so non-multiple-of-3 grids such as `560×518` (`38×41`) run on GPU instead of falling back to CPU.
+- Restored `uva_embed_min_live()` default from `1` back to **`64`** after Pass-1 isolated A/B showed `MIN_LIVE=1` regressed `l64k tg2` (`38.52 -> 33.89`) and `suite_c` (`24.77 -> 24.52`).
+- Promoted `AFF_HC_EXPAND_LDS` to default `1`, updated stale `8200`/`1025` tie-stride assertions to `2049` (`tests/test_v41_indexer.hip:631`, `tests/test_v510_kernels.hip:647`), and added `set(CMAKE_POSITION_INDEPENDENT_CODE ON)` in `CMakeLists.txt`.
+
+### Verification & Benchmarks (`v6.13.0`, `1214-v2 q2p875q4`)
+- **Host Cargo workspace (`--offline --release`), ISA (`audit_cpu_isa.py --mode avx`), ELF (`audit_elf.py`):** 19/19 crates pass, `0` AVX leaks (`12` targets), `0` new spills/scratch/`flash2` violations (`4` targets).
+- **Container CTests (`deepseek-affinity:v6.13.0`, `-E "^cargo_workspace$"`):** **`20/20` PASSED (`98.54 s`)**, including `test_vit_gpu` (`84×84 rel_l2=0.000160252`, `112×98 rel_l2=0.000158386`, `546×546`/`560×518` deterministic `rel_l2=0`).
+- **`aff-gpucheck --dq` & `--kl-eval`:** `988` matrices (`worst rel L2 = 2.183e-07`, `0` bad); `--kl-eval` (`l16k.txt`, `8,183` tok) **`mean_nll = 0.674772, ppl = 1.9636`**.
+- **Live `:8000` (`live_v613` vs `baseline_v612`):** `560×518` ViT `5,788.5 -> 1,051.0 ms` (`5.51×`, `4.195 s` wall), `546×546` `224.1 ms`, `suite_c` TTFT faster 4/4 (`24.93` agg / `25.30` mean), `l16k pp1` `2,295.3` (`+26.8%`), `l64k pp1/pp2` `2,555.9 / 455,613.8`, `code_edit pp2/tg2` `41,183.3 / 37.71` (`+9.9%`), `0` `hipError`. GHCR digest: `sha256:98e9c102ea03d3c503e1f9ca1b8eeb08f17355ddb6306d7e483f875c8e736d1d`. Benchmark report: [`docs/v6.13.0-basalt-optimizations-benchmark.md`](docs/v6.13.0-basalt-optimizations-benchmark.md).
+
 ## [6.12.0] - 2026-12-16 — "ViT SHA-256 LRU Cache, Vision-Aware Prefix Cache, Literal User Control-Token Guard, Placement Hysteresis & Native `1214-v2` (`1.9636` PPL, `49.30` `l16k tg2`, `143/143` Cargo)"
 
 > [!IMPORTANT]

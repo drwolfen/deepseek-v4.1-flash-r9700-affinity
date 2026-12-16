@@ -353,6 +353,132 @@ impl EngramHash {
         self.filled
     }
 
+    /// Computes a deterministic 64-bit FNV-1a fingerprint of the `(max_ngram - 1)` history tokens
+    /// preceding `pos0` (without mutating history), used to validate pre-staged row-0 lookups.
+    pub fn peek_prev_hash(&self, pos0: u64) -> Option<u64> {
+        let c = self.consts.as_ref()?;
+        let ng = c.max_ngram as usize;
+        let pos = pos0 as i64;
+        let mut h = 0xcbf29ce484222325u64;
+        h ^= pos0.wrapping_mul(0x9e3779b97f4a7c15);
+        h = h.wrapping_mul(0x100000001b3);
+        let mut blocked = false;
+        for s in 1..ng {
+            let src_pos = pos - (s as i64);
+            let src = if src_pos <= 0 || (src_pos as u64) >= self.filled {
+                if src_pos <= 0 {
+                    0
+                } else {
+                    EngramConsts::K_DEAD
+                }
+            } else {
+                self.cache
+                    .get(src_pos as usize)
+                    .copied()
+                    .unwrap_or(EngramConsts::K_DEAD)
+            };
+            if pos < (s as i64) || src == EngramConsts::K_DEAD {
+                blocked = true;
+            }
+            let val = if blocked { c.pad as i64 } else { src as i64 } as u64;
+            h ^= val;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        Some(h)
+    }
+
+    /// Non-mutating single-token hash for speculative row-0 prefetch during GPU draft execution.
+    /// Writes `[n_layer][n_cols]` hash IDs into `out` and returns the matching `peek_prev_hash`.
+    pub fn peek_single(&self, id: u32, pos0: u64, out: &mut [i64]) -> Option<u64> {
+        let c = self.consts.as_ref()?;
+        let n_layer = c.n_layer as usize;
+        let n_cols = c.n_cols as usize;
+        let ng = c.max_ngram as usize;
+        let n_heads = c.n_heads as usize;
+        if out.len() < n_layer * n_cols {
+            return None;
+        }
+        let muls: Option<&[EngramPrimeMul]> = if c.prime_muls.len() == c.primes.len() {
+            Some(&c.prime_muls)
+        } else if self.fallback_muls.len() == c.primes.len() {
+            Some(&self.fallback_muls)
+        } else {
+            None
+        };
+        let mut tok_stack = [0i64; 16];
+        let mut tok_heap = Vec::new();
+        let tok: &mut [i64] = if ng <= 16 {
+            &mut tok_stack[..ng]
+        } else {
+            tok_heap.resize(ng, 0);
+            &mut tok_heap
+        };
+        let tok0 = if id < c.vocab {
+            c.token_map[id as usize]
+        } else {
+            0
+        };
+        let pos = pos0 as i64;
+        let mut blocked = tok0 == EngramConsts::K_DEAD;
+        tok[0] = if blocked { c.pad as i64 } else { tok0 as i64 };
+        let mut h_prev = 0xcbf29ce484222325u64;
+        h_prev ^= pos0.wrapping_mul(0x9e3779b97f4a7c15);
+        h_prev = h_prev.wrapping_mul(0x100000001b3);
+        let mut blocked_prev = false;
+        for s in 1..ng {
+            let src_pos = pos - (s as i64);
+            let src = if src_pos <= 0 || (src_pos as u64) >= self.filled {
+                if src_pos <= 0 {
+                    0
+                } else {
+                    EngramConsts::K_DEAD
+                }
+            } else {
+                self.cache
+                    .get(src_pos as usize)
+                    .copied()
+                    .unwrap_or(EngramConsts::K_DEAD)
+            };
+            if pos < (s as i64) || src == EngramConsts::K_DEAD {
+                blocked = true;
+                blocked_prev = true;
+            }
+            tok[s] = if blocked { c.pad as i64 } else { src as i64 };
+            let pv = if blocked_prev { c.pad as i64 } else { src as i64 } as u64;
+            h_prev ^= pv;
+            h_prev = h_prev.wrapping_mul(0x100000001b3);
+        }
+        let prime_layer_stride = (ng - 1) * n_heads;
+        for l in 0..n_layer {
+            let ml = &c.mult[l * ng..(l + 1) * ng];
+            let pl = &c.primes[l * prime_layer_stride..(l + 1) * prime_layer_stride];
+            let pm = muls.map(|m| &m[l * prime_layer_stride..(l + 1) * prime_layer_stride]);
+            let ol = &c.offsets[l * n_cols..(l + 1) * n_cols];
+            let mut rolling = tok[0].wrapping_mul(ml[0]);
+            let orow = &mut out[l * n_cols..(l + 1) * n_cols];
+            for i in 1..ng {
+                rolling ^= tok[i].wrapping_mul(ml[i]);
+                let base_col = (i - 1) * n_heads;
+                if rolling >= 0 {
+                    if let Some(pm_slice) = pm {
+                        let ux = rolling as u64;
+                        for h in 0..n_heads {
+                            let col = base_col + h;
+                            let p = pl[col] as u64;
+                            orow[col] = (barrett_mod(ux, p, pm_slice[col]) as i64) + ol[col];
+                        }
+                        continue;
+                    }
+                }
+                for h in 0..n_heads {
+                    let col = base_col + h;
+                    orow[col] = rolling.rem_euclid(pl[col]) + ol[col];
+                }
+            }
+        }
+        Some(h_prev)
+    }
+
     fn grow(&mut self, end: u64) {
         let end = end as usize;
         if end <= self.cache.len() {
@@ -3204,5 +3330,42 @@ Node 1 FilePages:        7500000 kB\n";
 
         drop(tbl);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peek_single_matches_push_without_mutating() {
+        let mut c = EngramConsts {
+            n_layer: 2,
+            max_ngram: 3,
+            n_heads: 2,
+            head_dim: 64,
+            n_cols: 4,
+            vocab: 256,
+            cvocab: 128,
+            pad: 0,
+            rows: vec![1009, 1009],
+            mult: vec![131, 257, 521, 137, 263, 523],
+            primes: vec![101, 103, 107, 109, 113, 127, 131, 137],
+            prime_muls: Vec::new(),
+            offsets: vec![10, 20, 30, 40, 50, 60, 70, 80],
+            token_map: (0..256).map(|i| if i % 17 == 0 { -1 } else { i / 2 }).collect(),
+            tables: Vec::new(),
+        };
+        c.build_prime_muls().unwrap();
+        let c_arc = Arc::new(c);
+
+        let mut h = EngramHash::new(c_arc, 0);
+        let mut dummy = vec![0i64; 4 * 2 * 4];
+        h.push(&[11, 22, 33, 44], 0, &mut dummy, None);
+
+        let mut peeked = vec![0i64; 2 * 4];
+        let prev_h1 = h.peek_single(55, 4, &mut peeked).unwrap();
+        let prev_h2 = h.peek_prev_hash(4).unwrap();
+        assert_eq!(prev_h1, prev_h2);
+        assert_eq!(h.filled(), 4);
+
+        let mut pushed = vec![0i64; 2 * 2 * 4];
+        h.push(&[55, 66], 4, &mut pushed, None);
+        assert_eq!(peeked, pushed[..2 * 4]);
     }
 }

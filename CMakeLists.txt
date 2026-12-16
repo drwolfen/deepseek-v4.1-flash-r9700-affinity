@@ -1,8 +1,9 @@
 cmake_minimum_required(VERSION 3.24)
-project(affinity-engine VERSION 6.12.0 LANGUAGES CXX)
+project(affinity-engine VERSION 6.13.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 if(NOT CMAKE_BUILD_TYPE)
@@ -328,7 +329,8 @@ if(AFF_HIP)
                              src/gpu/attention_gpu.hip src/gpu/keepalive.hip
                              src/gpu/batch_kernels.hip src/gpu/attn_flash.hip
                              src/gpu/indexer_gpu.hip src/gpu/compressor_gpu.hip
-                             src/gpu/engram_gpu.hip src/gpu/aff_gpu_capi.hip)
+                             src/gpu/engram_gpu.hip src/gpu/vit_gpu.hip
+                             src/gpu/aff_gpu_capi.hip)
   set_source_files_properties(src/gpu/expert_kernel.hip src/gpu/tp_allreduce.hip
                               src/gpu/sampler_gpu.hip src/gpu/moe_plan.hip
                               src/gpu/digest.hip src/gpu/vmem.hip
@@ -336,7 +338,8 @@ if(AFF_HIP)
                               src/gpu/attention_gpu.hip src/gpu/keepalive.hip
                               src/gpu/batch_kernels.hip src/gpu/attn_flash.hip
                               src/gpu/indexer_gpu.hip src/gpu/compressor_gpu.hip
-                              src/gpu/engram_gpu.hip src/gpu/aff_gpu_capi.hip
+                              src/gpu/engram_gpu.hip src/gpu/vit_gpu.hip
+                              src/gpu/aff_gpu_capi.hip
                               PROPERTIES LANGUAGE HIP)
   target_include_directories(aff_gpu PUBLIC src)
   target_link_libraries(aff_gpu PUBLIC "${AFF_HIP_RT}" aff_format)
@@ -384,6 +387,7 @@ if(AFF_HIP)
     aff_hip_test(test_v640_kernels v640_kernels)
     aff_hip_test(test_v650_kernels v650_kernels)
     aff_hip_test(test_mxfp4_kernels mxfp4_kernels)
+    aff_hip_test(test_vit_gpu vit_gpu)
   endif()
 
   # ---- benches ----------------------------------------------------------------------------------

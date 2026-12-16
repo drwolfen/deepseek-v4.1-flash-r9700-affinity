@@ -643,6 +643,10 @@ impl Model {
             }
         }
 
+        // Stages 0..ns-1 are now queued asynchronously on D.stream. Pre-gather row 0's Engram
+        // embedding for the upcoming verify block on NUMA-1 while GPU executes DSpark + draft_head.
+        self.prepare_engram_row0(first_id, s);
+
         let want_conf = self.dspark_conf_on || draft_conf_stop_enabled();
         if want_conf && d.confidence_gpu >= 0 && self.bops.draft_head_conf.is_some() {
             sc.dspark_conf.clear();

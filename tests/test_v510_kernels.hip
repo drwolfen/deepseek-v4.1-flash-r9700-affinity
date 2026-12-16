@@ -644,7 +644,7 @@ static int check_fuse_woa_q8() {
 int main() {
   uint64_t sb = 0, tb = 0;
   const uint64_t hb = aff::idx_topk_scratch_bytes(16u, &sb, &tb);
-  if (hb != 16ull * 2048u * 4u || sb != 16ull * 16u || tb != 16ull * 1025u * 4u) return 1;
+  if (hb != 16ull * 2048u * 4u || sb != 16ull * 16u || tb != 16ull * 2049u * 4u) return 1;
   if (aff::kv_row_bytes(aff::KvDtype::FP8R, 512u, 64u) != 528ull) return 1;
   if (check_fast_div_u32()) return 1;
 

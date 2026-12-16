@@ -12,6 +12,7 @@
 #include "gpu/hip_common.h"
 #include "gpu/keepalive.h"
 #include "gpu/static_placement.h"
+#include "gpu/vit_gpu.h"
 #include "gpu/vmem.h"
 #include "quant/blockquant.h"
 #include "ui/log.h"
@@ -1332,6 +1333,73 @@ static void cpp_ui_sink_trampoline(void*, aff::ui::Level lvl, std::string_view t
 
 static void cpp_ui_teardown_trampoline() {
   if (g_rust_ui_teardown) g_rust_ui_teardown();
+}
+
+bool aff_gpu_vit_warmup(AffDenseGpu* dense, char* err, size_t err_cap) {
+  int dev_id = 0;
+  if (dense) {
+    dev_id = dense->inner.device(0);
+    if (dev_id < 0) dev_id = 0;
+  } else {
+    const std::vector<int> devs = aff::gfx12_devices();
+    if (!devs.empty()) dev_id = devs[0];
+  }
+  return vit_gpu_warmup(dev_id, err, err_cap);
+}
+
+bool aff_gpu_vit_forward_bf16(AffDenseGpu* dense, const AffVitWeights* weights,
+                              const float* pixels_f32, uint32_t width, uint32_t height,
+                              float* out_f32, uint32_t* out_ntok,
+                              char* err, size_t err_cap) {
+  if (!weights || !pixels_f32 || !out_f32 || !out_ntok) {
+    copy_cstr("vit_gpu: null argument", err, err_cap);
+    return false;
+  }
+  if (width == 0u || height == 0u || (width % 14u) != 0u || (height % 14u) != 0u) {
+    copy_cstr("vit_gpu: width and height must be positive multiples of 14", err, err_cap);
+    return false;
+  }
+  const uint32_t hp = height / 14u;
+  const uint32_t wp = width / 14u;
+  const size_t need = vit_gpu_min_scratch_bytes(hp, wp);
+  void* scratch = nullptr;
+  size_t scratch_bytes = 0u;
+  int dev_id = 0;
+  if (dense) {
+    dev_id = dense->inner.device(0);
+    if (dev_id < 0) dev_id = 0;
+    dense->inner.vit_scratch_view(&scratch, &scratch_bytes);
+    if (scratch_bytes < need) {
+      scratch = nullptr;
+      scratch_bytes = 0u;
+    }
+  } else {
+    const std::vector<int> devs = aff::gfx12_devices();
+    if (!devs.empty()) dev_id = devs[0];
+  }
+  VitGpuWeights gw{};
+  gw.patch_w = weights->patch_w;
+  gw.patch_b = weights->patch_b;
+  for (uint32_t i = 0u; i < AFF_VIT_BLOCKS; ++i) {
+    gw.blocks[i].norm1_w = weights->blocks[i].norm1_w;
+    gw.blocks[i].wqkv_w = weights->blocks[i].wqkv_w;
+    gw.blocks[i].wqkv_b = weights->blocks[i].wqkv_b;
+    gw.blocks[i].wo_w = weights->blocks[i].wo_w;
+    gw.blocks[i].wo_b = weights->blocks[i].wo_b;
+    gw.blocks[i].norm2_w = weights->blocks[i].norm2_w;
+    gw.blocks[i].mlp_w1_w = weights->blocks[i].mlp_w1_w;
+    gw.blocks[i].mlp_w2_w = weights->blocks[i].mlp_w2_w;
+  }
+  gw.post_norm_w = weights->post_norm_w;
+  gw.align_w1_w = weights->align_w1_w;
+  gw.align_w1_b = weights->align_w1_b;
+  gw.align_w2_w = weights->align_w2_w;
+  gw.align_w2_b = weights->align_w2_b;
+  gw.image_start = weights->image_start;
+  gw.image_end = weights->image_end;
+  gw.image_nl = weights->image_nl;
+  return vit_gpu_forward_bf16(dev_id, &gw, pixels_f32, width, height, out_f32, out_ntok,
+                              scratch, scratch_bytes, err, err_cap);
 }
 
 void aff_gpu_ui_set_bridge(AffUiSinkFn sink, AffUiTeardownFn teardown) {

@@ -589,6 +589,27 @@ pub(crate) fn engram_async_dec_enabled() -> bool {
     *ON.get_or_init(|| env_bool_default_on("AFF_ENGRAM_ASYNC_DEC"))
 }
 
+pub(crate) fn dspark_engram_overlap_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_DSPARK_ENGRAM_OVERLAP"))
+}
+
+#[derive(Default)]
+pub(crate) struct EngramRow0Prestage {
+    pub valid: bool,
+    pub token_id: u32,
+    pub pos0: u32,
+    pub prev_hash: u64,
+    pub use_raw: bool,
+    pub nl: usize,
+    pub nc: usize,
+    pub rstride: usize,
+    pub idim: usize,
+    pub ids: Vec<i64>,
+    pub raw: Vec<u8>,
+    pub rows: Vec<f32>,
+}
+
 pub(crate) struct PhaseTimer {
     pub on: bool,
     pub t: Instant,
@@ -709,6 +730,7 @@ pub struct Model {
     pub(crate) eng_qk: Vec<i32>,
     pub(crate) eng_slot: Vec<i32>,
     pub(crate) eng_bg: OnceLock<crate::prefill::EngramBgWorker>,
+    pub(crate) eng_row0: Arc<Mutex<EngramRow0Prestage>>,
 }
 
 // SAFETY: Immutable weight pointers reference owned `AffReader` mmaps; mutable state is protected by Mutexes.
@@ -770,7 +792,92 @@ impl Model {
             eng_qk: Vec::new(),
             eng_slot: Vec::new(),
             eng_bg: OnceLock::new(),
+            eng_row0: Arc::new(Mutex::new(EngramRow0Prestage::default())),
         }
+    }
+
+    /// Launches a background NUMA-1 gather for row 0 `(first_id, s.pos)` into `self.eng_row0`
+    /// while the GPU executes queued DSpark draft stages + head (`AFF_DSPARK_ENGRAM_OVERLAP=1`).
+    pub(crate) fn prepare_engram_row0(&self, first_id: u32, s: &SeqState) {
+        if !dspark_engram_overlap_enabled() || !self.eng_on || !s.eng_h.ready() {
+            return;
+        }
+        let (Some(eng_c), Some(eng_t)) = (self.eng_c.as_ref(), self.eng_t.as_ref()) else {
+            return;
+        };
+        let nl = eng_c.n_layer as usize;
+        let nc = eng_c.n_cols as usize;
+        let idim = (nc * (eng_c.head_dim as usize)) as usize;
+        if nl == 0 || nc == 0 || idim == 0 {
+            return;
+        }
+        let rstride = eng_t.raw_mxfp8_stride() as usize;
+        let mut use_raw = self.bops.engram_mxfp8.is_some()
+            && engram_raw_h2d_enabled()
+            && rstride > 0
+            && idim.is_multiple_of(128);
+        if use_raw {
+            for i in 0..nl {
+                let el = *self.cfg.engram_layers.get(i).unwrap_or(&0) as u32;
+                if !eng_t.has_mxfp8(i as u32)
+                    || el >= self.cfg.n_layer
+                    || self.layers[el as usize].engram_wkv.quant != AffQuant::Fp8E4M3 as u32
+                {
+                    use_raw = false;
+                    break;
+                }
+            }
+        }
+        let pos0 = s.pos;
+        let mut ids_buf = vec![0i64; nl * nc];
+        let Some(prev_hash) = s.eng_h.peek_single(first_id, pos0 as u64, &mut ids_buf) else {
+            return;
+        };
+        let eng_t_arc = Arc::clone(eng_t);
+        let slot_arc = Arc::clone(&self.eng_row0);
+        {
+            let mut slot = slot_arc.lock();
+            slot.valid = false;
+        }
+        let bg = self.eng_bg.get_or_init(crate::prefill::EngramBgWorker::new);
+        bg.launch(move |_pool| {
+            let mut raw = Vec::new();
+            let mut rows = Vec::new();
+            if use_raw {
+                raw.resize(nl * rstride, 0);
+                for si in 0..nl {
+                    eng_t_arc.gather_mxfp8_strided(
+                        &ids_buf[si * nc..(si + 1) * nc],
+                        nc,
+                        si,
+                        1,
+                        &mut raw[si * rstride..(si + 1) * rstride],
+                    );
+                }
+            } else {
+                rows.resize(nl * idim, 0.0);
+                for si in 0..nl {
+                    eng_t_arc.gather(
+                        si as u32,
+                        &ids_buf[si * nc..(si + 1) * nc],
+                        &mut rows[si * idim..(si + 1) * idim],
+                    );
+                }
+            }
+            let mut slot = slot_arc.lock();
+            slot.valid = true;
+            slot.token_id = first_id;
+            slot.pos0 = pos0;
+            slot.prev_hash = prev_hash;
+            slot.use_raw = use_raw;
+            slot.nl = nl;
+            slot.nc = nc;
+            slot.rstride = rstride;
+            slot.idim = idim;
+            slot.ids = ids_buf;
+            slot.raw = raw;
+            slot.rows = rows;
+        });
     }
 
     pub fn config(&self) -> &ModelConfig {

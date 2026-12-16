@@ -457,6 +457,35 @@ pub(crate) fn cbuf_to_string(buf: &[c_char]) -> String {
         .into_owned()
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AffVitBlockWeights {
+    pub norm1_w: *const u16,
+    pub wqkv_w: *const u16,
+    pub wqkv_b: *const u16,
+    pub wo_w: *const u16,
+    pub wo_b: *const u16,
+    pub norm2_w: *const u16,
+    pub mlp_w1_w: *const u16,
+    pub mlp_w2_w: *const u16,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct AffVitWeights {
+    pub patch_w: *const u16,
+    pub patch_b: *const u16,
+    pub blocks: [AffVitBlockWeights; 32],
+    pub post_norm_w: *const u16,
+    pub align_w1_w: *const u16,
+    pub align_w1_b: *const u16,
+    pub align_w2_w: *const u16,
+    pub align_w2_b: *const u16,
+    pub image_start: *const u16,
+    pub image_end: *const u16,
+    pub image_nl: *const u16,
+}
+
 /// Complete C ABI function-pointer table matching `src/gpu/aff_gpu_capi.h`.
 ///
 /// Using an explicit function table keeps CPU-only workspace builds and unit tests free of
@@ -847,6 +876,18 @@ pub struct GpuApi {
         unsafe extern "C" fn(usize, *mut u64, *mut u64, *mut u64, bool) -> *const c_char,
     pub route_trace_open: unsafe extern "C" fn(*const c_char, u32, u32, u32) -> bool,
     pub route_trace_resident: unsafe extern "C" fn(u32, *const u32, u32),
+    pub vit_warmup: unsafe extern "C" fn(*mut AffDenseGpu, *mut c_char, usize) -> bool,
+    pub vit_forward_bf16: unsafe extern "C" fn(
+        *mut AffDenseGpu,
+        *const AffVitWeights,
+        *const f32,
+        u32,
+        u32,
+        *mut f32,
+        *mut u32,
+        *mut c_char,
+        usize,
+    ) -> bool,
     pub ui_set_bridge: unsafe extern "C" fn(Option<AffUiSinkFn>, Option<AffUiTeardownFn>),
 }
 
@@ -1028,6 +1069,18 @@ mod linked {
         fn aff_gpu_block_site_read(idx: usize, count_out: *mut u64, ns_out: *mut u64, max_ns_out: *mut u64, reset_max: bool) -> *const c_char;
         fn aff_gpu_route_trace_open(path: *const c_char, n_layer: u32, n_expert: u32, k: u32) -> bool;
         fn aff_gpu_route_trace_resident(layer: u32, experts: *const u32, n: u32);
+        fn aff_gpu_vit_warmup(dense: *mut AffDenseGpu, err: *mut c_char, err_cap: usize) -> bool;
+        fn aff_gpu_vit_forward_bf16(
+            dense: *mut AffDenseGpu,
+            weights: *const AffVitWeights,
+            pixels_f32: *const f32,
+            width: u32,
+            height: u32,
+            out_f32: *mut f32,
+            out_ntok: *mut u32,
+            err: *mut c_char,
+            err_cap: usize,
+        ) -> bool;
         fn aff_gpu_ui_set_bridge(sink: Option<AffUiSinkFn>, teardown: Option<AffUiTeardownFn>);
     }
 
@@ -1188,6 +1241,8 @@ mod linked {
         block_site_read: aff_gpu_block_site_read,
         route_trace_open: aff_gpu_route_trace_open,
         route_trace_resident: aff_gpu_route_trace_resident,
+        vit_warmup: aff_gpu_vit_warmup,
+        vit_forward_bf16: aff_gpu_vit_forward_bf16,
         ui_set_bridge: aff_gpu_ui_set_bridge,
     };
 }

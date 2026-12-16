@@ -41,10 +41,93 @@ pub use sys::{
     AffHostPoolView, AffKvDtype, AffKvPart, AffPlacement, AffPlacementBatchPtrs,
     AffPlacementEngineConfig, AffPlacementEngineStats, AffPlacementStats, AffPlacementStrategy,
     AffReaderView, AffRouteDev, AffUiSinkFn, AffUiTeardownFn, AffVirtualSpan,
-    AffVramElasticDeviceStatus, AffVramElasticStatus, AffVramLoanRange, AffVramSample, GpuApi,
-    AFF_GPU_MAX_DEVICES,
+    AffVitBlockWeights, AffVitWeights, AffVramElasticDeviceStatus, AffVramElasticStatus,
+    AffVramLoanRange, AffVramSample, GpuApi, AFF_GPU_MAX_DEVICES,
 };
 pub use vspan::VirtualSpanHandle;
+
+/// Eagerly initialize GPU ViT staging streams/events and pinned host slots (0 permanent VRAM).
+pub fn vit_warmup(dense: Option<&mut DenseGpuHandle>) -> Result<(), GpuError> {
+    let api = global_api().ok_or(GpuError::NotLinked)?;
+    let mut err = [0 as std::ffi::c_char; 512];
+    let dense_ptr = dense.map_or(std::ptr::null_mut(), |d| d.as_mut_ptr());
+    let ok = unsafe { (api.vit_warmup)(dense_ptr, err.as_mut_ptr(), err.len()) };
+    if ok {
+        Ok(())
+    } else {
+        Err(GpuError::Api(sys::cbuf_to_string(&err)))
+    }
+}
+
+/// Execute 32-layer BF16 ViT + 3x3 unshuffle + aligner forward on GPU via `aff_gpu_vit_forward_bf16`.
+pub fn vit_forward_bf16(
+    dense: Option<&mut DenseGpuHandle>,
+    weights: &AffVitWeights,
+    pixels_f32: &[f32],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<f32>, u32), GpuError> {
+    let api = global_api().ok_or(GpuError::NotLinked)?;
+    vit_forward_bf16_with(api, dense, weights, pixels_f32, width, height)
+}
+
+/// Same as [`vit_forward_bf16`] using an explicit [`GpuApi`] table (e.g. unit-test mocks).
+pub fn vit_forward_bf16_with(
+    api: &'static GpuApi,
+    dense: Option<&mut DenseGpuHandle>,
+    weights: &AffVitWeights,
+    pixels_f32: &[f32],
+    width: u32,
+    height: u32,
+) -> Result<(Vec<f32>, u32), GpuError> {
+    const LLM_DIM: usize = 5120;
+    if width == 0 || height == 0 || (width % 14) != 0 || (height % 14) != 0 {
+        return Err(GpuError::InvalidArg(format!(
+            "width ({width}) and height ({height}) must be positive multiples of 14"
+        )));
+    }
+    let hp = height / 14;
+    let wp = width / 14;
+    let expected_pixels = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|v| v.checked_mul(3))
+        .ok_or_else(|| GpuError::InvalidArg("image dimensions overflow".into()))?;
+    if pixels_f32.len() != expected_pixels {
+        return Err(GpuError::InvalidArg(format!(
+            "pixels_f32 length {} != expected {expected_pixels}",
+            pixels_f32.len()
+        )));
+    }
+    let hd = hp.div_ceil(3);
+    let wd = wp.div_ceil(3);
+    let total_tokens = (1 + hd * (wd + 1) + 1) as usize;
+    let mut out = vec![0.0f32; total_tokens * LLM_DIM];
+    let mut out_ntok = 0u32;
+    let mut err = [0 as std::ffi::c_char; 512];
+    let dense_ptr = dense.map_or(std::ptr::null_mut(), |d| d.as_mut_ptr());
+    let ok = unsafe {
+        (api.vit_forward_bf16)(
+            dense_ptr,
+            weights as *const AffVitWeights,
+            pixels_f32.as_ptr(),
+            width,
+            height,
+            out.as_mut_ptr(),
+            &mut out_ntok,
+            err.as_mut_ptr(),
+            err.len(),
+        )
+    };
+    if !ok {
+        return Err(GpuError::Api(sys::cbuf_to_string(&err)));
+    }
+    if out_ntok as usize != total_tokens {
+        return Err(GpuError::Api(format!(
+            "vit_forward_bf16 token count mismatch: got {out_ntok}, expected {total_tokens}"
+        )));
+    }
+    Ok((out, out_ntok))
+}
 
 #[cfg(test)]
 mod tests {
@@ -273,6 +356,43 @@ mod tests {
     unsafe extern "C" fn m_site_r(_: usize, _: *mut u64, _: *mut u64, _: *mut u64, _: bool) -> *const c_char { ptr::null() }
     unsafe extern "C" fn m_rt_open(_: *const c_char, _: u32, _: u32, _: u32) -> bool { true }
     unsafe extern "C" fn m_rt_res(_: u32, _: *const u32, _: u32) {}
+    unsafe extern "C" fn m_vit_warmup(_: *mut AffDenseGpu, _: *mut c_char, _: usize) -> bool { true }
+    unsafe extern "C" fn m_vit_forward(
+        dense: *mut AffDenseGpu,
+        _w: *const AffVitWeights,
+        _px: *const f32,
+        w: u32,
+        h: u32,
+        out: *mut f32,
+        out_ntok: *mut u32,
+        err: *mut c_char,
+        err_cap: usize,
+    ) -> bool {
+        if w == 0 || h == 0 || (w % 14) != 0 || (h % 14) != 0 {
+            let msg = b"invalid dims\0";
+            let n = msg.len().min(err_cap);
+            for i in 0..n {
+                *err.add(i) = msg[i] as c_char;
+            }
+            return false;
+        }
+        if !dense.is_null() && *(dense as *const u64) == 0xDEAD_BEEFu64 {
+            let msg = b"mock gpu vit error\0";
+            let n = msg.len().min(err_cap);
+            for i in 0..n {
+                *err.add(i) = msg[i] as c_char;
+            }
+            return false;
+        }
+        let hd = (h / 14).div_ceil(3);
+        let wd = (w / 14).div_ceil(3);
+        let ntok = 1 + hd * (wd + 1) + 1;
+        *out_ntok = ntok;
+        if !out.is_null() {
+            *out = 1.25;
+        }
+        true
+    }
     unsafe extern "C" fn m_ui_b(_: Option<AffUiSinkFn>, _: Option<AffUiTeardownFn>) {}
 
     static MOCK_API: GpuApi = GpuApi {
@@ -428,6 +548,8 @@ mod tests {
         block_site_read: m_site_r,
         route_trace_open: m_rt_open,
         route_trace_resident: m_rt_res,
+        vit_warmup: m_vit_warmup,
+        vit_forward_bf16: m_vit_forward,
         ui_set_bridge: m_ui_b,
     };
 
@@ -491,5 +613,59 @@ mod tests {
         assert_eq!(device::free_vram_checked_with(&MOCK_API, 0).unwrap(), (24 << 30, 32 << 30));
         assert_eq!(device::pci_bus_id_with(&MOCK_API, 0).unwrap(), "0000:03:00.0");
         assert_eq!(device::vram_sample_with(&MOCK_API).len(), 1);
+    }
+
+    #[test]
+    fn vit_forward_bf16_validates_sizes_and_propagates_errors() {
+        let blk = AffVitBlockWeights {
+            norm1_w: ptr::null(),
+            wqkv_w: ptr::null(),
+            wqkv_b: ptr::null(),
+            wo_w: ptr::null(),
+            wo_b: ptr::null(),
+            norm2_w: ptr::null(),
+            mlp_w1_w: ptr::null(),
+            mlp_w2_w: ptr::null(),
+        };
+        let w = AffVitWeights {
+            patch_w: ptr::null(),
+            patch_b: ptr::null(),
+            blocks: [blk; 32],
+            post_norm_w: ptr::null(),
+            align_w1_w: ptr::null(),
+            align_w1_b: ptr::null(),
+            align_w2_w: ptr::null(),
+            align_w2_b: ptr::null(),
+            image_start: ptr::null(),
+            image_end: ptr::null(),
+            image_nl: ptr::null(),
+        };
+        let px = vec![0.0f32; 84 * 84 * 3];
+        let (out, ntok) = vit_forward_bf16_with(&MOCK_API, None, &w, &px, 84, 84).unwrap();
+        assert_eq!(ntok, 1 + 2 * (2 + 1) + 1);
+        assert_eq!(out.len(), (ntok as usize) * 5120);
+        assert_eq!(out[0], 1.25);
+
+        // Non-divisible-by-3 patch grids (e.g. 560x518 -> 40x37 -> hd=13, wd=14 -> 197 tokens).
+        let px_560 = vec![0.0f32; 560 * 518 * 3];
+        let (out_560, ntok_560) =
+            vit_forward_bf16_with(&MOCK_API, None, &w, &px_560, 560, 518).unwrap();
+        assert_eq!(ntok_560, 1 + 13 * (14 + 1) + 1);
+        assert_eq!(out_560.len(), 197 * 5120);
+
+        let px_112 = vec![0.0f32; 112 * 98 * 3];
+        let (_, ntok_112) =
+            vit_forward_bf16_with(&MOCK_API, None, &w, &px_112, 112, 98).unwrap();
+        assert_eq!(ntok_112, 1 + 3 * (3 + 1) + 1);
+
+        assert!(vit_forward_bf16_with(&MOCK_API, None, &w, &px[..10], 84, 84).is_err());
+        assert!(vit_forward_bf16_with(&MOCK_API, None, &w, &px, 85, 84).is_err());
+
+        let mut dg = DenseGpuHandle::new_with_api(&MOCK_API).unwrap();
+        unsafe {
+            *(dg.as_mut_ptr() as *mut u64) = 0xDEAD_BEEFu64;
+        }
+        let err = vit_forward_bf16_with(&MOCK_API, Some(&mut dg), &w, &px, 84, 84).unwrap_err();
+        assert!(err.to_string().contains("mock gpu vit error"));
     }
 }

@@ -494,6 +494,37 @@ const char* aff_gpu_block_site_read(size_t idx, uint64_t* count_out, uint64_t* n
 bool aff_gpu_route_trace_open(const char* path, uint32_t n_layer, uint32_t n_expert, uint32_t k);
 void aff_gpu_route_trace_resident(uint32_t layer, const uint32_t* experts, uint32_t n);
 
+typedef struct AffVitBlockWeights {
+  const uint16_t* norm1_w;
+  const uint16_t* wqkv_w;
+  const uint16_t* wqkv_b;
+  const uint16_t* wo_w;
+  const uint16_t* wo_b;
+  const uint16_t* norm2_w;
+  const uint16_t* mlp_w1_w;
+  const uint16_t* mlp_w2_w;
+} AffVitBlockWeights;
+
+typedef struct AffVitWeights {
+  const uint16_t*     patch_w;
+  const uint16_t*     patch_b;
+  AffVitBlockWeights  blocks[32];
+  const uint16_t*     post_norm_w;
+  const uint16_t*     align_w1_w;
+  const uint16_t*     align_w1_b;
+  const uint16_t*     align_w2_w;
+  const uint16_t*     align_w2_b;
+  const uint16_t*     image_start;
+  const uint16_t*     image_end;
+  const uint16_t*     image_nl;
+} AffVitWeights;
+
+bool aff_gpu_vit_warmup(AffDenseGpu* dense, char* err, size_t err_cap);
+bool aff_gpu_vit_forward_bf16(AffDenseGpu* dense, const AffVitWeights* weights,
+                              const float* pixels_f32, uint32_t width, uint32_t height,
+                              float* out_f32, uint32_t* out_ntok,
+                              char* err, size_t err_cap);
+
 typedef void (*AffUiSinkFn)(uint8_t level, const char* data, size_t len);
 typedef void (*AffUiTeardownFn)(void);
 void aff_gpu_ui_set_bridge(AffUiSinkFn sink, AffUiTeardownFn teardown);

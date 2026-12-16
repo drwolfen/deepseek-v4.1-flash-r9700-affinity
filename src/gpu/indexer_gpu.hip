@@ -35,6 +35,13 @@ inline bool idx_topk_v2_enabled() {
   }());
 }
 
+inline bool idx_topk_v3_enabled() {
+  return AFF_CACHED_ENV_BOOL(idx_topk_v3, []() {
+    const char* s = std::getenv("AFF_IDX_TOPK_V3");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
+}
+
 inline bool idx_score_nt_store_enabled() {
   return AFF_CACHED_ENV_BOOL(idx_score_nt_store, []() {
     const char* s = std::getenv("AFF_IDX_SCORE_NT_STORE");
@@ -615,7 +622,92 @@ __device__ __forceinline__ void hist_add(uint32_t* h, uint32_t bin, bool active)
 //
 // `b` comes back as that bucket and `acc` as the count strictly above it.
 constexpr uint32_t kTieCap = 1024;
+constexpr uint32_t kTieStride = 1u + 2u * kTieCap;
+constexpr uint32_t kV3TopkMax = 512u;
 constexpr uint32_t kTopkWaves = kTopkThr / 32u;
+
+// Wave32-coalesced append helpers: one atomicAdd per active wave instead of per lane.
+__device__ __forceinline__ void wave_append_u32(bool active, uint32_t val, uint32_t* cnt,
+                                                uint32_t* dst, uint32_t cap) {
+  const uint32_t bm = (uint32_t)__ballot(active);
+  if (!bm) return;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t first = (uint32_t)__ffs(bm) - 1u;
+  const uint32_t mask_lt = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+  const uint32_t wr = (uint32_t)__popc(bm & mask_lt);
+  uint32_t wb = 0u;
+  if (lane == first) wb = atomicAdd(cnt, (uint32_t)__popc(bm));
+  wb = (uint32_t)__builtin_amdgcn_readlane((int)wb, (int)first);
+  const uint32_t p = wb + wr;
+  if (active && p < cap) dst[p] = val;
+}
+
+__device__ __forceinline__ void wave_append_kv(bool active, uint32_t key, uint32_t id,
+                                               uint32_t* cnt, uint32_t* keys_dst,
+                                               uint32_t* ids_dst, uint32_t cap) {
+  const uint32_t bm = (uint32_t)__ballot(active);
+  if (!bm) return;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t first = (uint32_t)__ffs(bm) - 1u;
+  const uint32_t mask_lt = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+  const uint32_t wr = (uint32_t)__popc(bm & mask_lt);
+  uint32_t wb = 0u;
+  if (lane == first) wb = atomicAdd(cnt, (uint32_t)__popc(bm));
+  wb = (uint32_t)__builtin_amdgcn_readlane((int)wb, (int)first);
+  const uint32_t p = wb + wr;
+  if (active && p < cap) {
+    keys_dst[p] = key;
+    ids_dst[p] = id;
+  }
+}
+
+__device__ __forceinline__ void wave_append_kv_interleaved(bool active, uint32_t key, uint32_t id,
+                                                           uint32_t* g_t, uint32_t cap) {
+  const uint32_t bm = (uint32_t)__ballot(active);
+  if (!bm) return;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t first = (uint32_t)__ffs(bm) - 1u;
+  const uint32_t mask_lt = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+  const uint32_t wr = (uint32_t)__popc(bm & mask_lt);
+  uint32_t wb = 0u;
+  if (lane == first) wb = atomicAdd(&g_t[0], (uint32_t)__popc(bm));
+  wb = (uint32_t)__builtin_amdgcn_readlane((int)wb, (int)first);
+  const uint32_t p = wb + wr;
+  if (active && p < cap) {
+    g_t[1u + 2u * p + 0u] = key;
+    g_t[1u + 2u * p + 1u] = id;
+  }
+}
+
+// Block-wide Wave32 bitonic sort in LDS for up to kV3TopkMax (512) uint32_t indices ascending.
+// Must be entered by all kTopkThr (1024) threads in the workgroup.
+__device__ __forceinline__ void lds_bitonic_sort_u32(uint32_t* arr, uint32_t n, uint32_t tid) {
+  if (n <= 1u) return;
+  uint32_t P = 1u;
+  while (P < n) P <<= 1u;
+  uint32_t val = (tid < n) ? arr[tid] : UINT32_MAX;
+  for (uint32_t size = 2u; size <= P; size <<= 1u) {
+    const bool dir_asc = ((tid & size) == 0u);
+    for (uint32_t stride = size >> 1u; stride > 0u; stride >>= 1u) {
+      if (stride < 32u) {
+        const uint32_t partner = wave32_shuffle_xor(val, stride);
+        const bool keep_min = dir_asc ^ ((tid & stride) != 0u);
+        val = keep_min ? min(val, partner) : max(val, partner);
+      } else {
+        if (tid < P) arr[tid] = val;
+        lds_barrier();
+        if (tid < P) {
+          const uint32_t partner = arr[tid ^ stride];
+          const bool keep_min = dir_asc ^ ((tid & stride) != 0u);
+          val = keep_min ? min(val, partner) : max(val, partner);
+        }
+        lds_barrier();
+      }
+    }
+  }
+  if (tid < n) arr[tid] = val;
+  lds_barrier();
+}
 
 // `b` comes back as that bucket and `acc` as the count strictly above it.
 // Wave32 reverse inclusive scan + 8-wave suffix scan + ballot match (4 barriers vs 19).
@@ -1025,7 +1117,7 @@ __device__ __forceinline__ void tie_admit_cand(const uint32_t* tie, uint32_t nt,
   }
 }
 
-template <bool V2>
+template <bool V2, bool V3 = false>
 __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
     const float* __restrict__ scores, uint8_t* __restrict__ mask,
     const uint32_t* __restrict__ nkeys, uint32_t stride, uint32_t max_keys, uint32_t mstride,
@@ -1033,8 +1125,17 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
     uint32_t adm_stride, uint16_t* __restrict__ cand_ids_out, uint32_t* __restrict__ cand_n_out,
     uint32_t cand_stride) {
   constexpr uint32_t HCAP = V2 ? 2048u : 256u;
-  __shared__ uint32_t s_hist[HCAP];
-  __shared__ uint32_t s_tie[kTieCap];
+  __shared__ union {
+    uint32_t hist[HCAP];
+    struct {
+      uint32_t keys[V3 ? kTieCap : 1u];
+      uint32_t ids[V3 ? kTieCap : 1u];
+    } eq;
+  } s_u;
+  __shared__ union {
+    uint32_t tie[kTieCap];
+    uint32_t gt_idx[V3 ? kV3TopkMax : 1u];
+  } s_tie_u;
   __shared__ uint32_t s_wc[2u * kTopkWaves];
   __shared__ uint32_t s_prefix, s_need, s_gt, s_b, s_any, s_nt, s_base, s_tie_end;
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
@@ -1094,7 +1195,8 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
   if (tid == 0) { s_prefix = 0; s_need = k; s_gt = 0; }
   lds_barrier();
 
-  // Narrow the key eight bits at a time (or 11-11-10 in V2). Vectorized 16-byte uint4 loads when 16B aligned.
+  // Narrow the key eight bits at a time (or 11-11-10 in V2, or 11-bit + in-LDS boundary bin in V3).
+  // Vectorized 16-byte uint4 loads when 16B aligned.
   const bool sc_aligned16 = (reinterpret_cast<uintptr_t>(sc) & 15u) == 0u;
   const uint32_t T8 = sc_aligned16 ? (n_keys >> 3) : 0u;
   constexpr int n_passes = V2 ? 3 : 4;
@@ -1105,7 +1207,7 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
     const uint32_t msk =
         V2 ? (pass == 0 ? 0u : (pass == 1 ? 0xFFE00000u : 0xFFFFFC00u))
            : (pass == 0 ? 0u : (0xFFFFFFFFu << (sh + 8)));
-    for (uint32_t bi = tid; bi < nbins; bi += kTopkThr) s_hist[bi] = 0u;
+    for (uint32_t bi = tid; bi < nbins; bi += kTopkThr) s_u.hist[bi] = 0u;
     lds_barrier();
     const uint32_t pre = s_prefix;
     for (uint32_t i = tid; i < T8; i += kTopkThr) {
@@ -1118,20 +1220,20 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const uint32_t key = ks[j];
-        hist_add(s_hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
+        hist_add(s_u.hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
       }
     }
     for (uint32_t i = T8 * 8u + tid; i < n_keys; i += kTopkThr) {
       const uint32_t key = mono(sc[i]);
-      hist_add(s_hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
+      hist_add(s_u.hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
     }
     lds_barrier();
     uint32_t b = 0, acc = 0;
     if constexpr (V2) {
-      if (pass < 2) hist_scan_v2<2048u>(s_hist, &s_b, &s_any, s_need, tid, &b, &acc);
-      else          hist_scan_v2<1024u>(s_hist, &s_b, &s_any, s_need, tid, &b, &acc);
+      if (pass < 2) hist_scan_v2<2048u>(s_u.hist, &s_b, &s_any, s_need, tid, &b, &acc);
+      else          hist_scan_v2<1024u>(s_u.hist, &s_b, &s_any, s_need, tid, &b, &acc);
     } else {
-      hist_scan(s_hist, &s_b, &s_any, s_need, tid, &b, &acc);
+      hist_scan(s_u.hist, &s_b, &s_any, s_need, tid, &b, &acc);
     }
     if (pass == 0 && !s_any) {
       // Fewer than k finite entries: take all finite entries
@@ -1140,6 +1242,105 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
         s_need = 0;
       }
       break;
+    }
+    if constexpr (V3) {
+      if (pass == 0) {
+        const uint32_t eq_cnt = s_u.hist[b] - acc;
+        if (eq_cnt <= kTieCap && (k <= kV3TopkMax || row != nullptr)) {
+          const uint32_t need_in_bin = k - acc;
+          const bool collect_gt = (k <= kV3TopkMax) && (adm != nullptr || cand_ids_out != nullptr);
+          lds_barrier();
+          if (tid == 0u) { s_nt = 0u; s_base = 0u; }
+          lds_barrier();
+          for (uint32_t i = tid; i < T8; i += kTopkThr) {
+            const uint4 v0 = ((const uint4*)sc)[2 * i + 0];
+            const uint4 v1 = ((const uint4*)sc)[2 * i + 1];
+            const uint32_t ks[8] = {
+              mono_u(v0.x), mono_u(v0.y), mono_u(v0.z), mono_u(v0.w),
+              mono_u(v1.x), mono_u(v1.y), mono_u(v1.z), mono_u(v1.w)
+            };
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const uint32_t idx = i * 8u + (uint32_t)j;
+              const uint32_t key = ks[j];
+              const bool finite = (key > KEY_NEG_INF);
+              const uint32_t bin = key >> 21;
+              const bool is_gt = finite && (bin > b);
+              const bool is_eq = finite && (bin == b);
+              if (row) row[idx] = is_gt ? 1u : 0u;
+              if (collect_gt) {
+                wave_append_u32(is_gt, idx, &s_base, s_tie_u.gt_idx, kV3TopkMax);
+              }
+              wave_append_kv(is_eq, key, idx, &s_nt, s_u.eq.keys, s_u.eq.ids, kTieCap);
+            }
+          }
+          for (uint32_t i = T8 * 8u + tid; i < n_keys; i += kTopkThr) {
+            const uint32_t key = mono(sc[i]);
+            const bool finite = (key > KEY_NEG_INF);
+            const uint32_t bin = key >> 21;
+            const bool is_gt = finite && (bin > b);
+            const bool is_eq = finite && (bin == b);
+            if (row) row[i] = is_gt ? 1u : 0u;
+            if (collect_gt) {
+              wave_append_u32(is_gt, i, &s_base, s_tie_u.gt_idx, kV3TopkMax);
+            }
+            wave_append_kv(is_eq, key, i, &s_nt, s_u.eq.keys, s_u.eq.ids, kTieCap);
+          }
+          lds_barrier();
+          if (need_in_bin == eq_cnt) {
+            if (tid < eq_cnt) {
+              const uint32_t ia = s_u.eq.ids[tid];
+              if (row) row[ia] = 1u;
+              if (collect_gt && acc + tid < kV3TopkMax) s_tie_u.gt_idx[acc + tid] = ia;
+            }
+          } else if (tid < eq_cnt) {
+            const uint32_t ka = s_u.eq.keys[tid];
+            const uint32_t ia = s_u.eq.ids[tid];
+            uint32_t rank = 0u;
+#pragma unroll 4
+            for (uint32_t b_i = 0u; b_i < eq_cnt; ++b_i) {
+              const uint32_t kb = s_u.eq.keys[b_i];
+              const uint32_t ib = s_u.eq.ids[b_i];
+              if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+            }
+            if (rank < need_in_bin) {
+              if (row) row[ia] = 1u;
+              if (collect_gt && acc + rank < kV3TopkMax) s_tie_u.gt_idx[acc + rank] = ia;
+            }
+          }
+          if (k <= kV3TopkMax) {
+            if (adm || cand_ids_out) {
+              lds_barrier();
+              lds_bitonic_sort_u32(s_tie_u.gt_idx, k, tid);
+              if (adm) {
+                if (tid < k) adm[(size_t)t * adm_stride + tid] = s_tie_u.gt_idx[tid];
+                if (tid == 0u) admn[t] = k;
+              }
+              if (cand_ids_out) {
+                if (tid < k) {
+                  cand_ids_out[(size_t)t * cand_stride + tid] =
+                      static_cast<uint16_t>(s_tie_u.gt_idx[tid]);
+                }
+                if (tid == 0u) cand_n_out[t] = k;
+              }
+            }
+          } else if (row && (adm || cand_ids_out)) {
+            __syncthreads();
+            if (adm) {
+              compact_row_t<uint32_t>(row, n_keys, tid, adm + (size_t)t * adm_stride, adm_stride,
+                                      s_wc, &s_base);
+              if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+            }
+            if (cand_ids_out) {
+              if (adm) lds_barrier();
+              compact_row_t<uint16_t>(row, n_keys, tid, cand_ids_out + (size_t)t * cand_stride,
+                                      cand_stride, s_wc, &s_base);
+              if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
+            }
+          }
+          return;
+        }
+      }
     }
     if (tid == 0) {
       s_gt += acc;                               // strictly above the bucket we descended into
@@ -1170,7 +1371,7 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
       }
       if (key == T && key > KEY_NEG_INF) {
         const uint32_t p = atomicAdd(&s_nt, 1u);
-        if (p < kTieCap) s_tie[p] = idx;
+        if (p < kTieCap) s_tie_u.tie[p] = idx;
       }
     }
   }
@@ -1182,12 +1383,12 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
     }
     if (key == T && key > KEY_NEG_INF) {
       const uint32_t p = atomicAdd(&s_nt, 1u);
-      if (p < kTieCap) s_tie[p] = i;
+      if (p < kTieCap) s_tie_u.tie[p] = i;
     }
   }
   __syncthreads();
   if (row) {
-    tie_admit(s_tie, s_nt, need, tid, sc, row, n_keys, T);
+    tie_admit(s_tie_u.tie, s_nt, need, tid, sc, row, n_keys, T);
     if (adm || cand_ids_out) __syncthreads();           // the mask is only final after the ties
     if (adm) {
       compact_row_t<uint32_t>(row, n_keys, tid, adm + (size_t)t * adm_stride, adm_stride, s_wc,
@@ -1201,7 +1402,7 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mask_kernel(
       if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
     }
   } else if (adm || cand_ids_out) {
-    tie_cutoff_excl(s_tie, s_nt, need, tid, sc, n_keys, T, &s_tie_end);
+    tie_cutoff_excl(s_tie_u.tie, s_nt, need, tid, sc, n_keys, T, &s_tie_end);
     lds_barrier();
     if (adm) {
       compact_admitted_t<uint32_t>(sc, n_keys, T, s_tie_end, tid, adm + (size_t)t * adm_stride,
@@ -1244,11 +1445,11 @@ uint32_t topk_blocks() {
   return cached[d] ? cached[d] : 32u;
 }
 
-// state[t]: prefix, need, gt, arrivals.
+// state[t]: prefix, need, gt/v3_thr, arrivals.
 __global__ __launch_bounds__(kTopkThr) void idx_topk_hist_kernel(
     const float* __restrict__ scores, const uint32_t* __restrict__ nkeys, uint32_t stride,
     uint32_t max_keys, uint32_t k, int sh, uint32_t nbins, uint32_t msk, uint32_t* __restrict__ hist,
-    uint32_t* __restrict__ state) {
+    uint32_t* __restrict__ state, bool allow_v3) {
   __shared__ uint32_t s_h[kTopkHist];
   __shared__ uint32_t s_last, s_b, s_any;
   const uint32_t t = blockIdx.y, tid = threadIdx.x;
@@ -1261,7 +1462,9 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_hist_kernel(
   // Fewer keys than the budget admits all of them and never consults the threshold, so no pass runs
   // and nothing here may touch the counter — it has to come out of this call as it went in.
   if (n_keys <= k) return;
-  if (!is_first && g_s[0] == KEY_NEG_INF && g_s[1] == 0u) return;
+  if (!is_first && ((g_s[0] == KEY_NEG_INF && g_s[1] == 0u) || (g_s[2] & 0x80000000u) != 0u)) {
+    return;
+  }
 
   const uint32_t bmsk = nbins - 1u;
   for (uint32_t bi = tid; bi < nbins; bi += kTopkThr) s_h[bi] = 0u;
@@ -1318,9 +1521,16 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_hist_kernel(
       g_s[1] = 0u;
       g_s[2] = 0u;
     } else {
-      g_s[0] = pre | (b << sh);
-      g_s[1] = need - acc;
-      g_s[2] = (is_first ? 0u : g_s[2]) + acc;        // strictly above the bucket descended into
+      const uint32_t eq_cnt = (is_first && allow_v3) ? (s_h[b] - acc) : 0u;
+      if (is_first && allow_v3 && k <= kV3TopkMax && eq_cnt <= kTieCap) {
+        g_s[0] = acc;
+        g_s[1] = need - acc;
+        g_s[2] = b | 0x80000000u;
+      } else {
+        g_s[0] = pre | (b << sh);
+        g_s[1] = need - acc;
+        g_s[2] = ((is_first ? 0u : g_s[2]) + acc) & 0x7FFFFFFFu;
+      }
     }
     g_s[3] = 0;
   }
@@ -1352,8 +1562,20 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mark_kernel(
     }
     return;
   }
+  const uint32_t st2 = state[(size_t)t * 4u + 2u];
+  uint32_t* g_t = tie + (size_t)t * kTieStride;
+  if (st2 & 0x80000000u) {
+    const uint32_t thr_bin = st2 & 0x7FFu;
+    for (uint32_t i = g0; i < n_keys; i += str) {
+      const uint32_t key = mono(sc[i]);
+      const bool finite = (key > KEY_NEG_INF);
+      const uint32_t bin = key >> 21;
+      if (row) row[i] = (finite && bin > thr_bin) ? 1u : 0u;
+      wave_append_kv_interleaved(finite && bin == thr_bin, key, i, g_t, kTieCap);
+    }
+    return;
+  }
   const uint32_t T = state[(size_t)t * 4u];
-  uint32_t* g_t = tie + (size_t)t * (kTieCap + 1u);
   for (uint32_t i = g0; i < n_keys; i += str) {
     const uint32_t key = mono(sc[i]);
     if (row) row[i] = (key > T && key > KEY_NEG_INF) ? 1u : 0u;
@@ -1372,9 +1594,15 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_tie_kernel(
     uint32_t k, const uint32_t* __restrict__ state, uint32_t* __restrict__ tie,
     uint32_t* __restrict__ adm, uint32_t* __restrict__ admn, uint32_t adm_stride,
     uint16_t* __restrict__ cand_ids_out, uint32_t* __restrict__ cand_n_out, uint32_t cand_stride) {
-  __shared__ uint32_t s_tie[kTieCap];
+  __shared__ union {
+    uint32_t tie[kTieCap];
+    struct {
+      uint32_t keys[kTieCap];
+      uint32_t ids[kTieCap];
+    } eq;
+  } s_u;
   __shared__ uint32_t s_wc[2u * kTopkWaves];
-  __shared__ uint32_t s_base, s_tie_end;
+  __shared__ uint32_t s_base, s_tie_end, s_T;
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
   const float* sc = scores + (size_t)t * stride;
   uint8_t* row = mask ? (mask + (size_t)t * mstride) : nullptr;
@@ -1405,16 +1633,71 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_tie_kernel(
     }
     return;
   }
-  uint32_t* g_t = tie + (size_t)t * (kTieCap + 1u);
+  uint32_t* g_t = tie + (size_t)t * kTieStride;
   const uint32_t nt = g_t[0];
   const uint32_t nc = nt < kTieCap ? nt : kTieCap;
-  for (uint32_t i = tid; i < nc; i += kTopkThr) s_tie[i] = g_t[1u + i];
+  const uint32_t need = state[(size_t)t * 4u + 1u];
+  const uint32_t st2 = state[(size_t)t * 4u + 2u];
+  if (st2 & 0x80000000u) {
+    for (uint32_t i = tid; i < nc; i += kTopkThr) {
+      s_u.eq.keys[i] = g_t[1u + 2u * i + 0u];
+      s_u.eq.ids[i] = g_t[1u + 2u * i + 1u];
+    }
+    if (tid == 0u) { s_T = 0u; s_tie_end = 0u; }
+    lds_barrier();
+    if (tid == 0u) g_t[0] = 0u;
+    if (tid < nc) {
+      const uint32_t ka = s_u.eq.keys[tid];
+      const uint32_t ia = s_u.eq.ids[tid];
+      uint32_t rank = 0u;
+#pragma unroll 4
+      for (uint32_t b_i = 0u; b_i < nc; ++b_i) {
+        const uint32_t kb = s_u.eq.keys[b_i];
+        const uint32_t ib = s_u.eq.ids[b_i];
+        if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+      }
+      if (row && rank < need) row[ia] = 1u;
+      if (rank + 1u == need) {
+        s_T = ka;
+        s_tie_end = (ia < UINT32_MAX) ? (ia + 1u) : UINT32_MAX;
+      }
+    }
+    if (row) {
+      if (adm || cand_ids_out) __syncthreads();
+      if (adm) {
+        compact_row_t<uint32_t>(row, n_keys, tid, adm + (size_t)t * adm_stride, adm_stride, s_wc,
+                                &s_base);
+        if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+      }
+      if (cand_ids_out) {
+        if (adm) lds_barrier();
+        compact_row_t<uint16_t>(row, n_keys, tid, cand_ids_out + (size_t)t * cand_stride,
+                                cand_stride, s_wc, &s_base);
+        if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
+      }
+    } else if (adm || cand_ids_out) {
+      lds_barrier();
+      if (adm) {
+        compact_admitted_t<uint32_t>(sc, n_keys, s_T, s_tie_end, tid, adm + (size_t)t * adm_stride,
+                                     adm_stride, s_wc, &s_base);
+        if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+      }
+      if (cand_ids_out) {
+        if (adm) lds_barrier();
+        compact_admitted_t<uint16_t>(sc, n_keys, s_T, s_tie_end, tid,
+                                     cand_ids_out + (size_t)t * cand_stride, cand_stride, s_wc,
+                                     &s_base);
+        if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
+      }
+    }
+    return;
+  }
+  for (uint32_t i = tid; i < nc; i += kTopkThr) s_u.tie[i] = g_t[1u + i];
   lds_barrier();
   const uint32_t T = state[(size_t)t * 4u];
-  const uint32_t need = state[(size_t)t * 4u + 1u];
   if (row) {
-    tie_admit(s_tie, nt, need, tid, sc, row, n_keys, T);
-    if (adm || cand_ids_out) __syncthreads();  // cross-wave global store visibility from tie_admit
+    tie_admit(s_u.tie, nt, need, tid, sc, row, n_keys, T);
+    if (adm || cand_ids_out) __syncthreads();           // the mask is only final after the ties
     if (tid == 0) g_t[0] = 0;                  // back to empty for the next call
     if (adm) {
       compact_row_t<uint32_t>(row, n_keys, tid, adm + (size_t)t * adm_stride, adm_stride, s_wc,
@@ -1428,7 +1711,7 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_tie_kernel(
       if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
     }
   } else {
-    if (adm || cand_ids_out) tie_cutoff_excl(s_tie, nt, need, tid, sc, n_keys, T, &s_tie_end);
+    if (adm || cand_ids_out) tie_cutoff_excl(s_u.tie, nt, need, tid, sc, n_keys, T, &s_tie_end);
     lds_barrier();
     if (tid == 0) g_t[0] = 0;                          // back to empty for the next call
     if (adm) {
@@ -1882,7 +2165,7 @@ __global__ __launch_bounds__(kTopkThr) void idx_clear_mask_kernel(
   clear_mask_row(row, 0u, mlen, threadIdx.x);
 }
 
-template <uint32_t FixedBlock, bool V2>
+template <uint32_t FixedBlock, bool V2, bool V3 = false>
 __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
     const float* __restrict__ cand_scores, uint8_t* __restrict__ mask,
     const uint16_t* __restrict__ cand_ids, const uint32_t* __restrict__ cand_n, uint32_t sstride,
@@ -1890,8 +2173,17 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
     uint32_t mlen, uint32_t k, uint32_t* __restrict__ adm, uint32_t* __restrict__ admn,
     uint32_t adm_stride) {
   constexpr uint32_t HCAP = V2 ? 2048u : 256u;
-  __shared__ uint32_t s_hist[HCAP];
-  __shared__ uint32_t s_tie[kTieCap];
+  __shared__ union {
+    uint32_t hist[HCAP];
+    struct {
+      uint32_t keys[V3 ? kTieCap : 1u];
+      uint32_t ids[V3 ? kTieCap : 1u];
+    } eq;
+  } s_u;
+  __shared__ union {
+    uint32_t tie[kTieCap];
+    uint32_t gt_idx[V3 ? kV3TopkMax : 1u];
+  } s_tie_u;
   __shared__ uint32_t s_wc[2u * kTopkWaves];
   __shared__ uint32_t s_prefix, s_need, s_gt, s_b, s_any, s_nt, s_base, s_tie_end;
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
@@ -1934,7 +2226,7 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
     const uint32_t msk =
         V2 ? (pass == 0 ? 0u : (pass == 1 ? 0xFFE00000u : 0xFFFFFC00u))
            : (pass == 0 ? 0u : (0xFFFFFFFFu << (sh + 8)));
-    for (uint32_t bi = tid; bi < nbins; bi += kTopkThr) s_hist[bi] = 0u;
+    for (uint32_t bi = tid; bi < nbins; bi += kTopkThr) s_u.hist[bi] = 0u;
     lds_barrier();
     const uint32_t pre = s_prefix;
     for (uint32_t i = tid; i < T8; i += kTopkThr) {
@@ -1947,20 +2239,20 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
 #pragma unroll
       for (int j = 0; j < 8; ++j) {
         const uint32_t key = ks[j];
-        hist_add(s_hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
+        hist_add(s_u.hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
       }
     }
     for (uint32_t i = T8 * 8u + tid; i < n_keys; i += kTopkThr) {
       const uint32_t key = mono(sc[i]);
-      hist_add(s_hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
+      hist_add(s_u.hist, (key >> sh) & bmsk, (key > KEY_NEG_INF) && ((key & msk) == pre));
     }
     lds_barrier();
     uint32_t b = 0, acc = 0;
     if constexpr (V2) {
-      if (pass < 2) hist_scan_v2<2048u>(s_hist, &s_b, &s_any, s_need, tid, &b, &acc);
-      else          hist_scan_v2<1024u>(s_hist, &s_b, &s_any, s_need, tid, &b, &acc);
+      if (pass < 2) hist_scan_v2<2048u>(s_u.hist, &s_b, &s_any, s_need, tid, &b, &acc);
+      else          hist_scan_v2<1024u>(s_u.hist, &s_b, &s_any, s_need, tid, &b, &acc);
     } else {
-      hist_scan(s_hist, &s_b, &s_any, s_need, tid, &b, &acc);
+      hist_scan(s_u.hist, &s_b, &s_any, s_need, tid, &b, &acc);
     }
     if (pass == 0 && !s_any) {
       if (tid == 0) {
@@ -1968,6 +2260,96 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
         s_need = 0;
       }
       break;
+    }
+    if constexpr (V3) {
+      if (pass == 0) {
+        const uint32_t eq_cnt = s_u.hist[b] - acc;
+        if (eq_cnt <= kTieCap && (k <= kV3TopkMax || (row != nullptr && adm == nullptr))) {
+          const uint32_t need_in_bin = k - acc;
+          const bool collect_gt = (k <= kV3TopkMax) && (adm != nullptr);
+          lds_barrier();
+          if (tid == 0u) { s_nt = 0u; s_base = 0u; }
+          lds_barrier();
+          for (uint32_t i = tid; i < T8; i += kTopkThr) {
+            const uint4 v0 = ((const uint4*)sc)[2 * i + 0];
+            const uint4 v1 = ((const uint4*)sc)[2 * i + 1];
+            const uint32_t ks[8] = {
+              mono_u(v0.x), mono_u(v0.y), mono_u(v0.z), mono_u(v0.w),
+              mono_u(v1.x), mono_u(v1.y), mono_u(v1.z), mono_u(v1.w)
+            };
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+              const uint32_t idx = i * 8u + (uint32_t)j;
+              const uint32_t key = ks[j];
+              const bool finite = (key > KEY_NEG_INF);
+              const uint32_t bin = key >> 21;
+              const bool is_gt = finite && (bin > b);
+              const bool is_eq = finite && (bin == b);
+              if (row && is_gt) {
+                const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, idx);
+                if (g < mlen) row[g] = 1u;
+              }
+              if (collect_gt) {
+                wave_append_u32(is_gt, idx, &s_base, s_tie_u.gt_idx, kV3TopkMax);
+              }
+              wave_append_kv(is_eq, key, idx, &s_nt, s_u.eq.keys, s_u.eq.ids, kTieCap);
+            }
+          }
+          for (uint32_t i = T8 * 8u + tid; i < n_keys; i += kTopkThr) {
+            const uint32_t key = mono(sc[i]);
+            const bool finite = (key > KEY_NEG_INF);
+            const uint32_t bin = key >> 21;
+            const bool is_gt = finite && (bin > b);
+            const bool is_eq = finite && (bin == b);
+            if (row && is_gt) {
+              const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, i);
+              if (g < mlen) row[g] = 1u;
+            }
+            if (collect_gt) {
+              wave_append_u32(is_gt, i, &s_base, s_tie_u.gt_idx, kV3TopkMax);
+            }
+            wave_append_kv(is_eq, key, i, &s_nt, s_u.eq.keys, s_u.eq.ids, kTieCap);
+          }
+          lds_barrier();
+          if (need_in_bin == eq_cnt) {
+            if (tid < eq_cnt) {
+              const uint32_t ia = s_u.eq.ids[tid];
+              if (row) {
+                const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, ia);
+                if (g < mlen) row[g] = 1u;
+              }
+              if (collect_gt && acc + tid < kV3TopkMax) s_tie_u.gt_idx[acc + tid] = ia;
+            }
+          } else if (tid < eq_cnt) {
+            const uint32_t ka = s_u.eq.keys[tid];
+            const uint32_t ia = s_u.eq.ids[tid];
+            uint32_t rank = 0u;
+#pragma unroll 4
+            for (uint32_t b_i = 0u; b_i < eq_cnt; ++b_i) {
+              const uint32_t kb = s_u.eq.keys[b_i];
+              const uint32_t ib = s_u.eq.ids[b_i];
+              if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+            }
+            if (rank < need_in_bin) {
+              if (row) {
+                const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, ia);
+                if (g < mlen) row[g] = 1u;
+              }
+              if (collect_gt && acc + rank < kV3TopkMax) s_tie_u.gt_idx[acc + rank] = ia;
+            }
+          }
+          if (collect_gt) {
+            lds_barrier();
+            lds_bitonic_sort_u32(s_tie_u.gt_idx, k, tid);
+            if (tid < k) {
+              adm[(size_t)t * adm_stride + tid] =
+                  cand_global_key<FixedBlock>(cids, cand_block, s_tie_u.gt_idx[tid]);
+            }
+            if (tid == 0u) admn[t] = k;
+          }
+          return;
+        }
+      }
     }
     if (tid == 0) {
       s_gt += acc;
@@ -1997,7 +2379,7 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
       }
       if (key == T && key > KEY_NEG_INF) {
         const uint32_t p = atomicAdd(&s_nt, 1u);
-        if (p < kTieCap) s_tie[p] = idx;
+        if (p < kTieCap) s_tie_u.tie[p] = idx;
       }
     }
   }
@@ -2009,16 +2391,17 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
     }
     if (key == T && key > KEY_NEG_INF) {
       const uint32_t p = atomicAdd(&s_nt, 1u);
-      if (p < kTieCap) s_tie[p] = i;
+      if (p < kTieCap) s_tie_u.tie[p] = i;
     }
   }
   __syncthreads();
   if (row) {
-    tie_admit_cand<FixedBlock>(s_tie, s_nt, need, tid, sc, cids, cand_block, row, n_keys, mlen, T);
+    tie_admit_cand<FixedBlock>(s_tie_u.tie, s_nt, need, tid, sc, cids, cand_block, row, n_keys,
+                               mlen, T);
   }
   if (adm) {
     if (row) lds_barrier();
-    tie_cutoff_excl(s_tie, s_nt, need, tid, sc, n_keys, T, &s_tie_end);
+    tie_cutoff_excl(s_tie_u.tie, s_nt, need, tid, sc, n_keys, T, &s_tie_end);
     lds_barrier();
     compact_admitted_cand<FixedBlock>(sc, cids, cand_block, n_keys, T, s_tie_end, tid,
                                       adm + (size_t)t * adm_stride, adm_stride, s_wc, &s_base);
@@ -2029,7 +2412,8 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mask_kernel(
 __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_hist_kernel(
     const float* __restrict__ cand_scores, const uint32_t* __restrict__ cand_n, uint32_t sstride,
     uint32_t cand_stride, uint32_t cand_block, uint32_t cand_max_blocks, uint32_t k, int sh,
-    uint32_t nbins, uint32_t msk, uint32_t* __restrict__ hist, uint32_t* __restrict__ state) {
+    uint32_t nbins, uint32_t msk, uint32_t* __restrict__ hist, uint32_t* __restrict__ state,
+    bool allow_v3) {
   __shared__ uint32_t s_h[kTopkHist];
   __shared__ uint32_t s_last, s_b, s_any;
   const uint32_t t = blockIdx.y, tid = threadIdx.x;
@@ -2040,7 +2424,9 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_hist_kernel(
   uint32_t* g_s = state + (size_t)t * 4u;
   const bool is_first = (msk == 0u);
   if (n_keys <= k) return;
-  if (!is_first && g_s[0] == KEY_NEG_INF && g_s[1] == 0u) return;
+  if (!is_first && ((g_s[0] == KEY_NEG_INF && g_s[1] == 0u) || (g_s[2] & 0x80000000u) != 0u)) {
+    return;
+  }
 
   const uint32_t bmsk = nbins - 1u;
   for (uint32_t bi = tid; bi < nbins; bi += kTopkThr) s_h[bi] = 0u;
@@ -2092,9 +2478,16 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_hist_kernel(
       g_s[1] = 0u;
       g_s[2] = 0u;
     } else {
-      g_s[0] = pre | (b << sh);
-      g_s[1] = need - acc;
-      g_s[2] = (is_first ? 0u : g_s[2]) + acc;
+      const uint32_t eq_cnt = (is_first && allow_v3) ? (s_h[b] - acc) : 0u;
+      if (is_first && allow_v3 && k <= kV3TopkMax && eq_cnt <= kTieCap) {
+        g_s[0] = acc;
+        g_s[1] = need - acc;
+        g_s[2] = b | 0x80000000u;
+      } else {
+        g_s[0] = pre | (b << sh);
+        g_s[1] = need - acc;
+        g_s[2] = ((is_first ? 0u : g_s[2]) + acc) & 0x7FFFFFFFu;
+      }
     }
     g_s[3] = 0;
   }
@@ -2125,8 +2518,23 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mark_kernel(
     }
     return;
   }
+  const uint32_t st2 = state[(size_t)t * 4u + 2u];
+  uint32_t* g_t = tie + (size_t)t * kTieStride;
+  if (st2 & 0x80000000u) {
+    const uint32_t thr_bin = st2 & 0x7FFu;
+    for (uint32_t i = g0; i < n_keys; i += str) {
+      const uint32_t key = mono(sc[i]);
+      const bool finite = (key > KEY_NEG_INF);
+      const uint32_t bin = key >> 21;
+      if (row && finite && bin > thr_bin) {
+        const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, i);
+        if (g < mlen) row[g] = 1u;
+      }
+      wave_append_kv_interleaved(finite && bin == thr_bin, key, i, g_t, kTieCap);
+    }
+    return;
+  }
   const uint32_t T = state[(size_t)t * 4u];
-  uint32_t* g_t = tie + (size_t)t * (kTieCap + 1u);
   for (uint32_t i = g0; i < n_keys; i += str) {
     const uint32_t key = mono(sc[i]);
     if (row && (key > T) && (key > KEY_NEG_INF)) {
@@ -2147,9 +2555,15 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_tie_kernel(
     uint32_t cand_stride, uint32_t cand_block, uint32_t cand_max_blocks, uint32_t mstride,
     uint32_t mlen, uint32_t k, const uint32_t* __restrict__ state, uint32_t* __restrict__ tie,
     uint32_t* __restrict__ adm, uint32_t* __restrict__ admn, uint32_t adm_stride) {
-  __shared__ uint32_t s_tie[kTieCap];
+  __shared__ union {
+    uint32_t tie[kTieCap];
+    struct {
+      uint32_t keys[kTieCap];
+      uint32_t ids[kTieCap];
+    } eq;
+  } s_u;
   __shared__ uint32_t s_wc[2u * kTopkWaves];
-  __shared__ uint32_t s_base, s_tie_end;
+  __shared__ uint32_t s_base, s_tie_end, s_T;
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
   const float* sc = cand_scores + (size_t)t * sstride;
   const uint16_t* cids = cand_ids + (size_t)t * cand_stride;
@@ -2164,19 +2578,55 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_tie_kernel(
     }
     return;
   }
-  uint32_t* g_t = tie + (size_t)t * (kTieCap + 1u);
+  uint32_t* g_t = tie + (size_t)t * kTieStride;
   const uint32_t nt = g_t[0];
   const uint32_t nc = nt < kTieCap ? nt : kTieCap;
-  for (uint32_t i = tid; i < nc; i += kTopkThr) s_tie[i] = g_t[1u + i];
+  const uint32_t need = state[(size_t)t * 4u + 1u];
+  const uint32_t st2 = state[(size_t)t * 4u + 2u];
+  if (st2 & 0x80000000u) {
+    for (uint32_t i = tid; i < nc; i += kTopkThr) {
+      s_u.eq.keys[i] = g_t[1u + 2u * i + 0u];
+      s_u.eq.ids[i] = g_t[1u + 2u * i + 1u];
+    }
+    if (tid == 0u) { s_T = 0u; s_tie_end = 0u; }
+    lds_barrier();
+    if (tid == 0u) g_t[0] = 0u;
+    if (tid < nc) {
+      const uint32_t ka = s_u.eq.keys[tid];
+      const uint32_t ia = s_u.eq.ids[tid];
+      uint32_t rank = 0u;
+#pragma unroll 4
+      for (uint32_t b_i = 0u; b_i < nc; ++b_i) {
+        const uint32_t kb = s_u.eq.keys[b_i];
+        const uint32_t ib = s_u.eq.ids[b_i];
+        if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+      }
+      if (row && rank < need) {
+        const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, ia);
+        if (g < mlen) row[g] = 1u;
+      }
+      if (adm && rank + 1u == need) {
+        s_T = ka;
+        s_tie_end = (ia < UINT32_MAX) ? (ia + 1u) : UINT32_MAX;
+      }
+    }
+    if (adm) {
+      lds_barrier();
+      compact_admitted_cand<FixedBlock>(sc, cids, cand_block, n_keys, s_T, s_tie_end, tid,
+                                        adm + (size_t)t * adm_stride, adm_stride, s_wc, &s_base);
+      if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+    }
+    return;
+  }
+  for (uint32_t i = tid; i < nc; i += kTopkThr) s_u.tie[i] = g_t[1u + i];
   lds_barrier();
   const uint32_t T = state[(size_t)t * 4u];
-  const uint32_t need = state[(size_t)t * 4u + 1u];
   if (row) {
-    tie_admit_cand<FixedBlock>(s_tie, nt, need, tid, sc, cids, cand_block, row, n_keys, mlen, T);
+    tie_admit_cand<FixedBlock>(s_u.tie, nt, need, tid, sc, cids, cand_block, row, n_keys, mlen, T);
   }
   if (adm) {
     if (row) lds_barrier();
-    tie_cutoff_excl(s_tie, nt, need, tid, sc, n_keys, T, &s_tie_end);
+    tie_cutoff_excl(s_u.tie, nt, need, tid, sc, n_keys, T, &s_tie_end);
   }
   lds_barrier();
   if (tid == 0) g_t[0] = 0;
@@ -2221,6 +2671,7 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
   // hipGetDeviceProperties is a driver call.
   const uint32_t blocks = topk_blocks();
   const bool topk_v2 = idx_topk_v2_enabled();
+  const bool topk_v3 = topk_v2 && idx_topk_v3_enabled();
   const bool dec_v2 = idx_dec_v2_enabled();
   const uint32_t spread_min_keys = (dec_v2 && nb <= 16u) ? 16385u : 4096u;
   // Spread it only when the token count cannot fill the card by itself.
@@ -2233,14 +2684,15 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
       static constexpr uint32_t pmask[3] = {0u, 0xFFE00000u, 0xFFFFFC00u};
       for (int p = 0; p < 3; ++p) {
         hipLaunchKernelGGL(idx_topk_hist_kernel, g, b, 0, st, scores, nkeys, stride, max_keys, k,
-                           sh[p], nbins[p], pmask[p], sp->hist, sp->state);
+                           sh[p], nbins[p], pmask[p], sp->hist, sp->state,
+                           topk_v3 && (p == 0));
         AFF_HIP_LAUNCH_CHECK();
       }
     } else {
       for (int sh = 24; sh >= 0; sh -= 8) {
         const uint32_t pm = (sh == 24) ? 0u : (0xFFFFFFFFu << (sh + 8));
         hipLaunchKernelGGL(idx_topk_hist_kernel, g, b, 0, st, scores, nkeys, stride, max_keys, k,
-                           sh, 256u, pm, sp->hist, sp->state);
+                           sh, 256u, pm, sp->hist, sp->state, false);
         AFF_HIP_LAUNCH_CHECK();
       }
     }
@@ -2253,14 +2705,18 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
     AFF_HIP_LAUNCH_CHECK();
     return;
   }
-  if (topk_v2) {
-    hipLaunchKernelGGL((idx_topk_mask_kernel<true>), dim3(nb), dim3(kTopkThr), 0, st, scores, mask,
-                       nkeys, stride, max_keys, mstride, mlen, k, adm, admn, adm_stride,
+  if (topk_v3) {
+    hipLaunchKernelGGL((idx_topk_mask_kernel<true, true>), dim3(nb), dim3(kTopkThr), 0, st, scores,
+                       mask, nkeys, stride, max_keys, mstride, mlen, k, adm, admn, adm_stride,
+                       cand_ids_out, cand_n_out, cand_stride);
+  } else if (topk_v2) {
+    hipLaunchKernelGGL((idx_topk_mask_kernel<true, false>), dim3(nb), dim3(kTopkThr), 0, st, scores,
+                       mask, nkeys, stride, max_keys, mstride, mlen, k, adm, admn, adm_stride,
                        cand_ids_out, cand_n_out, cand_stride);
   } else {
-    hipLaunchKernelGGL((idx_topk_mask_kernel<false>), dim3(nb), dim3(kTopkThr), 0, st, scores, mask,
-                       nkeys, stride, max_keys, mstride, mlen, k, adm, admn, adm_stride,
-                       cand_ids_out, cand_n_out, cand_stride);
+    hipLaunchKernelGGL((idx_topk_mask_kernel<false, false>), dim3(nb), dim3(kTopkThr), 0, st,
+                       scores, mask, nkeys, stride, max_keys, mstride, mlen, k, adm, admn,
+                       adm_stride, cand_ids_out, cand_n_out, cand_stride);
   }
   AFF_HIP_LAUNCH_CHECK();
 }
@@ -2389,7 +2845,7 @@ void idx_quant_rows_hip(const float* src, uint8_t* dst, float* scale, uint32_t n
 
 uint64_t idx_topk_scratch_bytes(uint32_t tok, uint64_t* state_bytes, uint64_t* tie_bytes) {
   if (state_bytes) *state_bytes = (uint64_t)tok * 4u * sizeof(uint32_t);
-  if (tie_bytes) *tie_bytes = (uint64_t)tok * (kTieCap + 1u) * sizeof(uint32_t);
+  if (tie_bytes) *tie_bytes = (uint64_t)tok * kTieStride * sizeof(uint32_t);
   return (uint64_t)tok * kTopkHist * sizeof(uint32_t);
 }
 
@@ -2525,6 +2981,7 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
   const uint32_t max_cand_keys = std::min(sstride, eff_blocks * cand_block);
   const uint32_t blocks = topk_blocks();
   const bool topk_v2 = idx_topk_v2_enabled();
+  const bool topk_v3 = topk_v2 && idx_topk_v3_enabled();
   const uint32_t spread_min_keys = (idx_dec_v2_enabled() && nb <= 16u) ? 16385u : 4096u;
   const bool use_spread =
       sp && sp->hist && sp->tie && nb <= sp->tok_cap && nb < blocks &&
@@ -2540,7 +2997,7 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
         for (int p = 0; p < 3; ++p) {
           hipLaunchKernelGGL(idx_topk_cand_hist_kernel, g, b, 0, st, cand_scores, cand_n, sstride,
                              cand_stride, cand_block, eff_blocks, k, sh[p], nbins[p], pmask[p],
-                             sp->hist, sp->state);
+                             sp->hist, sp->state, topk_v3 && (p == 0));
           AFF_HIP_LAUNCH_CHECK();
         }
       } else {
@@ -2548,7 +3005,7 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
           const uint32_t pm = (sh == 24) ? 0u : (0xFFFFFFFFu << (sh + 8));
           hipLaunchKernelGGL(idx_topk_cand_hist_kernel, g, b, 0, st, cand_scores, cand_n, sstride,
                              cand_stride, cand_block, eff_blocks, k, sh, 256u, pm, sp->hist,
-                             sp->state);
+                             sp->state, false);
           AFF_HIP_LAUNCH_CHECK();
         }
       }
@@ -2567,14 +3024,21 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
       AFF_HIP_LAUNCH_CHECK();
       return;
     }
-    if (topk_v2) {
-      hipLaunchKernelGGL((idx_topk_cand_mask_kernel<FixedBlk, true>), dim3(nb), dim3(kTopkThr), 0,
-                         st, cand_scores, mask, cand_ids, cand_n, sstride, cand_stride, cand_block,
-                         eff_blocks, mstride, mlen, k, adm, admn, adm_stride);
+    if (topk_v3) {
+      hipLaunchKernelGGL((idx_topk_cand_mask_kernel<FixedBlk, true, true>), dim3(nb),
+                         dim3(kTopkThr), 0, st, cand_scores, mask, cand_ids, cand_n, sstride,
+                         cand_stride, cand_block, eff_blocks, mstride, mlen, k, adm, admn,
+                         adm_stride);
+    } else if (topk_v2) {
+      hipLaunchKernelGGL((idx_topk_cand_mask_kernel<FixedBlk, true, false>), dim3(nb),
+                         dim3(kTopkThr), 0, st, cand_scores, mask, cand_ids, cand_n, sstride,
+                         cand_stride, cand_block, eff_blocks, mstride, mlen, k, adm, admn,
+                         adm_stride);
     } else {
-      hipLaunchKernelGGL((idx_topk_cand_mask_kernel<FixedBlk, false>), dim3(nb), dim3(kTopkThr), 0,
-                         st, cand_scores, mask, cand_ids, cand_n, sstride, cand_stride, cand_block,
-                         eff_blocks, mstride, mlen, k, adm, admn, adm_stride);
+      hipLaunchKernelGGL((idx_topk_cand_mask_kernel<FixedBlk, false, false>), dim3(nb),
+                         dim3(kTopkThr), 0, st, cand_scores, mask, cand_ids, cand_n, sstride,
+                         cand_stride, cand_block, eff_blocks, mstride, mlen, k, adm, admn,
+                         adm_stride);
     }
     AFF_HIP_LAUNCH_CHECK();
   };

@@ -101,6 +101,17 @@ bool batch_gemm_fp8_multi_hip(const BatchGemmJob* jobs, uint32_t n, const uint8_
                               const char* aff_file = __builtin_FILE(),
                               uint32_t aff_line = __builtin_LINE());
 
+// Fused narrow (nb <= 16) Shared-Expert Gate+Up preshuffled W8A8 GEMM + clamped SwiGLU +
+// block-128 FP8 E4M3 quantization. Reads X/Sx once across Wg and Wu and emits token-major
+// `out_q8` [nb][inter] and `out_qs` [nb][inter >> 7]. Returns false cleanly if unsupported
+// (e.g. !preshuffled, nb == 0 || nb > 16, inter/hidden not multiples of 128, misaligned pointers,
+// or null pointers).
+bool batch_gemm_fp8_gu_swiglu_quant_hip(
+    const void* Wg, const uint8_t* Swg, const void* Wu, const uint8_t* Swu,
+    const uint8_t* X, const float* Sx, uint8_t* out_q8, float* out_qs,
+    uint32_t inter, uint32_t hidden, uint32_t nb, float limit,
+    uint32_t x_ld, uint32_t sx_ld, void* stream, bool preshuffled);
+
 // Y[row][b] = sum_c W[row][c] * X[c][b], for b < nb. W is row-major in the container's own format;
 // `quant` is AFF_BF16, AFF_FP8_E4M3 or AFF_F32. `S` is the FP8 tile-scale plane and is ignored
 // otherwise. X and Y are dim-major with stride `nb`.
@@ -415,6 +426,23 @@ void batch_hc_seed_bf16_hip(const uint16_t* emb_bf16, uint16_t* hc, uint32_t n_e
 void batch_hc_seed_draft_bf16_hip(const uint16_t* row0_bf16, const uint16_t* noise_bf16,
                                   uint16_t* hc, float* pre_prev, uint32_t n_embd, uint32_t n_hc,
                                   uint32_t n_live, uint32_t nb, void* stream);
+
+// Mapped-host POD staged once per DSpark draft step for zero-H2D-copy seeding and dyn-pos update.
+struct DraftMappedStagePod {
+  int32_t pos0;
+  int32_t flat_win;
+  int32_t flat_raw0;
+  int32_t pad;
+  uint16_t row0_bf16[8192];
+};
+
+// Direct mapped-host DSpark BF16 seed: reads `row0_bf16` directly from `d_stage` and, when
+// `d_dyn_pos != nullptr`, copies `(pos0, flat_win, flat_raw0)` into `d_dyn_pos[0..2]` in the
+// same launch.
+void batch_hc_seed_draft_mapped_hip(const void* d_stage, const uint16_t* noise_bf16,
+                                    uint16_t* hc, float* pre_prev, int32_t* d_dyn_pos,
+                                    uint32_t n_embd, uint32_t n_hc, uint32_t n_live,
+                                    uint32_t nb, void* stream);
 
 // The hc lanes averaged — `h.mean(dim=2)`, which is what DSpark conditions its draft on — written
 // TOKEN-MAJOR straight into the tap plane the draft's projection reads, so the value never leaves

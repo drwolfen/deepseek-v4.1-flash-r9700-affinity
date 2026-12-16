@@ -93,9 +93,9 @@ void idx_quant_rows_hip(const float* src, uint8_t* dst, float* scale, uint32_t n
 // leaves the histogram, the arrival counter and the tie list back at zero, so no call has to clear
 // them.
 struct TopkScratch {
-  uint32_t* hist = nullptr;    // [tok_cap][256]     bucket counts
-  uint32_t* state = nullptr;   // [tok_cap][4]       prefix, need, gt, arrivals
-  uint32_t* tie = nullptr;     // [tok_cap][1+1024]  count, then the indices tied at the threshold
+  uint32_t* hist = nullptr;    // [tok_cap][2048]    bucket counts
+  uint32_t* state = nullptr;   // [tok_cap][4]       prefix, need, gt/v3_thr, arrivals
+  uint32_t* tie = nullptr;     // [tok_cap][1+2048]  count, then tied indices or V3 (key, idx) pairs
   uint32_t tok_cap = 0;
   bool ready() const { return hist && state && tie && tok_cap > 0u; }
 };

@@ -590,6 +590,292 @@ int check_idx_nt_score_parity() {
   return 0;
 }
 
+void fill_v3_test_pattern(float* dst, uint32_t n_keys, uint32_t tok, int pattern) {
+  for (uint32_t i = 0; i < n_keys; ++i) {
+    const float base = std::sin((float)(i * 19u + tok * 131u) * 0.013f) * 30.0f +
+                       std::cos((float)(i * 7u + tok * 53u) * 0.029f) * 10.0f;
+    if (pattern == 0) {
+      dst[i] = base + 50.0f;
+    } else if (pattern == 1) {
+      if ((i + tok) % 11u == 0u) dst[i] = -INFINITY;
+      else if ((i + tok) % 23u == 0u) dst[i] = -std::nanf("");
+      else if (n_keys == 513u && tok == 1u && (i % 2u == 0u)) dst[i] = -INFINITY;
+      else dst[i] = base + 10.0f;
+    } else if (pattern == 2) {
+      dst[i] = -50.0f - std::fabs(base);
+    } else if (pattern == 3) {
+      // Exact 50 ties right at the threshold (assuming k=512 and n_keys > 512).
+      if (i < 490u) dst[i] = 100.0f + (float)(490u - i) * 0.01f;
+      else if (i < 540u) dst[i] = 42.25f;
+      else dst[i] = -10.0f - (float)(i % 97u) * 0.1f;
+    } else {
+      // Adversarial >1024 identical-key ties (2000 ties at threshold) forcing V2 fallback.
+      if (i < 400u) dst[i] = 120.0f + (float)(400u - i) * 0.01f;
+      else if (i < 2400u) dst[i] = 17.5f;
+      else dst[i] = -20.0f - (float)(i % 113u) * 0.1f;
+    }
+  }
+}
+
+int child_run_v3_parity(const char* out_path) {
+  int dev_count = 0;
+  assert(hipGetDeviceCount(&dev_count) == hipSuccess && dev_count >= 1);
+  assert(hipSetDevice(0) == hipSuccess);
+
+  constexpr uint32_t max_nb = 4u;
+  constexpr uint32_t max_keys = 327680u;
+  constexpr uint32_t max_k = 768u;
+
+  uint64_t sb = 0, tb = 0;
+  const uint64_t hb = idx_topk_scratch_bytes(max_nb, &sb, &tb);
+  assert(tb == (uint64_t)max_nb * 2049ull * 4ull);
+
+  TopkScratch sp{};
+  sp.tok_cap = max_nb;
+  assert(hipMalloc(&sp.hist, hb) == hipSuccess);
+  assert(hipMalloc(&sp.state, sb) == hipSuccess);
+  assert(hipMalloc(&sp.tie, tb) == hipSuccess);
+  assert(hipMemset(sp.hist, 0, hb) == hipSuccess);
+  assert(hipMemset(sp.state, 0, sb) == hipSuccess);
+  assert(hipMemset(sp.tie, 0, tb) == hipSuccess);
+
+  float* d_sc = nullptr;
+  uint8_t* d_mask = nullptr;
+  uint32_t *d_nk = nullptr, *d_adm = nullptr, *d_admn = nullptr;
+  uint16_t* d_cand_ids = nullptr;
+  uint32_t* d_cand_n = nullptr;
+  assert(hipMalloc(&d_sc, (size_t)max_nb * max_keys * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_mask, (size_t)max_nb * max_keys) == hipSuccess);
+  assert(hipMalloc(&d_nk, max_nb * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_adm, (size_t)max_nb * max_k * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_admn, max_nb * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_cand_ids, (size_t)max_nb * max_k * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_cand_n, max_nb * sizeof(uint32_t)) == hipSuccess);
+
+  std::vector<uint8_t> out_all;
+  auto append_vec = [&](const void* ptr, size_t bytes) {
+    const uint8_t* p = reinterpret_cast<const uint8_t*>(ptr);
+    out_all.insert(out_all.end(), p, p + bytes);
+  };
+
+  std::vector<float> h_sc((size_t)max_nb * max_keys);
+  std::vector<uint8_t> h_mask((size_t)max_nb * max_keys);
+  std::vector<uint32_t> h_adm((size_t)max_nb * max_k), h_admn(max_nb), h_cand_n(max_nb);
+  std::vector<uint16_t> h_cand_ids((size_t)max_nb * max_k);
+
+  const uint32_t seqs[] = {128u, 512u, 513u, 4096u, 16384u, 16385u, 65536u, 131072u, 327680u};
+  for (uint32_t n_keys : seqs) {
+    const int max_pat = (n_keys >= 4096u) ? 4 : ((n_keys >= 513u) ? 3 : 2);
+    for (int pat = 0; pat <= max_pat; ++pat) {
+      const uint32_t nb = (n_keys >= 131072u) ? 2u : 4u;
+      std::vector<uint32_t> h_nk(nb);
+      for (uint32_t t = 0; t < nb; ++t) {
+        fill_v3_test_pattern(h_sc.data() + (size_t)t * n_keys, n_keys, t, pat);
+        h_nk[t] = (n_keys > 512u && t == nb - 1u) ? (n_keys - 3u) : n_keys;
+      }
+      assert(hipMemcpy(d_sc, h_sc.data(), (size_t)nb * n_keys * sizeof(float),
+                       hipMemcpyHostToDevice) == hipSuccess);
+      assert(hipMemcpy(d_nk, h_nk.data(), (size_t)nb * sizeof(uint32_t),
+                       hipMemcpyHostToDevice) == hipSuccess);
+
+      const uint32_t k_list[] = {512u, (n_keys == 4096u && pat == 0) ? 768u : 0u};
+      for (uint32_t k : k_list) {
+        if (k == 0u) continue;
+        const int sp_max = (n_keys >= 16385u) ? 1 : 0;
+        for (int use_sp = 0; use_sp <= sp_max; ++use_sp) {
+          const TopkScratch* spp = use_sp ? &sp : nullptr;
+          for (int with_mask = 1; with_mask >= 0; --with_mask) {
+            const bool emit_cand = (n_keys <= 65535u) && (k == 512u);
+            assert(hipMemset(d_mask, 0xA5, (size_t)nb * n_keys) == hipSuccess);
+            assert(hipMemset(d_adm, 0x5A, (size_t)nb * k * sizeof(uint32_t)) == hipSuccess);
+            assert(hipMemset(d_admn, 0, (size_t)nb * sizeof(uint32_t)) == hipSuccess);
+            assert(hipMemset(d_cand_ids, 0x3C, (size_t)nb * k * sizeof(uint16_t)) == hipSuccess);
+            assert(hipMemset(d_cand_n, 0, (size_t)nb * sizeof(uint32_t)) == hipSuccess);
+
+            idx_topk_mask_hip(d_sc, with_mask ? d_mask : nullptr, d_nk, nb, n_keys, n_keys, n_keys,
+                              k, nullptr, spp, d_adm, d_admn, k,
+                              emit_cand ? d_cand_ids : nullptr,
+                              emit_cand ? d_cand_n : nullptr, emit_cand ? k : 0u);
+            assert(hipDeviceSynchronize() == hipSuccess);
+            assert(hipGetLastError() == hipSuccess);
+
+            if (with_mask) {
+              assert(hipMemcpy(h_mask.data(), d_mask, (size_t)nb * n_keys,
+                               hipMemcpyDeviceToHost) == hipSuccess);
+              append_vec(h_mask.data(), (size_t)nb * n_keys);
+            }
+            assert(hipMemcpy(h_admn.data(), d_admn, (size_t)nb * sizeof(uint32_t),
+                             hipMemcpyDeviceToHost) == hipSuccess);
+            assert(hipMemcpy(h_adm.data(), d_adm, (size_t)nb * k * sizeof(uint32_t),
+                             hipMemcpyDeviceToHost) == hipSuccess);
+            append_vec(h_admn.data(), (size_t)nb * sizeof(uint32_t));
+            for (uint32_t t = 0; t < nb; ++t) {
+              append_vec(h_adm.data() + (size_t)t * k, (size_t)h_admn[t] * sizeof(uint32_t));
+            }
+            if (emit_cand) {
+              assert(hipMemcpy(h_cand_n.data(), d_cand_n, (size_t)nb * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost) == hipSuccess);
+              assert(hipMemcpy(h_cand_ids.data(), d_cand_ids, (size_t)nb * k * sizeof(uint16_t),
+                               hipMemcpyDeviceToHost) == hipSuccess);
+              append_vec(h_cand_n.data(), (size_t)nb * sizeof(uint32_t));
+              for (uint32_t t = 0; t < nb; ++t) {
+                append_vec(h_cand_ids.data() + (size_t)t * k,
+                           (size_t)h_cand_n[t] * sizeof(uint16_t));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Gather-only idx_topk_mask_cand_hip parity for FixedBlock = 8, 16 (single-block & spread).
+  uint16_t* d_cids = nullptr;
+  uint32_t* d_cn = nullptr;
+  constexpr uint32_t max_cblk = 2050u;
+  assert(hipMalloc(&d_cids, (size_t)max_nb * max_cblk * sizeof(uint16_t)) == hipSuccess);
+  assert(hipMalloc(&d_cn, max_nb * sizeof(uint32_t)) == hipSuccess);
+
+  for (uint32_t cand_block : {8u, 16u}) {
+    for (uint32_t cblk : {64u, 512u, 2050u}) {
+      const uint32_t nb = 4u;
+      const uint32_t n_cand = cblk * cand_block;
+      const uint32_t mlen = cblk * 2u * cand_block;
+      for (int pat = 0; pat <= 4; ++pat) {
+        std::vector<uint16_t> h_cids((size_t)nb * cblk);
+        std::vector<uint32_t> h_cn(nb, cblk);
+        for (uint32_t t = 0; t < nb; ++t) {
+          for (uint32_t j = 0; j < cblk; ++j) h_cids[(size_t)t * cblk + j] = (uint16_t)(j * 2u);
+          fill_v3_test_pattern(h_sc.data() + (size_t)t * n_cand, n_cand, t, pat);
+        }
+        assert(hipMemcpy(d_cids, h_cids.data(), h_cids.size() * sizeof(uint16_t),
+                         hipMemcpyHostToDevice) == hipSuccess);
+        assert(hipMemcpy(d_cn, h_cn.data(), h_cn.size() * sizeof(uint32_t),
+                         hipMemcpyHostToDevice) == hipSuccess);
+        assert(hipMemcpy(d_sc, h_sc.data(), (size_t)nb * n_cand * sizeof(float),
+                         hipMemcpyHostToDevice) == hipSuccess);
+
+        const int sp_max = (n_cand >= 16385u) ? 1 : 0;
+        for (int use_sp = 0; use_sp <= sp_max; ++use_sp) {
+          const TopkScratch* spp = use_sp ? &sp : nullptr;
+          for (int mode = 0; mode < 3; ++mode) {
+            uint8_t* mptr = (mode != 1) ? d_mask : nullptr;
+            uint32_t* aptr = (mode != 2) ? d_adm : nullptr;
+            uint32_t* anptr = (mode != 2) ? d_admn : nullptr;
+            assert(hipMemset(d_mask, 0x5A, (size_t)nb * mlen) == hipSuccess);
+            assert(hipMemset(d_adm, 0x3C, (size_t)nb * 512u * sizeof(uint32_t)) == hipSuccess);
+            assert(hipMemset(d_admn, 0, (size_t)nb * sizeof(uint32_t)) == hipSuccess);
+
+            idx_topk_mask_cand_hip(d_sc, mptr, d_cids, d_cn, nb, n_cand, cblk, cand_block, cblk,
+                                   mlen, mlen, 512u, nullptr, spp, aptr, anptr, 512u);
+            assert(hipDeviceSynchronize() == hipSuccess);
+            assert(hipGetLastError() == hipSuccess);
+
+            if (mptr) {
+              assert(hipMemcpy(h_mask.data(), d_mask, (size_t)nb * mlen,
+                               hipMemcpyDeviceToHost) == hipSuccess);
+              append_vec(h_mask.data(), (size_t)nb * mlen);
+            }
+            if (aptr) {
+              assert(hipMemcpy(h_admn.data(), d_admn, (size_t)nb * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost) == hipSuccess);
+              assert(hipMemcpy(h_adm.data(), d_adm, (size_t)nb * 512u * sizeof(uint32_t),
+                               hipMemcpyDeviceToHost) == hipSuccess);
+              append_vec(h_admn.data(), (size_t)nb * sizeof(uint32_t));
+              for (uint32_t t = 0; t < nb; ++t) {
+                append_vec(h_adm.data() + (size_t)t * 512u, (size_t)h_admn[t] * sizeof(uint32_t));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (void* p : {(void*)d_sc, (void*)d_mask, (void*)d_nk, (void*)d_adm, (void*)d_admn,
+                  (void*)d_cand_ids, (void*)d_cand_n, (void*)d_cids, (void*)d_cn,
+                  (void*)sp.hist, (void*)sp.state, (void*)sp.tie})
+    (void)hipFree(p);
+
+  write_bytes_file(out_path, out_all.data(), out_all.size());
+  return 0;
+}
+
+int test_v3_parity_and_bench() {
+  const auto def_b = run_child_capture("v3_parity", {{"AFF_IDX_TOPK_V3", ""}});
+  const auto on_b = run_child_capture("v3_parity", {{"AFF_IDX_TOPK_V3", "1"}});
+  const auto off_b = run_child_capture("v3_parity", {{"AFF_IDX_TOPK_V3", "0"}});
+  assert(!def_b.empty() && def_b.size() == on_b.size() && on_b.size() == off_b.size());
+  assert(std::memcmp(def_b.data(), on_b.data(), on_b.size()) == 0);
+  assert(std::memcmp(on_b.data(), off_b.data(), on_b.size()) == 0);
+
+  // Quick timing sanity check (V3 vs V2) on 327680 keys, single-block and spread.
+  constexpr uint32_t n_keys = 327680u, k = 512u, nb_sb = 16u, nb_sp = 1u;
+  std::vector<float> h_sc((size_t)nb_sb * n_keys);
+  for (uint32_t t = 0; t < nb_sb; ++t) {
+    fill_v3_test_pattern(h_sc.data() + (size_t)t * n_keys, n_keys, t, 0);
+  }
+  float* d_sc = nullptr;
+  uint32_t *d_adm = nullptr, *d_admn = nullptr;
+  assert(hipMalloc(&d_sc, h_sc.size() * sizeof(float)) == hipSuccess);
+  assert(hipMalloc(&d_adm, (size_t)nb_sb * k * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMalloc(&d_admn, nb_sb * sizeof(uint32_t)) == hipSuccess);
+  assert(hipMemcpy(d_sc, h_sc.data(), h_sc.size() * sizeof(float), hipMemcpyHostToDevice) == hipSuccess);
+
+  TopkScratch sp{};
+  sp.tok_cap = nb_sp;
+  uint64_t sb = 0, tb = 0;
+  const uint64_t hb = idx_topk_scratch_bytes(nb_sp, &sb, &tb);
+  assert(hipMalloc(&sp.hist, hb) == hipSuccess);
+  assert(hipMalloc(&sp.state, sb) == hipSuccess);
+  assert(hipMalloc(&sp.tie, tb) == hipSuccess);
+  assert(hipMemset(sp.hist, 0, hb) == hipSuccess);
+  assert(hipMemset(sp.state, 0, sb) == hipSuccess);
+  assert(hipMemset(sp.tie, 0, tb) == hipSuccess);
+
+  auto time_path = [&](const char* v3_env, uint32_t nb, const TopkScratch* spp) -> float {
+    setenv("AFF_IDX_TOPK_V3", v3_env, 1);
+    for (int w = 0; w < 2; ++w) {
+      idx_topk_mask_hip(d_sc, nullptr, nullptr, nb, n_keys, 0u, n_keys, k, nullptr, spp, d_adm,
+                        d_admn, k);
+    }
+    assert(hipDeviceSynchronize() == hipSuccess);
+    hipEvent_t e0 = nullptr, e1 = nullptr;
+    assert(hipEventCreate(&e0) == hipSuccess);
+    assert(hipEventCreate(&e1) == hipSuccess);
+    assert(hipEventRecord(e0, nullptr) == hipSuccess);
+    constexpr int iters = 10;
+    for (int it = 0; it < iters; ++it) {
+      idx_topk_mask_hip(d_sc, nullptr, nullptr, nb, n_keys, 0u, n_keys, k, nullptr, spp, d_adm,
+                        d_admn, k);
+    }
+    assert(hipEventRecord(e1, nullptr) == hipSuccess);
+    assert(hipEventSynchronize(e1) == hipSuccess);
+    float ms = 0.0f;
+    assert(hipEventElapsedTime(&ms, e0, e1) == hipSuccess);
+    (void)hipEventDestroy(e0);
+    (void)hipEventDestroy(e1);
+    return ms / (float)iters;
+  };
+
+  const char* prev_v3 = std::getenv("AFF_IDX_TOPK_V3");
+  const std::string prev_v3_val = prev_v3 ? prev_v3 : "";
+  const float ms_sp_v2 = time_path("0", nb_sp, &sp);
+  const float ms_sp_v3 = time_path("1", nb_sp, &sp);
+  const float ms_sb_v2 = time_path("0", nb_sb, nullptr);
+  const float ms_sb_v3 = time_path("1", nb_sb, nullptr);
+  if (prev_v3) setenv("AFF_IDX_TOPK_V3", prev_v3_val.c_str(), 1);
+  else unsetenv("AFF_IDX_TOPK_V3");
+
+  for (void* p : {(void*)d_sc, (void*)d_adm, (void*)d_admn, (void*)sp.hist, (void*)sp.state,
+                  (void*)sp.tie})
+    (void)hipFree(p);
+
+  std::printf("PASS: Test 8 - AFF_IDX_TOPK_V3 bit-exact parity vs V2 (memcmp==0, spread=%.3f->%.3f ms, single=%.3f->%.3f ms)\n",
+              ms_sp_v2, ms_sp_v3, ms_sb_v2, ms_sb_v3);
+  return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -599,6 +885,7 @@ int main(int argc, char** argv) {
     if (std::strcmp(mode, "idx_dec_v2_kernels") == 0) return child_run_idx_dec_v2_kernels(out_path);
     if (std::strcmp(mode, "idx_dec_v2_densegpu") == 0) return child_run_idx_dec_v2_densegpu(out_path);
     if (std::strcmp(mode, "idx_nt_score") == 0) return child_run_idx_nt_score(out_path);
+    if (std::strcmp(mode, "v3_parity") == 0) return child_run_v3_parity(out_path);
     std::fprintf(stderr, "Unknown child mode: %s\n", mode);
     return 2;
   }
@@ -1238,6 +1525,7 @@ int main(int argc, char** argv) {
   if (check_idx_dec_v2_scores_topk_parity() != 0) return 1;
   if (check_idx_dec_v2_densegpu_l20_bypass_parity() != 0) return 1;
   if (check_idx_nt_score_parity() != 0) return 1;
+  if (test_v3_parity_and_bench() != 0) return 1;
 
   std::printf("ALL TEST_V41_INDEXER CHECKS PASSED SUCCESSFULLY!\n");
   return 0;
