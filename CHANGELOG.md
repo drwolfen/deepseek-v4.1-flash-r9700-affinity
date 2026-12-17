@@ -6,6 +6,34 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`1214-UNCENSORED` and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.14.0] - 2026-12-16
+
+### Changed & Fixed (Decode `tg2` Recovery & Cache/Placement Optimization)
+- **Rolled Back Regressive `v6.13.0` Kernel Defaults (Opt-In Retained):**
+  - `AFF_SHEXP_FUSE_GU_SWIGLU=0` ([`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip)): Restores 128-WG `batch_gemm_fp8_multi_hip` (`cache_mode=2`) + `expert_swiglu_quant_hip` instead of the `8`-WG fused kernel that left 87.5% of CUs idle.
+  - `AFF_IDX_TOPK_V3=0` ([`src/gpu/indexer_gpu.hip`](src/gpu/indexer_gpu.hip)): Restores fast multi-pass V2 top-K as default and templates `idx_topk_tie_kernel<bool V3>` / `idx_topk_cand_tie_kernel<FixedBlock, bool V3>` (`std::conditional_t`) so V2 uses only **4 KiB LDS** (eliminating `v6.13.0`'s unconditional `8 KiB` tie-storage LDS tax) while keeping `kTieStride = 2049` parity (`Test 8` PASS).
+  - `AFF_HC_EXPAND_LDS=0` ([`src/gpu/batch_kernels.hip`](src/gpu/batch_kernels.hip)): Removes the unnecessary `8`-wave `lds_barrier()` on default path and restores `__restrict__` on `post_ptr` / `comb_ptr`.
+- **Coalesced Opt 2 (`AFF_DSPARK_MAPPED_INPUT=1`, `AFF_DSPARK_ENGRAM_OVERLAP=1` Kept ON):**
+  - Rewrote `batch_hc_seed_draft_mapped_kernel` ([`src/gpu/batch_kernels.hip`](src/gpu/batch_kernels.hip)) to stage `row0_bf16` via coalesced 16-byte `uint4` loads into `__shared__ alignas(16) uint16_t s_row0[272]`, replacing uncoalesced `8`-byte/wave PCIe reads.
+  - Reused `EngramRow0Prestage` vectors via `std::mem::take` ([`crates/aff-engine/src/model.rs`](crates/aff-engine/src/model.rs)) for zero per-block heap allocations, and lowered the Engram decode multi-thread threshold from `rem >= 6` to `rem >= 4` ([`crates/aff-engine/src/prefill.rs`](crates/aff-engine/src/prefill.rs)).
+- **`vram_loan`, Placement Hysteresis & Speculative Calibration:**
+  - Enabled `AFF_LOAN_COLD_BURST=1` (`stride=2`, `admit=4`, `max=128 MiB/pass`) and decoupled `vram_loan` eviction from primary `--placement-hysteresis` (`AFF_LOAN_EVICT_HYSTERESIS=1.35`, `AFF_LOAN_EVICT_MIN_GAIN=1.5`, `AFF_LOAN_EVICT_STRIDE=16`, `AFF_LOAN_EVICT_BATCH=2` in [`src/gpu/static_placement.hip`](src/gpu/static_placement.hip)).
+  - Promoted **`AFF_PERSIST_SPEC_EMA=1`** ([`crates/aff-engine/src/spec_decode.rs`](crates/aff-engine/src/spec_decode.rs)) and **`AFF_LOAN_ATTN_WINDOW=1`** ([`src/gpu/static_placement.hip`](src/gpu/static_placement.hip), scheduling `vram_loan` SDMA inside the next layer's Attention window).
+  - Updated deployment placement defaults in [`deploy/run.sh`](deploy/run.sh) and [`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service) from `2.2 / 4.5` to **`--placement-hysteresis 1.6 --placement-min-gain 3.0`**.
+- **Scoped GPU-0 ViT Reclaim & Page-Cache Guard:**
+  - Scoped `DenseGpu::vit_scratch_view` reclaim to GPU 0's `b_q` span `[0, align256(req + loan_tail_pad()))` ([`src/gpu/dense_gpu.h`](src/gpu/dense_gpu.h), [`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip), [`src/gpu/aff_gpu_capi.hip`](src/gpu/aff_gpu_capi.hip)) and guarded `ViT::load` `advise_willneed()` with `if shards.len() <= 2` ([`crates/aff-vision/src/vit.rs`](crates/aff-vision/src/vit.rs)).
+
+### Verification & Canonical Dual-Mode Benchmarks (`v6.14.0`, `0` `hipError`)
+- **Static & Container Gates (post-final-edit):** `19/19` Cargo workspace crates (`--offline --release`) pass, `0` AVX leaks (`12` targets), `0` new ELF spills/`flash2` violations (`4` targets), **`20/20` Container CTests (`95.62 s`)**, `test_vit_gpu` (`rel_l2 <= 1.60e-4`, `0` nonfinite), `aff-gpucheck --dq` (`988` matrices, `worst rel L2 = 2.183e-07`, `0` bad), `--kl-eval` (`l16k.txt`, `8,183` tok, **`mean_nll = 0.674797, ppl = 1.9636`**).
+- **`1214-v2 q2p875q4` (`CKPT=0`, `NGEN=192/256`):** `p4k` `24.32`, `l4k` `47.93`, `l16k` `49.71`, `l64k` **`2,645.1 pp1 / 5,418.0 pp2` (`52.75 tg1 / 50.71 tg2`)**, `code_edit` **`43.54`**, `suite_c` `25.13 agg` (`40.75 s`, `137.7 ms/blk`).
+- **`1214-v2 q2p875q4` (`CKPT=1`):**
+  - `NGEN=192/256` + Elastic VRAM: `p4k` **`26.31`**, `l4k` **`59.08`**, `l16k` `46.70`, `l64k` **`61.91`** (`+32.9%` vs `v6.10.0`), `code_edit` **`44.99`**; Elastic `/v1/vram` shrink (`2,831` slots, `"OK"`) + regrow (`3,443` slots, `"DONE"`).
+  - `NGEN=64` + ViT + Literal Guard: `l64k` **`602,599.4 pp2 / 55.11 tg2`** (`+46.2%` vs `v6.13.0`), `l4k` `44.95`, `l16k` `47.58`, `code_edit` `39.44`, **`suite_c` `26.03 agg` (`39.34 s`, `133.4 ms/blk`)**; GPU ViT `560×518` `1,026.8 ms` / `546×546` `221.4 ms` (`4.4 ms` cached); `literal_guard` `"OK"`.
+- **`1017-MoonMath` Dual-Mode Recovery (`NGEN=192/256`):**
+  - `1017 q2 CKPT=0`: `l64k` **`52.58` `tg2`** (`+12.9%` vs `v6.10.0 46.59`) / **`5,329.9` `pp2`**, `l4k` `48.94`, `suite_c` **`25.19 agg`** (`40.65 s`, `137.8 ms/blk`).
+  - `1017 mxfp4mix CKPT=0 / CKPT=1`: `l64k` **`5,042.4 / 399,473.3` `pp2`**, `l64k` `40.89 / 38.48` `tg2`, `suite_c` **`21.91 agg`** (`+2.2%` vs `v6.10.0 21.43`, `100.0%` json accept).
+- **Errata:** Fixed three `v6.12.0` `tg1` transcriptions (`37.02 / 39.60 / 24.41`) in [`docs/v6.13.0-basalt-optimizations-benchmark.md`](docs/v6.13.0-basalt-optimizations-benchmark.md). Full report: [`docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md`](docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md).
+
 ## [6.13.0] - 2026-12-16
 
 ### Added

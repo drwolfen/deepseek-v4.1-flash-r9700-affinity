@@ -1368,7 +1368,7 @@ bool aff_gpu_vit_forward_bf16(AffDenseGpu* dense, const AffVitWeights* weights,
   if (dense) {
     dev_id = dense->inner.device(0);
     if (dev_id < 0) dev_id = 0;
-    dense->inner.vit_scratch_view(&scratch, &scratch_bytes);
+    dense->inner.vit_scratch_view(&scratch, &scratch_bytes, need);
     if (scratch_bytes < need) {
       scratch = nullptr;
       scratch_bytes = 0u;

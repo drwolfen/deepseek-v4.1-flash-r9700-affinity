@@ -1701,7 +1701,7 @@ inline bool dspark_mapped_input_enabled() {
 inline bool shexp_fuse_gu_swiglu_enabled() {
   return AFF_CACHED_ENV_BOOL(shexp_fuse_gu_swiglu, []() {
     const char* v = std::getenv("AFF_SHEXP_FUSE_GU_SWIGLU");
-    return !v || !*v || std::strcmp(v, "0") != 0;
+    return v && *v && std::strcmp(v, "0") != 0;
   }());
 }
 
@@ -1714,6 +1714,10 @@ inline bool dg_tp_ar_parity_enabled() {
 }
 
 inline size_t align256(size_t n) { return (n + 255u) & ~size_t(255u); }
+
+inline size_t loan_tail_pad() {
+  return loan_extra_ranges_enabled() ? (1u << 20) : (4u << 20);
+}
 
 inline size_t router_back_bytes(uint32_t tok_cap, uint32_t k) {
   const size_t nk = (size_t)tok_cap * k;
@@ -6714,17 +6718,40 @@ void DenseGpu::moe_pref_arena(size_t rank, void** ptr, size_t* bytes) const {
   }
 }
 
-void DenseGpu::vit_scratch_view(void** ptr, size_t* bytes) {
+void DenseGpu::vit_scratch_view(void** ptr, size_t* bytes, size_t min_bytes) {
   if (ptr) *ptr = nullptr;
   if (bytes) *bytes = 0;
-  if (!impl_ || impl_->dev.empty() || !b_cap_) return;
-  reclaim_vram_loan_for_prefill();
-  sync_devices();
-  const Impl::Dev& D = impl_->dev[0];
-  if (D.b_q && b_nq_ && b_cap_) {
-    if (ptr) *ptr = D.b_q;
-    if (bytes) *bytes = (size_t)b_nq_ * b_cap_ * sizeof(float);
+  if (!impl_ || impl_->dev.empty() || !b_cap_ || !b_nq_) return;
+  Impl::Dev& D = impl_->dev[0];
+  if (!D.b_q) return;
+  const size_t full_bq = (size_t)b_nq_ * b_cap_ * sizeof(float);
+  if (!vram_loan_reclaimed_) {
+    if (prefill_reclaim_range_cb_) {
+      const size_t usable_bq = D.b_q_floats ? ((D.b_q_floats * sizeof(float)) & ~size_t(255u))
+                                            : (full_bq & ~size_t(255u));
+      const size_t req = (min_bytes > 0u) ? min_bytes : full_bq;
+      const size_t span =
+          (req >= usable_bq) ? usable_bq : std::min(usable_bq, align256(req + loan_tail_pad()));
+      if (D.b_q_loan_hi > D.b_q_loan_lo && span > D.b_q_loan_lo && span > D.b_q_reclaimed_hi) {
+        const VramLoanRange range0 = {D.b_q, span};
+        const VramLoanRange* const ptr0 = &range0;
+        const size_t cnt0 = 1u;
+        prefill_reclaim_range_cb_(prefill_reclaim_range_ctx_, 1u, &ptr0, &cnt0);
+        D.b_q_reclaimed_hi = std::max(D.b_q_reclaimed_hi, span);
+        if (D.is_bq_alias(D.i_q8) &&
+            span > (size_t)(reinterpret_cast<const uint8_t*>(D.i_q8) -
+                            reinterpret_cast<const uint8_t*>(D.b_q))) {
+          D.i_tok_view = 0u;
+          if (!D.i_dec_mode) D.b_q_i_tail_off = 0u;
+        }
+      }
+    } else {
+      reclaim_vram_loan_for_prefill();
+    }
   }
+  sync_devices();
+  if (ptr) *ptr = D.b_q;
+  if (bytes) *bytes = full_bq;
 }
 
 // Everything the DSpark draft allocates, in one place and once, after batch_init and before static
@@ -13536,10 +13563,6 @@ void DenseGpu::set_prefill_reclaim_range_cb(
 }
 
 namespace {
-inline size_t loan_tail_pad() {
-  return loan_extra_ranges_enabled() ? (1u << 20) : (4u << 20);
-}
-
 template <typename DevT>
 size_t bq_reclaim_hi_bound(const DevT& D) {
   if (!D.b_q || !D.b_q_floats) return 0u;

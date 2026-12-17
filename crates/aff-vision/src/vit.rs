@@ -887,8 +887,10 @@ impl ViT {
         let dir = model_dir.as_ref();
         let specs = required_vit_tensor_specs();
         let (shards, mapped_indices) = open_vit_shards(dir, &specs)?;
-        for s in &shards {
-            s.advise_willneed();
+        if shards.len() <= 2 {
+            for s in &shards {
+                s.advise_willneed();
+            }
         }
 
         let mut located = Vec::with_capacity(specs.len());

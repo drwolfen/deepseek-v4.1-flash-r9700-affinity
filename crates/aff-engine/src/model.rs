@@ -829,20 +829,30 @@ impl Model {
             }
         }
         let pos0 = s.pos;
-        let mut ids_buf = vec![0i64; nl * nc];
+        if let Some(bg) = self.eng_bg.get() {
+            bg.wait();
+        }
+        let (mut ids_buf, mut raw, mut rows) = {
+            let mut slot = self.eng_row0.lock();
+            slot.valid = false;
+            (
+                std::mem::take(&mut slot.ids),
+                std::mem::take(&mut slot.raw),
+                std::mem::take(&mut slot.rows),
+            )
+        };
+        ids_buf.resize(nl * nc, 0);
         let Some(prev_hash) = s.eng_h.peek_single(first_id, pos0 as u64, &mut ids_buf) else {
+            let mut slot = self.eng_row0.lock();
+            slot.ids = ids_buf;
+            slot.raw = raw;
+            slot.rows = rows;
             return;
         };
         let eng_t_arc = Arc::clone(eng_t);
         let slot_arc = Arc::clone(&self.eng_row0);
-        {
-            let mut slot = slot_arc.lock();
-            slot.valid = false;
-        }
         let bg = self.eng_bg.get_or_init(crate::prefill::EngramBgWorker::new);
         bg.launch(move |_pool| {
-            let mut raw = Vec::new();
-            let mut rows = Vec::new();
             if use_raw {
                 raw.resize(nl * rstride, 0);
                 for si in 0..nl {

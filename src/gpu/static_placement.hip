@@ -152,7 +152,7 @@ inline bool sp_lead_gate_nonblock_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_lead_gate_nonblock, env_default_off("AFF_LEAD_GATE_NONBLOCK"));
 }
 inline bool sp_loan_attn_window_enabled() {
-  return AFF_CACHED_ENV_BOOL(sp_loan_attn_window, env_default_off("AFF_LOAN_ATTN_WINDOW"));
+  return AFF_CACHED_ENV_BOOL(sp_loan_attn_window, env_default_on("AFF_LOAN_ATTN_WINDOW"));
 }
 inline bool sp_router_pre_shexp_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_router_pre_shexp, env_default_off("AFF_ROUTER_PRE_SHEXP"));
@@ -238,10 +238,7 @@ inline bool sp_loan_yield_primary_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_loan_yield_primary, env_default_on("AFF_LOAN_YIELD_PRIMARY"));
 }
 inline bool sp_loan_cold_burst_enabled() {
-  return AFF_CACHED_ENV_BOOL(sp_loan_cold_burst, [] {
-    const char* s = std::getenv("AFF_LOAN_COLD_BURST");
-    return s && *s && std::strcmp(s, "0") != 0;
-  }());
+  return AFF_CACHED_ENV_BOOL(sp_loan_cold_burst, env_default_on("AFF_LOAN_COLD_BURST"));
 }
 inline uint32_t sp_loan_cold_stride() {
   return AFF_CACHED_ENV_U32(sp_loan_cold_stride, []() -> uint32_t {
@@ -254,7 +251,7 @@ inline uint32_t sp_loan_cold_stride() {
 inline uint32_t sp_loan_cold_burst_admit() {
   return AFF_CACHED_ENV_U32(sp_loan_cold_burst_admit, []() -> uint32_t {
     const char* s = std::getenv("AFF_LOAN_COLD_BURST_ADMIT");
-    if (!s || !*s) return 2u;
+    if (!s || !*s) return 4u;
     const long v = std::strtol(s, nullptr, 10);
     if (v <= 0) return 1u;
     return (uint32_t)std::min<long>(v, 16l);
@@ -263,9 +260,74 @@ inline uint32_t sp_loan_cold_burst_admit() {
 inline uint32_t sp_loan_cold_max_mib_per_pass() {
   return AFF_CACHED_ENV_U32(sp_loan_cold_max_mib_per_pass, []() -> uint32_t {
     const char* s = std::getenv("AFF_LOAN_COLD_MAX_MIB_PER_PASS");
-    if (!s || !*s) return 96u;
+    if (!s || !*s) return 128u;
     const long v = std::strtol(s, nullptr, 10);
     return v <= 0 ? 0u : (uint32_t)v;
+  }());
+}
+inline float sp_loan_evict_hysteresis() {
+  const uint32_t bits = AFF_CACHED_ENV_U32(sp_loan_evict_hysteresis, []() -> uint32_t {
+    const char* s = std::getenv("AFF_LOAN_EVICT_HYSTERESIS");
+    float val = 1.35f;
+    if (s && *s) {
+      if (std::strcmp(s, "heat") == 0 || std::strcmp(s, "HEAT") == 0) {
+        val = 0.0f;
+      } else {
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end != s && std::isfinite(v)) {
+          val = (v <= 0.0f) ? 0.0f : v;
+        }
+      }
+    }
+    uint32_t u = 0u;
+    static_assert(sizeof(float) == sizeof(uint32_t), "float size");
+    std::memcpy(&u, &val, sizeof(u));
+    return u;
+  }());
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+inline float sp_loan_evict_min_gain() {
+  const uint32_t bits = AFF_CACHED_ENV_U32(sp_loan_evict_min_gain, []() -> uint32_t {
+    const char* s = std::getenv("AFF_LOAN_EVICT_MIN_GAIN");
+    float val = 1.5f;
+    if (s && *s) {
+      if (std::strcmp(s, "heat") == 0 || std::strcmp(s, "HEAT") == 0) {
+        val = -1.0f;
+      } else {
+        char* end = nullptr;
+        const float v = std::strtof(s, &end);
+        if (end != s && std::isfinite(v)) {
+          val = (v < 0.0f) ? -1.0f : v;
+        }
+      }
+    }
+    uint32_t u = 0u;
+    static_assert(sizeof(float) == sizeof(uint32_t), "float size");
+    std::memcpy(&u, &val, sizeof(u));
+    return u;
+  }());
+  float out = 0.0f;
+  std::memcpy(&out, &bits, sizeof(out));
+  return out;
+}
+inline uint32_t sp_loan_evict_stride() {
+  return AFF_CACHED_ENV_U32(sp_loan_evict_stride, []() -> uint32_t {
+    const char* s = std::getenv("AFF_LOAN_EVICT_STRIDE");
+    if (!s || !*s) return 16u;
+    const long v = std::strtol(s, nullptr, 10);
+    return v <= 0 ? 1u : (uint32_t)v;
+  }());
+}
+inline uint32_t sp_loan_evict_batch() {
+  return AFF_CACHED_ENV_U32(sp_loan_evict_batch, []() -> uint32_t {
+    const char* s = std::getenv("AFF_LOAN_EVICT_BATCH");
+    if (!s || !*s) return 2u;
+    const long v = std::strtol(s, nullptr, 10);
+    if (v <= 0) return 1u;
+    return (uint32_t)std::min<long>(v, 4l);
   }());
 }
 inline bool sp_loan_per_class_cand_enabled() {
@@ -7441,7 +7503,8 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
   const bool pair_symmetric = sp_loan_pair_symmetric_enabled() && (R_lim > 1u);
   const uint32_t admit_stride = cold_burst ? sp_loan_cold_stride() : sp_loan_refill_stride();
   const bool admit_stride_ok = (admit_stride <= 1u || (tick % admit_stride) == 0u);
-  const bool evict_tick = !(primary_copying && yield_primary) && ((tick & 31u) == 0u);
+  const uint32_t evict_stride = sp_loan_evict_stride();
+  const bool evict_tick = !(primary_copying && yield_primary) && ((tick % evict_stride) == 0u);
   const uint64_t pass_ticks = std::max<uint64_t>(1ull, n_layer_);
   const uint64_t cold_max_bytes = (uint64_t)sp_loan_cold_max_mib_per_pass() << 20;
 
@@ -7731,118 +7794,126 @@ void StaticPlacement::loan_tick_admit(void* const* streams) {
     }
 
     if (dv_do_evict[dv]) {
+      const float loan_hyst =
+          (sp_loan_evict_hysteresis() > 0.0f) ? sp_loan_evict_hysteresis() : ecfg_.heat.hysteresis;
+      const float loan_mg =
+          (sp_loan_evict_min_gain() >= 0.0f) ? sp_loan_evict_min_gain() : ecfg_.heat.min_gain;
+      const uint32_t loan_evict_batch = sp_loan_evict_batch();
       static thread_local std::vector<Impl::LoanSlot*> cold_exact, cold_compat;
       static thread_local std::vector<float> cold_exact_h, cold_compat_h;
       static thread_local std::vector<uint8_t> cold_exact_paired;
-      cold_exact.assign(nc, nullptr);
-      cold_compat.assign(nc, nullptr);
-      cold_exact_h.assign(nc, 1e30f);
-      cold_compat_h.assign(nc, 1e30f);
-      cold_exact_paired.assign(nc, 1u);
-      {
-        std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
-        for (auto& ls : I.loan_slots[dv]) {
-          if (!ls.published || ls.owner >= n_total) continue;
-          const float h = heat_.heat(ls.owner);
-          const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
-          uint8_t paired = 0u;
-          if (pair_symmetric) {
-            paired = 1u;
-            for (size_t od = 0; od < R_lim; ++od) {
-              if (od != dv && !has_vram_pre_unlocked(od, ls.owner)) {
-                paired = 0u;
-                break;
+      for (uint32_t eb = 0u; eb < loan_evict_batch; ++eb) {
+        cold_exact.assign(nc, nullptr);
+        cold_compat.assign(nc, nullptr);
+        cold_exact_h.assign(nc, 1e30f);
+        cold_compat_h.assign(nc, 1e30f);
+        cold_exact_paired.assign(nc, 1u);
+        {
+          std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
+          for (auto& ls : I.loan_slots[dv]) {
+            if (!ls.published || ls.owner >= n_total) continue;
+            const float h = heat_.heat(ls.owner);
+            const uint64_t lbytes = ls.bytes ? ls.bytes : max_slot_stride_;
+            uint8_t paired = 0u;
+            if (pair_symmetric) {
+              paired = 1u;
+              for (size_t od = 0; od < R_lim; ++od) {
+                if (od != dv && !has_vram_pre_unlocked(od, ls.owner)) {
+                  paired = 0u;
+                  break;
+                }
               }
             }
-          }
-          for (uint32_t c = 0; c < nc; ++c) {
-            if (per_class_cand && !cls_can_evict_dv[dv * nc + c]) continue;
-            if (c >= cls_stride_.size() || lbytes < cls_stride_[c]) continue;
-            const bool exact_match = (ls.cls == c) || (per_class_cand && ls.cls >= nc);
-            if (exact_match) {
-              const bool better_exact =
-                  !cold_exact[c] || h < cold_exact_h[c] ||
-                  (h == cold_exact_h[c] && paired < cold_exact_paired[c]) ||
-                  (h == cold_exact_h[c] && paired == cold_exact_paired[c] &&
-                   ls.owner < cold_exact[c]->owner);
-              if (better_exact) {
-                cold_exact[c] = &ls;
-                cold_exact_h[c] = h;
-                cold_exact_paired[c] = paired;
+            for (uint32_t c = 0; c < nc; ++c) {
+              if (per_class_cand && !cls_can_evict_dv[dv * nc + c]) continue;
+              if (c >= cls_stride_.size() || lbytes < cls_stride_[c]) continue;
+              const bool exact_match = (ls.cls == c) || (per_class_cand && ls.cls >= nc);
+              if (exact_match) {
+                const bool better_exact =
+                    !cold_exact[c] || h < cold_exact_h[c] ||
+                    (h == cold_exact_h[c] && paired < cold_exact_paired[c]) ||
+                    (h == cold_exact_h[c] && paired == cold_exact_paired[c] &&
+                     ls.owner < cold_exact[c]->owner);
+                if (better_exact) {
+                  cold_exact[c] = &ls;
+                  cold_exact_h[c] = h;
+                  cold_exact_paired[c] = paired;
+                }
               }
-            }
-            if (!per_class_cand) {
-              const uint64_t cur_b =
-                  cold_compat[c] ? (cold_compat[c]->bytes ? cold_compat[c]->bytes : max_slot_stride_)
-                                 : UINT64_MAX;
-              const bool better =
-                  !cold_compat[c] || h < cold_compat_h[c] ||
-                  (h == cold_compat_h[c] &&
-                   ((ls.cls == c) > (cold_compat[c]->cls == c) ||
-                    ((ls.cls == c) == (cold_compat[c]->cls == c) && lbytes < cur_b)));
-              if (better) {
-                cold_compat[c] = &ls;
-                cold_compat_h[c] = h;
-              }
-            }
-          }
-        }
-      }
-      uint32_t hot_idx = UINT32_MAX;
-      Impl::LoanSlot* cold_slot = nullptr;
-      float hot_h = 0.0f;
-      bool hot_peer = false;
-      auto scan_evict = [&] {
-        std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
-        for (uint32_t b = 0; b < num_buckets; ++b) {
-          if (per_class_cand && (!cls_can_evict_dv[dv * nc + b] || !cold_exact[b])) continue;
-          const std::vector<uint32_t>* vecs[2] = {
-              b < I.loan_cand_cls_t1[dv].size() ? &I.loan_cand_cls_t1[dv][b] : nullptr,
-              b < I.loan_cand_cls_t2[dv].size() ? &I.loan_cand_cls_t2[dv][b] : nullptr,
-          };
-          for (const std::vector<uint32_t>* vec : vecs) {
-            if (!vec) continue;
-            for (uint32_t idx : *vec) {
-              bool peer = false;
-              if (!classify_cand_unlocked(dv, idx, &peer)) continue;
-              const uint32_t l = idx / n_expert_;
-              if (!per_class_cand && slot_stride(l) <= max_free_dv[dv]) continue;
-              const uint32_t c = layer_class(l);
-              if (c >= nc || (per_class_cand && !cls_can_evict_dv[dv * nc + c])) continue;
-              const float h = heat_.heat(idx);
-              if (h <= 0.0f) continue;
-              Impl::LoanSlot* victim = nullptr;
-              if (cold_exact[c] &&
-                  h > cold_exact_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
-                victim = cold_exact[c];
-              } else if (!per_class_cand && cold_compat[c] &&
-                         h > cold_compat_h[c] * ecfg_.heat.hysteresis + ecfg_.heat.min_gain) {
-                victim = cold_compat[c];
-              }
-              if (victim) {
+              if (!per_class_cand) {
+                const uint64_t cur_b =
+                    cold_compat[c] ? (cold_compat[c]->bytes ? cold_compat[c]->bytes : max_slot_stride_)
+                                   : UINT64_MAX;
                 const bool better =
-                    (hot_idx == UINT32_MAX) ||
-                    (peer != hot_peer ? peer > hot_peer
-                                      : (h != hot_h ? h > hot_h : idx < hot_idx));
+                    !cold_compat[c] || h < cold_compat_h[c] ||
+                    (h == cold_compat_h[c] &&
+                     ((ls.cls == c) > (cold_compat[c]->cls == c) ||
+                      ((ls.cls == c) == (cold_compat[c]->cls == c) && lbytes < cur_b)));
                 if (better) {
-                  hot_h = h;
-                  hot_idx = idx;
-                  hot_peer = peer;
-                  cold_slot = victim;
+                  cold_compat[c] = &ls;
+                  cold_compat_h[c] = h;
                 }
               }
             }
           }
         }
-      };
-      scan_evict();
-      if (hot_idx == UINT32_MAX && !need_refresh && (!refreshed_this_tick || pair_symmetric) &&
-          (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
-        refresh_cache(pair_symmetric, dv);
-        refreshed_this_tick = true;
+        uint32_t hot_idx = UINT32_MAX;
+        Impl::LoanSlot* cold_slot = nullptr;
+        float hot_h = 0.0f;
+        bool hot_peer = false;
+        auto scan_evict = [&] {
+          std::lock_guard<std::mutex> bonus_lk(I.bonus_mu);
+          for (uint32_t b = 0; b < num_buckets; ++b) {
+            if (per_class_cand && (!cls_can_evict_dv[dv * nc + b] || !cold_exact[b])) continue;
+            const std::vector<uint32_t>* vecs[2] = {
+                b < I.loan_cand_cls_t1[dv].size() ? &I.loan_cand_cls_t1[dv][b] : nullptr,
+                b < I.loan_cand_cls_t2[dv].size() ? &I.loan_cand_cls_t2[dv][b] : nullptr,
+            };
+            for (const std::vector<uint32_t>* vec : vecs) {
+              if (!vec) continue;
+              for (uint32_t idx : *vec) {
+                bool peer = false;
+                if (!classify_cand_unlocked(dv, idx, &peer)) continue;
+                const uint32_t l = idx / n_expert_;
+                if (!per_class_cand && slot_stride(l) <= max_free_dv[dv]) continue;
+                const uint32_t c = layer_class(l);
+                if (c >= nc || (per_class_cand && !cls_can_evict_dv[dv * nc + c])) continue;
+                const float h = heat_.heat(idx);
+                if (h <= 0.0f) continue;
+                Impl::LoanSlot* victim = nullptr;
+                if (cold_exact[c] &&
+                    h > cold_exact_h[c] * loan_hyst + loan_mg) {
+                  victim = cold_exact[c];
+                } else if (!per_class_cand && cold_compat[c] &&
+                           h > cold_compat_h[c] * loan_hyst + loan_mg) {
+                  victim = cold_compat[c];
+                }
+                if (victim) {
+                  const bool better =
+                      (hot_idx == UINT32_MAX) ||
+                      (peer != hot_peer ? peer > hot_peer
+                                        : (h != hot_h ? h > hot_h : idx < hot_idx));
+                  if (better) {
+                    hot_h = h;
+                    hot_idx = idx;
+                    hot_peer = peer;
+                    cold_slot = victim;
+                  }
+                }
+              }
+            }
+          }
+        };
         scan_evict();
-      }
-      if (hot_idx != UINT32_MAX && cold_slot) {
+        if (hot_idx == UINT32_MAX && !need_refresh && (!refreshed_this_tick || pair_symmetric) &&
+            (tick - I.loan_cand_tick[dv]) >= kCandFallbackMinTicks) {
+          refresh_cache(pair_symmetric, dv);
+          refreshed_this_tick = true;
+          scan_evict();
+        }
+        if (!(hot_idx != UINT32_MAX && cold_slot)) {
+          break;
+        }
         const uint32_t old_idx = cold_slot->owner;
         loan_addr_[dv * n_total + old_idx] = 0ull;
         cold_slot->published = false;
