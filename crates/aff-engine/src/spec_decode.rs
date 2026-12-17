@@ -613,7 +613,7 @@ where
 
     let mut rng = Mt19937_64::new(sc.map_or(0, |s| s.seed));
     let repeat_penalty_dynamic = env_bool_default_on("AFF_REPEAT_PENALTY_DYNAMIC");
-    let persist_spec_ema = env_bool_default_off("AFF_PERSIST_SPEC_EMA");
+    let persist_spec_ema = env_bool_default_on("AFF_PERSIST_SPEC_EMA");
 
     let eos_tok = host.eos_token();
     let k_eos_token: u32 = if eos_tok >= 0 { eos_tok as u32 } else { 1 };

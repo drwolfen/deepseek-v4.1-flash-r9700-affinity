@@ -5663,7 +5663,8 @@ __global__ __launch_bounds__(256) void batch_hc_expand_reg_kernel(
 template <uint32_t NH>
 __device__ __forceinline__ void batch_hc_expand_reg_vec4_body(
     uint16_t* out_hc, float* __restrict__ block, const uint16_t* hc,
-    const float* post_ptr, const float* comb_ptr, uint32_t n_embd, uint32_t nb, int zb,
+    const float* __restrict__ post_ptr, const float* __restrict__ comb_ptr, uint32_t n_embd,
+    uint32_t nb, int zb,
     float* __restrict__ tap, uint32_t b_lo, uint32_t n_keep, uint32_t row0, uint32_t rows_cap,
     uint32_t row_stride, uint32_t slot_off) {
   const uint64_t t4 = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
@@ -5822,11 +5823,51 @@ __global__ __launch_bounds__(256) void batch_hc_seed_draft_mapped_kernel(
     const DraftMappedStagePod* __restrict__ stage, const uint16_t* __restrict__ noise_bf16,
     uint16_t* __restrict__ hc, float* __restrict__ pre_prev, int32_t* __restrict__ d_dyn_pos,
     uint32_t n_embd, uint32_t n_hc, uint32_t n_live, uint32_t nb) {
+  __shared__ alignas(16) uint16_t s_row0[272];
   if (d_dyn_pos && blockIdx.x == 0u && threadIdx.x < 3u) {
     const int32_t* hdr = reinterpret_cast<const int32_t*>(stage);
     d_dyn_pos[threadIdx.x] = hdr[threadIdx.x];
   }
-  hc_seed_draft_bf16_body(stage->row0_bf16, noise_bf16, hc, pre_prev, n_embd, n_hc, n_live, nb);
+  const uint64_t hc_total = (uint64_t)n_embd * nb;
+  const uint64_t pre_total = pre_prev ? (uint64_t)n_hc * nb : 0ull;
+  const uint64_t total = hc_total > pre_total ? hc_total : pre_total;
+  const bool u4_ok = (reinterpret_cast<uintptr_t>(stage->row0_bf16) & 15u) == 0u;
+  const uint64_t step = (uint64_t)gridDim.x * blockDim.x;
+  for (uint64_t t0 = (uint64_t)blockIdx.x * blockDim.x; t0 < total; t0 += step) {
+    const uint64_t t = t0 + threadIdx.x;
+    if (t0 < hc_total) {
+      const uint64_t t_end =
+          ((t0 + blockDim.x < hc_total) ? (t0 + blockDim.x) : hc_total) - 1ull;
+      const uint32_t d_lo = (uint32_t)(t0 / nb);
+      const uint32_t d_hi = (uint32_t)(t_end / nb);
+      const uint32_t d_lo_a = d_lo & ~7u;
+      if (u4_ok) {
+        const uint32_t d_hi_a = (d_hi + 8u) & ~7u;
+        const uint32_t n_u4 = (d_hi_a - d_lo_a) >> 3;
+        if (threadIdx.x < n_u4) {
+          reinterpret_cast<uint4*>(s_row0)[threadIdx.x] =
+              reinterpret_cast<const uint4*>(stage->row0_bf16 + d_lo_a)[threadIdx.x];
+        }
+      } else {
+        const uint32_t n_d = d_hi - d_lo + 1u;
+        if (threadIdx.x < n_d) {
+          s_row0[threadIdx.x] = stage->row0_bf16[d_lo + threadIdx.x];
+        }
+      }
+      aff::lds_barrier();
+      if (t < hc_total) {
+        const uint32_t b = (uint32_t)(t % nb), d = (uint32_t)(t / nb);
+        const uint32_t d_base = u4_ok ? d_lo_a : d_lo;
+        const uint16_t v =
+            (b == 0u) ? s_row0[d - d_base] : ((b < n_live) ? noise_bf16[d] : 0u);
+        for (uint32_t h = 0; h < n_hc; ++h) hc[((size_t)h * n_embd + d) * nb + b] = v;
+      }
+      if (t0 + step < hc_total) aff::lds_barrier();
+    }
+    if (pre_prev && t < pre_total) {
+      pre_prev[t] = (t < nb) ? 1.0f : 0.0f;
+    }
+  }
 }
 
 
@@ -8416,7 +8457,7 @@ void batch_hc_head_norm_only_hip(const float* cur, const float* nw, float* norm,
 inline bool hc_expand_lds_enabled() {
   return AFF_CACHED_ENV_BOOL(hc_expand_lds, []() {
     const char* s = std::getenv("AFF_HC_EXPAND_LDS");
-    return !s || !*s || std::strcmp(s, "0") != 0;
+    return s && *s && std::strcmp(s, "0") != 0;
   }());
 }
 

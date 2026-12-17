@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <type_traits>
 
 namespace aff {
 namespace {
@@ -38,7 +39,7 @@ inline bool idx_topk_v2_enabled() {
 inline bool idx_topk_v3_enabled() {
   return AFF_CACHED_ENV_BOOL(idx_topk_v3, []() {
     const char* s = std::getenv("AFF_IDX_TOPK_V3");
-    return !s || !*s || std::strcmp(s, "0") != 0;
+    return s && *s && std::strcmp(s, "0") != 0;
   }());
 }
 
@@ -1586,23 +1587,30 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_mark_kernel(
   }
 }
 
+struct V2TieStorage {
+  uint32_t tie[kTieCap];
+};
+
+union V3TieStorage {
+  uint32_t tie[kTieCap];
+  struct {
+    uint32_t keys[kTieCap];
+    uint32_t ids[kTieCap];
+  } eq;
+};
+
 // The ties, ranked by index. One block: the list is normally one entry long, because two indexer
 // scores are equal only when their float bits are.
+template <bool V3>
 __global__ __launch_bounds__(kTopkThr) void idx_topk_tie_kernel(
     const float* __restrict__ scores, uint8_t* __restrict__ mask,
     const uint32_t* __restrict__ nkeys, uint32_t stride, uint32_t max_keys, uint32_t mstride,
     uint32_t k, const uint32_t* __restrict__ state, uint32_t* __restrict__ tie,
     uint32_t* __restrict__ adm, uint32_t* __restrict__ admn, uint32_t adm_stride,
     uint16_t* __restrict__ cand_ids_out, uint32_t* __restrict__ cand_n_out, uint32_t cand_stride) {
-  __shared__ union {
-    uint32_t tie[kTieCap];
-    struct {
-      uint32_t keys[kTieCap];
-      uint32_t ids[kTieCap];
-    } eq;
-  } s_u;
+  __shared__ std::conditional_t<V3, V3TieStorage, V2TieStorage> s_u;
   __shared__ uint32_t s_wc[2u * kTopkWaves];
-  __shared__ uint32_t s_base, s_tie_end, s_T;
+  __shared__ uint32_t s_base, s_tie_end;
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
   const float* sc = scores + (size_t)t * stride;
   uint8_t* row = mask ? (mask + (size_t)t * mstride) : nullptr;
@@ -1637,60 +1645,63 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_tie_kernel(
   const uint32_t nt = g_t[0];
   const uint32_t nc = nt < kTieCap ? nt : kTieCap;
   const uint32_t need = state[(size_t)t * 4u + 1u];
-  const uint32_t st2 = state[(size_t)t * 4u + 2u];
-  if (st2 & 0x80000000u) {
-    for (uint32_t i = tid; i < nc; i += kTopkThr) {
-      s_u.eq.keys[i] = g_t[1u + 2u * i + 0u];
-      s_u.eq.ids[i] = g_t[1u + 2u * i + 1u];
-    }
-    if (tid == 0u) { s_T = 0u; s_tie_end = 0u; }
-    lds_barrier();
-    if (tid == 0u) g_t[0] = 0u;
-    if (tid < nc) {
-      const uint32_t ka = s_u.eq.keys[tid];
-      const uint32_t ia = s_u.eq.ids[tid];
-      uint32_t rank = 0u;
-#pragma unroll 4
-      for (uint32_t b_i = 0u; b_i < nc; ++b_i) {
-        const uint32_t kb = s_u.eq.keys[b_i];
-        const uint32_t ib = s_u.eq.ids[b_i];
-        if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+  if constexpr (V3) {
+    __shared__ uint32_t s_T;
+    const uint32_t st2 = state[(size_t)t * 4u + 2u];
+    if (st2 & 0x80000000u) {
+      for (uint32_t i = tid; i < nc; i += kTopkThr) {
+        s_u.eq.keys[i] = g_t[1u + 2u * i + 0u];
+        s_u.eq.ids[i] = g_t[1u + 2u * i + 1u];
       }
-      if (row && rank < need) row[ia] = 1u;
-      if (rank + 1u == need) {
-        s_T = ka;
-        s_tie_end = (ia < UINT32_MAX) ? (ia + 1u) : UINT32_MAX;
-      }
-    }
-    if (row) {
-      if (adm || cand_ids_out) __syncthreads();
-      if (adm) {
-        compact_row_t<uint32_t>(row, n_keys, tid, adm + (size_t)t * adm_stride, adm_stride, s_wc,
-                                &s_base);
-        if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
-      }
-      if (cand_ids_out) {
-        if (adm) lds_barrier();
-        compact_row_t<uint16_t>(row, n_keys, tid, cand_ids_out + (size_t)t * cand_stride,
-                                cand_stride, s_wc, &s_base);
-        if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
-      }
-    } else if (adm || cand_ids_out) {
+      if (tid == 0u) { s_T = 0u; s_tie_end = 0u; }
       lds_barrier();
-      if (adm) {
-        compact_admitted_t<uint32_t>(sc, n_keys, s_T, s_tie_end, tid, adm + (size_t)t * adm_stride,
-                                     adm_stride, s_wc, &s_base);
-        if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+      if (tid == 0u) g_t[0] = 0u;
+      if (tid < nc) {
+        const uint32_t ka = s_u.eq.keys[tid];
+        const uint32_t ia = s_u.eq.ids[tid];
+        uint32_t rank = 0u;
+#pragma unroll 4
+        for (uint32_t b_i = 0u; b_i < nc; ++b_i) {
+          const uint32_t kb = s_u.eq.keys[b_i];
+          const uint32_t ib = s_u.eq.ids[b_i];
+          if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+        }
+        if (row && rank < need) row[ia] = 1u;
+        if (rank + 1u == need) {
+          s_T = ka;
+          s_tie_end = (ia < UINT32_MAX) ? (ia + 1u) : UINT32_MAX;
+        }
       }
-      if (cand_ids_out) {
-        if (adm) lds_barrier();
-        compact_admitted_t<uint16_t>(sc, n_keys, s_T, s_tie_end, tid,
-                                     cand_ids_out + (size_t)t * cand_stride, cand_stride, s_wc,
-                                     &s_base);
-        if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
+      if (row) {
+        if (adm || cand_ids_out) __syncthreads();
+        if (adm) {
+          compact_row_t<uint32_t>(row, n_keys, tid, adm + (size_t)t * adm_stride, adm_stride, s_wc,
+                                  &s_base);
+          if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+        }
+        if (cand_ids_out) {
+          if (adm) lds_barrier();
+          compact_row_t<uint16_t>(row, n_keys, tid, cand_ids_out + (size_t)t * cand_stride,
+                                  cand_stride, s_wc, &s_base);
+          if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
+        }
+      } else if (adm || cand_ids_out) {
+        lds_barrier();
+        if (adm) {
+          compact_admitted_t<uint32_t>(sc, n_keys, s_T, s_tie_end, tid, adm + (size_t)t * adm_stride,
+                                       adm_stride, s_wc, &s_base);
+          if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+        }
+        if (cand_ids_out) {
+          if (adm) lds_barrier();
+          compact_admitted_t<uint16_t>(sc, n_keys, s_T, s_tie_end, tid,
+                                       cand_ids_out + (size_t)t * cand_stride, cand_stride, s_wc,
+                                       &s_base);
+          if (tid == 0) cand_n_out[t] = s_base < cand_stride ? s_base : cand_stride;
+        }
       }
+      return;
     }
-    return;
   }
   for (uint32_t i = tid; i < nc; i += kTopkThr) s_u.tie[i] = g_t[1u + i];
   lds_barrier();
@@ -2548,22 +2559,16 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_mark_kernel(
   }
 }
 
-template <uint32_t FixedBlock>
+template <uint32_t FixedBlock, bool V3>
 __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_tie_kernel(
     const float* __restrict__ cand_scores, uint8_t* __restrict__ mask,
     const uint16_t* __restrict__ cand_ids, const uint32_t* __restrict__ cand_n, uint32_t sstride,
     uint32_t cand_stride, uint32_t cand_block, uint32_t cand_max_blocks, uint32_t mstride,
     uint32_t mlen, uint32_t k, const uint32_t* __restrict__ state, uint32_t* __restrict__ tie,
     uint32_t* __restrict__ adm, uint32_t* __restrict__ admn, uint32_t adm_stride) {
-  __shared__ union {
-    uint32_t tie[kTieCap];
-    struct {
-      uint32_t keys[kTieCap];
-      uint32_t ids[kTieCap];
-    } eq;
-  } s_u;
+  __shared__ std::conditional_t<V3, V3TieStorage, V2TieStorage> s_u;
   __shared__ uint32_t s_wc[2u * kTopkWaves];
-  __shared__ uint32_t s_base, s_tie_end, s_T;
+  __shared__ uint32_t s_base, s_tie_end;
   const uint32_t t = blockIdx.x, tid = threadIdx.x;
   const float* sc = cand_scores + (size_t)t * sstride;
   const uint16_t* cids = cand_ids + (size_t)t * cand_stride;
@@ -2582,41 +2587,44 @@ __global__ __launch_bounds__(kTopkThr) void idx_topk_cand_tie_kernel(
   const uint32_t nt = g_t[0];
   const uint32_t nc = nt < kTieCap ? nt : kTieCap;
   const uint32_t need = state[(size_t)t * 4u + 1u];
-  const uint32_t st2 = state[(size_t)t * 4u + 2u];
-  if (st2 & 0x80000000u) {
-    for (uint32_t i = tid; i < nc; i += kTopkThr) {
-      s_u.eq.keys[i] = g_t[1u + 2u * i + 0u];
-      s_u.eq.ids[i] = g_t[1u + 2u * i + 1u];
-    }
-    if (tid == 0u) { s_T = 0u; s_tie_end = 0u; }
-    lds_barrier();
-    if (tid == 0u) g_t[0] = 0u;
-    if (tid < nc) {
-      const uint32_t ka = s_u.eq.keys[tid];
-      const uint32_t ia = s_u.eq.ids[tid];
-      uint32_t rank = 0u;
-#pragma unroll 4
-      for (uint32_t b_i = 0u; b_i < nc; ++b_i) {
-        const uint32_t kb = s_u.eq.keys[b_i];
-        const uint32_t ib = s_u.eq.ids[b_i];
-        if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+  if constexpr (V3) {
+    __shared__ uint32_t s_T;
+    const uint32_t st2 = state[(size_t)t * 4u + 2u];
+    if (st2 & 0x80000000u) {
+      for (uint32_t i = tid; i < nc; i += kTopkThr) {
+        s_u.eq.keys[i] = g_t[1u + 2u * i + 0u];
+        s_u.eq.ids[i] = g_t[1u + 2u * i + 1u];
       }
-      if (row && rank < need) {
-        const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, ia);
-        if (g < mlen) row[g] = 1u;
-      }
-      if (adm && rank + 1u == need) {
-        s_T = ka;
-        s_tie_end = (ia < UINT32_MAX) ? (ia + 1u) : UINT32_MAX;
-      }
-    }
-    if (adm) {
+      if (tid == 0u) { s_T = 0u; s_tie_end = 0u; }
       lds_barrier();
-      compact_admitted_cand<FixedBlock>(sc, cids, cand_block, n_keys, s_T, s_tie_end, tid,
-                                        adm + (size_t)t * adm_stride, adm_stride, s_wc, &s_base);
-      if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+      if (tid == 0u) g_t[0] = 0u;
+      if (tid < nc) {
+        const uint32_t ka = s_u.eq.keys[tid];
+        const uint32_t ia = s_u.eq.ids[tid];
+        uint32_t rank = 0u;
+#pragma unroll 4
+        for (uint32_t b_i = 0u; b_i < nc; ++b_i) {
+          const uint32_t kb = s_u.eq.keys[b_i];
+          const uint32_t ib = s_u.eq.ids[b_i];
+          if ((kb > ka) || (kb == ka && ib < ia)) ++rank;
+        }
+        if (row && rank < need) {
+          const uint32_t g = cand_global_key<FixedBlock>(cids, cand_block, ia);
+          if (g < mlen) row[g] = 1u;
+        }
+        if (adm && rank + 1u == need) {
+          s_T = ka;
+          s_tie_end = (ia < UINT32_MAX) ? (ia + 1u) : UINT32_MAX;
+        }
+      }
+      if (adm) {
+        lds_barrier();
+        compact_admitted_cand<FixedBlock>(sc, cids, cand_block, n_keys, s_T, s_tie_end, tid,
+                                          adm + (size_t)t * adm_stride, adm_stride, s_wc, &s_base);
+        if (tid == 0) admn[t] = s_base < adm_stride ? s_base : adm_stride;
+      }
+      return;
     }
-    return;
   }
   for (uint32_t i = tid; i < nc; i += kTopkThr) s_u.tie[i] = g_t[1u + i];
   lds_barrier();
@@ -2699,9 +2707,15 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
     hipLaunchKernelGGL(idx_topk_mark_kernel, g, b, 0, st, scores, mask, nkeys, stride, max_keys,
                        mstride, mlen, k, sp->state, sp->tie);
     AFF_HIP_LAUNCH_CHECK();
-    hipLaunchKernelGGL(idx_topk_tie_kernel, dim3(nb), dim3(kTopkThr), 0, st, scores, mask, nkeys,
-                       stride, max_keys, mstride, k, sp->state, sp->tie, adm, admn, adm_stride,
-                       cand_ids_out, cand_n_out, cand_stride);
+    if (topk_v3) {
+      hipLaunchKernelGGL((idx_topk_tie_kernel<true>), dim3(nb), dim3(kTopkThr), 0, st, scores,
+                         mask, nkeys, stride, max_keys, mstride, k, sp->state, sp->tie, adm, admn,
+                         adm_stride, cand_ids_out, cand_n_out, cand_stride);
+    } else {
+      hipLaunchKernelGGL((idx_topk_tie_kernel<false>), dim3(nb), dim3(kTopkThr), 0, st, scores,
+                         mask, nkeys, stride, max_keys, mstride, k, sp->state, sp->tie, adm, admn,
+                         adm_stride, cand_ids_out, cand_n_out, cand_stride);
+    }
     AFF_HIP_LAUNCH_CHECK();
     return;
   }
@@ -3018,9 +3032,17 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
                          cand_ids, cand_n, sstride, cand_stride, cand_block, eff_blocks, mstride,
                          mlen, k, sp->state, sp->tie);
       AFF_HIP_LAUNCH_CHECK();
-      hipLaunchKernelGGL((idx_topk_cand_tie_kernel<FixedBlk>), dim3(nb), dim3(kTopkThr), 0, st,
-                         cand_scores, mask, cand_ids, cand_n, sstride, cand_stride, cand_block,
-                         eff_blocks, mstride, mlen, k, sp->state, sp->tie, adm, admn, adm_stride);
+      if (topk_v3) {
+        hipLaunchKernelGGL((idx_topk_cand_tie_kernel<FixedBlk, true>), dim3(nb), dim3(kTopkThr), 0,
+                           st, cand_scores, mask, cand_ids, cand_n, sstride, cand_stride,
+                           cand_block, eff_blocks, mstride, mlen, k, sp->state, sp->tie, adm, admn,
+                           adm_stride);
+      } else {
+        hipLaunchKernelGGL((idx_topk_cand_tie_kernel<FixedBlk, false>), dim3(nb), dim3(kTopkThr),
+                           0, st, cand_scores, mask, cand_ids, cand_n, sstride, cand_stride,
+                           cand_block, eff_blocks, mstride, mlen, k, sp->state, sp->tie, adm, admn,
+                           adm_stride);
+      }
       AFF_HIP_LAUNCH_CHECK();
       return;
     }

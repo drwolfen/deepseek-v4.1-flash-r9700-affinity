@@ -546,7 +546,7 @@ fn launch_engram_chunk(
             };
             let rem = lo - t_start;
             let eff_workers = if rem <= 16 {
-                if rem >= 6 && engram_dec_mt_enabled() {
+                if rem >= 4 && engram_dec_mt_enabled() {
                     (rem / 4).clamp(2, 4).min(n_threads)
                 } else {
                     1

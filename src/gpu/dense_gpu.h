@@ -340,7 +340,7 @@ public:
   void moe_pref_arena(size_t rank, void** ptr, size_t* bytes) const;
   // Reclaims any VRAM loans and returns GPU 0's idle prefill `b_q` buffer as transient scratch
   // for ViT inference (~288 MiB at TP=2, c8192). Must be called before `forward_prefill`.
-  void vit_scratch_view(void** ptr, size_t* bytes);
+  void vit_scratch_view(void** ptr, size_t* bytes, size_t min_bytes = 0);
 
   // Everything the DSpark draft allocates, after batch_init and before static placement. `tap_in`
   // is n_embd * the tap count — main_proj's input width. Until this runs every draft entry point
