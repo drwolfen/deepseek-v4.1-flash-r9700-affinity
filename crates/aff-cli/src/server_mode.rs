@@ -15,16 +15,18 @@ use aff_gpu::{
 };
 use aff_pcache::sha256_bytes;
 use aff_server::{
-    sanitize_utf8, utf8_safe_end, CompletionRequest, Delta, GenResult, GenerateFn, Server,
-    ServerContext, ToolCallIO,
+    utf8_safe_end, CompletionRequest, Delta, GenResult, GenerateFn, Server, ServerContext,
+    ToolCallIO,
 };
 use aff_ui::{Dashboard, Stage};
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fs;
 use std::io::{self, BufRead};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -1496,8 +1498,12 @@ fn handle_request(
 
     let last_ckpt_shared = Arc::new(AtomicU64::new(last_ckpt_pos as u64));
     let last_ckpt_cb = Arc::clone(&last_ckpt_shared);
-    let hist_for_ckpt: Arc<parking_lot::Mutex<Vec<u32>>> = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let hist_for_ckpt_emit = Arc::clone(&hist_for_ckpt);
+    let hist_for_ckpt: Rc<RefCell<Vec<u32>>> = Rc::new(RefCell::new(if think_ckpt_was_armed {
+        Vec::with_capacity(2048)
+    } else {
+        Vec::new()
+    }));
+    let hist_for_ckpt_emit = Rc::clone(&hist_for_ckpt);
     let rt_ckpt = Arc::clone(rt);
     let base_ids_for_ckpt: Option<Arc<[u32]>> = if think_ckpt_was_armed {
         Some(Arc::from(vis_pcache_ids.as_deref().unwrap_or(ids)))
@@ -1527,14 +1533,19 @@ fn handle_request(
         |id| {
             let cur_hist_len = hist_len_emit.fetch_add(1, Ordering::Relaxed) + 1;
             if think_ckpt_armed {
-                hist_for_ckpt_emit.lock().push(id);
+                hist_for_ckpt_emit.borrow_mut().push(id);
             }
             if eos_id >= 0 && id == eos_id as u32 && !req.ignore_eos {
                 return false;
             }
             if let Some(ref tok) = rt.tok {
                 if tok.vocab_size() > 0 {
-                    raw.push_str(&String::from_utf8_lossy(tok.decode_one(id)));
+                    let bytes = tok.decode_one(id);
+                    if let Ok(s) = std::str::from_utf8(bytes) {
+                        raw.push_str(s);
+                    } else {
+                        raw.push_str(&String::from_utf8_lossy(bytes));
+                    }
                 }
             }
             if raw_mode {
@@ -1563,9 +1574,9 @@ fn handle_request(
                     safe = streamed.max(utf8_safe_end(raw.as_bytes(), min_safe));
                 }
                 if safe > streamed {
-                    let piece = sanitize_utf8(&raw.as_bytes()[streamed..safe]);
+                    let prev = streamed;
                     streamed = safe;
-                    if !sink(&piece, Delta::Content, false) {
+                    if !sink(&raw[prev..safe], Delta::Content, false) {
                         return false;
                     }
                 }
@@ -1583,9 +1594,9 @@ fn handle_request(
                     safe_r = think_streamed.max(utf8_safe_end(raw.as_bytes(), safe_r));
                 }
                 if safe_r > think_streamed {
-                    let piece = sanitize_utf8(&raw.as_bytes()[think_streamed..safe_r]);
+                    let prev = think_streamed;
                     think_streamed = safe_r;
-                    if !sink(&piece, Delta::Reasoning, false) {
+                    if !sink(&raw[prev..safe_r], Delta::Reasoning, false) {
                         return false;
                     }
                 }
@@ -1663,9 +1674,9 @@ fn handle_request(
                 safe = streamed.max(utf8_safe_end(raw.as_bytes(), min_safe));
             }
             if safe > streamed {
-                let piece = sanitize_utf8(&raw.as_bytes()[streamed..safe]);
+                let prev = streamed;
                 streamed = safe;
-                if !sink(&piece, Delta::Content, false) {
+                if !sink(&raw[prev..safe], Delta::Content, false) {
                     return false;
                 }
             }
@@ -1691,7 +1702,7 @@ fn handle_request(
                 let Some(ref base) = base_ids_for_ckpt else {
                     return;
                 };
-                let gen = std::mem::take(&mut *hist_for_ckpt.lock());
+                let gen = std::mem::take(&mut *hist_for_ckpt.borrow_mut());
                 let len = (pub_pos as usize).min(base.len() + gen.len());
                 if len == 0 {
                     return;
@@ -1838,21 +1849,13 @@ fn handle_request(
     let hit_budget = total_budget != 0 && made >= total_budget;
     if open_think {
         if think_streamed < raw.len() {
-            let _ = sink(
-                &sanitize_utf8(&raw.as_bytes()[think_streamed..]),
-                Delta::Reasoning,
-                false,
-            );
+            let _ = sink(&raw[think_streamed..], Delta::Reasoning, false);
         }
     } else if !saw_marker && streamed < raw.len() {
-        let _ = sink(
-            &sanitize_utf8(&raw.as_bytes()[streamed..]),
-            Delta::Content,
-            false,
-        );
+        let _ = sink(&raw[streamed..], Delta::Content, false);
     }
 
-    let clean_raw = sanitize_utf8(raw.as_bytes());
+    let clean_raw = raw;
     if raw_mode {
         res.content = clean_raw;
         res.finish_reason = if hit_budget { "length" } else { "stop" }.into();

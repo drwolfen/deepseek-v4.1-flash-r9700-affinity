@@ -1601,15 +1601,29 @@ __device__ __forceinline__ void wht6_reduce_chunk(
   }
 }
 
-template <bool CacheStage>
+template <int CG> struct TpWht6StagePay {
+  using Word = uint32_t;
+  static constexpr int kWaveCache = 4;
+  static constexpr int kWords = TpWht6Chunk<CG>::kNw;
+};
+template <> struct TpWht6StagePay<32> {
+  using Word = uint4;
+  static constexpr int kWaveCache = 1;
+  static constexpr int kWords = 3;
+};
+
+template <bool CacheStage, int CG = 32>
 __global__ __launch_bounds__(256) void tp_ar_wht6_staged_kernel(
     const float* __restrict__ in, TpPush8<1> push, const unsigned char* my_base,
     float* __restrict__ out, unsigned int* my_flags, unsigned int* seq_ctrs,
     unsigned int* timeout, int n_groups, int n_chunks, size_t slot_stride_bytes,
     size_t scale_off_bytes, int stages, uint32_t ar_flags) {
-  constexpr int kCG = 32;
-  constexpr int kWaveCache = 1;
+  constexpr int kCG = CG;
   using Ch = TpWht6Chunk<kCG>;
+  using StagePay = TpWht6StagePay<kCG>;
+  using PayWord = typename StagePay::Word;
+  constexpr int kWaveCache = StagePay::kWaveCache;
+  constexpr int kPayWords = StagePay::kWords;
   const int b = blockIdx.x, nb = gridDim.x, tid = threadIdx.x, nt = blockDim.x;
   if ((ar_flags & kTpArFlagWakeEarly) && b == 0 && tid == 0) store_sys_relaxed(push.wake[0], 1u);
   __shared__ unsigned int s_seq, s_slot;
@@ -1621,9 +1635,11 @@ __global__ __launch_bounds__(256) void tp_ar_wht6_staged_kernel(
 
   unsigned char* const pb0 = push.base[0] + (size_t)slot * slot_stride_bytes;
   uint4* const p_u4 = (uint4*)pb0;
+  uint32_t* const p_u32 = (uint32_t*)pb0;
   uint16_t* const p_sc = (uint16_t*)(pb0 + scale_off_bytes);
   const unsigned char* const mb0 = my_base + (size_t)slot * slot_stride_bytes;
   const uint4* const m_u4 = (const uint4*)mb0;
+  const uint32_t* const m_u32 = (const uint32_t*)mb0;
   const uint16_t* const m_sc = (const uint16_t*)(mb0 + scale_off_bytes);
 
   const int waves = nt / kWave;
@@ -1638,8 +1654,8 @@ __global__ __launch_bounds__(256) void tp_ar_wht6_staged_kernel(
   const bool vec_io = (((uintptr_t)in | (uintptr_t)out) & 15u) == 0u;
   const bool fast_rel = (ar_flags & kTpArFlagFastRel) != 0u;
 
-  __shared__ uint4 s_pay[CacheStage ? 2 : 1][CacheStage ? 8 : 1][CacheStage ? kWaveCache : 1]
-                        [CacheStage ? 3 : 1][CacheStage ? kWave : 1];
+  __shared__ PayWord s_pay[CacheStage ? 2 : 1][CacheStage ? 8 : 1][CacheStage ? kWaveCache : 1]
+                          [CacheStage ? kPayWords : 1][CacheStage ? kWave : 1];
   __shared__ uint16_t s_sc[CacheStage ? 2 : 1][CacheStage ? 8 : 1][CacheStage ? kWaveCache : 1]
                           [CacheStage ? kCG : 1];
 
@@ -1672,13 +1688,19 @@ __global__ __launch_bounds__(256) void tp_ar_wht6_staged_kernel(
     for (int c = sc0 + wave; c < sc1; c += waves, ++li) {
       unsigned int acc[Ch::kNw];
       uint16_t sc16[Ch::kIters];
-      wht6_quant_chunk<kCG>(ld, c, n_groups, lane, lig, gw, acc, sc16, p_u4, nullptr, p_sc, true);
+      wht6_quant_chunk<kCG>(ld, c, n_groups, lane, lig, gw, acc, sc16,
+                            Ch::kU4 ? p_u4 : nullptr, Ch::kU4 ? nullptr : p_u32, p_sc, true);
       if constexpr (CacheStage) {
         if (li < kWaveCache) {
+          if constexpr (Ch::kU4) {
 #pragma unroll
-          for (int u = 0; u < 3; ++u) {
-            s_pay[bank][wave][li][u][lane] =
-                make_uint4(acc[4 * u], acc[4 * u + 1], acc[4 * u + 2], acc[4 * u + 3]);
+            for (int u = 0; u < kPayWords; ++u) {
+              s_pay[bank][wave][li][u][lane] =
+                  make_uint4(acc[4 * u], acc[4 * u + 1], acc[4 * u + 2], acc[4 * u + 3]);
+            }
+          } else {
+#pragma unroll
+            for (int u = 0; u < kPayWords; ++u) s_pay[bank][wave][li][u][lane] = acc[u];
           }
           if (lig == 0) {
 #pragma unroll
@@ -1722,10 +1744,15 @@ __global__ __launch_bounds__(256) void tp_ar_wht6_staged_kernel(
       uint16_t lsc16[Ch::kIters];
       if constexpr (CacheStage) {
         if (li < kWaveCache) {
+          if constexpr (Ch::kU4) {
 #pragma unroll
-          for (int u = 0; u < 3; ++u) {
-            const uint4 q = s_pay[bank][wave][li][u][lane];
-            lac[4 * u] = q.x; lac[4 * u + 1] = q.y; lac[4 * u + 2] = q.z; lac[4 * u + 3] = q.w;
+            for (int u = 0; u < kPayWords; ++u) {
+              const uint4 q = s_pay[bank][wave][li][u][lane];
+              lac[4 * u] = q.x; lac[4 * u + 1] = q.y; lac[4 * u + 2] = q.z; lac[4 * u + 3] = q.w;
+            }
+          } else {
+#pragma unroll
+            for (int u = 0; u < kPayWords; ++u) lac[u] = s_pay[bank][wave][li][u][lane];
           }
 #pragma unroll
           for (int t = 0; t < Ch::kIters; ++t) {
@@ -1739,7 +1766,8 @@ __global__ __launch_bounds__(256) void tp_ar_wht6_staged_kernel(
         wht6_quant_chunk<kCG>(ld, c, n_groups, lane, lig, gw, lac, lsc16, nullptr, nullptr,
                               nullptr, false);
       }
-      wht6_reduce_chunk<kCG>(st, c, n_groups, lane, lig, gw, lac, lsc16, m_u4, nullptr, m_sc);
+      wht6_reduce_chunk<kCG>(st, c, n_groups, lane, lig, gw, lac, lsc16,
+                             Ch::kU4 ? m_u4 : nullptr, Ch::kU4 ? nullptr : m_u32, m_sc);
     }
   };
 
@@ -3041,6 +3069,13 @@ static inline bool tp_ar_wht6_enabled() {
   }());
 }
 
+static inline bool tp_ar_wht6_cg8_enabled() {
+  return AFF_CACHED_ENV_BOOL(tp_ar_wht6_cg8, [] {
+    const char* v = std::getenv("AFF_TP_WHT6_CG8");
+    return !v || !*v || std::strcmp(v, "0") != 0;
+  }());
+}
+
 static inline int tp_ar_wht6_stages_cfg() {
   return (int)AFF_CACHED_ENV_U32(tp_ar_wht6_stages, []() -> uint32_t {
     const char* v = std::getenv("AFF_TP_AR_WHT6_STAGES");
@@ -3247,9 +3282,9 @@ void tp_launch_coded(TpContext& ctx, float* const* in, float* const* out, int n,
 }
 
 void tp_launch_wht6(TpContext& ctx, float* const* in, float* const* out, size_t n, int nb,
-                    size_t slot_bytes, size_t scale_off) {
+                    size_t slot_bytes, size_t scale_off, int cg = 32) {
   const int n_groups = (int)(n / (size_t)kTpWht6Group);
-  const int n_chunks = (n_groups + 31) / 32;
+  const int n_chunks = (n_groups + cg - 1) / cg;
   const int cpb = (n_chunks + nb - 1) / nb;
   const bool use_staged = tp_ar_staged_enabled() && (n * sizeof(float) >= kTpWht6StagedMinBytes);
   const int stages = use_staged ? std::max(1, std::min(tp_ar_wht6_stages_cfg(), cpb)) : 1;
@@ -3262,14 +3297,28 @@ void tp_launch_wht6(TpContext& ctx, float* const* in, float* const* out, size_t 
     push.flags[0] = ctx.flags[q];
     push.wake[0] = ctx.flags[q] + kTpFlagStride;
     set_device(ctx.dev[r]);
-    if (cache_stage) {
-      hipLaunchKernelGGL((tp_ar_wht6_staged_kernel<true>), dim3(nb), dim3(256), 0,
+    if (cg == 8) {
+      if (cache_stage) {
+        hipLaunchKernelGGL((tp_ar_wht6_staged_kernel<true, 8>), dim3(nb), dim3(256), 0,
+                           (hipStream_t)ctx.stream[r], in[r], push,
+                           (const unsigned char*)ctx.scratch[r], out[r], ctx.flags[r], ctx.seq[r],
+                           ctx.timeout_dev, n_groups, n_chunks, slot_bytes, scale_off, stages,
+                           ar_flags);
+      } else {
+        hipLaunchKernelGGL((tp_ar_wht6_staged_kernel<false, 8>), dim3(nb), dim3(256), 0,
+                           (hipStream_t)ctx.stream[r], in[r], push,
+                           (const unsigned char*)ctx.scratch[r], out[r], ctx.flags[r], ctx.seq[r],
+                           ctx.timeout_dev, n_groups, n_chunks, slot_bytes, scale_off, stages,
+                           ar_flags);
+      }
+    } else if (cache_stage) {
+      hipLaunchKernelGGL((tp_ar_wht6_staged_kernel<true, 32>), dim3(nb), dim3(256), 0,
                          (hipStream_t)ctx.stream[r], in[r], push,
                          (const unsigned char*)ctx.scratch[r], out[r], ctx.flags[r], ctx.seq[r],
                          ctx.timeout_dev, n_groups, n_chunks, slot_bytes, scale_off, stages,
                          ar_flags);
     } else {
-      hipLaunchKernelGGL((tp_ar_wht6_staged_kernel<false>), dim3(nb), dim3(256), 0,
+      hipLaunchKernelGGL((tp_ar_wht6_staged_kernel<false, 32>), dim3(nb), dim3(256), 0,
                          (hipStream_t)ctx.stream[r], in[r], push,
                          (const unsigned char*)ctx.scratch[r], out[r], ctx.flags[r], ctx.seq[r],
                          ctx.timeout_dev, n_groups, n_chunks, slot_bytes, scale_off, stages,
@@ -3330,33 +3379,36 @@ void tp_all_reduce(TpContext& ctx, float* const* in, float* const* out, size_t n
   }
 
   if (mode == TpReduce::Wht6) {
+    const int cg = tp_ar_wht6_cg8_enabled() ? 8 : 32;
+    const size_t chunk_pay_bytes = (size_t)cg * 48u;
+    const size_t chunk_tot_bytes = (size_t)cg * 50u;
     const size_t slot_bytes = ctx.scratch_peer_bytes;
     const size_t n_groups_total = n / (size_t)kTpWht6Group;
-    const size_t n_chunks_total = (n_groups_total + 31u) / 32u;
-    const size_t scale_off_total = n_chunks_total * 1536u;
+    const size_t n_chunks_total = (n_groups_total + (size_t)cg - 1u) / (size_t)cg;
+    const size_t scale_off_total = n_chunks_total * chunk_pay_bytes;
     const size_t need_bytes = scale_off_total + n_groups_total * sizeof(uint16_t);
     auto launch_wht6_chunk = [&](float* const* in_p, float* const* out_p, size_t cur,
                                  size_t cur_scale_off) {
-      const size_t cur_chunks = (cur / (size_t)kTpWht6Group + 31u) / 32u;
+      const size_t cur_chunks = (cur / (size_t)kTpWht6Group + (size_t)cg - 1u) / (size_t)cg;
       int nb = (int)((cur_chunks + 7u) / 8u);
       nb = std::max(1, std::min(nb, kTpMaxBlocks));
       tp_sync_on_grid_change(ctx, nb);
-      tp_launch_wht6(ctx, in_p, out_p, cur, nb, slot_bytes, cur_scale_off);
+      tp_launch_wht6(ctx, in_p, out_p, cur, nb, slot_bytes, cur_scale_off, cg);
     };
     if (need_bytes <= slot_bytes && n_groups_total <= (size_t)INT32_MAX) {
       launch_wht6_chunk(in, out, n, scale_off_total);
       return;
     }
-    const size_t max_chunks = slot_bytes / 1600u;
-    const size_t max_elems = max_chunks * (32u * (size_t)kTpWht6Group);
+    const size_t max_chunks = slot_bytes / chunk_tot_bytes;
+    const size_t max_elems = max_chunks * ((size_t)cg * (size_t)kTpWht6Group);
     if (max_elems > 0u) {
       float* in_c[kTpMaxRanks];
       float* out_c[kTpMaxRanks];
       for (size_t off = 0; off < n; off += max_elems) {
         const size_t cur = std::min(max_elems, n - off);
         const size_t cur_groups = cur / (size_t)kTpWht6Group;
-        const size_t cur_chunks = (cur_groups + 31u) / 32u;
-        const size_t cur_scale_off = cur_chunks * 1536u;
+        const size_t cur_chunks = (cur_groups + (size_t)cg - 1u) / (size_t)cg;
+        const size_t cur_scale_off = cur_chunks * chunk_pay_bytes;
         for (size_t r = 0; r < ctx.ranks; ++r) {
           in_c[r] = in[r] + off;
           out_c[r] = out[r] + off;

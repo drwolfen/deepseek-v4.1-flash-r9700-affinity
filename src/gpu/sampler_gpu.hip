@@ -644,7 +644,7 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
     for (uint32_t v = lo; v < hi; ++v) {
       const float x = lg(v);
       const float p = prob_from_logit(x);
-      if (!keep_xp(x, p) || v == excl) continue;
+      if (!keep_xp(x, p) || v == excl || !(p > 0.0f)) continue;
       mine += p;
       my_last = (int32_t)v;
     }
@@ -668,7 +668,7 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
       for (uint32_t v = lo; v < hi; ++v) {
         const float x = lg(v);
         const float p = prob_from_logit(x);
-        if (!keep_xp(x, p) || v == excl) continue;
+        if (!keep_xp(x, p) || v == excl || !(p > 0.0f)) continue;
         last = v;
         acc += p;
         if (acc >= want) { sh.pick = v; break; }

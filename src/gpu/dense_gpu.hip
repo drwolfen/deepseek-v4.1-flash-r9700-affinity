@@ -64,9 +64,9 @@ void markov_combine_p2p_first_hip(uint64_t* own, const MarkovP2PTargets& targets
                                   uint32_t first_id, bool write_first, void* stream,
                                   const uint16_t* w1 = nullptr, uint16_t* w1_stage = nullptr,
                                   uint32_t w1_rank = 0u);
-void markov_combine_first_hip(const uint64_t* own, const uint64_t* peers, uint32_t npeer,
+void markov_combine_first_hip(uint64_t* own, const uint64_t* peers, uint32_t npeer,
                               uint32_t* ids, uint32_t col, uint32_t first_id, bool write_first,
-                              void* stream);
+                              void* stream, bool clear_own = false);
 bool matvec_fp8_g128_multix_bf16_hip(const uint8_t* fp8_data, const uint16_t* fp8_scales_bf16,
                                      const float* x_tm, uint16_t* y, uint32_t rows, uint32_t cols,
                                      uint32_t nt, uint32_t out_col_stride, int out_token_major,
@@ -13086,6 +13086,11 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
     const Impl::Dev& D = impl_->dev[active_ranks[ai]];
     if (!D.b_mw1_row || rank > D.b_mw1_cap) dev_stage_ok = false;
   }
+  const bool markov_zero_fused = AFF_CACHED_ENV_BOOL(markov_zero_fused, []() {
+    const char* s = std::getenv("AFF_MARKOV_ZERO_FUSED");
+    return !s || !*s || std::strcmp(s, "0") != 0;
+  }());
+  const bool fuse_zero_1c = !have_p2p_fg && (n_active == 1u) && markov_zero_fused;
   for (uint32_t i = 0; i < n; ++i) {
     const int use_first_id = (i == 0u) ? 1 : 0;
     for (size_t ai = 0; ai < n_active; ++ai) {
@@ -13100,7 +13105,7 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
       const uint32_t step_first_id = dev_stage_ok ? 0u : first_id;
       const int step_use_first = dev_stage_ok ? 1 : use_first_id;
       uint64_t* const best_ptr = have_p2p_fg ? (D.b_mbest + i) : D.b_mbest;
-      const bool reset_best = !have_p2p_fg;
+      const bool reset_best = !have_p2p_fg && !fuse_zero_1c;
       const uint64_t w2_rel_row = (W2.split == Split::Row) ? (r0[d] - W2.sh[d].row0) : r0[d];
       if (!W2.sh[d].data && W2.sh[d].fp8_data && W2.sh[d].fp8_scales) {
         if (use_prune[d]) {
@@ -13188,7 +13193,7 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
           ++staged;
         }
         markov_combine_first_hip(D.b_mbest, D.b_mpeer, staged, D.b_ids, i, first_id,
-                                 /*write_first=*/(i == 0u), D.stream);
+                                 /*write_first=*/(i == 0u), D.stream, /*clear_own=*/fuse_zero_1c);
       }
     }
   }

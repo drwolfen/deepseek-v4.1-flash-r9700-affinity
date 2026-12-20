@@ -29,6 +29,17 @@ inline bool idx_dec_v2_enabled() {
   }());
 }
 
+inline uint32_t idx_spread_min_keys() {
+  return AFF_CACHED_ENV_U32(idx_spread_min_keys, []() -> uint32_t {
+    const char* s = std::getenv("AFF_IDX_SPREAD_MIN_KEYS");
+    if (!s || !*s) return 16385u;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(s, &end, 10);
+    if (end == s || v == 0ul || v > 0xFFFFFFFFul) return 16385u;
+    return (uint32_t)v;
+  }());
+}
+
 inline bool idx_topk_v2_enabled() {
   return AFF_CACHED_ENV_BOOL(idx_topk_v2, []() {
     const char* s = std::getenv("AFF_IDX_TOPK_V2");
@@ -2681,7 +2692,7 @@ void idx_topk_mask_dispatch(const float* scores, uint8_t* mask, const uint32_t* 
   const bool topk_v2 = idx_topk_v2_enabled();
   const bool topk_v3 = topk_v2 && idx_topk_v3_enabled();
   const bool dec_v2 = idx_dec_v2_enabled();
-  const uint32_t spread_min_keys = (dec_v2 && nb <= 16u) ? 16385u : 4096u;
+  const uint32_t spread_min_keys = (dec_v2 && nb <= 16u) ? idx_spread_min_keys() : 4096u;
   // Spread it only when the token count cannot fill the card by itself.
   if (sp && sp->hist && sp->tie && nb <= sp->tok_cap && nb < blocks &&
       max_keys >= spread_min_keys) {
@@ -2996,7 +3007,7 @@ void idx_topk_mask_cand_hip(const float* cand_scores, uint8_t* mask, const uint1
   const uint32_t blocks = topk_blocks();
   const bool topk_v2 = idx_topk_v2_enabled();
   const bool topk_v3 = topk_v2 && idx_topk_v3_enabled();
-  const uint32_t spread_min_keys = (idx_dec_v2_enabled() && nb <= 16u) ? 16385u : 4096u;
+  const uint32_t spread_min_keys = (idx_dec_v2_enabled() && nb <= 16u) ? idx_spread_min_keys() : 4096u;
   const bool use_spread =
       sp && sp->hist && sp->tie && nb <= sp->tok_cap && nb < blocks &&
       max_cand_keys >= spread_min_keys;

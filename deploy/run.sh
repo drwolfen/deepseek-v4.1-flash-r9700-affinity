@@ -1,14 +1,24 @@
 #!/bin/bash
-# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.14.0.
+# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.15.0.
 # Set STORAGE_DIR (root holding both model directories) OR override MODELS_DIR /
 # ENGRAM_TABLES_DIR / PCACHE_DIR / TOKENIZER / MODEL_PROFILE with host paths; this script
 # mounts those host directories into /data/{aff,fp8,pcache} inside Docker.
 set -euo pipefail
 
 STORAGE_DIR=${STORAGE_DIR:-/models}
-MODEL_PROFILE=${MODEL_PROFILE:-1214-q2}
+MODEL_PROFILE=${MODEL_PROFILE:-1214-bf-q2}
 
 case "$MODEL_PROFILE" in
+  1214-bf-q2)
+    DEFAULT_MODELS_DIR="$STORAGE_DIR/DeepSeek-V4.1-Flash-1214-DERISKED-aff"
+    DEFAULT_ENGRAM_DIR="$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1214-DERISKED-FP8"
+    DEFAULT_MODEL_FILE="model-bf-1214.aff"
+    DEFAULT_DSPARK_FILE="model-bf-1214.dspark.aff"
+    DEFAULT_ENGRAM_FILE="model-bf-1214.engram"
+    DEFAULT_PCACHE_SUBDIR="pcache-bf-1214-q2"
+    DEFAULT_PLACEMENT_FILE="placement-bf-1214-q2.affprof"
+    DEFAULT_HOST_POOL_MIB=200000
+    ;;
   1214-q2)
     DEFAULT_MODELS_DIR="$STORAGE_DIR/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff"
     DEFAULT_ENGRAM_DIR="$STORAGE_DIR/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8"
@@ -50,7 +60,7 @@ case "$MODEL_PROFILE" in
     DEFAULT_HOST_POOL_MIB=200000
     ;;
   *)
-    printf 'error: unknown MODEL_PROFILE=%s (expected 1214-mxfp4mix, 1214-q2, 1017-mxfp4mix, or 1017-q2)\n' "$MODEL_PROFILE" >&2
+    printf 'error: unknown MODEL_PROFILE=%s (expected 1214-bf-q2, 1214-mxfp4mix, 1214-q2, 1017-mxfp4mix, or 1017-q2)\n' "$MODEL_PROFILE" >&2
     exit 1
     ;;
 esac
@@ -62,7 +72,7 @@ DSPARK_FILE=${DSPARK_FILE:-$DEFAULT_DSPARK_FILE}
 ENGRAM_FILE=${ENGRAM_FILE:-$DEFAULT_ENGRAM_FILE}
 PLACEMENT_FILE=${PLACEMENT_FILE:-$DEFAULT_PLACEMENT_FILE}
 HOST_POOL_MIB=${HOST_POOL_MIB:-$DEFAULT_HOST_POOL_MIB}
-IMAGE=${IMAGE:-deepseek-affinity:v6.14.0}
+IMAGE=${IMAGE:-deepseek-affinity:v6.15.0}
 NAME=${NAME:-deepseek-affinity}
 CPUSET_CPUS=${CPUSET_CPUS:-}
 

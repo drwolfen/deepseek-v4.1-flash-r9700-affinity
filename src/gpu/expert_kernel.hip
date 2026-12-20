@@ -1807,7 +1807,8 @@ constexpr int expert_gemm_mxfp4_ps_max_waves() {
 }
 
 template <uint32_t NT, uint32_t MT, bool BUF_V2, bool DIRECT_B, bool DEINTERLEAVE = true,
-          bool PS_V2 = true, bool LOWM_BCAST = false, bool SPLITK = false>
+          bool PS_V2 = true, bool LOWM_BCAST = false, bool SPLITK = false,
+          bool PREFILL_V2 = false>
 __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
     const ExpertTile* __restrict__ tiles, const uint8_t* __restrict__ x8,
     const float* __restrict__ xs, float wscale, uint32_t rows, uint32_t cols, int y_bf16,
@@ -1820,6 +1821,8 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
                 "MXFP4 PS LOWM_BCAST requires NT=1, MT=1, !DIRECT_B");
   static_assert(!SPLITK || (NT == 1u && MT == 1u && !DIRECT_B),
                 "MXFP4 PS SPLITK requires NT=1, MT=1, !DIRECT_B");
+  static_assert(!PREFILL_V2 || (NT >= 2u && !DIRECT_B && !LOWM_BCAST && !SPLITK),
+                "MXFP4 PS PREFILL_V2 requires NT >= 2");
   constexpr uint32_t kEM = kEWaves * MT * 16u;
   [[maybe_unused]] const bool z_outer_on = (z_outer & kExpertGemmZOuterFlag) != 0u;
   [[maybe_unused]] const bool y_slot_major = (z_outer & kExpertGemmSlotMajorFlag) != 0u;
@@ -1836,6 +1839,13 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
   const uint32_t* __restrict__ tok = tile.tok;
   void* __restrict__ y = tile.y;
   const uint32_t nt = tile.nt;
+  [[maybe_unused]] const uint32_t nt_sub = [&]() -> uint32_t {
+    if constexpr (PREFILL_V2) {
+      const uint32_t s = wave_uniform((nt + 15u) >> 4);
+      return (s < NT) ? s : NT;
+    }
+    return NT;
+  }();
   const uint32_t raw_ld = tile.ld;
   const bool cache_pooled =
       (allow_cache_pooled != 0u) && ((raw_ld & 0x80000000u) != 0u);
@@ -1909,11 +1919,12 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
         *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk_off + 0u)) = make_uint2(v.x, v.y);
         *(uint2*)(s_b + mxfp4_sb_lds_off(sn, sk_off + 8u)) = make_uint2(v.z, v.w);
       };
+      const uint32_t idx_lim = PREFILL_V2 ? (nt_sub * 32u) : (NT * 16u * 2u);
       if constexpr (kCompactLoop) {
 #pragma unroll 1
-        for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
+        for (uint32_t idx = tid; idx < idx_lim; idx += kEThreads) copy_b16(idx);
       } else {
-        for (uint32_t idx = tid; idx < NT * 16u * 2u; idx += kEThreads) copy_b16(idx);
+        for (uint32_t idx = tid; idx < idx_lim; idx += kEThreads) copy_b16(idx);
       }
     }
   };
@@ -2033,6 +2044,9 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
       [[maybe_unused]] uint32_t seq_sgpr = 0u;
 #pragma unroll
       for (uint32_t j = 0; j < NT; ++j) {
+        if constexpr (PREFILL_V2) {
+          if (j >= nt_sub) break;
+        }
         float xsv;
         if constexpr (DIRECT_B) {
           xsv = xs_cur[0];
@@ -2123,8 +2137,12 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
           } else if constexpr (kCacheXRow) {
             if ((c64 & 64u) == 0u) {
 #pragma unroll
-              for (uint32_t j = 0; j < NT; ++j)
+              for (uint32_t j = 0; j < NT; ++j) {
+                if constexpr (PREFILL_V2) {
+                  if (j >= nt_sub) break;
+                }
                 xs_cur[j] = as_global(xs)[(size_t)xrow_off[j] + kb];
+              }
             }
           }
           if constexpr (!DIRECT_B) aff::lds_barrier();
@@ -2226,6 +2244,9 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
       [[maybe_unused]] uint32_t seq_sgpr = 0u;
 #pragma unroll
       for (uint32_t j = 0; j < NT; ++j) {
+        if constexpr (PREFILL_V2) {
+          if (j >= nt_sub) break;
+        }
         float xsv;
         if constexpr (DIRECT_B) {
           xsv = xs_cur[0];
@@ -2328,7 +2349,7 @@ __device__ __forceinline__ void expert_gemm_mxfp4_ps_wmma_body(
 }
 
 template <uint32_t NT, uint32_t MT, bool BUF_V2 = false, bool DEINTERLEAVE = true,
-          bool PS_V2 = true, bool LOWM_BCAST = false>
+          bool PS_V2 = true, bool LOWM_BCAST = false, bool PREFILL_V2 = false>
 #ifdef __HIP_DEVICE_COMPILE__
 __attribute__((amdgpu_waves_per_eu((expert_gemm_mxfp4_ps_min_waves<NT, MT>()),
                                    (expert_gemm_mxfp4_ps_max_waves<NT, MT>()))))
@@ -2342,7 +2363,8 @@ __global__ __launch_bounds__(kEThreads) void expert_gemm_mxfp4_ps_wmma_kernel(
   constexpr uint32_t kBSz = NT * 16u * 32u;
   alignas(16) __shared__ uint8_t s_b_all[2u * kBSz];
   __shared__ uint32_t s_tok[NT * 16u];
-  expert_gemm_mxfp4_ps_wmma_body<NT, MT, BUF_V2, false, DEINTERLEAVE, PS_V2, LOWM_BCAST, false>(
+  expert_gemm_mxfp4_ps_wmma_body<NT, MT, BUF_V2, false, DEINTERLEAVE, PS_V2, LOWM_BCAST, false,
+                                 PREFILL_V2>(
       tiles, x8, xs, wscale, rows, cols, y_bf16, tiles2, allow_cache_pooled, z_outer,
       s_b_all, s_tok);
 }
@@ -6040,6 +6062,10 @@ bool expert_mxfp4_ps_v2_enabled() {
   return AFF_CACHED_ENV_BOOL(mxfp4_ps_v2, env_default_on("AFF_MXFP4_PS_V2"));
 }
 
+bool expert_mxfp4_prefill_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(mxfp4_prefill_v2, env_default_on("AFF_MXFP4_PREFILL_V2"));
+}
+
 static inline uint32_t moe_fuse_gu_swiglu_mode() {
   return AFF_CACHED_ENV_U32(moe_fuse_gu_swiglu_mode, []() -> uint32_t {
     const char* s = std::getenv("AFF_MOE_FUSE_GU_SWIGLU");
@@ -6788,6 +6814,7 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
   const bool ps_direct_b = expert_mxfp4_ps_direct_b_enabled();
   const bool ps_deint = expert_mxfp4_deinterleave_enabled();
   const bool ps_v2 = expert_mxfp4_ps_v2_enabled();
+  const bool prefill_v2 = expert_mxfp4_prefill_v2_enabled();
   const bool lowm_splitk = moe_lowm_splitk_enabled();
   const bool gu_z_outer = moe_gu_z_outer_enabled();
   for (uint32_t t0 = 0; t0 < n_tiles; t0 += step) {
@@ -6871,10 +6898,27 @@ static void expert_gemm_mxfp4_wmma_hip(const ExpertTile* tiles, uint32_t n_tiles
                            z_outer_arg);                                                           \
       }                                                                                            \
     } else {                                                                                       \
-      hipLaunchKernelGGL((expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, false>),      \
-                         dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),     \
-                         dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale,       \
-                         rows, cols, y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg); \
+      if constexpr (PSV2 && DIV) {                                                                 \
+        if (prefill_v2) {                                                                          \
+          hipLaunchKernelGGL(                                                                      \
+              (expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, false, true>),           \
+              dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),                \
+              dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale, rows, cols,      \
+              y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg);                        \
+        } else {                                                                                   \
+          hipLaunchKernelGGL(                                                                      \
+              (expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, false, false>),          \
+              dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),                \
+              dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale, rows, cols,      \
+              y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg);                        \
+        }                                                                                          \
+      } else {                                                                                     \
+        hipLaunchKernelGGL(                                                                        \
+            (expert_gemm_mxfp4_ps_wmma_kernel<NTV, MTV, V2V, DIV, PSV2, false, false>),            \
+            dim3((rows + kEWaves * MTV * 16 - 1) / (kEWaves * MTV * 16), gy, gz),                  \
+            dim3(kEThreads), 0, (hipStream_t)stream, cur_tiles, x8, xs, wscale, rows, cols,        \
+            y_bf16 ? 1 : 0, cur_tiles2, allow_cache_pooled, z_outer_arg);                          \
+      }                                                                                            \
     }                                                                                              \
     AFF_HIP_CHECK(hipGetLastError());                                                              \
   } while (0)
