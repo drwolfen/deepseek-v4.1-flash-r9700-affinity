@@ -3,8 +3,35 @@
 All notable changes to this fork. Format follows [Keep a Changelog](https://keepachangelog.com/),
 versions follow [Semantic Versioning](https://semver.org/).
 
-The engine serves DeepSeek-V4.1-Flash (`1214-UNCENSORED` and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
+The engine serves DeepSeek-V4.1-Flash (`Blackfrost-1214-DERISKED`, `1214-UNCENSORED`, and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
+
+## [6.15.0] - 2026-12-20
+
+### Added & Changed (Holistic Pass, Upstream Ports & `Blackfrost-1214` Default Promotion)
+- **Radiant `CG=8` TP WHT6 Allreduce Port (`AFF_TP_WHT6_CG8=1`, default ON — [`src/gpu/tp_allreduce.hip`](src/gpu/tp_allreduce.hip)):**
+  - Templated `tp_ar_wht6_staged_kernel<CacheStage, CG>` & `TpWht6StagePay<CG>` for `CG=8` (`384 B` payload per chunk, `kWaveCache=4`) from `StillDeadcode/radiance v2.11.0`, cutting TP=2 allreduce overhead and boosting decode/prefill across every depth with zero regressions (`p2_cg8_full`: `70.21` `l16k tg2`, `68.46` `l64k tg2`, `27.90` `p4k tg2`, `43.55 s` `4p`).
+- **Wide MXFP4 Prefill Tail-Tile Skip (`AFF_MXFP4_PREFILL_V2=1`, default ON — [`src/gpu/expert_kernel.hip`](src/gpu/expert_kernel.hip)):**
+  - Added `PREFILL_V2` path skipping dead tail 16-token sub-tiles (`j >= nt_sub`) in wide `NT >= 2` MXFP4 prefill (saves up to `37.5%` wasted tail work at `nt=65`, `NT=8`; lifts `1214-mxfp4mix` `l16k tg2` `35.91 -> 44.30` and `p4k pp1` `954.8 -> 972.9`).
+- **Fine Speculative Buckets, Draft/Markov Overheads, Sampler Bugfix & Lock-Free Emit:**
+  - [`crates/aff-engine/src/spec_decode.rs`](crates/aff-engine/src/spec_decode.rs): Expanded `SpecEmaBuckets` to 4 context buckets (`AFF_SPEC_FINE_BUCKETS=1`, default ON: `<8K`, `8K..32K`, `32K..128K`, `>=128K`), plus opt-in `AFF_CALIBRATE_SUFFIX_COST` and `AFF_DRAFT_ADAPTIVE_Q1` (`default_off` after Pass-2 isolation).
+  - [`src/gpu/static_placement.hip`](src/gpu/static_placement.hip): Added `AFF_SKIP_DRAFT_MOE_EVT=1` (default ON) skipping redundant `hipEventRecord(ev_moe_done)` on draft (`'S'`) steps.
+  - [`src/gpu/batch_kernels.hip`](src/gpu/batch_kernels.hip), [`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip): Added `AFF_MARKOV_ZERO_FUSED=1` (default ON) fusing 1-card non-P2P `*own = 0ull` zeroing into `markov_combine_kernel`.
+  - [`src/gpu/sampler_gpu.hip`](src/gpu/sampler_gpu.hip): Fixed non-`compacted` `draw` path (`!(p > 0.0f)` guard) preventing zero-probability high-ID token selection on float drift overshoot.
+  - [`crates/aff-cli/src/server_mode.rs`](crates/aff-cli/src/server_mode.rs): Replaced per-token `Arc<parking_lot::Mutex<Vec<u32>>>` with pre-allocated `Rc<RefCell<Vec<u32>>>` and added `std::str::from_utf8` fast-path avoiding redundant UTF-8 validation copies.
+  - [`crates/aff-placement/src/host_pool.rs`](crates/aff-placement/src/host_pool.rs): Added one-time `vm.compact_unevictable_allowed == "1"` advisory when `AFF_POOL_MLOCK=1`.
+- **Promoted Default Model — `Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8` (`model-bf-1214.aff`, `191.32 GiB`):**
+  - Added `MODEL_PROFILE=1214-bf-q2` default in [`deploy/run.sh`](deploy/run.sh) and [`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service) while preserving `1214-q2`, `1214-mxfp4mix`, and `1017-*` profiles. Verified `0` routed-expert diffs across all 48 safetensors shards vs `OpenUncensored` (`140` non-expert dense diffs), extracted `L000..L039.affx`, and assembled authentic `Blackfrost` dense weights via `aff-quantize --experts-from`.
+
+### Verification & Head-to-Head Benchmarks (`v6.15.0`, `0` `hipError`)
+- **Static & Container Gates (post-final-edit):** `148/148` Cargo tests (`48` runners, `0` failed), `0` AVX leaks (`12` targets), `0` new ELF spills/`flash2` violations (`58,036` `gfx1201` kernels), **`20/20` Container CTests (`95.76 s`)**, `aff-gpucheck --dq` (`988` matrices, `worst rel L2 = 2.183e-07`, `0` bad on both `bf-q2` & `1214-v2 q2`), `Blackfrost` `53/53` `SHA256SUMS` & `aff-fp8check` (`330` tensors, `4.16e-6`, `0` bad) + `15,360` unique experts, `--kl-eval` (`l16k.txt`, `8,183` pos): `1214-v2 q2` **`1.9636` PPL**, `1214-v2 mxfp4mix` **`1.9666` PPL** (`94.60%` top-1), `Blackfrost bf-q2` **`1.9678` PPL** (`94.64%` top-1).
+- **Canonical Affinity `v6.15.0` Speed (`NGEN=192/256`):**
+  - `Blackfrost bf-q2` (`CKPT=0`): `p4k 26.76`, `l4k 64.56`, `l16k 65.36`, **`l64k 2,746.6 pp1` / `59.46 tg1` / `62.52 tg2`**, `code_edit 44.15`, `4p 44.22 s` (`23.16 agg`).
+  - `1214-v2 q2` (`CKPT=0` / `CKPT=1`): `p4k 29.83 / 27.36`, `l4k 50.00 / 38.69`, `l16k 51.15 / 52.26`, `l64k 2,705.1 pp1 /` **`528.8k pp2` / `63.98 tg2`**, `4p 45.67 / 44.14 s` (`p2_cg8_full`: `70.21` `l16k` / `68.46` `l64k` / `43.55 s` `4p`).
+  - `1214-v2 mxfp4mix` (`CKPT=0` / `CKPT=1`): `l16k 42.01 / 41.57`, `l64k 41.25 / 40.97` (`494.0k pp2`), `4p 51.90 / 50.93 s`.
+- **Head-to-Head vs `StillDeadcode/radiance v2.11.0` (`bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance`, `265.38 GiB`, `tp: 2`, `high` Thinking):**
+  - `24`-task `bench_high_thinking_compare.py` (`temp=0.0`): **Affinity `v6.15.0` `Blackfrost bf-q2` `22/24 (91.67%)`** (`0` ref, `2.02 s` TTFT, `800.76 s` wall) & **`1214-v2 q2/mix` `21/24 (87.50%)`** vs **Radiance `v2.11.0` `20/24 (83.33%)`** (`3` budget-exhausted failures at `12,288` rtok, `3.40 s` TTFT, `1,449.76 s` wall).
+  - Speed (`bench_pp_tg.py`, `NGEN=192`): Affinity leads cold 64K prefill **`2.27×` (`2,746.6 vs 1,212.3 tok/s`)**, warm 64K cache restore **`38×` (`0.12 s vs 4.6 s`)**, and warm decode **`+46%` (`63.98 vs 43.75 tok/s` `l64k tg2`)**. Full report: [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md).
 
 ## [6.14.0] - 2026-12-16
 

@@ -6122,11 +6122,12 @@ __global__ __launch_bounds__(kMarkovThr) void markov_step_kernel(
 // fold lands on the same winner on every card whatever order it visits them in — which is what
 // makes the rank count free here, where a float sum would have needed a fixed order.
 __global__ __launch_bounds__(64) void markov_combine_kernel(
-    const unsigned long long* __restrict__ a, const unsigned long long* __restrict__ peers,
+    unsigned long long* __restrict__ a, const unsigned long long* __restrict__ peers,
     uint32_t npeer, uint32_t* __restrict__ ids, uint32_t col,
-    uint32_t first_id = 0u, int write_first = 0) {
+    uint32_t first_id = 0u, int write_first = 0, int clear_own = 0) {
   if (threadIdx.x) return;
   uint64_t k = *a;
+  if (clear_own) *a = 0ull;
   for (uint32_t j = 0; j < npeer; ++j) {
     const uint64_t kb = peers[j];
     k = k > kb ? k : kb;
@@ -9319,17 +9320,18 @@ void markov_combine_p2p_hip(const uint64_t* own, const MarkovP2PTargets& targets
                                tag, push_n, wait_n, write_id, false, 0u, false, stream);
 }
 
-void markov_combine_first_hip(const uint64_t* own, const uint64_t* peers, uint32_t npeer,
+void markov_combine_first_hip(uint64_t* own, const uint64_t* peers, uint32_t npeer,
                               uint32_t* ids, uint32_t col, uint32_t first_id, bool write_first,
-                              void* stream) {
+                              void* stream, bool clear_own = false) {
   AFF_BLAUNCH(markov_combine_kernel, dim3(1), dim3(64), 0, (hipStream_t)stream,
-              (const unsigned long long*)own, (const unsigned long long*)peers, npeer, ids, col,
-              first_id, write_first ? 1 : 0);
+              (unsigned long long*)own, (const unsigned long long*)peers, npeer, ids, col,
+              first_id, write_first ? 1 : 0, clear_own ? 1 : 0);
 }
 
 void markov_combine_hip(const uint64_t* own, const uint64_t* peers, uint32_t npeer, uint32_t* ids,
                         uint32_t col, void* stream) {
-  markov_combine_first_hip(own, peers, npeer, ids, col, 0u, false, stream);
+  markov_combine_first_hip(const_cast<uint64_t*>(own), peers, npeer, ids, col, 0u, false, stream,
+                           false);
 }
 
 // One fp32 confidence score a token. `cw` is [n_embd + rank] fp32 (the checkpoint's bf16 upcast at

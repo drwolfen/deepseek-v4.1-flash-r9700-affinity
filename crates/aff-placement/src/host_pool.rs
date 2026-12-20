@@ -39,6 +39,11 @@ pub struct HostPoolStats {
 }
 
 #[inline]
+fn should_warn_compact_unevictable(val: &str) -> bool {
+    val.trim() == "1"
+}
+
+#[inline]
 fn fast_startup_enabled() -> bool {
     match std::env::var("AFF_FAST_STARTUP") {
         Ok(v) if !v.trim().is_empty() => v.trim() != "0",
@@ -545,6 +550,15 @@ impl HostExpertPool {
                         (self.alloc_bytes as f64) / 1_073_741_824.0
                     ));
                 } else {
+                    static COMPACT_WARNED: AtomicBool = AtomicBool::new(false);
+                    if !COMPACT_WARNED.swap(true, Ordering::Relaxed)
+                        && std::fs::read_to_string("/proc/sys/vm/compact_unevictable_allowed")
+                            .is_ok_and(|s| should_warn_compact_unevictable(&s))
+                    {
+                        aff_ui::log::err(
+                            "host pool: vm.compact_unevictable_allowed=1; set 0 to avoid compaction stalls\n",
+                        );
+                    }
                     static MLOCK_WARNED: AtomicBool = AtomicBool::new(false);
                     const MLOCK_ONFAULT: libc::c_uint = 0x01;
                     let rc = unsafe {
@@ -1261,5 +1275,14 @@ mod tests {
         drop(full_pool);
         drop(reader);
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn compact_unevictable_advisory_matches_one_only() {
+        assert!(should_warn_compact_unevictable("1"));
+        assert!(should_warn_compact_unevictable("1\n"));
+        assert!(!should_warn_compact_unevictable("0"));
+        assert!(!should_warn_compact_unevictable("0\n"));
+        assert!(!should_warn_compact_unevictable(""));
     }
 }

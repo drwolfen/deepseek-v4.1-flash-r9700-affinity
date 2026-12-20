@@ -53,8 +53,19 @@ fn init_spec_ema_priors() -> ([f32; K_MAX_Q], [f32; K_MAX_Q], [f32; K_MAX_Q], [f
 }
 
 #[inline]
-fn should_calibrate_cost(adaptive_width_on: bool, forcing: bool, close_cut: bool, used_suffix: bool, q_off: usize) -> bool {
-    adaptive_width_on && !forcing && !close_cut && !used_suffix && q_off < K_MAX_Q
+fn should_calibrate_cost(
+    adaptive_width_on: bool,
+    forcing: bool,
+    close_cut: bool,
+    used_suffix: bool,
+    calibrate_suffix_cost: bool,
+    q_off: usize,
+) -> bool {
+    adaptive_width_on
+        && !forcing
+        && !close_cut
+        && (!used_suffix || calibrate_suffix_cost)
+        && q_off < K_MAX_Q
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,7 +362,7 @@ impl Mt19937_64 {
     }
 }
 
-/// Context-bucketed adaptive verification EMAs (`<32K`, `32K..128K`, `>=128K`).
+/// Context-bucketed adaptive verification EMAs (`<8K`, `8K..32K`, `32K..128K`, `>=128K`).
 pub struct SpecEmaBucket {
     pub inner: Mutex<SpecEmaState>,
 }
@@ -461,14 +472,44 @@ impl SpecEmaBucket {
     }
 }
 
-pub type SpecEmaBuckets = [SpecEmaBucket; 3];
+pub type SpecEmaBuckets = [SpecEmaBucket; 4];
 
 pub fn new_spec_ema_buckets() -> SpecEmaBuckets {
     [
         SpecEmaBucket::default(),
         SpecEmaBucket::default(),
         SpecEmaBucket::default(),
+        SpecEmaBucket::default(),
     ]
+}
+
+fn spec_fine_buckets_enabled() -> bool {
+    env_bool_default_on("AFF_SPEC_FINE_BUCKETS")
+}
+
+#[inline]
+fn spec_ema_bucket_index(pos: u32, fine_buckets: bool) -> usize {
+    if fine_buckets {
+        if pos < 8192 {
+            0
+        } else if pos < 32768 {
+            1
+        } else if pos < 131072 {
+            2
+        } else {
+            3
+        }
+    } else if pos < 32768 {
+        1
+    } else if pos < 131072 {
+        2
+    } else {
+        3
+    }
+}
+
+fn calibrate_suffix_cost_enabled() -> bool {
+    env_bool_default_off("AFF_CALIBRATE_SUFFIX_COST")
 }
 
 fn suffix_gate_v2_enabled() -> bool {
@@ -743,15 +784,10 @@ where
     let mut cost_last_step = [0u32; K_MAX_Q];
     let adaptive_cost_rescale_on = env_bool_default_on("AFF_ADAPTIVE_COST_RESCALE");
     let cost_recovery_v2_on = spec_cost_recovery_v2_enabled();
+    let calibrate_suffix_cost_on = calibrate_suffix_cost_enabled();
     let draft_conf_stop = draft_conf_stop_tau();
     let sam_progression_on = aff_draft::sam_progression_enabled();
-    let ema_bucket_idx = if st.pos < 32768 {
-        0
-    } else if st.pos < 131072 {
-        1
-    } else {
-        2
-    };
+    let ema_bucket_idx = spec_ema_bucket_index(st.pos, spec_fine_buckets_enabled());
     if persist_spec_ema && adaptive_width_on {
         ema_buckets[ema_bucket_idx].restore_warm_calibration(
             &mut surv_ema,
@@ -1383,7 +1419,14 @@ where
 
         if adaptive_width_on && !forcing && !close_cut {
             let q_off = ((nd + 1) as usize).min(K_MAX_Q - 1);
-            if should_calibrate_cost(adaptive_width_on, forcing, close_cut, used_suffix, q_off) {
+            if should_calibrate_cost(
+                adaptive_width_on,
+                forcing,
+                close_cut,
+                used_suffix,
+                calibrate_suffix_cost_on,
+                q_off,
+            ) {
                 update_cost_ema(
                     &mut cost_ema,
                     &mut cost_samples,
@@ -1391,7 +1434,7 @@ where
                     q_off,
                     step_ms,
                     my_blocks,
-                    adaptive_cost_rescale_on,
+                    adaptive_cost_rescale_on && !used_suffix,
                     cost_recovery_v2_on,
                 );
             }
@@ -1568,8 +1611,77 @@ mod tests {
     #[test]
     fn spec_ema_buckets_default_layout() {
         let buckets = new_spec_ema_buckets();
-        assert_eq!(buckets.len(), 3);
+        assert_eq!(buckets.len(), 4);
         assert!(!buckets[0].inner.lock().initialized);
+    }
+
+    #[test]
+    fn spec_fine_buckets_mapping_and_default() {
+        if std::env::var_os("AFF_SPEC_FINE_BUCKETS").is_none() {
+            assert!(spec_fine_buckets_enabled());
+        }
+        // Fine mode separates <8K from 8K..32K.
+        assert_eq!(spec_ema_bucket_index(0, true), 0);
+        assert_eq!(spec_ema_bucket_index(8191, true), 0);
+        assert_eq!(spec_ema_bucket_index(8192, true), 1);
+        assert_eq!(spec_ema_bucket_index(32767, true), 1);
+        assert_eq!(spec_ema_bucket_index(32768, true), 2);
+        assert_eq!(spec_ema_bucket_index(131071, true), 2);
+        assert_eq!(spec_ema_bucket_index(131072, true), 3);
+
+        // Coarse mode preserves 3-bucket behavior by collapsing <32K into bucket 1.
+        assert_eq!(spec_ema_bucket_index(0, false), 1);
+        assert_eq!(spec_ema_bucket_index(8191, false), 1);
+        assert_eq!(spec_ema_bucket_index(8192, false), 1);
+        assert_eq!(spec_ema_bucket_index(32767, false), 1);
+        assert_eq!(spec_ema_bucket_index(32768, false), 2);
+        assert_eq!(spec_ema_bucket_index(131071, false), 2);
+        assert_eq!(spec_ema_bucket_index(131072, false), 3);
+    }
+
+    #[test]
+    fn suffix_cost_calibration_respects_flag_and_preserves_dspark_widths() {
+        if std::env::var_os("AFF_CALIBRATE_SUFFIX_COST").is_none() {
+            assert!(!calibrate_suffix_cost_enabled());
+        }
+        // Default off: suffix blocks are skipped.
+        assert!(!should_calibrate_cost(true, false, false, true, false, 8));
+        // Enabled: clean non-forced/non-close-cut suffix blocks calibrate when q_off < K_MAX_Q.
+        assert!(should_calibrate_cost(true, false, false, true, true, 8));
+        assert!(!should_calibrate_cost(true, true, false, true, true, 8));
+        assert!(!should_calibrate_cost(true, false, true, true, true, 8));
+        assert!(!should_calibrate_cost(false, false, false, true, true, 8));
+        assert!(!should_calibrate_cost(true, false, false, true, true, K_MAX_Q));
+
+        // Updating a suffix width with rescale disabled leaves DSpark widths untouched.
+        let (surv_ema, conf_pred_ema, _, mut cost_ema) = init_spec_ema_priors();
+        let init_surv = surv_ema;
+        let init_conf = conf_pred_ema;
+        let init_c1_to_5: [f32; 5] = [cost_ema[1], cost_ema[2], cost_ema[3], cost_ema[4], cost_ema[5]];
+        let mut cost_samples = [0u32; K_MAX_Q];
+        let mut cost_last_step = [0u32; K_MAX_Q];
+        let sfx_q = 10.min(K_MAX_Q - 1);
+        let init_sfx = cost_ema[sfx_q];
+        for blk in 1..=6 {
+            update_cost_ema(
+                &mut cost_ema,
+                &mut cost_samples,
+                &mut cost_last_step,
+                sfx_q,
+                210.0,
+                blk,
+                false,
+                true,
+            );
+        }
+        assert_eq!(cost_samples[sfx_q], 6);
+        assert_ne!(cost_ema[sfx_q], init_sfx);
+        assert_eq!(
+            [cost_ema[1], cost_ema[2], cost_ema[3], cost_ema[4], cost_ema[5]],
+            init_c1_to_5
+        );
+        assert_eq!(surv_ema, init_surv);
+        assert_eq!(conf_pred_ema, init_conf);
     }
 
     #[test]
@@ -1589,8 +1701,8 @@ mod tests {
             ..SamplerConfig::default()
         };
         assert_eq!(greedy_sc.temperature, 0.0);
-        assert!(should_calibrate_cost(true, false, false, false, 1));
-        assert!(should_calibrate_cost(true, false, false, false, 2));
+        assert!(should_calibrate_cost(true, false, false, false, false, 1));
+        assert!(should_calibrate_cost(true, false, false, false, false, 2));
 
         let mut cost_samples = [0u32; K_MAX_Q];
         let mut cost_last_step = [0u32; K_MAX_Q];

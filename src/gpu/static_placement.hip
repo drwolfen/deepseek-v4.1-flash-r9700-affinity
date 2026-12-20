@@ -154,6 +154,12 @@ inline bool sp_lead_gate_nonblock_enabled() {
 inline bool sp_loan_attn_window_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_loan_attn_window, env_default_on("AFF_LOAN_ATTN_WINDOW"));
 }
+inline bool sp_skip_draft_moe_evt_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_skip_draft_moe_evt, env_default_on("AFF_SKIP_DRAFT_MOE_EVT"));
+}
+inline bool sp_prefill_copy_after_res_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_prefill_copy_after_res, env_default_off("AFF_PREFILL_COPY_AFTER_RES"));
+}
 inline bool sp_router_pre_shexp_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_router_pre_shexp, env_default_off("AFF_ROUTER_PRE_SHEXP"));
 }
@@ -4049,7 +4055,35 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     const bool single_join =
         split && plan_on && !imat_on_ && sp_moe_single_join_enabled() && barena_narrow_[dv];
 
-    if (!sdma_ring_on && !dec_prestage_on) {
+    auto launch_res_gu = [&] {
+      AFF_XTRACE((int)dv, 3, st);
+      for (uint32_t b = 0; b < 4; ++b) {
+        if (!GRP.n[b]) continue;
+        if (fused_res_gu &&
+            expert_gemm_gu_swiglu_q8_hip(GRP.base[b][0], GRP.base[b][1], GRP.n[b], GRP.max_nt[b],
+                                         q8_ptr, qs_ptr, I.d_cb[dv], (const uint32_t*)btok_[dv],
+                                         (const float*)bwt_[dv], (uint8_t*)ba8_[dv],
+                                         (float*)bas_[dv], inter, hidden, 1.0f, limit, st, q_gate,
+                                         /*hadamard=*/gu_had_p1, /*allow_recon=*/!plan_on)) {
+          continue;
+        }
+        fused_res_gu = false;
+        if (fuse_gu_launch) {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/!plan_on, GRP.base[b][1], q_gate);
+        } else {
+          expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/!plan_on, nullptr, q_gate);
+          expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
+                               qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
+                               /*allow_recon=*/!plan_on, nullptr, q_up);
+        }
+      }
+    };
+    auto launch_pool_copy_and_gu = [&] {
+      if (sdma_ring_on || dec_prestage_on) return;
       AFF_XTRACE((int)dv, 8, hyb);
       if (plan_on && has_pooled) {
         if (pref_cap_ > 0u && d_pref_slab_[dv] && d_pref_src_[dv]) {
@@ -4088,32 +4122,14 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                                /*allow_recon=*/!plan_on, nullptr, q_up);
         }
       }
+    };
+    if (nb_tok > 16u && sp_prefill_copy_after_res_enabled()) {
+      launch_res_gu();
+      launch_pool_copy_and_gu();
+    } else {
+      launch_pool_copy_and_gu();
+      launch_res_gu();
     }
-    { AFF_XTRACE((int)dv, 3, st);
-    for (uint32_t b = 0; b < 4; ++b) {
-      if (!GRP.n[b]) continue;
-      if (fused_res_gu &&
-          expert_gemm_gu_swiglu_q8_hip(GRP.base[b][0], GRP.base[b][1], GRP.n[b], GRP.max_nt[b],
-                                       q8_ptr, qs_ptr, I.d_cb[dv], (const uint32_t*)btok_[dv],
-                                       (const float*)bwt_[dv], (uint8_t*)ba8_[dv],
-                                       (float*)bas_[dv], inter, hidden, 1.0f, limit, st, q_gate,
-                                       /*hadamard=*/gu_had_p1, /*allow_recon=*/!plan_on)) {
-        continue;
-      }
-      fused_res_gu = false;
-      if (fuse_gu_launch) {
-        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, GRP.base[b][1], q_gate);
-      } else {
-        expert_gemm_wmma_hip(GRP.base[b][0], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, nullptr, q_gate);
-        expert_gemm_wmma_hip(GRP.base[b][1], GRP.n[b], GRP.max_nt[b], q8_ptr,
-                             qs_ptr, I.d_cb[dv], inter, hidden, 1.0f, st, /*y_bf16=*/true,
-                             /*allow_recon=*/!plan_on, nullptr, q_up);
-      }
-    } }
 
     Rst.active = true;
     Rst.block_waited = block_waited_early;
@@ -4287,8 +4303,10 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     }
 
     // A2 (`AFF_LOAN_ATTN_WINDOW=1`, opt-in): record MoE completion on D.stream so background
-    // vram_loan / mover SDMA execute during the next layer's Attention window.
+    // vram_loan / mover SDMA execute during the next layer's Attention window. Draft ('S') layers
+    // do not trigger async host->VRAM promotions, so skip recording ev_moe_done by default there.
     if (!capturing && nb_tok <= 16u && sp_loan_attn_window_enabled() &&
+        (!sp_skip_draft_moe_evt_enabled() || route_tag_ != 'S') &&
         dv < I.ev_moe_done.size() && I.ev_moe_done[dv] && dv < kMaxGpuDevices) {
       AFF_HIP_CHECK(hipEventRecord(I.ev_moe_done[dv], st));
       I.ev_moe_done_valid[dv] = 1u;
@@ -4687,23 +4705,34 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                                 (const float*)bwt_[dv], (uint8_t*)ba8_[dv], (float*)bas_[dv], inter,
                                 arena_ld, limit, st, dn_allow_had);
       } }
-      if (n_dn[dv] > 0u) {
-        if (ev_comp_slot[dv][0]) AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], ev_comp_slot[dv][0], 0));
-        issue_dn_batch(dv, 0u);
+      auto launch_sdma_dn_prime = [&] {
+        if (n_dn[dv] > 0u) {
+          if (ev_comp_slot[dv][0]) AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], ev_comp_slot[dv][0], 0));
+          issue_dn_batch(dv, 0u);
+        }
+        if (n_dn[dv] > 1u) {
+          if (ev_comp_slot[dv][1]) AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], ev_comp_slot[dv][1], 0));
+          issue_dn_batch(dv, 1u);
+        }
+      };
+      auto launch_sdma_res_dn = [&] {
+        AFF_XTRACE((int)dv, 5, st);
+        const Groups& GRP = Rst.GRP;
+        for (uint32_t b = 0; b < 4; ++b) {
+          if (!GRP.n[b]) continue;
+          expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
+                               (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
+                               /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
+                               /*y_slot_major=*/dn_slot_major);
+        }
+      };
+      if (sp_prefill_copy_after_res_enabled()) {
+        launch_sdma_res_dn();
+        launch_sdma_dn_prime();
+      } else {
+        launch_sdma_dn_prime();
+        launch_sdma_res_dn();
       }
-      if (n_dn[dv] > 1u) {
-        if (ev_comp_slot[dv][1]) AFF_HIP_CHECK(hipStreamWaitEvent(I.mv[dv], ev_comp_slot[dv][1], 0));
-        issue_dn_batch(dv, 1u);
-      }
-      { AFF_XTRACE((int)dv, 5, st);
-      const Groups& GRP = Rst.GRP;
-      for (uint32_t b = 0; b < 4; ++b) {
-        if (!GRP.n[b]) continue;
-        expert_gemm_wmma_hip(GRP.base[b][2], GRP.n[b], GRP.max_nt[b], (const uint8_t*)ba8_[dv],
-                             (const float*)bas_[dv], I.d_cb[dv], hidden, inter, 1.0f, st,
-                             /*y_bf16=*/true, /*allow_recon=*/false, nullptr, q_down,
-                             /*y_slot_major=*/dn_slot_major);
-      } }
     }
 
     // 4. Interleaved Phase-2 Down across Card 0 and Card 1 (0 host syncs!).
