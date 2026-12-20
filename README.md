@@ -20,7 +20,7 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 > [!IMPORTANT]
 > **`v6.15.0` Holistic Optimization & `Blackfrost-1214` Default (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.15.0`):** Adds Radiance `v2.11.0`'s **8-subgroup `CG=8` WHT6 allreduce** (`AFF_TP_WHT6_CG8=1`), tail-skipping **MXFP4 prefill V2** (`AFF_MXFP4_PREFILL_V2=1`), 4-bucket speculative EMAs (`AFF_SPEC_FINE_BUCKETS=1`), skipped draft MoE events (`AFF_SKIP_DRAFT_MOE_EVT=1`), fused 1-card Markov zeroing (`AFF_MARKOV_ZERO_FUSED=1`), a non-compacted `sampler_gpu.hip` bugfix, and lock-free `Rc<RefCell>` + UTF-8 fast-path emission, promoting **`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`** (`model-bf-1214.aff`, `191.32 GiB`, **`22/24 = 91.67%` `high`-thinking**, `0` refusals, `2,746.6` `l64k pp1`) as `MODEL_PROFILE=1214-bf-q2` default while maintaining `1214-v2 q2` (`1.9636` PPL, `63.98` `CKPT=1` `l64k tg2` / `70.21` peak `l16k`) and `1214-v2 mxfp4mix` (`1.9666` PPL). Backward-compatible with all `Blackfrost-1214`, `1214`, `1017`, and `0925` artifacts.
 
-- **`Blackfrost-1214-DERISKED` (`model-bf-1214.aff`, Promoted `v6.15.0` Default — `22/24` `high`-thinking, `1.9678` PPL):** Base FP8 weights from [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) (`53/53` `SHA256SUMS`, `26` `wo_b` DWM edits in `L14–39`, `0` routed-expert diffs vs `1214-v2`), paired with `model-bf-1214.{aff,dspark.aff,engram}` (`MODEL_PROFILE=1214-bf-q2`).
+- **`Blackfrost-1214-DERISKED` (`model-bf-1214.aff`, Promoted `v6.15.0` Default — `22/24` `high`-thinking, `1.9678` PPL — `.aff` + `.dspark.aff` + `.engram` + standalone `vision.safetensors`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff) (base FP8 from [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8): `53/53` `SHA256SUMS`, `26` `wo_b` DWM edits in `L14–39`, `0` routed-expert diffs vs `1214-v2`, `MODEL_PROFILE=1214-bf-q2`)
 - **`1214-UNCENSORED` (`1214-v2`, Lowest PPL `1.9636` — `.aff` + `mxfp4mix` + `.dspark.aff` + `.engram` + standalone `vision.safetensors`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff)
 - **`1017-MoonMath` (`q2p875q4` + `mxfp4mix` + `.dspark.aff` + `.engram`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff)
 - **`1017-UNCENSORED` (`q2p875q4` + `.dspark.aff` + `.engram`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw)
@@ -45,7 +45,7 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 
 | Checkpoint | Quantized HF Repo (`.aff`, `.dspark.aff`, `.engram`) | Reassembled `-m` Container(s) | Base FP8 Source (`tokenizer.json`, `00047`, `00048`) | Vision Source (`--engram-tables` dir, optional) |
 |---|---|---|---|---|
-| **`Blackfrost-1214-DERISKED`** | Locally quantized via `--experts-from` (`v6.15.0+` default) | `model-bf-1214.aff` (`191.32 GiB`, `q2p875q4`) | [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) | `00001..00034` + `index.json` (in base FP8 dir) |
+| **`Blackfrost-1214-DERISKED`** | [`Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff) | `model-bf-1214.aff` (`191.32 GiB`, `q2p875q4`, `--experts-from` authentic dense) | [`Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8`](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8) | **`vision.safetensors`** (`925.6 MiB`, in HF `-aff` repo) *or* `00001..00034` + `index.json` |
 | **`1214-UNCENSORED`** | [`Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff) | `model-uc-1214.aff` (`191.32 GiB`, `q2p875q4`) · `mxfp4mix` (`213.72 GiB`) | [`OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored`](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored) | **`vision.safetensors`** (`925.6 MiB`, in HF `-aff` repo) *or* `00001..00034` + `index.json` |
 | **`1214-Uncensored-Radiance`** *(Separate engine)* | [`bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance`](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance) | `deepseek-v4.1-flash-1214-uncensored.rad` (`265.38 GiB`, `IQ2_XXS`/`IQ3_XXS`) | Self-contained (`rad-convert`, for **`StillDeadcode/radiance v2.11.0+` only**) | Embedded `bf16` ViT (`925.58 MiB`) |
 | **`1017-MoonMath`** | [`Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff) | `model-moonmath-1017.aff` (`191.32 GiB`, `q2p875q4`) · `mxfp4mix` (`213.72 GiB`, `v6.6.0+`) | [`MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored`](https://huggingface.co/MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored) | `model-00001` + `model-00002-of-00048.safetensors` |
@@ -229,16 +229,35 @@ Choose a local directory with sufficient storage (`.aff` container + `.dspark.af
 
 ```sh
 export AFF_DATA_DIR="${PWD}/deepseek-v41-data"
+mkdir -p "${AFF_DATA_DIR}/bf1214-aff" "${AFF_DATA_DIR}/base-fp8-bf1214" "${AFF_DATA_DIR}/pcache-bf-1214-q2"
+
+# Option A (Recommended for v6.15.0+): DeepSeek-V4.1-Flash-1214-DERISKED (Blackfrost bf-q2 + standalone 926 MiB vision.safetensors)
+hf download Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff \
+  --local-dir "${AFF_DATA_DIR}/bf1214-aff"
+
+# Verify SHA-256 sums and reassemble model-bf-1214.aff
+(cd "${AFF_DATA_DIR}/bf1214-aff" && sha256sum -c SHA256SUMS.parts && cat model-bf-1214.aff.part-* > model-bf-1214.aff && sha256sum -c SHA256SUM.full)
+
+# Tokenizer and required Blackfrost Engram n-gram tables (put standalone vision.safetensors alongside them)
+hf download Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 \
+  tokenizer.json \
+  model-00047-of-00048.safetensors \
+  model-00048-of-00048.safetensors \
+  --local-dir "${AFF_DATA_DIR}/base-fp8-bf1214"
+cp "${AFF_DATA_DIR}/bf1214-aff/vision.safetensors" "${AFF_DATA_DIR}/base-fp8-bf1214/vision.safetensors"
+```
+
+<details>
+<summary>Alternative Option B: DeepSeek-V4.1-Flash-1214-UNCENSORED (`q2p875q4`, `1.9636` PPL, compatible with `v6.11.0+`)</summary>
+
+```sh
 mkdir -p "${AFF_DATA_DIR}/uc1214-aff" "${AFF_DATA_DIR}/base-fp8-1214" "${AFF_DATA_DIR}/pcache-1214-q2"
 
-# Option A (Recommended for v6.11.0+): DeepSeek-V4.1-Flash-1214-UNCENSORED (q2p875q4 + standalone 926 MiB vision.safetensors)
 hf download Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff \
   --local-dir "${AFF_DATA_DIR}/uc1214-aff"
 
-# Verify SHA-256 sums and reassemble model-uc-1214.aff
 (cd "${AFF_DATA_DIR}/uc1214-aff" && sha256sum -c SHA256SUMS.parts && cat model-uc-1214.aff.part-* > model-uc-1214.aff && sha256sum -c SHA256SUM.full)
 
-# Tokenizer and required 1214 Engram n-gram tables (put standalone vision.safetensors alongside them)
 hf download OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored \
   tokenizer.json \
   model-00047-of-00048.safetensors \
@@ -247,8 +266,10 @@ hf download OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored \
 cp "${AFF_DATA_DIR}/uc1214-aff/vision.safetensors" "${AFF_DATA_DIR}/base-fp8-1214/vision.safetensors"
 ```
 
+</details>
+
 <details>
-<summary>Alternative Option B: MoonMath-1017 (`q2p875q4` or `mxfp4mix`, compatible with `v6.6.0+` / `v6.11.1`)</summary>
+<summary>Alternative Option C: MoonMath-1017 (`q2p875q4` or `mxfp4mix`, compatible with `v6.6.0+` / `v6.11.1`)</summary>
 
 ```sh
 mkdir -p "${AFF_DATA_DIR}/moonmath-aff" "${AFF_DATA_DIR}/base-fp8-1017" "${AFF_DATA_DIR}/pcache"
@@ -277,13 +298,13 @@ hf download MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored \
 
 > **Notes:**
 > - `model-*.engram` is ~507 KiB (`518,148` bytes) by design: it is the Engram index and prime table pointing to the `188.8 GiB` MXFP8 tables inside **that checkpoint's own** `model-00047-of-00048.safetensors` and `model-00048-of-00048.safetensors`. Never mix `00047`/`00048` across `1214` and `1017`.
-> - **DeepSeek ViT Vision (`v6.11.0+`):** `ViT::load()` supports standalone `vision.safetensors` (`925.6 MiB` included in [`DeepSeek-V4.1-Flash-1214-UNCENSORED-aff`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff) so you do **not** have to download `221.2 GiB` of shards `00001..00034`), index-aware `model.safetensors.index.json` (`34` shards on `1214`, `2` shards on `1017`), and legacy `00001`/`00002` (`1017`/`0925`). Vision weights are optional if you only need text.
+> - **DeepSeek ViT Vision (`v6.11.0+`):** `ViT::load()` supports standalone `vision.safetensors` (`925.6 MiB` included in both [`DeepSeek-V4.1-Flash-1214-DERISKED-aff`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff) and [`DeepSeek-V4.1-Flash-1214-UNCENSORED-aff`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff) so you do **not** have to download `221.2 GiB` of shards `00001..00034`), index-aware `model.safetensors.index.json` (`34` shards on `1214`, `2` shards on `1017`), and legacy `00001`/`00002` (`1017`/`0925`). Vision weights are optional if you only need text.
 > - Inside Docker, CLI flags (`-m`, `--engram`, `--engram-tables`, `--tokenizer`) must use container paths (`/data/...`), not host paths (`deploy/run.sh` mounts host directories directly, supports `MODEL_PROFILE=1214-bf-q2|1214-q2|1214-mxfp4mix|1017-mxfp4mix|1017-q2`, defaults to `1214-bf-q2`, and validates all required files pre-flight).
 > - *(If using an older `huggingface_hub` CLI, replace `hf download` with `huggingface-cli download`.)*
 
 ### 3. Run the Docker Container
 
-Launch `v6.15.0` via [`deploy/run.sh`](deploy/run.sh) (`MODEL_PROFILE=1214-bf-q2` default for `Blackfrost-1214`, or `MODEL_PROFILE=1214-q2` / `1214-mxfp4mix`), or directly with Docker on port `8000` (`--prefill-chunk-size 8192`, NUMA Node 0 pinning, Elastic VRAM `--vram-elastic --vram-segment-mib 512` — example below shows `1214-UNCENSORED`; substitute `model-bf-1214.*` and `Blackfrost` FP8 paths for `Blackfrost bf-q2`):
+Launch `v6.15.0` via [`deploy/run.sh`](deploy/run.sh) (`MODEL_PROFILE=1214-bf-q2` default for `Blackfrost-1214`, or `MODEL_PROFILE=1214-q2` / `1214-mxfp4mix`), or directly with Docker on port `8000` (`--prefill-chunk-size 8192`, NUMA Node 0 pinning, Elastic VRAM `--vram-elastic --vram-segment-mib 512`):
 
 ```sh
 docker run -d --name deepseek-affinity \
@@ -302,16 +323,16 @@ docker run -d --name deepseek-affinity \
   -p 8000:8000 \
   -v "${AFF_DATA_DIR}:/data" \
   deepseek-affinity:latest \
-    -m /data/uc1214-aff/model-uc-1214.aff \
-    --tokenizer /data/base-fp8-1214/tokenizer.json \
+    -m /data/bf1214-aff/model-bf-1214.aff \
+    --tokenizer /data/base-fp8-bf1214/tokenizer.json \
     --host 0.0.0.0 --port 8000 \
     --raw-completions \
     --gpu-headroom-mib 384 \
     --dspark on \
-    --dspark-model /data/uc1214-aff/model-uc-1214.dspark.aff \
-    --engram /data/uc1214-aff/model-uc-1214.engram \
-    --engram-tables /data/base-fp8-1214 \
-    --prefix-cache-dir /data/pcache-1214-q2 \
+    --dspark-model /data/bf1214-aff/model-bf-1214.dspark.aff \
+    --engram /data/bf1214-aff/model-bf-1214.engram \
+    --engram-tables /data/base-fp8-bf1214 \
+    --prefix-cache-dir /data/pcache-bf-1214-q2 \
     --prefix-cache-gib 64 \
     --persistent-prefix-cache \
     --kv-size 327680 \
@@ -319,7 +340,7 @@ docker run -d --name deepseek-affinity \
     --host-pool-mib 200000 --host-pool-reserve-mib 1024 \
     --placement-strategy demand \
     --placement-hysteresis 1.6 --placement-min-gain 3.0 \
-    --placement-save /data/uc1214-aff/placement-1214-q2.affprof \
+    --placement-save /data/bf1214-aff/placement-bf-1214-q2.affprof \
     --prefill-chunk-size 8192 \
     --vram-elastic --vram-segment-mib 512 \
     --default-effort 75 \
@@ -327,7 +348,7 @@ docker run -d --name deepseek-affinity \
     --max-tokens-floor 0
 ```
 
-> **Serving `1017-MoonMath` (`q2p875q4` or `mxfp4mix`) instead of `1214`:** Point `-m`, `--dspark-model`, `--engram`, `--tokenizer`, and `--engram-tables` to your `1017` files, raise `--host-pool-mib` to `240000` for `mxfp4mix`, and use a separate `--prefix-cache-dir` and `--placement-save` (or run [`deploy/run.sh`](deploy/run.sh) with `MODEL_PROFILE=1017-mxfp4mix` / `1017-q2`). Omit `--cpuset-cpus=0-95` if your host has fewer than 96 logical CPUs.
+> **Serving `1214-UNCENSORED` or `1017-MoonMath` (`q2p875q4` / `mxfp4mix`) instead of `Blackfrost-1214`:** Point `-m`, `--dspark-model`, `--engram`, `--tokenizer`, and `--engram-tables` to your chosen checkpoint's files, raise `--host-pool-mib` to `240000` for `mxfp4mix`, and use a separate `--prefix-cache-dir` and `--placement-save` (or run [`deploy/run.sh`](deploy/run.sh) with `MODEL_PROFILE=1214-q2` / `1214-mxfp4mix` / `1017-mxfp4mix` / `1017-q2`). Omit `--cpuset-cpus=0-95` if your host has fewer than 96 logical CPUs.
 
 ### 4. Verify `/health` & Run a Chat Completions Smoke Test
 
