@@ -893,7 +893,7 @@ bool kv_fuse_batch_norm_enabled() {
 static inline bool kv_commit_fast_sum_enabled() {
   return AFF_CACHED_ENV_BOOL(kv_commit_fast_sum, []() {
     const char* const env = std::getenv("AFF_KV_COMMIT_FAST_SUM");
-    return !(env && *env && std::strcmp(env, "0") == 0);
+    return env && *env && std::strcmp(env, "0") != 0;
   }());
 }
 
