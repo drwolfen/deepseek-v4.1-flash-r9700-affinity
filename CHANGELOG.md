@@ -25,9 +25,11 @@ on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless s
 ### Verification & Canonical Benchmarks (`v6.16.0` `bb24369`, `0` `hipError`)
 - **Static & Container Gates:** `audit_cpu_isa.py --mode avx` (`0` violations / `12` targets), `audit_elf.py` (`58,263` `gfx1201` kernels, `0` spills/`flash2`, `b96=86`), **`20/20` Container CTests (`94.44 s`)**, `aff-gpucheck --dq` (`988` matrices, `worst rel L2 = 2.183e-07`, `0` bad).
 - **`--kl-eval` (`l16k.txt`, `8,183` pos vs `v6.15.0`):** `1214-v2 q2` **`1.963601`** (`99.95%` top-1, `3.91e-6` KL), `Blackfrost bf-q2` **`1.967846`** (`100.00%` top-1, `8.15e-8` KL), `1214-v2 mxfp4mix` **`1.966579`** (`100.00%` top-1, `9.64e-10` KL).
-- **Canonical Speed (`powersave` governor, `engram`-warmed, explicit `CKPT`):**
-  - `Blackfrost bf-q2 CKPT=0` (Default `:8000`): **`67.49` `l4k tg2`** (`+18.9%` vs `ctrl_v615_bf`), `60.94` `l16k tg2`, `63.71` `l64k tg2`, `2,718.5 / 5,585.3` `l64k pp1/pp2`, `23.22 agg` `4p` (`44.09 s`), **`34.74 s` `suite_c` (`274` blk)**.
-  - `1214-v2 q2 CKPT=1` / `CKPT=0`: **`32.07` `p4k tg2`**, **`53.47` `l4k tg2`**, **`48.01` `code_edit tg2`**, `550,268.6` `l64k pp2`, `23.57 agg` `4p` (`43.45 s`).
+- **Canonical Speed (`performance` governor, `96/96` CPUs, `engram`-warmed, explicit `CKPT`):**
+  - `1214-v2 q2 CKPT=1` / `CKPT=0`: **`66.97` `l64k tg2`** (all-time record, `+53.1%` vs Radiance `v2.11.0`), **`63.27` `l16k tg2`**, **`53.12` `l4k tg2`**, `524,875.6` `l64k pp2`, `23.53 agg` `4p` (`43.52 s`), `35.71 s` `suite_c` (`287` blk); `CKPT=0`: `54.19` `l16k`, `56.94` `l64k`, `46.95` `code_edit`.
+  - `Blackfrost bf-q2 CKPT=0` (Default `:8000`): **`63.63` `l4k tg2`**, `60.18` `l16k tg2`, `58.47` `l64k tg2`, `2,717.3 / 5,596.7` `l64k pp1/pp2`, `23.43 agg` `4p` (`43.70 s`), **`34.59 s` `suite_c` (`283` blk)**.
+  - `1214-v2 mxfp4mix CKPT=1` / `CKPT=0`: **`44.39` `l16k tg2`**, **`42.57` `l64k tg2`**, `27,574.2` `p4k pp2` (`+36%` vs `powersave`), `48,106.8` `l4k pp2`, `41,679.5 / 38.28` `code_edit`.
+  - *(Prior paired `powersave` arms remain documented in the report: `bf-q2` `67.49 l4k / 63.71 l64k / 34.74 s`, `1214-v2 CKPT=1` `32.07 p4k / 53.47 l4k / 48.01 ce / 550.3k l64k pp2`.)*
 - **Live `:8000` E2E (`deepseek-v41-affinity.service`):** `resident=3725`, `engram` warm `40.47 s`, `arith=391`, `tool_calls`, `DRY`, `literal_guard`, Vision `btn_docs` + `red/blue` PNG (`4.69 s / 0.52 s cached=1124`), Elastic `/v1/vram` (`3690 -> 1736 -> 3679`), `0` `hipError`. Full report: [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).
 
 ## [6.15.0] - 2026-12-20

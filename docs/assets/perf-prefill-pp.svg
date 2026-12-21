@@ -23,10 +23,10 @@
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5" />
   <text x="30" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cold &amp; Prefix-Cached Prefill Throughput (pp1 &amp; pp2, v4.2.0 → v6.16.0)</text>
-  <text x="30" y="54" fill="#8b949e" font-size="10.2">Dual R9700 (gfx1201, TP=2, c8192) · v6.16.0 fixes AFF_PCACHE_THINK_CKPT typo &amp; NUMA-1 warm wait · True CKPT=0 l64k pp2 restored</text>
+  <text x="30" y="54" fill="#8b949e" font-size="10.2">Dual R9700 (gfx1201, TP=2, c8192) · v6.16.0 bb24369 (96/96 performance gov, 0 hipError) · True CKPT=0 l64k pp2 restored</text>
   <rect x="836" y="14" width="576" height="46" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="850" y="32" fill="#34d399" font-size="9.5" font-weight="700">v6.16.0 bf-q2 CKPT=0: l64k 2,718.5 pp1 / 5,585.3 pp2 · l16k 2,478.5 · l4k 1,229.3 pp1</text>
-  <text x="850" y="49" fill="#38bdf8" font-size="9.5" font-weight="700">1214-v2 q2: l64k 2,702.8 (C0) / 2,691.9 (C1) · l16k 2,483.2 · cold pp2 5,538.9 (C0)</text>
+  <text x="850" y="32" fill="#34d399" font-size="9.5" font-weight="700">v6.16.0 bf-q2 CKPT=0: l64k 2,717.3 pp1 / 5,596.7 pp2 · l16k 2,485.2 · l4k 1,234.5 pp1</text>
+  <text x="850" y="49" fill="#38bdf8" font-size="9.5" font-weight="700">1214-v2 q2: l64k 2,700.7 (C1) / 2,695.1 (C0) · l16k 2,477.9 · cold pp2 5,552.3 (C0)</text>
   <rect x="88" y="76" width="1324" height="452" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="102" y="98" fill="#e6edf3" font-size="12.6" font-weight="700">Prompt Processing / Prefill Throughput (tok/s · higher ↑)</text>
   <rect x="536" y="81" width="862" height="24" rx="5" fill="#0d1117" fill-opacity="0.92" stroke="#30363d" />
@@ -44,7 +44,7 @@
   <text x="982" y="97" fill="#c9d1d9" font-size="9.6">1017 mix (to v6.14)</text>
   <line x1="1106" y1="93" x2="1122" y2="93" stroke="#fbbf24" stroke-width="2.2" />
   <polygon points="1114.0,87.8 1115.3,91.2 1118.9,91.4 1116.1,93.7 1117.1,97.2 1114.0,95.2 1110.9,97.2 1111.9,93.7 1109.1,91.4 1112.7,91.2" fill="#fbbf24" stroke="#0d1117" stroke-width="1.0" />
-  <text x="1128" y="97" fill="#c9d1d9" font-size="9.6">bf-q2 pp1 (2,718.5 / v6.15: 2,746.6)</text>
+  <text x="1128" y="97" fill="#c9d1d9" font-size="9.6">bf-q2 pp1 (2,717.3 / v6.15: 2,746.6)</text>
   <line x1="88" y1="110" x2="1412" y2="110" stroke="#21262d" stroke-width="1" />
   <line x1="88" y1="460.0" x2="1412" y2="460.0" stroke="#21262d" stroke-width="1" />
   <text x="78" y="464.0" text-anchor="end" fill="#8b949e" font-size="11.2">1,000</text>
@@ -223,7 +223,7 @@
   <text x="468.0" y="148" text-anchor="start" fill="#c4b5fd" font-size="9.4" font-weight="600">effort=75 →</text>
   <text x="986.0" y="128" text-anchor="start" fill="#fb923c" font-size="9.2" font-weight="700">1017 mxfp4mix →</text>
   <text x="1145.9" y="128" text-anchor="start" fill="#f472b6" font-size="8.8" font-weight="700">1214★ →</text>
-  <text x="1275.4" y="128" text-anchor="start" fill="#fbbf24" font-size="8.2" font-weight="700">D18 OS powersave →</text>
+  <text x="1275.4" y="128" text-anchor="start" fill="#fbbf24" font-size="8.2" font-weight="700">D18 Linux 7.0 →</text>
   <path d="M 316.3,528 L 316.3,446.5 L 348.6,441.6 L 381.0,440.1 L 413.4,351.7 L 445.8,350.7 L 478.2,345.8 L 510.5,346.2 L 542.9,352.2 L 575.3,351.6 L 607.7,347.1 L 640.1,343.3 L 704.8,347.3 L 737.2,298.3 L 769.6,226.7 L 801.9,226.4 L 834.3,223.6 L 866.7,221.9 L 899.1,185.9 L 931.5,200.2 L 963.8,181.1 L 996.2,181.5 L 1028.6,182.0 L 1061.0,157.5 L 1093.4,158.4 L 1125.7,158.3 L 1255.2,159.6 L 1255.2,528 Z" fill="url(#tealArea)" />
   <line x1="640.1" y1="343.3" x2="704.8" y2="347.3" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
   <line x1="1125.7" y1="158.3" x2="1255.2" y2="159.6" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
@@ -231,14 +231,14 @@
   <polyline fill="none" stroke="#2dd4bf" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,3" points="704.8,347.3 737.2,298.3 769.6,226.7 801.9,226.4 834.3,223.6 866.7,221.9 899.1,185.9 931.5,200.2 963.8,181.1 996.2,181.5 1028.6,182.0 1061.0,157.5 1093.4,158.4 1125.7,158.3" />
   <line x1="640.1" y1="429.4" x2="704.8" y2="431.1" stroke="#a78bfa" stroke-width="2.3" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
   <polyline fill="none" stroke="#a78bfa" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="122.0,446.4 154.4,447.8 186.8,446.0 219.1,445.9 251.5,445.4 283.9,460.6 316.3,442.3 348.6,437.8 381.0,436.3 413.4,432.2 445.8,432.5 478.2,429.1 510.5,429.3 542.9,432.4 575.3,432.0 607.7,430.1 640.1,429.4" />
-  <polyline fill="none" stroke="#a78bfa" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="704.8,431.1 737.2,413.9 769.6,388.6 801.9,387.0 834.3,380.9 866.7,379.7 899.1,363.5 931.5,370.1 963.8,361.3 996.2,361.9 1028.6,370.0 1061.0,347.5 1093.4,348.5 1125.7,347.4 1158.1,354.0 1190.5,349.8 1222.9,354.2 1255.2,348.1 1287.6,344.1 1320.0,345.0" />
-  <polyline fill="none" stroke="#f472b6" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="316.3,452.7 348.6,446.3 381.0,445.7 413.4,439.6 445.8,439.1 478.2,436.5 510.5,436.2 542.9,439.7 575.3,439.5 607.7,437.0 640.1,436.3 672.4,438.6 704.8,437.4 737.2,417.6 769.6,393.9 801.9,391.3 834.3,392.4 866.7,388.5 899.1,375.3 931.5,382.1 963.8,373.0 996.2,372.8 1028.6,372.4 1061.0,362.9 1093.4,365.1 1125.7,364.3 1158.1,370.5 1190.5,404.9 1222.9,371.9 1255.2,364.2 1287.6,362.0 1320.0,359.1" />
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="704.8,431.1 737.2,413.9 769.6,388.6 801.9,387.0 834.3,380.9 866.7,379.7 899.1,363.5 931.5,370.1 963.8,361.3 996.2,361.9 1028.6,370.0 1061.0,347.5 1093.4,348.5 1125.7,347.4 1158.1,354.0 1190.5,349.8 1222.9,354.2 1255.2,348.1 1287.6,344.1 1320.0,344.4" />
+  <polyline fill="none" stroke="#f472b6" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="316.3,452.7 348.6,446.3 381.0,445.7 413.4,439.6 445.8,439.1 478.2,436.5 510.5,436.2 542.9,439.7 575.3,439.5 607.7,437.0 640.1,436.3 672.4,438.6 704.8,437.4 737.2,417.6 769.6,393.9 801.9,391.3 834.3,392.4 866.7,388.5 899.1,375.3 931.5,382.1 963.8,373.0 996.2,372.8 1028.6,372.4 1061.0,362.9 1093.4,365.1 1125.7,364.3 1158.1,370.5 1190.5,404.9 1222.9,371.9 1255.2,364.2 1287.6,362.0 1320.0,359.5" />
   <line x1="1125.7" y1="181.4" x2="1255.2" y2="185.1" stroke="#f97316" stroke-width="1.8" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
   <polyline fill="none" stroke="#f97316" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="996.2,200.7 1028.6,197.2 1061.0,179.5 1093.4,180.4 1125.7,181.4" />
   <line x1="1158.1" y1="363.5" x2="1255.2" y2="360.0" stroke="#fb923c" stroke-width="1.7" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
   <polyline fill="none" stroke="#fb923c" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,2" points="996.2,371.5 1028.6,369.1 1061.0,357.9 1093.4,358.1 1125.7,358.5 1158.1,363.5" />
   <line x1="1255.2" y1="159.6" x2="1287.6" y2="147.3" stroke="#2dd4bf" stroke-width="1.6" stroke-dasharray="3,4" stroke-opacity="0.65" />
-  <line x1="1287.6" y1="147.3" x2="1320.0" y2="148.2" stroke="#34d399" stroke-width="2.0" stroke-dasharray="4,3" />
+  <line x1="1287.6" y1="147.3" x2="1320.0" y2="147.4" stroke="#34d399" stroke-width="2.0" stroke-dasharray="4,3" />
   <circle cx="122.0" cy="446.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
   <circle cx="154.4" cy="447.8" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
   <circle cx="186.8" cy="446.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
@@ -345,14 +345,14 @@
   <polygon points="1255.2,355.6 1259.6,360.0 1255.2,364.4 1250.8,360.0" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
   <circle cx="1287.6" cy="344.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
   <circle cx="1287.6" cy="362.0" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1320.0" cy="345.0" r="5.0" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1320.0" cy="359.1" r="4.6" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1320.0" cy="344.4" r="5.0" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1320.0" cy="359.5" r="4.6" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
   <polygon points="1287.6,335.0 1289.1,339.1 1293.5,339.3 1290.1,342.0 1291.3,346.2 1287.6,343.8 1284.0,346.2 1285.1,342.0 1281.7,339.3 1286.1,339.1" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
   <circle cx="1287.6" cy="147.3" r="4.0" fill="#0d1117" stroke="#2dd4bf" stroke-width="1.9" />
-  <polygon points="1320.0,141.8 1321.6,146.0 1326.1,146.2 1322.6,149.0 1323.8,153.4 1320.0,150.9 1316.2,153.4 1317.4,149.0 1313.9,146.2 1318.4,146.0" fill="#34d399" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
-  <circle cx="1320.0" cy="151.4" r="4.0" fill="#0d1117" stroke="#2dd4bf" stroke-width="1.8" />
-  <polygon points="1320.0,149.8 1324.2,154.0 1320.0,158.2 1315.8,154.0" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1320.0,336.7 1321.6,341.0 1326.1,341.2 1322.6,344.0 1323.8,348.3 1320.0,345.8 1316.2,348.3 1317.4,344.0 1313.9,341.2 1318.4,341.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
+  <polygon points="1320.0,141.0 1321.6,145.2 1326.1,145.4 1322.6,148.3 1323.8,152.6 1320.0,150.1 1316.2,152.6 1317.4,148.3 1313.9,145.4 1318.4,145.2" fill="#34d399" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
+  <circle cx="1320.0" cy="150.4" r="4.0" fill="#0d1117" stroke="#2dd4bf" stroke-width="1.8" />
+  <polygon points="1320.0,149.3 1324.2,153.5 1320.0,157.7 1315.8,153.5" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1320.0,336.8 1321.6,341.0 1326.1,341.2 1322.6,344.1 1323.8,348.4 1320.0,345.9 1316.2,348.4 1317.4,344.1 1313.9,341.2 1318.4,341.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
   <text x="122.0" y="436.9" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1200</text>
   <text x="154.4" y="462.8" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1180</text>
   <text x="186.8" y="436.5" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1206</text>
@@ -444,22 +444,22 @@
   <text x="1247.2" y="358.0" text-anchor="end" fill="#fdba74" font-size="7.6" font-weight="700">2471◇</text>
   <text x="1287.6" y="330.2" text-anchor="middle" fill="#fde047" font-size="7.6" font-weight="700">2,747★</text>
   <text x="1287.6" y="377.0" text-anchor="middle" fill="#f9a8d4" font-size="7.6" font-weight="600">2,442</text>
-  <text x="1328.0" y="339.1" text-anchor="start" fill="#fde047" font-size="8.0" font-weight="700">2,719★ (bf)</text>
-  <text x="1328.0" y="353.0" text-anchor="start" fill="#c4b5fd" font-size="7.8" font-weight="700">2,692 (q2)</text>
-  <text x="1328.0" y="365.1" text-anchor="start" fill="#f9a8d4" font-size="7.8" font-weight="700">2,483 (16k)</text>
+  <text x="1328.0" y="338.2" text-anchor="start" fill="#fde047" font-size="8.0" font-weight="700">2,717★ (bf)</text>
+  <text x="1328.0" y="351.4" text-anchor="start" fill="#c4b5fd" font-size="7.8" font-weight="700">2,701 (q2)</text>
+  <text x="1328.0" y="365.5" text-anchor="start" fill="#f9a8d4" font-size="7.8" font-weight="700">2,478 (16k)</text>
   <text x="1287.6" y="162.3" text-anchor="middle" fill="#5eead4" font-size="7.6" font-weight="700">5,599</text>
-  <text x="1328.0" y="147.2" text-anchor="start" fill="#6ee7b7" font-size="7.8" font-weight="700">5,585 (bf C0)</text>
-  <text x="1328.0" y="161.4" text-anchor="start" fill="#5eead4" font-size="7.6" font-weight="700">5,539 / 5,499◇</text>
+  <text x="1328.0" y="146.4" text-anchor="start" fill="#6ee7b7" font-size="7.8" font-weight="700">5,597 (bf C0)</text>
+  <text x="1328.0" y="160.4" text-anchor="start" fill="#5eead4" font-size="7.6" font-weight="700">5,552 / 5,507◇</text>
   <rect x="274" y="182" width="484" height="58" rx="6" fill="#0d1117" fill-opacity="0.90" stroke="#30363d" />
   <text x="288" y="200" fill="#5eead4" font-size="10.0" font-weight="700">Milestone Architecture Jumps</text>
   <text x="288" y="216" fill="#c9d1d9" font-size="9.0">v5.4.0: 64-blk stride ckpt (+101% pp2) · v5.13.0: c8192 (+31% pp2)</text>
   <text x="288" y="231" fill="#c9d1d9" font-size="9.0">v6.3.0: D.b_y PCIe prefill staging (5,031) · v6.8.0: Wide Slot-Major MoE (5,449)</text>
   <rect x="980" y="220" width="418" height="84" rx="6" fill="#0d1117" fill-opacity="0.93" stroke="#38bdf8" stroke-opacity="0.80" />
   <text x="992" y="238" fill="#38bdf8" font-size="9.2" font-weight="700">v6.16.0 Harness Fixes &amp; Radiance v2.11.0 Head-to-Head</text>
-  <text x="992" y="253" fill="#fde047" font-size="8.0">• AFF_PCACHE_THINK_CKPT typo fixed → true C0 pp2: 5,585 bf / 5,539 q2</text>
-  <text x="992" y="268" fill="#e6edf3" font-size="8.0">• NUMA-1 warm wait fixed → l4k pp1 1,219–1,238 (was 196–457 mid-warm)</text>
-  <text x="992" y="282" fill="#5eead4" font-size="8.0">• vs Radiance v2.11.0: 2.24× cold l64k pp1 (2,718.5 vs 1,212.3)</text>
-  <text x="992" y="296" fill="#7dd3fc" font-size="8.0">• Warm l64k pp2 (C1): 550.3k q2 (39.9× vs 13.8k) · 465.2k 1214 mix</text>
-  <text x="30" y="608" fill="#6e7681" font-size="8.4">v6.15.0 &quot;CKPT=0&quot; had AFF_PCACHE_THINK_CKPT typo (corrected in paired ctrl_v615: 5,561 q2 / 5,599 bf). v6.16.0 1214 mix pp1: 2,675.8 (C1) / 2,670.9 (C0). Warm CKPT=1 pp2 in Chart 4.</text>
+  <text x="992" y="253" fill="#fde047" font-size="8.0">• AFF_PCACHE_THINK_CKPT typo fixed → true C0 pp2: 5,597 bf / 5,552 q2</text>
+  <text x="992" y="268" fill="#e6edf3" font-size="8.0">• NUMA-1 warm wait fixed → l4k pp1 1,214–1,235 (was 196–457 mid-warm)</text>
+  <text x="992" y="282" fill="#5eead4" font-size="8.0">• vs Radiance v2.11.0: 2.24× cold l64k pp1 (2,717.3 vs 1,212.3)</text>
+  <text x="992" y="296" fill="#7dd3fc" font-size="8.0">• Warm l64k pp2 (C1): 524.9k q2 (37.9× vs 13.8k) · 461.2k 1214 mix</text>
+  <text x="30" y="608" fill="#6e7681" font-size="8.4">v6.16.0 bb24369 (96/96 performance gov). v6.15.0 &quot;CKPT=0&quot; had AFF_PCACHE_THINK_CKPT typo (ctrl_v615: 5,561 q2 / 5,599 bf). 1214 mix pp1: 2,664.0 (C1) / 2,669.9 (C0).</text>
   <text x="1412" y="608" text-anchor="end" fill="#6e7681" font-size="9.4">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>
