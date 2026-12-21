@@ -22,34 +22,34 @@
     </filter>
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5" />
-  <text x="30" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Warm Checkpoint (★ CKPT=1) &amp; Quality Recovery (v6.6.0 → v6.15.0)</text>
-  <text x="30" y="54" fill="#8b949e" font-size="10.4">Dual R9700 · 1017 mix ends v6.14 (deleted pre-v6.15) · v6.15.0 adds 1214-v2 q2 &amp; 1214-v2 mix CKPT=1 + Blackfrost quality gate</text>
+  <text x="30" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Warm Checkpoint (★ CKPT=1) &amp; Quality Recovery (v6.6.0 → v6.16.0)</text>
+  <text x="30" y="54" fill="#8b949e" font-size="10.2">Dual R9700 · v6.16.0 bb24369 adds pinned RollBuf &amp; ev_moe_done post-P2 · 100.00% / 99.95% --kl-eval parity vs v6.15.0</text>
   <rect x="836" y="14" width="576" height="46" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="850" y="32" fill="#38bdf8" font-size="9.8" font-weight="700">v6.15.0 1214-v2 CKPT=1: l64k 63.98 · l16k 52.26 · l4k 38.69 · pp2 528.8k / 176.9k / 32.6k</text>
-  <text x="850" y="49" fill="#fb923c" font-size="9.8" font-weight="700">v6.15.0 1214-v2 mix CKPT=1: l64k 40.97 · l16k 41.57 · l4k 35.34 · 494.0k pp2 · 1.9666 PPL</text>
+  <text x="850" y="32" fill="#38bdf8" font-size="9.5" font-weight="700">v6.16.0 1214 C1: l4k 53.47 · l16k 52.54 · l64k 49.36* · pp2 550.3k / 184.1k / 54.0k</text>
+  <text x="850" y="49" fill="#fb923c" font-size="9.5" font-weight="700">v6.16.0 1214 mix C1: l4k 39.78 · l64k 38.88 · l16k 38.33 · 465.2k pp2 · 1.9666 PPL</text>
   <rect x="84" y="76" width="626" height="458" rx="8" fill="#161b22" stroke="#30363d" />
   <rect x="740" y="76" width="672" height="458" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="98" y="98" fill="#e6edf3" font-size="12.4" font-weight="700">Warm Checkpoint Decode (★ CKPT=1 · tok/s ↑)</text>
-  <text x="754" y="98" fill="#e6edf3" font-size="12.4" font-weight="700">Instant-Restore Warm Prefill (★ CKPT=1 pp2 · tok/s ↑)</text>
+  <text x="98" y="98" fill="#e6edf3" font-size="12.2" font-weight="700">Warm Checkpoint Decode (★ CKPT=1 · tok/s ↑)</text>
+  <text x="754" y="98" fill="#e6edf3" font-size="12.2" font-weight="700">Instant-Restore Warm Prefill (★ CKPT=1 pp2 · tok/s ↑)</text>
   <rect x="98" y="110" width="598" height="42" rx="5" fill="#0d1117" stroke="#30363d" />
   <polygon points="114.0,117.8 115.3,121.2 118.9,121.4 116.1,123.7 117.1,127.2 114.0,125.2 110.9,127.2 111.9,123.7 109.1,121.4 112.7,121.2" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
   <line x1="104" y1="123" x2="124" y2="123" stroke="#2dd4bf" stroke-width="2.2" />
-  <text x="130" y="127" fill="#5eead4" font-size="9.4" font-weight="700">★ 1214 q2 l16k (v6.15: 52.26)</text>
+  <text x="130" y="127" fill="#5eead4" font-size="9.2" font-weight="700">★ 1214 q2 l16k (v6.16: 52.54)</text>
   <circle cx="306" cy="123" r="3.6" fill="#38bdf8" />
   <line x1="296" y1="123" x2="316" y2="123" stroke="#38bdf8" stroke-width="2.2" />
-  <text x="322" y="127" fill="#7dd3fc" font-size="9.4" font-weight="700">★ 1214 q2 l64k (v6.15: 63.98)</text>
+  <text x="322" y="127" fill="#7dd3fc" font-size="9.2" font-weight="700">★ 1214 q2 l64k (v6.16: 49.36*)</text>
   <polygon points="498.0,117.8 499.3,121.2 502.9,121.4 500.1,123.7 501.1,127.2 498.0,125.2 494.9,127.2 495.9,123.7 493.1,121.4 496.7,121.2" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
   <line x1="488" y1="123" x2="508" y2="123" stroke="#fbbf24" stroke-width="2.2" stroke-dasharray="5,3" />
-  <text x="514" y="127" fill="#fcd34d" font-size="9.4" font-weight="700">1017 mix (to v6.14: 37.4–38.5)</text>
+  <text x="514" y="127" fill="#fcd34d" font-size="9.2" font-weight="700">1017 mix (to v6.14)</text>
   <polygon points="114.0,135.8 115.3,139.2 118.9,139.4 116.1,141.7 117.1,145.2 114.0,143.2 110.9,145.2 111.9,141.7 109.1,139.4 112.7,139.2" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
   <line x1="104" y1="141" x2="124" y2="141" stroke="#fef08a" stroke-width="2.1" />
-  <text x="130" y="145" fill="#fef08a" font-size="9.4" font-weight="700">★ 1017 l4k (to v6.14)</text>
+  <text x="130" y="145" fill="#fef08a" font-size="9.2" font-weight="700">★ 1017 l4k (to v6.14)</text>
   <polygon points="306.0,136.8 310.2,141.0 306.0,145.2 301.8,141.0" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <text x="322" y="145" fill="#fb923c" font-size="9.4" font-weight="700">v6.15 1214-v2 mix (41.0–41.6)</text>
+  <text x="322" y="145" fill="#fb923c" font-size="9.2" font-weight="700">v6.16 mix C1 (38.3–39.8)</text>
   <circle cx="498.0" cy="141.0" r="4.2" fill="#0d1117" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="2,1.5" />
   <line x1="495.7" y1="138.7" x2="500.3" y2="143.3" stroke="#fb7185" stroke-width="1.6" />
   <line x1="495.7" y1="143.3" x2="500.3" y2="138.7" stroke="#fb7185" stroke-width="1.6" />
-  <text x="510" y="145" fill="#fda4af" font-size="9.4" font-weight="600">1214-v1 deleted (30.1–31.8)</text>
+  <text x="510" y="145" fill="#fda4af" font-size="9.2" font-weight="600">1214-v1 deleted (30.1–31.8)</text>
   <line x1="84" y1="498.9" x2="710" y2="498.9" stroke="#21262d" stroke-width="1" />
   <text x="74" y="502.9" text-anchor="end" fill="#8b949e" font-size="11.2">30</text>
   <line x1="84" y1="456.1" x2="710" y2="456.1" stroke="#21262d" stroke-width="1" />
@@ -67,164 +67,170 @@
   <line x1="84" y1="199.6" x2="710" y2="199.6" stroke="#21262d" stroke-width="1" />
   <text x="74" y="203.6" text-anchor="end" fill="#8b949e" font-size="11.2">65</text>
   <text x="24" y="345.0" transform="rotate(-90 24 345.0)" text-anchor="middle" fill="#8b949e" font-size="11.8" font-weight="600">Decode tg2 (tok/s)</text>
-  <line x1="126.0" y1="166" x2="126.0" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="126.0" y="554" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.6.0</text>
-  <line x1="180.7" y1="166" x2="180.7" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="180.7" y="554" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.7.0</text>
-  <line x1="235.3" y1="166" x2="235.3" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="235.3" y="554" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.8.0</text>
-  <line x1="290.0" y1="166" x2="290.0" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="290.0" y="554" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.9.0</text>
-  <line x1="344.7" y1="166" x2="344.7" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="344.7" y="554" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.10.0</text>
-  <line x1="399.3" y1="166" x2="399.3" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="399.3" y="554" text-anchor="middle" fill="#f472b6" font-size="9.2" font-weight="700">v6.11.0</text>
-  <line x1="454.0" y1="166" x2="454.0" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="454.0" y="554" text-anchor="middle" fill="#2dd4bf" font-size="9.2" font-weight="700">v6.12.0</text>
-  <line x1="508.7" y1="166" x2="508.7" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="508.7" y="554" text-anchor="middle" fill="#38bdf8" font-size="9.2" font-weight="700">v6.13.0</text>
-  <line x1="563.3" y1="166" x2="563.3" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="563.3" y="554" text-anchor="middle" fill="#34d399" font-size="9.2" font-weight="700">v6.14.0</text>
-  <line x1="618.0" y1="166" x2="618.0" y2="534" stroke="#1c2128" stroke-width="1" />
-  <text x="618.0" y="554" text-anchor="middle" fill="#38bdf8" font-size="9.2" font-weight="700">v6.15.0</text>
-  <line x1="372.0" y1="164" x2="372.0" y2="534" stroke="#f472b6" stroke-width="1.2" stroke-dasharray="5,5" />
-  <text x="366.0" y="180" text-anchor="end" fill="#94a3b8" font-size="8.8">← 1017</text>
-  <text x="378.0" y="180" text-anchor="start" fill="#f472b6" font-size="8.8" font-weight="700">1214 →</text>
-  <line x1="344.7" y1="387.0" x2="563.3" y2="426.4" stroke="#f97316" stroke-width="1.6" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <polyline fill="none" stroke="#f97316" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3,3" points="126.0,370.8 180.7,397.8 235.3,393.1 290.0,377.6 344.7,387.0" />
-  <line x1="344.7" y1="388.0" x2="563.3" y2="433.3" stroke="#fef08a" stroke-width="1.9" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <polyline fill="none" stroke="#fef08a" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" points="180.7,353.2 235.3,362.3 290.0,383.6 344.7,388.0" />
-  <line x1="344.7" y1="380.1" x2="563.3" y2="436.0" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <polyline fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="180.7,416.2 235.3,374.8 290.0,386.4 344.7,380.1" />
-  <line x1="399.3" y1="427.8" x2="454.0" y2="333.9" stroke="#2dd4bf" stroke-width="2.2" stroke-dasharray="4,4" />
-  <line x1="399.3" y1="406.2" x2="454.0" y2="378.5" stroke="#38bdf8" stroke-width="2.1" stroke-dasharray="4,4" />
-  <polyline fill="none" stroke="#2dd4bf" stroke-width="2.7" points="454.0,333.9 508.7,419.8 563.3,348.6 618.0,308.6" />
-  <polyline fill="none" stroke="#38bdf8" stroke-width="2.7" points="454.0,378.5 508.7,433.2 563.3,284.2 618.0,208.4" />
-  <polygon points="126.0,366.6 129.9,374.1 122.1,374.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="180.7,393.6 184.5,401.1 176.8,401.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="180.7,410.4 182.1,414.2 186.2,414.4 183.0,417.0 184.1,420.9 180.7,418.7 177.3,420.9 178.3,417.0 175.2,414.4 179.2,414.2" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="180.7,347.0 182.3,351.0 186.6,351.3 183.2,354.0 184.3,358.2 180.7,355.9 177.0,358.2 178.1,354.0 174.8,351.3 179.1,351.0" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="235.3,388.9 239.2,396.4 231.5,396.4" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="235.3,369.0 236.8,372.7 240.8,373.0 237.7,375.5 238.7,379.4 235.3,377.3 231.9,379.4 233.0,375.5 229.8,373.0 233.9,372.7" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="235.3,356.1 236.9,360.1 241.2,360.4 237.9,363.1 239.0,367.3 235.3,365.0 231.7,367.3 232.8,363.1 229.4,360.4 233.7,360.1" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="290.0,373.4 293.9,380.9 286.1,380.9" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="290.0,380.6 291.5,384.4 295.5,384.6 292.4,387.2 293.4,391.1 290.0,388.9 286.6,391.1 287.6,387.2 284.5,384.6 288.5,384.4" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="290.0,377.4 291.6,381.5 295.9,381.7 292.6,384.5 293.6,388.7 290.0,386.3 286.4,388.7 287.4,384.5 284.1,381.7 288.4,381.5" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="344.7,382.8 348.5,390.3 340.8,390.3" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="344.7,374.3 346.1,378.0 350.2,378.3 347.0,380.8 348.1,384.7 344.7,382.6 341.3,384.7 342.3,380.8 339.2,378.3 343.2,378.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
-  <polygon points="344.7,381.8 346.3,385.8 350.6,386.1 347.2,388.8 348.3,393.0 344.7,390.7 341.0,393.0 342.1,388.8 338.8,386.1 343.1,385.8" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
-  <polygon points="563.3,421.6 567.7,430.1 558.9,430.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
-  <polygon points="563.3,430.2 564.8,433.9 568.8,434.2 565.7,436.7 566.7,440.7 563.3,438.5 559.9,440.7 561.0,436.7 557.8,434.2 561.9,433.9" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="563.3,427.1 564.9,431.1 569.2,431.4 565.9,434.2 567.0,438.3 563.3,436.0 559.7,438.3 560.8,434.2 557.4,431.4 561.7,431.1" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
-  <circle cx="399.3" cy="483.3" r="5.0" fill="#0d1117" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="2,1.5" />
-  <line x1="396.6" y1="480.5" x2="402.1" y2="486.0" stroke="#fb7185" stroke-width="1.6" />
-  <line x1="396.6" y1="486.0" x2="402.1" y2="480.5" stroke="#fb7185" stroke-width="1.6" />
-  <circle cx="399.3" cy="497.8" r="5.0" fill="#0d1117" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="2,1.5" />
-  <line x1="396.6" y1="495.0" x2="402.1" y2="500.5" stroke="#fb7185" stroke-width="1.6" />
-  <line x1="396.6" y1="500.5" x2="402.1" y2="495.0" stroke="#fb7185" stroke-width="1.6" />
-  <circle cx="399.3" cy="406.2" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="399.3,422.0 401.1,425.3 404.8,426.0 402.2,428.7 402.7,432.5 399.3,430.8 395.9,432.5 396.5,428.7 393.8,426.0 397.6,425.3" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
-  <circle cx="454.0" cy="378.5" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="454.0,328.1 455.8,331.5 459.5,332.1 456.9,334.8 457.4,338.6 454.0,336.9 450.6,338.6 451.1,334.8 448.5,332.1 452.2,331.5" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
-  <circle cx="508.7" cy="433.2" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="508.7,414.0 510.4,417.4 514.2,418.0 511.5,420.7 512.1,424.5 508.7,422.8 505.3,424.5 505.8,420.7 503.2,418.0 506.9,417.4" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
-  <circle cx="563.3" cy="284.2" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="563.3,342.8 565.1,346.2 568.8,346.8 566.2,349.5 566.7,353.3 563.3,351.6 559.9,353.3 560.5,349.5 557.8,346.8 561.6,346.2" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
-  <circle cx="618.0" cy="208.4" r="5.2" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="618.0,301.6 619.8,306.1 624.7,306.4 620.9,309.5 622.1,314.2 618.0,311.6 613.9,314.2 615.1,309.5 611.3,306.4 616.2,306.1" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
-  <polygon points="618.0,395.4 622.6,400.0 618.0,404.6 613.4,400.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
-  <polygon points="618.0,400.6 622.5,405.1 618.0,409.6 613.5,405.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="618.0,448.8 622.4,453.2 618.0,457.6 613.6,453.2" fill="#fdba74" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="618.0" cy="424.6" r="4.0" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
-  <text x="126.0" y="359.8" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">44.98</text>
-  <text x="180.7" y="342.7" text-anchor="middle" fill="#fef08a" font-size="8.0" font-weight="700">47.04★</text>
-  <text x="180.7" y="387.8" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">41.82</text>
-  <text x="180.7" y="432.7" text-anchor="middle" fill="#fcd34d" font-size="8.0" font-weight="700">39.67★</text>
-  <text x="235.3" y="351.8" text-anchor="middle" fill="#fef08a" font-size="8.0" font-weight="700">45.98★</text>
-  <text x="235.3" y="388.8" text-anchor="middle" fill="#fcd34d" font-size="8.0" font-weight="700">44.52★</text>
-  <text x="235.3" y="408.1" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">42.37</text>
-  <text x="290.0" y="366.6" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">44.19</text>
-  <text x="290.0" y="403.4" text-anchor="middle" fill="#fcd34d" font-size="8.0" font-weight="700">43.16★</text>
-  <text x="344.7" y="369.1" text-anchor="middle" fill="#fcd34d" font-size="8.0" font-weight="700">43.90★</text>
-  <text x="340.7" y="404.5" text-anchor="end" fill="#fef08a" font-size="8.0" font-weight="700">42.97★</text>
-  <text x="399.3" y="394.2" text-anchor="middle" fill="#7dd3fc" font-size="8.0" font-weight="700">40.84 (q2)</text>
-  <text x="399.3" y="443.3" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">38.32★</text>
-  <text x="399.3" y="473.3" text-anchor="middle" fill="#fda4af" font-size="8.0" font-weight="700">31.83✕</text>
-  <text x="409.3" y="513.8" text-anchor="middle" fill="#fda4af" font-size="8.0" font-weight="700">30.13✕ (1214-v1 del)</text>
-  <text x="454.0" y="322.9" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">49.30★</text>
-  <text x="450.0" y="368.0" text-anchor="end" fill="#7dd3fc" font-size="8.0" font-weight="700">44.08</text>
-  <text x="504.7" y="409.3" text-anchor="end" fill="#5eead4" font-size="8.0" font-weight="700">39.25★</text>
-  <text x="502.7" y="448.7" text-anchor="end" fill="#7dd3fc" font-size="8.0" font-weight="700">37.69</text>
-  <text x="557.3" y="273.7" text-anchor="end" fill="#7dd3fc" font-size="8.0" font-weight="700">55.11★</text>
-  <text x="557.3" y="338.1" text-anchor="end" fill="#5eead4" font-size="8.0" font-weight="700">47.58★</text>
-  <text x="559.3" y="416.4" text-anchor="end" fill="#fb923c" font-size="8.0" font-weight="700">38.48</text>
-  <text x="559.3" y="451.5" text-anchor="end" fill="#fef08a" font-size="8.0" font-weight="700">37.36★</text>
-  <text x="626.0" y="211.4" text-anchor="start" fill="#7dd3fc" font-size="8.0" font-weight="700">63.98★ (q2 64k)</text>
-  <text x="626.0" y="311.6" text-anchor="start" fill="#5eead4" font-size="8.0" font-weight="700">52.26★ (q2 16k)</text>
-  <text x="626.0" y="398.0" text-anchor="start" fill="#fb923c" font-size="8.0" font-weight="700">41.57 / 40.97 mix</text>
-  <text x="626.0" y="431.6" text-anchor="start" fill="#6ee7b7" font-size="8.0" font-weight="700">38.69 (q2 4k)</text>
-  <text x="626.0" y="464.2" text-anchor="start" fill="#fdba74" font-size="8.0" font-weight="700">35.34 (mix 4k)</text>
+  <line x1="124.0" y1="166" x2="124.0" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="124.0" y="554" text-anchor="middle" fill="#c9d1d9" font-size="8.6" font-weight="700">v6.6.0</text>
+  <line x1="172.4" y1="166" x2="172.4" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="172.4" y="554" text-anchor="middle" fill="#c9d1d9" font-size="8.6" font-weight="700">v6.7.0</text>
+  <line x1="220.8" y1="166" x2="220.8" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="220.8" y="554" text-anchor="middle" fill="#c9d1d9" font-size="8.6" font-weight="700">v6.8.0</text>
+  <line x1="269.2" y1="166" x2="269.2" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="269.2" y="554" text-anchor="middle" fill="#c9d1d9" font-size="8.6" font-weight="700">v6.9.0</text>
+  <line x1="317.6" y1="166" x2="317.6" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="317.6" y="554" text-anchor="middle" fill="#c9d1d9" font-size="8.6" font-weight="700">v6.10.0</text>
+  <line x1="366.0" y1="166" x2="366.0" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="366.0" y="554" text-anchor="middle" fill="#f472b6" font-size="8.6" font-weight="700">v6.11.0</text>
+  <line x1="414.4" y1="166" x2="414.4" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="414.4" y="554" text-anchor="middle" fill="#2dd4bf" font-size="8.6" font-weight="700">v6.12.0</text>
+  <line x1="462.8" y1="166" x2="462.8" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="462.8" y="554" text-anchor="middle" fill="#38bdf8" font-size="8.6" font-weight="700">v6.13.0</text>
+  <line x1="511.2" y1="166" x2="511.2" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="511.2" y="554" text-anchor="middle" fill="#34d399" font-size="8.6" font-weight="700">v6.14.0</text>
+  <line x1="559.6" y1="166" x2="559.6" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="559.6" y="554" text-anchor="middle" fill="#38bdf8" font-size="8.6" font-weight="700">v6.15.0</text>
+  <line x1="608.0" y1="166" x2="608.0" y2="534" stroke="#1c2128" stroke-width="1" />
+  <text x="608.0" y="554" text-anchor="middle" fill="#38bdf8" font-size="8.6" font-weight="700">v6.16.0</text>
+  <line x1="341.8" y1="164" x2="341.8" y2="534" stroke="#f472b6" stroke-width="1.2" stroke-dasharray="5,5" />
+  <text x="335.8" y="180" text-anchor="end" fill="#94a3b8" font-size="8.6">← 1017</text>
+  <text x="347.8" y="180" text-anchor="start" fill="#f472b6" font-size="8.6" font-weight="700">1214 →</text>
+  <line x1="317.6" y1="387.0" x2="511.2" y2="426.4" stroke="#f97316" stroke-width="1.6" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <polyline fill="none" stroke="#f97316" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="3,3" points="124.0,370.8 172.4,397.8 220.8,393.1 269.2,377.6 317.6,387.0" />
+  <line x1="317.6" y1="388.0" x2="511.2" y2="433.3" stroke="#fef08a" stroke-width="1.9" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <polyline fill="none" stroke="#fef08a" stroke-width="2.3" stroke-linejoin="round" stroke-linecap="round" points="172.4,353.2 220.8,362.3 269.2,383.6 317.6,388.0" />
+  <line x1="317.6" y1="380.1" x2="511.2" y2="436.0" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <polyline fill="none" stroke="#fbbf24" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="172.4,416.2 220.8,374.8 269.2,386.4 317.6,380.1" />
+  <line x1="366.0" y1="427.8" x2="414.4" y2="333.9" stroke="#2dd4bf" stroke-width="2.2" stroke-dasharray="4,4" />
+  <line x1="366.0" y1="406.2" x2="414.4" y2="378.5" stroke="#38bdf8" stroke-width="2.1" stroke-dasharray="4,4" />
+  <polyline fill="none" stroke="#2dd4bf" stroke-width="2.7" points="414.4,333.9 462.8,419.8 511.2,348.6 559.6,308.6 608.0,306.2" />
+  <polyline fill="none" stroke="#38bdf8" stroke-width="2.7" points="414.4,378.5 462.8,433.2 511.2,284.2 559.6,208.4 608.0,333.4" />
+  <polygon points="124.0,366.6 127.9,374.1 120.1,374.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="172.4,393.6 176.3,401.1 168.5,401.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="172.4,410.4 173.9,414.2 177.9,414.4 174.8,417.0 175.8,420.9 172.4,418.7 169.0,420.9 170.0,417.0 166.9,414.4 170.9,414.2" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="172.4,347.0 174.0,351.0 178.3,351.3 175.0,354.0 176.0,358.2 172.4,355.9 168.8,358.2 169.8,354.0 166.5,351.3 170.8,351.0" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="220.8,388.9 224.7,396.4 216.9,396.4" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="220.8,369.0 222.3,372.7 226.3,373.0 223.2,375.5 224.2,379.4 220.8,377.3 217.4,379.4 218.4,375.5 215.3,373.0 219.3,372.7" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="220.8,356.1 222.4,360.1 226.7,360.4 223.4,363.1 224.4,367.3 220.8,365.0 217.2,367.3 218.2,363.1 214.9,360.4 219.2,360.1" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="269.2,373.4 273.1,380.9 265.3,380.9" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="269.2,380.6 270.7,384.4 274.7,384.6 271.6,387.2 272.6,391.1 269.2,388.9 265.8,391.1 266.8,387.2 263.7,384.6 267.7,384.4" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="269.2,377.4 270.8,381.5 275.1,381.7 271.8,384.5 272.8,388.7 269.2,386.3 265.6,388.7 266.6,384.5 263.3,381.7 267.6,381.5" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="317.6,382.8 321.5,390.3 313.7,390.3" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="317.6,374.3 319.1,378.0 323.1,378.3 320.0,380.8 321.0,384.7 317.6,382.6 314.2,384.7 315.2,380.8 312.1,378.3 316.1,378.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
+  <polygon points="317.6,381.8 319.2,385.8 323.5,386.1 320.2,388.8 321.2,393.0 317.6,390.7 314.0,393.0 315.0,388.8 311.7,386.1 316.0,385.8" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
+  <polygon points="511.2,421.6 515.6,430.1 506.8,430.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
+  <polygon points="511.2,430.2 512.7,433.9 516.7,434.2 513.6,436.7 514.6,440.7 511.2,438.5 507.8,440.7 508.8,436.7 505.7,434.2 509.7,433.9" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="511.2,427.1 512.8,431.1 517.1,431.4 513.8,434.2 514.8,438.3 511.2,436.0 507.6,438.3 508.6,434.2 505.3,431.4 509.6,431.1" fill="#fef08a" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="366.0" cy="483.3" r="5.0" fill="#0d1117" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="2,1.5" />
+  <line x1="363.2" y1="480.5" x2="368.8" y2="486.0" stroke="#fb7185" stroke-width="1.6" />
+  <line x1="363.2" y1="486.0" x2="368.8" y2="480.5" stroke="#fb7185" stroke-width="1.6" />
+  <circle cx="366.0" cy="497.8" r="5.0" fill="#0d1117" stroke="#fb7185" stroke-width="1.6" stroke-dasharray="2,1.5" />
+  <line x1="363.2" y1="495.0" x2="368.8" y2="500.5" stroke="#fb7185" stroke-width="1.6" />
+  <line x1="363.2" y1="500.5" x2="368.8" y2="495.0" stroke="#fb7185" stroke-width="1.6" />
+  <circle cx="366.0" cy="406.2" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="366.0,422.0 367.8,425.3 371.5,426.0 368.9,428.7 369.4,432.5 366.0,430.8 362.6,432.5 363.1,428.7 360.5,426.0 364.2,425.3" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="414.4" cy="378.5" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="414.4,328.1 416.2,331.5 419.9,332.1 417.3,334.8 417.8,338.6 414.4,336.9 411.0,338.6 411.5,334.8 408.9,332.1 412.6,331.5" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="462.8" cy="433.2" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="462.8,414.0 464.6,417.4 468.3,418.0 465.7,420.7 466.2,424.5 462.8,422.8 459.4,424.5 459.9,420.7 457.3,418.0 461.0,417.4" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="511.2" cy="284.2" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="511.2,342.8 513.0,346.2 516.7,346.8 514.1,349.5 514.6,353.3 511.2,351.6 507.8,353.3 508.3,349.5 505.7,346.8 509.4,346.2" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="559.6" cy="208.4" r="3.8" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="559.6,302.8 561.4,306.1 565.1,306.8 562.5,309.5 563.0,313.3 559.6,311.6 556.2,313.3 556.7,309.5 554.1,306.8 557.8,306.1" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="608.0" cy="333.4" r="5.2" fill="#38bdf8" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="608.0,299.2 609.8,303.8 614.7,304.0 610.9,307.1 612.1,311.8 608.0,309.2 603.9,311.8 605.1,307.1 601.3,304.0 606.2,303.8" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
+  <polygon points="559.6,396.0 563.6,400.0 559.6,404.0 555.6,400.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="559.6,401.2 563.5,405.1 559.6,409.0 555.7,405.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="559.6,449.3 563.5,453.2 559.6,457.1 555.7,453.2" fill="#fdba74" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="559.6" cy="424.6" r="3.6" fill="#34d399" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="608.0" cy="298.2" r="4.6" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
+  <polygon points="608.0,410.7 612.6,415.3 608.0,419.9 603.4,415.3" fill="#fbbf24" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
+  <polygon points="608.0,418.7 612.3,423.0 608.0,427.3 603.7,423.0" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="608.0,423.5 612.2,427.7 608.0,431.9 603.8,427.7" fill="#fdba74" stroke="#0d1117" stroke-width="1.5" />
+  <text x="124.0" y="359.8" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">44.98</text>
+  <text x="172.4" y="342.7" text-anchor="middle" fill="#fef08a" font-size="7.8" font-weight="700">47.04★</text>
+  <text x="172.4" y="387.8" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">41.82</text>
+  <text x="172.4" y="432.7" text-anchor="middle" fill="#fcd34d" font-size="7.8" font-weight="700">39.67★</text>
+  <text x="220.8" y="351.8" text-anchor="middle" fill="#fef08a" font-size="7.8" font-weight="700">45.98★</text>
+  <text x="220.8" y="388.8" text-anchor="middle" fill="#fcd34d" font-size="7.8" font-weight="700">44.52★</text>
+  <text x="220.8" y="408.1" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">42.37</text>
+  <text x="269.2" y="366.6" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">44.19</text>
+  <text x="269.2" y="403.4" text-anchor="middle" fill="#fcd34d" font-size="7.8" font-weight="700">43.16★</text>
+  <text x="317.6" y="369.1" text-anchor="middle" fill="#fcd34d" font-size="7.8" font-weight="700">43.90★</text>
+  <text x="313.6" y="404.5" text-anchor="end" fill="#fef08a" font-size="7.8" font-weight="700">42.97★</text>
+  <text x="366.0" y="394.2" text-anchor="middle" fill="#7dd3fc" font-size="7.8" font-weight="700">40.84 (q2)</text>
+  <text x="366.0" y="443.3" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">38.32★</text>
+  <text x="366.0" y="473.3" text-anchor="middle" fill="#fda4af" font-size="7.8" font-weight="700">31.83✕</text>
+  <text x="376.0" y="513.8" text-anchor="middle" fill="#fda4af" font-size="7.8" font-weight="700">30.13✕ (del)</text>
+  <text x="414.4" y="322.9" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">49.30★</text>
+  <text x="410.4" y="368.0" text-anchor="end" fill="#7dd3fc" font-size="7.8" font-weight="700">44.08</text>
+  <text x="458.8" y="409.3" text-anchor="end" fill="#5eead4" font-size="7.8" font-weight="700">39.25★</text>
+  <text x="456.8" y="448.7" text-anchor="end" fill="#7dd3fc" font-size="7.8" font-weight="700">37.69</text>
+  <text x="507.2" y="273.7" text-anchor="end" fill="#7dd3fc" font-size="7.8" font-weight="700">55.11★</text>
+  <text x="507.2" y="338.1" text-anchor="end" fill="#5eead4" font-size="7.8" font-weight="700">47.58★</text>
+  <text x="507.2" y="416.4" text-anchor="end" fill="#fb923c" font-size="7.8" font-weight="700">38.48</text>
+  <text x="507.2" y="451.5" text-anchor="end" fill="#fef08a" font-size="7.8" font-weight="700">37.36★</text>
+  <text x="559.6" y="197.4" text-anchor="middle" fill="#7dd3fc" font-size="7.8" font-weight="700">63.98</text>
+  <text x="559.6" y="467.7" text-anchor="middle" fill="#fdba74" font-size="7.8" font-weight="700">35.34</text>
+  <text x="616.0" y="296.2" text-anchor="start" fill="#6ee7b7" font-size="7.8" font-weight="700">53.47 (q2 4k)</text>
+  <text x="616.0" y="312.2" text-anchor="start" fill="#5eead4" font-size="7.8" font-weight="700">52.54★ (q2 16k)</text>
+  <text x="616.0" y="337.4" text-anchor="start" fill="#7dd3fc" font-size="7.8" font-weight="700">49.36* (q2 64k)</text>
+  <text x="616.0" y="416.3" text-anchor="start" fill="#fbbf24" font-size="7.8" font-weight="700">39.78 (mix 4k)</text>
+  <text x="616.0" y="433.0" text-anchor="start" fill="#fb923c" font-size="7.8" font-weight="700">38.88 (mix 64k)</text>
+  <text x="616.0" y="446.7" text-anchor="start" fill="#fdba74" font-size="7.8" font-weight="700">38.33 (mix 16k)</text>
   <rect x="96" y="464" width="256" height="56" rx="6" fill="#0d1117" fill-opacity="0.92" stroke="#f472b6" stroke-opacity="0.6" />
-  <text x="104" y="482" fill="#f472b6" font-size="8.6" font-weight="700">1017 Retired vs 1214-v2 (v6.15 CKPT=1)</text>
-  <text x="104" y="497" fill="#c9d1d9" font-size="7.7">v6.11 mix (30.1–31.8✕): proxy imatrix; 1017 ends v6.14.</text>
-  <text x="104" y="512" fill="#38bdf8" font-size="7.7">v6.15: q2 63.98/52.26/38.69 · mix 40.97/41.57/35.34.</text>
+  <text x="104" y="482" fill="#f472b6" font-size="8.4" font-weight="700">v6.16.0 bf-q2 CKPT=0 &amp; 1214-v2 Mix</text>
+  <text x="104" y="497" fill="#6ee7b7" font-size="7.6">bf-q2 C0: l4k 67.49★ · l64k 63.71 · l16k 60.94.</text>
+  <text x="104" y="512" fill="#38bdf8" font-size="7.6">v6.16 p4k C1: 32.07★ · ce C1: 48.01 (RollBuf).</text>
   <line x1="740" y1="110" x2="1412" y2="110" stroke="#21262d" stroke-width="1" />
-  <rect x="758" y="118" width="11" height="10" rx="2" fill="#64748b" />
-  <text x="773" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.13 v2</text>
-  <rect x="884" y="118" width="11" height="10" rx="2" fill="#f97316" />
-  <text x="899" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.14 1017mix</text>
-  <rect x="1010" y="118" width="11" height="10" rx="2" fill="#34d399" />
-  <text x="1025" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.14 v2</text>
-  <rect x="1136" y="118" width="11" height="10" rx="2" fill="#fb923c" />
-  <text x="1151" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.15 1214mix</text>
-  <rect x="1262" y="118" width="11" height="10" rx="2" fill="#38bdf8" />
-  <text x="1277" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.15 v2</text>
+  <rect x="758" y="118" width="11" height="10" rx="2" fill="#34d399" />
+  <text x="773" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.14 v2</text>
+  <rect x="914" y="118" width="11" height="10" rx="2" fill="#818cf8" />
+  <text x="929" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.15 v2</text>
+  <rect x="1070" y="118" width="11" height="10" rx="2" fill="#fb923c" />
+  <text x="1085" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.16 1214mix</text>
+  <rect x="1226" y="118" width="11" height="10" rx="2" fill="#38bdf8" />
+  <text x="1241" y="127" fill="#c9d1d9" font-size="9.0" font-weight="600">v6.16 v2</text>
   <text x="758" y="146" fill="#e6edf3" font-size="10.2" font-weight="700">l64k pp2 · Warm CKPT=1 (63,863 tok · TTFT2 0.1 s)</text>
-  <text x="838" y="162" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.13 v2</text>
-  <rect x="846" y="153" width="316.2" height="11" rx="3" fill="#64748b" />
-  <text x="1169.2" y="162" fill="#64748b" font-size="9.0" font-weight="700">455,613.8 tok/s</text>
-  <text x="838" y="178" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.14 1017mix</text>
-  <rect x="846" y="169" width="277.2" height="11" rx="3" fill="#f97316" />
-  <text x="1130.2" y="178" fill="#f97316" font-size="9.0" font-weight="700">399,473.3 tok/s</text>
-  <text x="838" y="194" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.14 v2</text>
-  <rect x="846" y="185" width="418.2" height="11" rx="3" fill="#34d399" />
-  <text x="1271.2" y="194" fill="#34d399" font-size="9.0" font-weight="700">602,599.4 tok/s</text>
-  <text x="838" y="210" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 1214mix</text>
-  <rect x="846" y="201" width="342.8" height="11" rx="3" fill="#fb923c" />
-  <text x="1195.8" y="210" fill="#fb923c" font-size="9.0" font-weight="700">494,048.7 tok/s</text>
-  <text x="838" y="226" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 v2</text>
-  <rect x="846" y="217" width="366.9" height="11" rx="3" fill="#38bdf8" />
-  <text x="1219.9" y="226" fill="#38bdf8" font-size="9.0" font-weight="700">528,787.2 tok/s</text>
-  <text x="758" y="243" fill="#e6edf3" font-size="10.2" font-weight="700">l16k pp2 · Warm CKPT=1 (16,104 tok · TTFT2 0.1 s)</text>
-  <text x="838" y="259" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.13 v2</text>
-  <rect x="846" y="250" width="264.9" height="11" rx="3" fill="#64748b" />
-  <text x="1117.9" y="259" fill="#64748b" font-size="9.0" font-weight="700">138,820.2 tok/s</text>
-  <text x="838" y="275" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.14 v2</text>
-  <rect x="846" y="266" width="408.2" height="11" rx="3" fill="#34d399" />
-  <text x="1261.2" y="275" fill="#34d399" font-size="9.0" font-weight="700">213,911.3 tok/s</text>
-  <text x="838" y="291" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 1214mix</text>
-  <rect x="846" y="282" width="302.9" height="11" rx="3" fill="#fb923c" />
-  <text x="1155.9" y="291" fill="#fb923c" font-size="9.0" font-weight="700">158,749.9 tok/s</text>
-  <text x="838" y="307" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 v2</text>
-  <rect x="846" y="298" width="337.6" height="11" rx="3" fill="#38bdf8" />
-  <text x="1190.6" y="307" fill="#38bdf8" font-size="9.0" font-weight="700">176,919.1 tok/s</text>
-  <text x="758" y="324" fill="#e6edf3" font-size="10.2" font-weight="700">l4k pp2 · Warm CKPT=1 (4,031 tok · TTFT2 0.1 s)</text>
-  <text x="838" y="340" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.13 v2</text>
-  <rect x="846" y="331" width="300.8" height="11" rx="3" fill="#64748b" />
-  <text x="1153.8" y="340" fill="#64748b" font-size="9.0" font-weight="700">31,527.9 tok/s</text>
-  <text x="838" y="356" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.14 v2</text>
-  <rect x="846" y="347" width="391.5" height="11" rx="3" fill="#34d399" />
-  <text x="1244.5" y="356" fill="#34d399" font-size="9.0" font-weight="700">41,032.5 tok/s</text>
-  <text x="838" y="372" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 1214mix</text>
-  <rect x="846" y="363" width="246.2" height="11" rx="3" fill="#fb923c" />
-  <text x="1099.2" y="372" fill="#fb923c" font-size="9.0" font-weight="700">25,803.3 tok/s</text>
-  <text x="838" y="388" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 v2</text>
-  <rect x="846" y="379" width="310.8" height="11" rx="3" fill="#38bdf8" />
-  <text x="1163.8" y="388" fill="#38bdf8" font-size="9.0" font-weight="700">32,571.9 tok/s</text>
+  <text x="838" y="164" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.14 v2</text>
+  <rect x="846" y="154" width="418.2" height="12" rx="3" fill="#34d399" />
+  <text x="1271.2" y="164" fill="#34d399" font-size="9.0" font-weight="700">602,599.4 tok/s</text>
+  <text x="838" y="182" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 v2</text>
+  <rect x="846" y="172" width="366.9" height="12" rx="3" fill="#818cf8" />
+  <text x="1219.9" y="182" fill="#818cf8" font-size="9.0" font-weight="700">528,787.2 tok/s</text>
+  <text x="838" y="200" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.16 1214mix</text>
+  <rect x="846" y="190" width="322.8" height="12" rx="3" fill="#fb923c" />
+  <text x="1175.8" y="200" fill="#fb923c" font-size="9.0" font-weight="700">465,156.5 tok/s</text>
+  <text x="838" y="218" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.16 v2</text>
+  <rect x="846" y="208" width="381.9" height="12" rx="3" fill="#38bdf8" />
+  <text x="1234.9" y="218" fill="#38bdf8" font-size="9.0" font-weight="700">550,268.6 tok/s</text>
+  <text x="758" y="240" fill="#e6edf3" font-size="10.2" font-weight="700">l16k pp2 · Warm CKPT=1 (16,104 tok · TTFT2 0.1 s)</text>
+  <text x="838" y="258" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.14 v2</text>
+  <rect x="846" y="248" width="408.2" height="12" rx="3" fill="#34d399" />
+  <text x="1261.2" y="258" fill="#34d399" font-size="9.0" font-weight="700">213,911.3 tok/s</text>
+  <text x="838" y="276" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 v2</text>
+  <rect x="846" y="266" width="337.6" height="12" rx="3" fill="#818cf8" />
+  <text x="1190.6" y="276" fill="#818cf8" font-size="9.0" font-weight="700">176,919.1 tok/s</text>
+  <text x="838" y="294" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.16 1214mix</text>
+  <rect x="846" y="284" width="280.1" height="12" rx="3" fill="#fb923c" />
+  <text x="1133.1" y="294" fill="#fb923c" font-size="9.0" font-weight="700">146,799.5 tok/s</text>
+  <text x="838" y="312" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.16 v2</text>
+  <rect x="846" y="302" width="351.3" height="12" rx="3" fill="#38bdf8" />
+  <text x="1204.3" y="312" fill="#38bdf8" font-size="9.0" font-weight="700">184,070.1 tok/s</text>
+  <text x="758" y="334" fill="#e6edf3" font-size="10.2" font-weight="700">l4k pp2 · Warm CKPT=1 (4,031 tok · TTFT2 0.1 s)</text>
+  <text x="838" y="352" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.14 v2</text>
+  <rect x="846" y="342" width="303.1" height="12" rx="3" fill="#34d399" />
+  <text x="1156.1" y="352" fill="#34d399" font-size="9.0" font-weight="700">41,032.5 tok/s</text>
+  <text x="838" y="370" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.15 v2</text>
+  <rect x="846" y="360" width="240.6" height="12" rx="3" fill="#818cf8" />
+  <text x="1093.6" y="370" fill="#818cf8" font-size="9.0" font-weight="700">32,571.9 tok/s</text>
+  <text x="838" y="388" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.16 1214mix</text>
+  <rect x="846" y="378" width="298.7" height="12" rx="3" fill="#fb923c" />
+  <text x="1151.7" y="388" fill="#fb923c" font-size="9.0" font-weight="700">40,430.1 tok/s</text>
+  <text x="838" y="406" text-anchor="end" fill="#8b949e" font-size="8.8" font-weight="600">v6.16 v2</text>
+  <rect x="846" y="396" width="398.9" height="12" rx="3" fill="#38bdf8" />
+  <text x="1251.9" y="406" fill="#38bdf8" font-size="9.0" font-weight="700">54,004.1 tok/s</text>
   <rect x="756" y="462" width="640" height="60" rx="6" fill="#0d1117" stroke="#38bdf8" stroke-opacity="0.75" />
-  <text x="768" y="480" fill="#38bdf8" font-size="9.6" font-weight="700">--kl-eval Quality Gate (8,183 tok, l16k.txt · lower PPL ↓) &amp; v6.15.0</text>
-  <text x="768" y="496" fill="#e6edf3" font-size="8.8" font-weight="700">1214-v2 q2: 1.9636 PPL · 1214-v2 mix: 1.9666 PPL (94.60% top-1 agree vs q2)</text>
-  <text x="768" y="512" fill="#34d399" font-size="8.8">Blackfrost bf-q2: 1.9678 PPL · high-thinking 22/24 (91.67%, 0 ref, 800.8s)</text>
-  <text x="30" y="606" fill="#6e7681" font-size="8.8">AFF_PCACHE_PREFILL_CKPT=1 + AFF_PCACHE_DEFER_CKPT=1 yields 0.1s warm TTFT2 (v6.15 v2: 528.8k l64k; 1214-v2 mix: 494.0k CKPT=1 / 481.7k CKPT=0; v2 CKPT=0: 459.3k).</text>
-  <text x="1412" y="606" text-anchor="end" fill="#6e7681" font-size="9.6">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
+  <text x="768" y="480" fill="#38bdf8" font-size="9.4" font-weight="700">--kl-eval Parity Gate (bb24369 vs v6.15.0 · 8,183 pos, FAST_SUM=0)</text>
+  <text x="768" y="496" fill="#e6edf3" font-size="8.5" font-weight="700">1214-v2 q2: 1.9636 (99.95% top-1) · 1214-v2 mix: 1.9666 (100.00% top-1)</text>
+  <text x="768" y="512" fill="#34d399" font-size="8.5">Blackfrost bf-q2: 1.9678 (100.00% top-1) · 22/24 high-think · 0 hipError</text>
+  <text x="30" y="606" fill="#6e7681" font-size="8.2">v6.16.0 CKPT=1 extra pp2: p4k 30,532.4 / ce 42,693.4 (mix: 20,277.6 / 36,201.9). *bb24369 l64k 49.36 (52b vs 34b on 400a8db: 60.38 C1 / 63.43 C0). Paired Dec 21 powersave.</text>
+  <text x="1412" y="606" text-anchor="end" fill="#6e7681" font-size="9.4">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

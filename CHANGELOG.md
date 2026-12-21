@@ -6,6 +6,30 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`Blackfrost-1214-DERISKED`, `1214-UNCENSORED`, and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.16.0] - 2026-12-21
+
+### Fixed & Changed (Regression Forensics, Post-Phase-2 `ev_moe_done` & Pinned Roll Snapshot)
+- **Post-Phase-2 `ev_moe_done` Event Barrier (`AFF_LOAN_ATTN_POST_P2=1`, default ON — [`src/gpu/static_placement.hip`](src/gpu/static_placement.hip)):**
+  - Moved `hipEventRecord(I.ev_moe_done[dv], ...)` from end of `run_phase1` to after `run_phase2` / `run_phase2_sdma_v2`, preventing background `vram_loan` / mover H2D SDMA from colliding with Phase-2 PCIe 3.0 `x_down` streaming.
+- **Reusable HIP-Pinned `RollBuf` (`AFF_PCACHE_PINNED_ROLL=1`, default ON — [`crates/aff-pcache/src/lib.rs`](crates/aff-pcache/src/lib.rs)):**
+  - Replaced per-checkpoint pageable zero-initialized `vec![0u8; roll_payload]` allocations inside `snapshot_roll()` with a reusable unzeroed HIP-pinned buffer + `WriteTracker::in_flight_fast`.
+- **Coalesced WHT6 Peer Scales & Single-Stage LDS (`AFF_TP_WHT6_COAL_SCALES=1`, `AFF_TP_WHT6_STAGES1_LDS=1`, default ON — [`src/gpu/tp_allreduce.hip`](src/gpu/tp_allreduce.hip)):**
+  - Coalesces 4×16-bit peer scale writes into 64-bit `uint64_t` stores and drops unused second LDS bank when `stages == 1`. Kept `AFF_TP_WHT6_MIN_BYTES=262144` and `AFF_TP_AR_TLS_SYNC=0` after Pass-1 ablation.
+- **Preserved Bit-Identical KV RMS Sum (`AFF_KV_COMMIT_FAST_SUM=0`, opt-in default-OFF — [`src/gpu/attention_gpu.hip`](src/gpu/attention_gpu.hip)):**
+  - Pre-release `--kl-eval` bisection (`Probe F`) caught that `wave_reduce_add_dpp(acc0 + acc1)` flipped a 1-ULP FP8R rounding boundary at `pos=55` (`+0.003544` PPL drift, `95.91%` top-1) because `batch_round(1)` pads `T=1` to `nb > 1`. Reverted to opt-in default-OFF in `bb24369`, restoring `99.95% / 100.00% / 100.00%` top-1 agreement vs `v6.15.0`.
+- **Host Scratch & NUMA Pretouch Polish:**
+  - Moved `next_eng_*` buffers into `ModelScratch` ([`crates/aff-engine/src/model.rs`](crates/aff-engine/src/model.rs), [`crates/aff-engine/src/prefill.rs`](crates/aff-engine/src/prefill.rs)) and routed hugepage pretouch threads to `pretouch_numa_node` ([`crates/aff-placement/src/host_pool.rs`](crates/aff-placement/src/host_pool.rs)). Kept `AFF_SPEC_EMA_CLEAN_COMMIT=0`, `AFF_SPEC_EMA_CROSS_SEED=0`, and `AFF_SUFFIX_COST_PROP=0` opt-in after Pass-1 showed they choked `code_edit` pass 1 and `math_proof`.
+- **Benchmark Harness & Host OS Root Causes Identified:**
+  - Documented that `v6.15.0` SVG regressions stemmed from: (1) `AFF_PCACHE_THINK_CKPT` typo in `v615-bench/run_docker_arm.sh` (all "`CKPT=0`" runs executed `CKPT=1`), (2) missing `engram: background NUMA-1 warm complete` wait (`l4k pp1` `195–457` vs `1,215–1,247`), and (3) Dec 18 Ubuntu 26.04.1 LTS upgrade resetting host CPU `scaling_governor` to `powersave` (identical `v6.14.0` image slowed `4p` `39.34 s -> 42.73–44.47 s`).
+
+### Verification & Canonical Benchmarks (`v6.16.0` `bb24369`, `0` `hipError`)
+- **Static & Container Gates:** `audit_cpu_isa.py --mode avx` (`0` violations / `12` targets), `audit_elf.py` (`58,263` `gfx1201` kernels, `0` spills/`flash2`, `b96=86`), **`20/20` Container CTests (`94.44 s`)**, `aff-gpucheck --dq` (`988` matrices, `worst rel L2 = 2.183e-07`, `0` bad).
+- **`--kl-eval` (`l16k.txt`, `8,183` pos vs `v6.15.0`):** `1214-v2 q2` **`1.963601`** (`99.95%` top-1, `3.91e-6` KL), `Blackfrost bf-q2` **`1.967846`** (`100.00%` top-1, `8.15e-8` KL), `1214-v2 mxfp4mix` **`1.966579`** (`100.00%` top-1, `9.64e-10` KL).
+- **Canonical Speed (`powersave` governor, `engram`-warmed, explicit `CKPT`):**
+  - `Blackfrost bf-q2 CKPT=0` (Default `:8000`): **`67.49` `l4k tg2`** (`+18.9%` vs `ctrl_v615_bf`), `60.94` `l16k tg2`, `63.71` `l64k tg2`, `2,718.5 / 5,585.3` `l64k pp1/pp2`, `23.22 agg` `4p` (`44.09 s`), **`34.74 s` `suite_c` (`274` blk)**.
+  - `1214-v2 q2 CKPT=1` / `CKPT=0`: **`32.07` `p4k tg2`**, **`53.47` `l4k tg2`**, **`48.01` `code_edit tg2`**, `550,268.6` `l64k pp2`, `23.57 agg` `4p` (`43.45 s`).
+- **Live `:8000` E2E (`deepseek-v41-affinity.service`):** `resident=3725`, `engram` warm `40.47 s`, `arith=391`, `tool_calls`, `DRY`, `literal_guard`, Vision `btn_docs` + `red/blue` PNG (`4.69 s / 0.52 s cached=1124`), Elastic `/v1/vram` (`3690 -> 1736 -> 3679`), `0` `hipError`. Full report: [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).
+
 ## [6.15.0] - 2026-12-20
 
 ### Added & Changed (Holistic Pass, Upstream Ports & `Blackfrost-1214` Default Promotion)
