@@ -66,11 +66,18 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 
 1. [Engine Version to Model File Compatibility](#engine-version-to-model-file-compatibility)
 2. [Measured Performance Progression (`v4.2` → `v6.16.0`)](#measured-performance-progression-v42--v6160)
-   - [Head-to-Head: Affinity `v6.15.0` vs Radiance `v2.11.0` (`high` Thinking)](#head-to-head-affinity-v6150-vs-radiance-v2110-high-thinking)
+   - [Head-to-Head: Affinity `v6.16.0` / `v6.15.0` vs Radiance `v2.11.0` (`high` Thinking)](#head-to-head-affinity-v6160--v6150-vs-radiance-v2110-high-thinking)
 3. [Step-by-Step Quickstart: Download & Run via Docker](#step-by-step-quickstart-download--run-via-docker)
 4. [Release Highlights (`v4.3` → `v6.16.0`)](#release-highlights-v43--v6160)
-4. [Architecture, Memory Topology & Hardware Platform](#architecture-memory-topology--hardware-platform)
-5. [What's New in `v6.10.0`, `v6.9.0`, `v6.8.0`, `v6.7.0`, `v6.6.0`, `v6.5.0`, `v6.4.0`, `v6.3.0`, `v6.2.0`, `v6.1.0`, `v6.0.0`, `v5.13.0`, `v5.12.0`, `v5.11.0`, `v5.10.0` & `v5.9.0`](#whats-new-in-v6100-dual-pcie3-sdma-fast-startup-decode-only-fused-guswiglu-mxfp4-ps-v2--gfx1201-track-c)
+5. [Architecture, Memory Topology & Hardware Platform](#architecture-memory-topology--hardware-platform)
+6. [What's New in `v6.16.0` → `v5.9.0`](#whats-new-in-v6160-regression-recovery-post-p2-ev_moe_done-pinned-rollbuf--fast_sum0-parity)
+   - [`v6.16.0`: Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf` & `FAST_SUM=0` Parity](#whats-new-in-v6160-regression-recovery-post-p2-ev_moe_done-pinned-rollbuf--fast_sum0-parity)
+   - [`v6.15.0`: Radiance `CG=8` WHT6 Allreduce, `MXFP4_V2`, `Blackfrost-1214` Default & Radiance `v2.11.0` Comparison](#whats-new-in-v6150-radiance-cg8-wht6-allreduce-mxfp4_v2-blackfrost-1214-default--radiance-v2110-comparison)
+   - [`v6.14.0`: Decode Recovery, `vram_loan` Turbo, Coalesced Opt 2 & Dual-Mode Restoration](#whats-new-in-v6140-decode-recovery-vram_loan-turbo-coalesced-opt-2--dual-mode-restoration)
+   - [`v6.13.0`: Basalt Optimizations 1–4 (Zero-VRAM GPU ViT, Mapped DSpark + Row-0 Engram, Top-K V3 & Fused Shexp)](#whats-new-in-v6130-basalt-optimizations-14-zero-vram-gpu-vit-mapped-dspark--row-0-engram-top-k-v3--fused-shexp)
+   - [`v6.12.0`: SHA-256 ViT Cache, Vision Prefix Cache, Literal Control Guard & Native `1214-v2`](#whats-new-in-v6120-sha-256-vit-cache-vision-prefix-cache-literal-control-guard--native-1214-v2)
+   - [`v6.11.0` & `v6.11.1`: `DeepSeek-V4.1-Flash-1214`, 34-Shard Index-Aware ViT & Tool-Vision Hotfix](#whats-new-in-v6110--v6111-deepseek-v41-flash-1214-34-shard-index-aware-vit--tool-vision-hotfix)
+   - [`v6.10.0`: Dual-PCIe3 SDMA Fast Startup, Decode-Only Fused GU+SwiGLU, MXFP4 PS V2 & `gfx1201` Track C](#whats-new-in-v6100-dual-pcie3-sdma-fast-startup-decode-only-fused-guswiglu-mxfp4-ps-v2--gfx1201-track-c)
    - [`v6.9.0`: ROCm CLR Bypass, Direct Signal Drain, DSpark HIP Graph V2 & Staged LM-Head WMMA](#whats-new-in-v690-rocm-clr-bypass-direct-signal-drain-dspark-hip-graph-v2--staged-lm-head-wmma)
    - [`v6.8.0`: Holistic Prefill/Decode Speedup, Slot-Major MoE & DSpark Cost Recovery V2](#whats-new-in-v680-holistic-prefilldecode-speedup-slot-major-moe--dspark-cost-recovery-v2)
    - [`v6.7.0`: Selective MXFP4 Speedup, Preshuffled WMMA & Native `b32` Engram](#whats-new-in-v670-selective-mxfp4-speedup-preshuffled-wmma--native-b32-engram)
@@ -86,20 +93,20 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
    - [`v5.11.0`: `gfx1201` Slab, Cache, ISA & Portable AVX](#whats-new-in-v5110-gfx1201-slab-cache-isa--portable-avx)
    - [`v5.10.0`: `/btw` KV Storage, Radiance `v2.2` & DSpark](#whats-new-in-v5100-btw-kv-storage-radiance-v22--dspark)
    - [`v5.9.0`: `gfx1201` Transfer/VRAM Reclamation & `code_edit` Recovery](#whats-new-in-v590-gfx1201-transfervram-reclamation--code_edit-recovery)
-6. [What's New in `v5.8.0`: `gfx1201` Rust/HIP/AVX2 & VRAM Arena Optimization](#whats-new-in-v580-gfx1201-rusthipavx2--vram-arena-optimization)
-7. [What's New in `v5.7.0`: Wave 2 DSpark, FP8 & PCIe Optimizations (`W2-1..W2-9`)](#whats-new-in-v570-wave-2-dspark-fp8--pcie-optimizations-w2-1w2-9)
-8. [What's New in `v5.6.2`: DSpark Bug Fixes, Shared FP8 LM Head & Wave 10A Quick Wins](#whats-new-in-v562-dspark-bug-fixes-shared-fp8-lm-head--wave-10a-quick-wins)
-9. [What's New in `v5.6.1`: Dynamic DSpark-Aware `SuffixGate`](#whats-new-in-v561-dynamic-dspark-aware-suffixgate)
-10. [What's New in `v5.6.0`: Wave 9 FP8 E4M3 Native Conversions (`F1–F8`), NUMA `SYS_NICE` & Effort 75](#whats-new-in-v560-wave-9-fp8-e4m3-native-conversions-f1f8-numa-sys_nice--effort-75)
-11. [What's New in `v5.5.0`: Radiance Wave 8 Ports (`R1–R7`)](#whats-new-in-v550-radiance-wave-8-ports-r1r7)
-12. [What's New in `v5.4.0`: `gfx1201` Stabilization, Zero-D2H Pool & Agentic Fixes](#whats-new-in-v540-gfx1201-stabilization-zero-d2h-pool--agentic-fixes)
-13. [What's New in `v5.3.0`: RDNA 4 (`gfx1201`) HIP Kernel Deep Dive](#whats-new-in-v530-rdna-4-gfx1201-hip-kernel-deep-dive)
-14. [`v5.3.0` 3-Arm Paired Benchmark & ROCm 10.1 vs 10.2 Evaluation](#v530-3-arm-paired-benchmark--rocm-101-vs-102-evaluation)
-15. [Wave 4 Bake-Off: `affinity` vs `StillDeadcode/radiance v2.1.0`](#wave-4-bake-off-affinity-vs-stilldeadcoderadiance-v210)
-16. [Rework and Patches (`v1.0.0` → `v6.10.0`)](#rework-and-patches-v100--v6100)
-17. [Production Safety Invariants & Environment Variable Reference](#production-safety-invariants--environment-variable-reference)
-18. [Build, Test & Deploy Guide](#build-test--deploy-guide)
-19. [Credits](#credits)
+7. [What's New in `v5.8.0`: `gfx1201` Rust/HIP/AVX2 & VRAM Arena Optimization](#whats-new-in-v580-gfx1201-rusthipavx2--vram-arena-optimization)
+8. [What's New in `v5.7.0`: Wave 2 DSpark, FP8 & PCIe Optimizations (`W2-1..W2-9`)](#whats-new-in-v570-wave-2-dspark-fp8--pcie-optimizations-w2-1w2-9)
+9. [What's New in `v5.6.2`: DSpark Bug Fixes, Shared FP8 LM Head & Wave 10A Quick Wins](#whats-new-in-v562-dspark-bug-fixes-shared-fp8-lm-head--wave-10a-quick-wins)
+10. [What's New in `v5.6.1`: Dynamic DSpark-Aware `SuffixGate`](#whats-new-in-v561-dynamic-dspark-aware-suffixgate)
+11. [What's New in `v5.6.0`: Wave 9 FP8 E4M3 Native Conversions (`F1–F8`), NUMA `SYS_NICE` & Effort 75](#whats-new-in-v560-wave-9-fp8-e4m3-native-conversions-f1f8-numa-sys_nice--effort-75)
+12. [What's New in `v5.5.0`: Radiance Wave 8 Ports (`R1–R7`)](#whats-new-in-v550-radiance-wave-8-ports-r1r7)
+13. [What's New in `v5.4.0`: `gfx1201` Stabilization, Zero-D2H Pool & Agentic Fixes](#whats-new-in-v540-gfx1201-stabilization-zero-d2h-pool--agentic-fixes)
+14. [What's New in `v5.3.0`: RDNA 4 (`gfx1201`) HIP Kernel Deep Dive](#whats-new-in-v530-rdna-4-gfx1201-hip-kernel-deep-dive)
+15. [`v5.3.0` 3-Arm Paired Benchmark & ROCm 10.1 vs 10.2 Evaluation](#v530-3-arm-paired-benchmark--rocm-101-vs-102-evaluation)
+16. [Wave 4 Bake-Off: `affinity` vs `StillDeadcode/radiance v2.1.0`](#wave-4-bake-off-affinity-vs-stilldeadcoderadiance-v210)
+17. [Rework and Patches (`v1.0.0` → `v6.10.0`)](#rework-and-patches-v100--v6100)
+18. [Production Safety Invariants & Environment Variable Reference](#production-safety-invariants--environment-variable-reference)
+19. [Build, Test & Deploy Guide](#build-test--deploy-guide)
+20. [Credits](#credits)
 
 ---
 
@@ -119,19 +126,19 @@ Starting in `v6.10.0`, the progression visualization is split into four clean si
 
 ![Cold and Stride-Cached Prefill Throughput Across Releases](docs/assets/perf-prefill-pp.svg)
 
-> **Cold `pp1` & prefix-cached `pp2` (`tok/s`, higher is better `↑`):** **`v6.15.0` `Blackfrost bf-q2 CKPT=0`** reaches **`2,746.6` `l64k pp1` (`446,050.4` `pp2`, `0.14 s` TTFT2)** while **`1214-v2 q2`** hits **`2,441.6` `l16k pp1`** and **`2,703.1 / 528,787.2` `l64k pp1/pp2`** (`0.12 s` TTFT2) — **`2.27×` faster cold 64K prefill** and **`33–38×` faster 64K cache restore** than Radiance `v2.11.0` (`1,212.3 / 13,849.3`, `4.6 s`).
+> **Cold `pp1` & prefix-cached `pp2` (`tok/s`, higher is better `↑`):** **`v6.16.0`** (`bb24369`, `96/96` `performance` governor) reaches **`2,717.3 / 5,596.7` `l64k pp1/pp2` (`CKPT=0`, `Blackfrost bf-q2`)** and **`2,700.7 / 524,875.6` `l64k pp1/pp2` (`CKPT=1`, `1214-v2 q2`, `0.12 s` TTFT2)** — **`2.24×` faster cold 64K prefill** and **`37.9×` faster 64K cache restore** than Radiance `v2.11.0` (`1,212.3 / 13,849.3`, `4.6 s`). Waiting for `engram` NUMA-1 warm also restores **`l4k pp1` (`1,214.1–1,234.5` vs `195.6–456.8` in `v6.15.0` mid-warm runs)**.
 
 ### 3. DSpark Speculative Decode, `high`-Thinking Accuracy & Radiance `v2.11.0` Head-to-Head (`↑` / `↓`)
 
-![DSpark Speculative Decode & v6.15.0 vs Radiance v2.11.0](docs/assets/perf-dspark-spec.svg)
+![DSpark Speculative Decode & v6.16.0 vs Radiance v2.11.0](docs/assets/perf-dspark-spec.svg)
 
-> **Higher `↑` accuracy & throughput / Lower `↓` wall time:** Deterministic `4p` `suite_c` holds `23.16–23.51 agg` (`43.55–44.22 s`) in `v6.15.0`, while `24`-task **`high`-thinking** (`temp=0.0`, `max_tokens=12288`) crowns **`Blackfrost bf-q2` at `22/24 (91.67%)`** (`0` refusals, `2.02 s` TTFT, **`800.76 s`** total wall) over `OpenUncensored 1214-v2 q2` (`21/24 = 87.50%`, `1,058.42 s`) and **Radiance `v2.11.0` (`bakon3` `.rad`, `20/24 = 83.33%`**, `3` budget-exhausted failures at `12,288` rtok, `3.40 s` TTFT, `1,449.76 s`).
+> **Higher `↑` accuracy & throughput / Lower `↓` wall time:** Under `96/96` `performance` governor, **`v6.16.0`** deterministic `4p` reaches **`23.53 agg` (`43.52 s`, `1214-v2 CKPT=1`)** and **`23.43 agg` (`43.70 s`, `Blackfrost bf-q2 CKPT=0`, `34.59 s` `suite_c` / `283` blk)** *(remaining gap vs Dec 16 `39.34 s` reflects Ubuntu 26.04.1 / Linux `7.0.0-48-generic`)*. Prior `24`-task **`high`-thinking** (`v6.15.0`, `temp=0.0`, `max_tokens=12288`) crowns **`Blackfrost bf-q2` at `22/24 (91.67%)`** (`0` refusals, `2.02 s` TTFT, **`800.76 s`** total wall) over `1214-v2 q2` (`21/24 = 87.50%`, `1,058.42 s`) and **Radiance `v2.11.0` (`20/24 = 83.33%`**, `3` budget-exhausted failures at `12,288` rtok, `3.40 s` TTFT, `1,449.76 s`).
 
 ### 4. Warm Deferred-Checkpoint (`★ AFF_PCACHE_PREFILL_CKPT=1`), `mxfp4mix` V2 & `--kl-eval` (`tok/s` `↑` · `PPL` `↓`)
 
 ![Warm Deferred-Checkpoint Mode (★) and mxfp4mix V2 Progression](docs/assets/perf-mxfp4mix-ckpt.svg)
 
-> **`mxfp4mix` `PREFILL_V2` & `--kl-eval` (`PPL`, lower `↓`):** Enabling `AFF_MXFP4_PREFILL_V2=1` skips dead 16-token sub-tiles in wide `NT >= 2` MXFP4 prefill, raising **`1214-v2 mxfp4mix`** to **`2,681.3 / 494,048.7` `l64k pp1/pp2`**, **`42.01 / 41.57` `l16k tg2`**, and **`1.9666` PPL** (`Blackfrost bf-q2` **`1.9678`** PPL, `1214-v2 q2` **`1.9636`** PPL).
+> **`mxfp4mix` `PREFILL_V2`, pinned `RollBuf` & `--kl-eval` (`PPL`, lower `↓`):** In **`v6.16.0`** (`performance` gov), reusable HIP-pinned `RollBuf` (`AFF_PCACHE_PINNED_ROLL=1`) lifts **`1214-v2 mxfp4mix CKPT=1`** to **`27,574.2` `p4k pp2` (`+36.0%` vs `powersave`), `48,106.8` `l4k pp2`, `44.39` `l16k tg2`, `42.57` `l64k tg2`, and `41,679.5 / 38.28` `code_edit`** (`461,162.7` `l64k pp2`). With `AFF_KV_COMMIT_FAST_SUM=0` default-OFF, `--kl-eval` holds **`99.95% / 100.00% / 100.00%` top-1 agreement** vs `v6.15.0` (`1.9636` `1214-v2 q2`, `1.9666` `mxfp4mix`, `1.9678` `Blackfrost bf-q2`).
 
 Full historical methodology and charts are in [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md), [`docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md`](docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md), [`docs/v6.13.0-basalt-optimizations-benchmark.md`](docs/v6.13.0-basalt-optimizations-benchmark.md), [`docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md`](docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md), [`docs/v6.11.0-deepseek-1214-vision-benchmark.md`](docs/v6.11.0-deepseek-1214-vision-benchmark.md), [`docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md`](docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md), [`docs/v6.9.0-rocm-bypass-r9700-benchmark.md`](docs/v6.9.0-rocm-bypass-r9700-benchmark.md), [`docs/v6.8.0-holistic-speedup-benchmark.md`](docs/v6.8.0-holistic-speedup-benchmark.md), [`docs/v6.7.0-mxfp4-speedup-benchmark.md`](docs/v6.7.0-mxfp4-speedup-benchmark.md), [`docs/v6.6.0-mxfp4-selective-benchmark.md`](docs/v6.6.0-mxfp4-selective-benchmark.md), [`docs/v6.5.0-design-engram-dspark-benchmark.md`](docs/v6.5.0-design-engram-dspark-benchmark.md), [`docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md`](docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md), [`docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md`](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md), [`docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md`](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md), [`docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md`](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md), [`docs/v6.0.0-rust-engine-rewrite-benchmark.md`](docs/v6.0.0-rust-engine-rewrite-benchmark.md), [`docs/v5.13.0-prefill-elastic-vram-benchmark.md`](docs/v5.13.0-prefill-elastic-vram-benchmark.md), [`docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md`](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md), [`docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md`](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md), [`docs/v5.10.0-kv-radiance22-dspark-benchmark.md`](docs/v5.10.0-kv-radiance22-dspark-benchmark.md), [`docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md`](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md), [`docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md`](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md), [`docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md`](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md), [`docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md`](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md), [`docs/v5.6.1-suffix-gate-benchmark.md`](docs/v5.6.1-suffix-gate-benchmark.md), [`docs/v5.6.0-fp8-e4m3-benchmark.md`](docs/v5.6.0-fp8-e4m3-benchmark.md), [`docs/v5.5.0-radiance-port-benchmark.md`](docs/v5.5.0-radiance-port-benchmark.md), [`docs/v5.4.0-optimization-and-engine-assessment.md`](docs/v5.4.0-optimization-and-engine-assessment.md), [`docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md`](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md), and [`docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md`](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md).
 
@@ -181,18 +188,21 @@ Full historical methodology and charts are in [`docs/v6.15.0-holistic-and-radian
 | **[v6.15.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.15.0)** (Radiance `CG=8` WHT6, `MXFP4_V2`, `Blackfrost-1214` Default & Radiance `v2.11.0` Comparison) | `v6.15.0` | **`Blackfrost bf-q2 CKPT=0`: `64.56` `l4k`, `65.36` `l16k`, `62.52` `l64k` (`26.76` `p4k`); `1214-v2 CKPT=1`: `63.98` `l64k`, `52.26` `l16k`, `46.55` `code_edit`; Pass-2 `p2_cg8_full`: `70.21` `l16k` / `68.46` `l64k`; `1214-mix V2`: `42.01` `l16k`, `1.9666` PPL** | **`1214-v2 CKPT=1`: `44.14 s` (`23.20` agg); `bf-q2 CKPT=0`: `44.22 s` (`23.16` agg); Pass-2 `p2_cg8_full`: `43.55 s` (`23.51` agg); `24`-task `high`: `bf-q2` `22/24 (91.67%)` `800.8 s`** | **`bf-q2 CKPT=0`: `2,746.6 / 446,050.4` `l64k` (`0.14 s`); `1214-v2 CKPT=0`: `2,441.6` `l16k`, `2,705.1` `l64k`; `1214-v2 CKPT=1`: `2,703.1 / 528,787.2` (`0.12 s`); `1214-mix V2`: `2,681.3 / 494,048.7`** | **`bf-q2` & `1214-v2`: `3,746` resident live (`:8000`); `--loan` `3,724->1,736->3,713` elastic** | **`22/24 (91.67%)` `high` (`0` ref) + `--kl-eval` `1.9636`/`1.9666`/`1.9678` PPL + `btn_docs` & `red/blue` Tool Vision + Elastic `12` GiB + `sampler_gpu` fix PASS** | **148/148 Rust (`48` suites) + `0` AVX leaks (`12` targets) + `58,036` ELF (`0` spills/`flash2`, `b96=86`) + `20/20` CTests (`95.76 s`) + `aff-gpucheck` `2.183e-07` + `0` `hipError`** |
 | **[v6.16.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.16.0)** (Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf` & `FAST_SUM=0` Parity) | `bb24369` | **`1214-v2 CKPT=1` (`perf`): `66.97` `l64k` (REC), `63.27` `l16k`, `53.12` `l4k`, `28.02` `p4k`, `45.40` `code_edit`; `bf-q2 CKPT=0`: `63.63` `l4k`, `60.18` `l16k`, `58.47` `l64k`, `27.96` `p4k`; `1214-v2 CKPT=0`: `54.19` `l16k`, `56.94` `l64k`, `46.95` `ce`; `mix CKPT=1`: `44.39` `l16k`, `42.57` `l64k`** | **`bf-q2 CKPT=0`: `34.59 s` `suite_c` (`283b`) / `43.70 s` `4p` (`23.43` agg); `1214-v2 CKPT=1`: `35.71 s` `suite_c` (`287b`) / `43.52 s` `4p` (`23.53` agg)** | **`bf-q2 CKPT=0`: `2,717.3 / 5,596.7` `l64k`, `1,234.5` `l4k`, `2,485.2` `l16k`; `1214-v2 CKPT=1`: `2,700.7 / 524,875.6` `l64k`, `40,865.8` `ce`, `47,303.6` `l4k`, `30,392.8` `p4k`; `mix CKPT=1`: `27,574.2` `p4k` / `48,106.8` `l4k` / `461,162.7` `l64k`** | **`bf-q2`: `3,725` resident live (`:8000`, `464` loan); Elastic `3,690->1,736->3,679`** | **`--kl-eval` `1.9636` (`99.95%`), `1.9678` (`100.00%`), `1.9666` (`100.00%`) + `arith=391` + `tool_calls` + `DRY` + `literal_guard` + Vision `4.69/0.52s` + Elastic PASS** | **`0` AVX leaks (`12` targets) + `58,263` ELF (`0` spills/`flash2`, `b96=86`) + `20/20` CTests (`94.44 s`) + `aff-gpucheck` `2.183e-07` + `0` `hipError`** |
 
-### Head-to-Head: Affinity `v6.15.0` vs Radiance `v2.11.0` (`high` Thinking)
+### Head-to-Head: Affinity `v6.16.0` / `v6.15.0` vs Radiance `v2.11.0` (`high` Thinking)
 
 Evaluated identically on dual R9700 (`tp: 2`, `gfx1201`) with empty KFD, deterministic `temp=0.0`, `max_tokens=12288`, and [`tools/v41/bench_high_thinking_compare.py`](tools/v41/bench_high_thinking_compare.py) + [`tools/v41/bench_pp_tg.py`](tools/v41/bench_pp_tg.py) (`NGEN=192`):
 
 | Engine & Model Profile | Storage | `24`-Task `high` Score | Refused / Budget-Exhausted | Mean TTFT (`↓`) | Total Wall (`↓`) | Cold `l64k pp1` (`↑`) | Warm `l64k pp2` (`TTFT2`) | Warm `l64k tg2` (`↑`) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| **Affinity `v6.15.0` (`Blackfrost bf-q2`, `:8000` Default)** | **191.32 GiB** | **`22/24 (91.67%)`** | **`0`** | **`2.02 s`** | **`800.76 s`** | **`2,746.6 tok/s`** | `446,050.4 tok/s` (`0.14 s`) | **`62.52 tok/s`** |
+| **Affinity `v6.16.0` (`1214-v2 q2`, `CKPT=1`, `perf` gov)** | **191.32 GiB** | *parity*\* | *parity*\* | `—` | `—` | `2,700.7 tok/s` | **`524,875.6 tok/s` (`0.12 s`)** | **`66.97 tok/s` (`+53.1%`)** |
+| **Affinity `v6.16.0` (`Blackfrost bf-q2`, `CKPT=0`, `:8000` Default)** | **191.32 GiB** | *parity*\* | *parity*\* | `—` | `—` | **`2,717.3 tok/s`** | `5,596.7 tok/s` (`CKPT=0`) | `58.47 tok/s` (`63.63` `l4k`) |
+| **Affinity `v6.16.0` (`1214-v2 mxfp4mix`, `CKPT=1`, `perf` gov)** | `213.72 GiB` | *parity*\* | *parity*\* | `—` | `—` | `2,664.0 tok/s` | `461,162.7 tok/s` (`0.14 s`) | `42.57 tok/s` (`44.39` `l16k`) |
+| **Affinity `v6.15.0` (`Blackfrost bf-q2`, `high` baseline)** | **191.32 GiB** | **`22/24 (91.67%)`** | **`0`** | **`2.02 s`** | **`800.76 s`** | **`2,746.6 tok/s`** | `446,050.4 tok/s` (`0.14 s`) | **`62.52 tok/s`** |
 | **Affinity `v6.15.0` (`1214-v2 q2`, `CKPT=1`)** | **191.32 GiB** | **`21/24 (87.50%)`** | **`0`** | `2.07 s` | `1,058.42 s` | `2,703.1 tok/s` | **`528,787.2 tok/s` (`0.12 s`)** | **`63.98 tok/s`** |
 | **Affinity `v6.15.0` (`1214-v2 mxfp4mix`, `CKPT=0/1`)** | `213.72 GiB` | **`21/24 (87.50%)`** | **`0`** | `2.46 s` | `1,362.74 s` | `2,681.3 tok/s` | `494,048.7 tok/s` | `41.25 / 40.97 tok/s` |
 | **Radiance `v2.11.0` ([`bakon3` `.rad`](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance), `:8010`)** | `265.38 GiB` | `20/24 (83.33%)` | `3` (`rtok=12,288`) | `3.40 s` | `1,449.76 s` | `1,212.3 tok/s` | `13,849.3 tok/s` (`4.6 s`) | `43.75 tok/s` |
 
-*(Full methodology and per-category breakdown in [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md).)*
+*\*`24`-task `high`-thinking suite was executed on `v6.15.0`; `v6.16.0` (`bb24369`) matches `v6.15.0` logits with `99.95%` (`1214-v2 q2`), `100.00%` (`Blackfrost bf-q2`), and `100.00%` (`1214-v2 mxfp4mix`) top-1 agreement across `8,183` `--kl-eval` positions (`AFF_KV_COMMIT_FAST_SUM=0`). Full methodology and per-category breakdown in [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md) and [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).*
 
 ### Wave 3 / Wave 4 Long-Context Sparse Indexer (`v5.0.0`)
 
@@ -375,7 +385,12 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ---
 
-## Release Highlights (`v4.3` → `v6.15.0`)
+## Release Highlights (`v4.3` → `v6.16.0`)
+
+- **[`v6.16.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.16.0)** (`e133a08`, runtime `bb24369` — `ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.16.0`, `sha256:c714d7fd2f35d315189f5a370b4cd2509a62138a03766e98d9a32aa3b2ebe902` — **backward-compatible with all `Blackfrost`, `1214`, `1017` & `0925` artifacts**):
+  - **Regression Forensics & Real Bug Fixes:** Proven `v6.15.0` SVG regressions stemmed from `AFF_PCACHE_THINK_CKPT` typo (`CKPT=0` ran `CKPT=1`), missing `engram` NUMA-1 warm wait (`l4k pp1` `195–457` → `1,214–1,235`), and Dec 18 Ubuntu 26.04.1 / Linux `7.0` upgrade resetting `scaling_governor` to `powersave` (restored to `performance` on `96/96` CPUs). Fixed Phase-1 `ev_moe_done` SDMA collisions (`AFF_LOAN_ATTN_POST_P2=1`) and pageable zero-init `snapshot_roll()` (`AFF_PCACHE_PINNED_ROLL=1`, reusable HIP-pinned `RollBuf`).
+  - **Coalesced WHT6 Scales, Single-Stage LDS & `--kl-eval` Parity Catch:** Added `AFF_TP_WHT6_COAL_SCALES=1` and `AFF_TP_WHT6_STAGES1_LDS=1` (`src/gpu/tp_allreduce.hip`), moved `next_eng_*` into `ModelScratch`, and routed hugepage pretouch threads to `pretouch_numa_node`. Pre-release bisection (`Probe F`) caught `AFF_KV_COMMIT_FAST_SUM=1` flipping a 1-ULP FP8R boundary at `pos=55` (`+0.003544` PPL drift); reverted to opt-in default-OFF (`bb24369`), restoring **`99.95% / 100.00% / 100.00%` top-1 agreement** vs `v6.15.0`.
+  - **Canonical `performance`-Governor Results & Gates (`0` `hipError`):** **`1214-v2 q2 CKPT=1`** hits **`66.97` `l64k tg2` (all-time record, `+53.1%` vs Radiance `v2.11.0`)**, **`63.27` `l16k tg2`**, **`53.12` `l4k tg2`**, `524,875.6` `l64k pp2`, and **`23.53 agg` `4p` (`43.52 s`)**; **`Blackfrost bf-q2 CKPT=0`** hits **`63.63` `l4k` / `60.18` `l16k` / `58.47` `l64k` / `34.59 s` `suite_c`** (`283` blk); **`1214-v2 mxfp4mix CKPT=1`** hits **`44.39` `l16k` / `42.57` `l64k` / `27,574.2` `p4k pp2` (`+36%`)**. Passes `audit_cpu_isa` (`0`/12), `audit_elf` (`58,263` kernels, `0` spills/`flash2`, `b96=86`), **`20/20` CTests (`94.44 s`)**, `aff-gpucheck` (`2.183e-07`), and live `:8000` E2E (`resident=3725`, Elastic `3690->1736->3679`). See [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).
 
 - **[`v6.15.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.15.0)** (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.15.0` — **promotes `Blackfrost-1214-DERISKED` (`model-bf-1214.aff`) as `:8000` default; backward-compatible with all `Blackfrost`, `1214`, `1017` & `0925` artifacts**):
   - **Radiance `v2.11.0` `CG=8` WHT6 Allreduce (`AFF_TP_WHT6_CG8=1`):** Templated `tp_ar_wht6_staged_kernel<CacheStage, CG>` for 8-subgroup `CG=8` (`384 B`/chunk, `kWaveCache=4`) in `src/gpu/tp_allreduce.hip`. Pass-2 isolation proved `CG=8` cleanly lifts `1214-v2 q2` (`CKPT=0`, `p2_cg8_full`) to **`70.21` `l16k tg2` (`+35.4%`)**, **`68.46` `l64k tg2` (`+9.0%`)**, and **`43.55 s` (`23.51 agg`) `4p suite_c`** (`v6.15.0 CKPT=1` **`63.98` `l64k tg2`**).
@@ -519,6 +534,67 @@ DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token),
 > **Practical Platform Note:** While any `AVX1` CPU executes the binary cleanly without illegal-instruction traps, serving full `DeepSeek-V4.1-Flash` (`190.4 GiB` `q2p875q4` or `213.72 GiB` `mxfp4mix` hybrid MoE + `188.83 GiB` Engram + `32`-layer CPU ViT) practically favors multi-channel DDR4/DDR5 ECC server or workstation platforms with **`>= 24–32+` physical cores**, **`>= 256–512 GiB` RAM**, and dedicated PCIe x16 slots per R9700 (e.g., dual `Xeon E5 v3/v4`, `Xeon Scalable`, `AMD EPYC 7002/7003/9004/9005`, or `Threadripper`).
 
 ---
+
+## What's New in `v6.16.0`: Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf` & `FAST_SUM=0` Parity
+
+Full 12-class historical issue taxonomy, upstream engine audit (`radiance`, `affinity`, `basalt`, `lucebox`, `zinc`, `Avalon`, `SmallTide`, `project-maya`, `Strata`), Pass-1/Pass-2 ablations, retrospective, and paired `powersave` vs `performance` canonical tables are in [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).
+
+- **Harness & OS Root Causes Resolved:** Fixed `AFF_PCACHE_THINK_CKPT` typo (`v615-bench/run_docker_arm.sh` silently forced `CKPT=1` on all "`CKPT=0`" runs), waited for `engram: background NUMA-1 warm complete` (`l4k pp1` `195.6–456.8` → `1,214.1–1,234.5`), and restored `scaling_governor=performance` on `96/96` CPUs after the Dec 18 Ubuntu 26.04.1 / Linux `7.0.0-48-generic` upgrade.
+- **Post-Phase-2 `ev_moe_done` (`AFF_LOAN_ATTN_POST_P2=1`, default ON — `src/gpu/static_placement.hip`):** Moves `hipEventRecord(I.ev_moe_done[dv], ...)` after `run_phase2` / `run_phase2_sdma_v2` so background `vram_loan` / mover H2D SDMA no longer collides with Phase-2 PCIe 3.0 `x_down` streaming.
+- **Reusable HIP-Pinned `RollBuf` (`AFF_PCACHE_PINNED_ROLL=1`, default ON — `crates/aff-pcache/src/lib.rs`):** Replaces per-checkpoint pageable zero-initialized `vec![0u8; roll_payload]` allocations in `snapshot_roll()` with a reusable unzeroed HIP-pinned buffer + `WriteTracker::in_flight_fast`.
+- **Coalesced WHT6 Scales & Single-Stage LDS (`src/gpu/tp_allreduce.hip`):** Enables `AFF_TP_WHT6_COAL_SCALES=1` (64-bit `uint64_t` peer scale writes) and `AFF_TP_WHT6_STAGES1_LDS=1` (drops unused second LDS bank when `stages == 1`). Retains `AFF_TP_WHT6_MIN_BYTES=262144` and `AFF_TP_AR_TLS_SYNC=0`.
+- **Pre-Release `--kl-eval` Catch (`AFF_KV_COMMIT_FAST_SUM=0`, opt-in default-OFF — `bb24369`):** Because `batch_round(1)` pads `T=1` to `nb > 1`, `wave_reduce_add_dpp(acc0 + acc1)` flipped a 1-ULP FP8R rounding boundary at `pos=55` (`+0.003544` PPL drift, `95.91%` top-1). Reverting to opt-in OFF restored **`99.95%` (`1214-v2 q2` `1.963601`), `100.00%` (`bf-q2` `1.967846`), and `100.00%` (`mxfp4mix` `1.966579`)** top-1 agreement vs `v6.15.0`.
+- **Host Scratch & NUMA Pretouch:** Moved `next_eng_*` into `ModelScratch` (`crates/aff-engine/src/{model,prefill}.rs`) and routed hugepage pretouch threads to `pretouch_numa_node` (`crates/aff-placement/src/host_pool.rs`). Kept `AFF_SPEC_EMA_CLEAN_COMMIT=0`, `AFF_SPEC_EMA_CROSS_SEED=0`, and `AFF_SUFFIX_COST_PROP=0` opt-in OFF.
+
+#### `1214` / `Blackfrost` Progression (`v6.11.0` → `v6.16.0`, `0` `hipError`)
+
+| Version / Profile | `p4k pp2 / tg2` | `l4k pp1 / tg2` | `l16k pp1 / tg2` | `l64k pp1 / pp2 / tg2` | `code_edit tg2` | `4p` / `suite_c` | `--kl-eval` PPL |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| **`v6.11.0` (`1214-v1 q2`, `CKPT=1`)** | `— / 25.72` | `— / 37.21` | `2,316.1 / 38.32` | `2,558.7 / 544.1k / 40.84` | `36.80` | `44.20 s` (`23.17`) | `1.9813` |
+| **`v6.12.0` (`1214-v2 q2`, `CKPT=1`)** | `— / 25.50` | `— / 31.45` | `1,810.7 / 49.30` | `2,621.3 / 594.7k / 44.08` | `34.32` | `40.35 s` (`25.38`) | `1.9636` |
+| **`v6.13.0` (`1214-v2 q2`, `CKPT=1`)** | `— / 24.22` | `— / 27.20` | `2,295.3 / 39.25` | `2,555.9 / 455.6k / 37.69` | `37.71` | `41.07 s` (`24.93`) | `1.9636` |
+| **`v6.14.0` (`1214-v2 q2`, `CKPT=1`)** | `— / 26.31` | `— / 59.08` | `— / 46.70` | `2,645.1 / 602.6k / 61.91` | `44.99` | `39.34 s` (`26.03`) | `1.9636` |
+| **`v6.15.0` (`bf-q2` `CKPT=0` / `v2` `CKPT=1`)** | `— / 26.76` | `343.4 / 64.56` | `1,760.7 / 65.36` | `2,746.6 / 528.8k / 63.98` | `46.55` | `44.14 s` (`23.20`) | `1.9678 / 1.9636` |
+| **`v6.16.0` (`1214-v2 q2`, `CKPT=1`, `perf`)** | `30.4k / 28.02` | `1,228.6 / 53.12` | `2,477.9 /` **`63.27`** | `2,700.7 / 524.9k /` **`66.97`** | `45.40` | `43.52 s` (`23.53`) | **`1.9636`** (`99.95%`) |
+| **`v6.16.0` (`bf-q2`, `CKPT=0`, `perf`, `:8000`)** | `1,208.2 / 27.96` | **`1,234.5 / 63.63`** | **`2,485.2`** `/ 60.18` | **`2,717.3 / 5,596.7`** `/ 58.47` | `43.40` | **`34.59 s` `sc`** (`23.43`) | **`1.9678`** (`100.00%`) |
+| **`v6.16.0` (`1214-v2 mix`, `CKPT=1`, `perf`)** | **`27.6k`** `/ 23.22` | `1,108.7 / 39.90` | `2,382.2 /` **`44.39`** | `2,664.0 / 461.2k /` **`42.57`** | `38.28` | `52.02 s` (`19.69`) | **`1.9666`** (`100.00%`) |
+
+## What's New in `v6.15.0`: Radiance `CG=8` WHT6 Allreduce, `MXFP4_V2`, `Blackfrost-1214` Default & Radiance `v2.11.0` Comparison
+
+Full Pass-1/Pass-2 ablations, `Blackfrost-1214` dense-tensor verification (`--experts-from`), and `24`-task `high`-thinking comparison against `StillDeadcode/radiance v2.11.0` are in [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md).
+
+- **Radiance `v2.11.0` `CG=8` WHT6 Allreduce (`AFF_TP_WHT6_CG8=1`, default ON — `src/gpu/tp_allreduce.hip`):** Templated `tp_ar_wht6_staged_kernel<CacheStage, CG>` for 8-subgroup `CG=8` (`384 B`/chunk, `kWaveCache=4`), reaching **`70.21` `l16k tg2` / `68.46` `l64k tg2` / `43.55 s` `4p`** in Pass-2 isolation (`p2_cg8_full`).
+- **Tile-Tail-Skipping MXFP4 Prefill V2 (`AFF_MXFP4_PREFILL_V2=1`, default ON — `src/gpu/expert_kernel.hip`):** Skips dead tail 16-token sub-tiles (`j >= nt_sub`) in wide `NT >= 2` MXFP4 prefill (`+23.4%` `l16k tg2` on `mxfp4mix`).
+- **4-Bucket Speculative EMAs, Lock-Free Emit & `sampler_gpu` Fix:** Expanded `SpecEmaBuckets` to `[SpecEmaBucket; 4]` (`<8K/8-32K/32-128K/>=128K`), added `AFF_SKIP_DRAFT_MOE_EVT=1` and `AFF_MARKOV_ZERO_FUSED=1`, fixed non-compacted `!(p > 0.0f)` draw filtering in `sampler_gpu.hip`, switched `server_mode.rs` emit to `Rc<RefCell>` + UTF-8 fast-path, and added `host_pool.rs` mlock compaction warning.
+- **`Blackfrost-1214-DERISKED` Default (`model-bf-1214.aff`):** Assembled with `aff-quantize --experts-from` (authentic `925` dense tensors, `0` routed-expert diffs vs `1214-v2`). Scored **`22/24 (91.67%)` `high`-thinking** (`0` refusals, `800.76 s`) vs Radiance `v2.11.0` (`20/24 = 83.33%`, `3` budget-exhausted, `1,449.76 s`).
+
+## What's New in `v6.14.0`: Decode Recovery, `vram_loan` Turbo, Coalesced Opt 2 & Dual-Mode Restoration
+
+Full report in [`docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md`](docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md).
+
+- **Rollback of Regressive `v6.13.0` Kernel Defaults:** Restored `AFF_SHEXP_FUSE_GU_SWIGLU=0`, `AFF_IDX_TOPK_V3=0` (`4 KiB` LDS V2 path), and `AFF_HC_EXPAND_LDS=0` + `__restrict__`.
+- **Coalesced Opt 2 & `vram_loan` Turbo:** Rewrote `batch_hc_seed_draft_mapped_kernel` with coalesced `uint4` loads into `s_row0[272]`, eliminated per-block `EngramRow0Prestage` allocs, enabled `AFF_LOAN_COLD_BURST=1` + `AFF_LOAN_ATTN_WINDOW=1` + `AFF_PERSIST_SPEC_EMA=1` + `--placement-hysteresis 1.6 --placement-min-gain 3.0`, scoped GPU-0 `b_q` ViT reclaim, and guarded `advise_willneed` to `<=2` shards. Recovered **`61.91` `l64k tg2` / `59.08` `l4k tg2` / `26.03 agg` `suite_c` (`39.34 s`)**.
+
+## What's New in `v6.13.0`: Basalt Optimizations 1–4 (Zero-VRAM GPU ViT, Mapped DSpark + Row-0 Engram, Top-K V3 & Fused Shexp)
+
+Full report in [`docs/v6.13.0-basalt-optimizations-benchmark.md`](docs/v6.13.0-basalt-optimizations-benchmark.md).
+
+- **Zero-VRAM Pure `gfx1201` GPU ViT (`AFF_VIT_GPU=1`):** Borrows idle GPU 0 `b_q` prefill scratch (`159.25 MiB` max at `96×96`, `0` permanent VRAM), cutting live uncached `560×518` ViT encode **`5.51×` (`5,788.5 -> 1,051.0 ms`, `4.195 s` wall)** and `546×546` to **`224.1 ms`** (`rel_l2 <= 1.60e-4`).
+- **Mapped DSpark + Row-0 Engram Overlap, Top-K V3 & Fused Shexp:** Added `DraftMappedStagePod` (`AFF_DSPARK_MAPPED_INPUT=1`), `prepare_engram_row0` (`AFF_DSPARK_ENGRAM_OVERLAP=1`), opt-in `idx_topk_v3`, and `batch_gemm_fp8_gu_swiglu_quant_hip` (`Opt 3/4` later rolled back to opt-in in `v6.14.0`).
+
+## What's New in `v6.12.0`: SHA-256 ViT Cache, Vision Prefix Cache, Literal Control Guard & Native `1214-v2`
+
+Full report in [`docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md`](docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md).
+
+- **ViT SHA-256 LRU Cache (`AFF_VIT_CACHE_CAP=64`) & Vision Prefix Cache:** Cut repeated image encodes `7,185.6 ms -> 0.0 ms` and extended prefix restoration past image spans (`1,487/1,499` tokens cached, **`16.9×` Turn-2 speedup**).
+- **Literal Control-Token Guard (`AFF_LITERAL_USER_TOKENS=1`) & Native `1214-v2`:** Prevents untrusted user/tool strings from forging delimiters; re-quantized `1214-v2` (`512×512` native GPU calibration) cut `--kl-eval` PPL **`-0.90%` (`1.9813 -> 1.9636`)** and lifted `l16k tg2` **`+28.7%` (`38.32 -> 49.30`)**.
+
+## What's New in `v6.11.0` & `v6.11.1`: `DeepSeek-V4.1-Flash-1214`, 34-Shard Index-Aware ViT & Tool-Vision Hotfix
+
+Full report in [`docs/v6.11.0-deepseek-1214-vision-benchmark.md`](docs/v6.11.0-deepseek-1214-vision-benchmark.md).
+
+- **3-Tier `ViT::load()` (`crates/aff-vision/src/vit.rs`):** Resolves standalone `vision.safetensors` (`0.7 ms`), index-aware `model.safetensors.index.json` across `34` shards (`1214`) without touching Engram shards `00047`/`00048`, or legacy `00001`/`00002`.
+- **`v6.11.1` Tool-Vision & Repeat-Penalty Hotfix:** Fixed multi-image `role == "tool"` vision and `s.pos > 0` alignment across prefix-cached turns, honored explicit `"repeat_penalty": 1.0`, and removed `--repeat-penalty 1.1` from default manifests (`0/10` identifier/version mutations).
 
 ## What's New in `v6.10.0`: Dual-PCIe3 SDMA Fast Startup, Decode-Only Fused GU+SwiGLU, MXFP4 PS V2 & `gfx1201` Track C
 
