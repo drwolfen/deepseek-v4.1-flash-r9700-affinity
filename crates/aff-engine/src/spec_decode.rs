@@ -8,7 +8,7 @@ use aff_draft::{
 };
 use parking_lot::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 pub const K_MAX_Q: usize = (K_SPEC_TOK as usize) + 1;
@@ -412,10 +412,33 @@ impl SpecEmaBucket {
         cost_ema: &mut [f32; K_MAX_Q],
         cost_samples: &mut [u32; K_MAX_Q],
     ) -> bool {
+        self.restore_warm_calibration_with_opts(
+            surv_ema,
+            init_surv,
+            conf_pred_ema,
+            conf_act_ema,
+            cost_ema,
+            cost_samples,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn restore_warm_calibration_with_opts(
+        &self,
+        surv_ema: &mut [f32; K_MAX_Q],
+        init_surv: &[f32; K_MAX_Q],
+        conf_pred_ema: &mut [f32; K_MAX_Q],
+        conf_act_ema: &mut [f32; K_MAX_Q],
+        cost_ema: &mut [f32; K_MAX_Q],
+        cost_samples: &mut [u32; K_MAX_Q],
+        clean_commit: bool,
+    ) -> bool {
         let b = self.inner.lock();
         if !b.initialized {
             return false;
         }
+        let sample_cap = if clean_commit { 2 } else { 256 };
         for qi in 0..K_MAX_Q {
             if b.surv_ema[qi].is_finite() && b.surv_ema[qi] > 0.0 {
                 surv_ema[qi] = b.surv_ema[qi].max(init_surv[qi]).clamp(0.05, 1.0);
@@ -429,7 +452,7 @@ impl SpecEmaBucket {
             if qi > 0 && b.cost_ema[qi].is_finite() && b.cost_ema[qi] > 0.0 {
                 cost_ema[qi] = b.cost_ema[qi].clamp(5.0, 500.0);
             }
-            cost_samples[qi] = b.cost_samples[qi].min(256);
+            cost_samples[qi] = b.cost_samples[qi].min(sample_cap);
         }
         true
     }
@@ -441,6 +464,25 @@ impl SpecEmaBucket {
         conf_act_ema: &[f32; K_MAX_Q],
         cost_ema: &[f32; K_MAX_Q],
         cost_samples: &[u32; K_MAX_Q],
+    ) {
+        self.commit_warm_calibration_with_opts(
+            surv_ema,
+            conf_pred_ema,
+            conf_act_ema,
+            cost_ema,
+            cost_samples,
+            false,
+        );
+    }
+
+    pub fn commit_warm_calibration_with_opts(
+        &self,
+        surv_ema: &[f32; K_MAX_Q],
+        conf_pred_ema: &[f32; K_MAX_Q],
+        conf_act_ema: &[f32; K_MAX_Q],
+        cost_ema: &[f32; K_MAX_Q],
+        cost_samples: &[u32; K_MAX_Q],
+        clean_commit: bool,
     ) {
         let mut b = self.inner.lock();
         let alpha = if b.initialized { 0.5f32 } else { 1.0f32 };
@@ -461,12 +503,29 @@ impl SpecEmaBucket {
             b.conf_pred_ema[qi] =
                 blend_clamp(conf_pred_ema[qi], b.conf_pred_ema[qi], 0.05, 1.0, init);
             b.conf_act_ema[qi] = blend_clamp(conf_act_ema[qi], b.conf_act_ema[qi], 0.05, 1.0, init);
-            b.cost_ema[qi] = if qi == 0 {
-                0.0
+            if qi == 0 {
+                b.cost_ema[0] = 0.0;
+                if !clean_commit || cost_samples[0] > 0 {
+                    b.cost_samples[0] = b.cost_samples[0].max(cost_samples[0]).min(256);
+                }
+            } else if clean_commit {
+                let cs = cost_samples[qi];
+                let has_warm = init && b.cost_samples[qi] >= 2;
+                let should_update = if has_warm { cs >= 2 } else { cs > 0 };
+                if should_update && cost_ema[qi].is_finite() {
+                    if !init || b.cost_samples[qi] == 0 || b.cost_ema[qi] <= 0.0 {
+                        b.cost_ema[qi] = cost_ema[qi].clamp(5.0, 500.0);
+                    } else {
+                        b.cost_ema[qi] = blend_clamp(cost_ema[qi], b.cost_ema[qi], 5.0, 500.0, true);
+                    }
+                }
+                if cs > 0 {
+                    b.cost_samples[qi] = b.cost_samples[qi].max(cs).min(256);
+                }
             } else {
-                blend_clamp(cost_ema[qi], b.cost_ema[qi], 5.0, 500.0, init)
-            };
-            b.cost_samples[qi] = b.cost_samples[qi].max(cost_samples[qi]).min(256);
+                b.cost_ema[qi] = blend_clamp(cost_ema[qi], b.cost_ema[qi], 5.0, 500.0, init);
+                b.cost_samples[qi] = b.cost_samples[qi].max(cost_samples[qi]).min(256);
+            }
         }
         b.initialized = true;
     }
@@ -526,6 +585,85 @@ fn spec_cost_recovery_v2_enabled() -> bool {
 
 fn spec_quad_init_enabled() -> bool {
     env_bool_default_on("AFF_SPEC_QUAD_INIT")
+}
+
+fn spec_ema_clean_commit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_off("AFF_SPEC_EMA_CLEAN_COMMIT"))
+}
+
+fn spec_ema_cross_seed_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_off("AFF_SPEC_EMA_CROSS_SEED"))
+}
+
+fn suffix_cost_prop_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_off("AFF_SUFFIX_COST_PROP"))
+}
+
+#[inline]
+fn cross_seed_neighbor_bucket(bucket_idx: usize, fine_buckets: bool) -> Option<usize> {
+    if !fine_buckets {
+        return None;
+    }
+    match bucket_idx {
+        0 => Some(1),
+        1 => Some(0),
+        _ => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_ema_with_fallback(
+    ema_buckets: &SpecEmaBuckets,
+    bucket_idx: usize,
+    fine_buckets: bool,
+    clean_commit: bool,
+    cross_seed: bool,
+    surv_ema: &mut [f32; K_MAX_Q],
+    init_surv: &[f32; K_MAX_Q],
+    conf_pred_ema: &mut [f32; K_MAX_Q],
+    conf_act_ema: &mut [f32; K_MAX_Q],
+    cost_ema: &mut [f32; K_MAX_Q],
+    cost_samples: &mut [u32; K_MAX_Q],
+) -> bool {
+    let restored = ema_buckets[bucket_idx].restore_warm_calibration_with_opts(
+        surv_ema,
+        init_surv,
+        conf_pred_ema,
+        conf_act_ema,
+        cost_ema,
+        cost_samples,
+        clean_commit,
+    );
+    if !restored && cross_seed {
+        if let Some(nbr_idx) = cross_seed_neighbor_bucket(bucket_idx, fine_buckets) {
+            return ema_buckets[nbr_idx].restore_warm_calibration_with_opts(
+                surv_ema,
+                init_surv,
+                conf_pred_ema,
+                conf_act_ema,
+                cost_ema,
+                cost_samples,
+                true,
+            );
+        }
+    }
+    restored
+}
+
+#[inline]
+fn compute_suffix_cost_ms(raw_sfx_ms: f32, floor_c1: f32, v2_on: bool, prop_on: bool) -> f32 {
+    if v2_on {
+        if prop_on {
+            (raw_sfx_ms * 0.80).max(floor_c1)
+        } else {
+            (raw_sfx_ms - 20.0).max(floor_c1)
+        }
+    } else {
+        raw_sfx_ms
+    }
 }
 
 fn parse_draft_conf_stop_tau(stop_raw: Option<&str>, tau_raw: Option<&str>) -> Option<f32> {
@@ -787,9 +925,18 @@ where
     let calibrate_suffix_cost_on = calibrate_suffix_cost_enabled();
     let draft_conf_stop = draft_conf_stop_tau();
     let sam_progression_on = aff_draft::sam_progression_enabled();
-    let ema_bucket_idx = spec_ema_bucket_index(st.pos, spec_fine_buckets_enabled());
+    let fine_buckets = spec_fine_buckets_enabled();
+    let clean_commit_on = spec_ema_clean_commit_enabled();
+    let cross_seed_on = spec_ema_cross_seed_enabled();
+    let suffix_cost_prop_on = suffix_cost_prop_enabled();
+    let ema_bucket_idx = spec_ema_bucket_index(st.pos, fine_buckets);
     if persist_spec_ema && adaptive_width_on {
-        ema_buckets[ema_bucket_idx].restore_warm_calibration(
+        restore_ema_with_fallback(
+            ema_buckets,
+            ema_bucket_idx,
+            fine_buckets,
+            clean_commit_on,
+            cross_seed_on,
             &mut surv_ema,
             &init_surv,
             &mut conf_pred_ema,
@@ -1025,11 +1172,12 @@ where
                         let dspark_cost_ms = cost_ema[((b_sz + 1) as usize).min(K_MAX_Q - 1)];
                         let prop_nd = (prop.len as u32).min(max_nd);
                         let raw_sfx_ms = cost_ema[((prop_nd + 1) as usize).min(K_MAX_Q - 1)];
-                        let sfx_cost_ms = if v2_on {
-                            (raw_sfx_ms - 20.0).max(cost_ema[1])
-                        } else {
-                            raw_sfx_ms
-                        };
+                        let sfx_cost_ms = compute_suffix_cost_ms(
+                            raw_sfx_ms,
+                            cost_ema[1],
+                            v2_on,
+                            suffix_cost_prop_on,
+                        );
                         sfx_gate.should_preempt(
                             prop,
                             sfx_min_match as usize,
@@ -1565,12 +1713,13 @@ where
     }
 
     if persist_spec_ema && adaptive_width_on && my_blocks >= 4 {
-        ema_buckets[ema_bucket_idx].commit_warm_calibration(
+        ema_buckets[ema_bucket_idx].commit_warm_calibration_with_opts(
             &surv_ema,
             &conf_pred_ema,
             &conf_act_ema,
             &cost_ema,
             &cost_samples,
+            clean_commit_on,
         );
     }
 
@@ -2082,5 +2231,165 @@ mod tests {
         assert_eq!(apply_draft_conf_stop(3, &[0.02, 1.0, 1.0], 0.06), 1);
         assert_eq!(apply_draft_conf_stop(1, &[0.01], 0.06), 1);
         assert_eq!(apply_draft_conf_stop(4, &[], 0.06), 4);
+    }
+
+    #[test]
+    fn spec_ema_clean_commit_preserves_unvisited_widths_and_caps_restore_samples() {
+        if std::env::var_os("AFF_SPEC_EMA_CLEAN_COMMIT").is_none() {
+            assert!(!spec_ema_clean_commit_enabled());
+        }
+        let buckets = new_spec_ema_buckets();
+
+        // Request 1 calibrates q=1 (75ms, 10 samples) and q=4 (140ms, 8 samples); q=2,3 unvisited.
+        let (s1, cp1, ca1, mut c1) = init_spec_ema_priors_with(true);
+        c1[1] = 75.0;
+        c1[2] = 999.0; // bogus prior/rescale on unvisited width
+        c1[4] = 140.0;
+        let mut samp1 = [0u32; K_MAX_Q];
+        samp1[1] = 10;
+        samp1[4] = 8;
+        buckets[0].commit_warm_calibration_with_opts(&s1, &cp1, &ca1, &c1, &samp1, true);
+
+        {
+            let st = buckets[0].inner.lock();
+            assert!((st.cost_ema[1] - 75.0).abs() < 1e-4);
+            assert_eq!(st.cost_samples[1], 10);
+            assert_eq!(st.cost_ema[2], 0.0);
+            assert_eq!(st.cost_samples[2], 0);
+            assert!((st.cost_ema[4] - 140.0).abs() < 1e-4);
+            assert_eq!(st.cost_samples[4], 8);
+        }
+
+        // Request 2 visits q=1 (1 cold sample -> ignored because warm q=1 has >= 2 samples),
+        // visits q=2 (3 samples -> initialized directly without blending against 0.0),
+        // visits q=4 (4 samples -> blended 0.5*140 + 0.5*120 = 130).
+        let (s2, cp2, ca2, mut c2) = init_spec_ema_priors_with(true);
+        c2[1] = 250.0;
+        c2[2] = 110.0;
+        c2[4] = 120.0;
+        let mut samp2 = [0u32; K_MAX_Q];
+        samp2[1] = 1;
+        samp2[2] = 3;
+        samp2[4] = 4;
+        buckets[0].commit_warm_calibration_with_opts(&s2, &cp2, &ca2, &c2, &samp2, true);
+
+        {
+            let st = buckets[0].inner.lock();
+            assert!(
+                (st.cost_ema[1] - 75.0).abs() < 1e-4,
+                "1 cold sample must not dilute warm q=1: {}",
+                st.cost_ema[1]
+            );
+            assert_eq!(st.cost_samples[1], 10);
+            assert!(
+                (st.cost_ema[2] - 110.0).abs() < 1e-4,
+                "newly visited q=2 must not blend against 0.0: {}",
+                st.cost_ema[2]
+            );
+            assert_eq!(st.cost_samples[2], 3);
+            assert!(
+                (st.cost_ema[4] - 130.0).abs() < 1e-4,
+                "warm q=4 should blend 0.5*140 + 0.5*120: {}",
+                st.cost_ema[4]
+            );
+            assert_eq!(st.cost_samples[4], 8);
+        }
+
+        // Restoring with clean_commit=true caps cost_samples <= 2 so cost depth-stop needs fresh blocks.
+        let (mut rs, mut rcp, mut rca, mut rc) = init_spec_ema_priors_with(true);
+        let init_surv = rs;
+        let mut rsamp = [0u32; K_MAX_Q];
+        assert!(buckets[0].restore_warm_calibration_with_opts(
+            &mut rs,
+            &init_surv,
+            &mut rcp,
+            &mut rca,
+            &mut rc,
+            &mut rsamp,
+            true,
+        ));
+        assert_eq!(rsamp[1], 2);
+        assert_eq!(rsamp[2], 2);
+        assert_eq!(rsamp[4], 2);
+        assert_eq!(rsamp[3], 0);
+        assert!((rc[1] - 75.0).abs() < 1e-4);
+        assert!((rc[2] - 110.0).abs() < 1e-4);
+        assert!((rc[4] - 130.0).abs() < 1e-4);
+        assert!(!should_use_cost_depth_stop(
+            true, 4, 4, &rsamp, &rs, &rc,
+        ));
+    }
+
+    #[test]
+    fn spec_ema_cross_bucket_seeding_only_pairs_0_and_1() {
+        if std::env::var_os("AFF_SPEC_EMA_CROSS_SEED").is_none() {
+            assert!(!spec_ema_cross_seed_enabled());
+        }
+        assert_eq!(cross_seed_neighbor_bucket(0, true), Some(1));
+        assert_eq!(cross_seed_neighbor_bucket(1, true), Some(0));
+        assert_eq!(cross_seed_neighbor_bucket(2, true), None);
+        assert_eq!(cross_seed_neighbor_bucket(3, true), None);
+        assert_eq!(cross_seed_neighbor_bucket(0, false), None);
+        assert_eq!(cross_seed_neighbor_bucket(1, false), None);
+
+        let buckets = new_spec_ema_buckets();
+        let (s0, cp0, ca0, mut c0) = init_spec_ema_priors_with(true);
+        c0[1] = 82.0;
+        c0[3] = 128.0;
+        let mut samp0 = [0u32; K_MAX_Q];
+        samp0[1] = 15;
+        samp0[3] = 9;
+        buckets[0].commit_warm_calibration_with_opts(&s0, &cp0, &ca0, &c0, &samp0, true);
+
+        // Bucket 1 uninitialized -> seeds from bucket 0 with samples capped at <= 2.
+        let (mut rs, mut rcp, mut rca, mut rc) = init_spec_ema_priors_with(true);
+        let init_surv = rs;
+        let mut rsamp = [0u32; K_MAX_Q];
+        assert!(restore_ema_with_fallback(
+            &buckets, 1, true, true, true, &mut rs, &init_surv, &mut rcp, &mut rca, &mut rc,
+            &mut rsamp,
+        ));
+        assert!((rc[1] - 82.0).abs() < 1e-4);
+        assert!((rc[3] - 128.0).abs() < 1e-4);
+        assert_eq!(rsamp[1], 2);
+        assert_eq!(rsamp[3], 2);
+        // Neighbor bucket 0 untouched and bucket 1 still uninitialized.
+        assert_eq!(buckets[0].inner.lock().cost_samples[1], 15);
+        assert!(!buckets[1].inner.lock().initialized);
+
+        // Reverse direction: bucket 0 empty, bucket 1 warm -> seeds 0 from 1.
+        let buckets_rev = new_spec_ema_buckets();
+        buckets_rev[1].commit_warm_calibration_with_opts(&s0, &cp0, &ca0, &c0, &samp0, true);
+        let mut rsamp_r = [0u32; K_MAX_Q];
+        let mut rc_r = init_spec_ema_priors_with(true).3;
+        assert!(restore_ema_with_fallback(
+            &buckets_rev, 0, true, false, true, &mut rs, &init_surv, &mut rcp, &mut rca,
+            &mut rc_r, &mut rsamp_r,
+        ));
+        assert!((rc_r[1] - 82.0).abs() < 1e-4);
+        assert_eq!(rsamp_r[1], 2);
+        assert!(!buckets_rev[0].inner.lock().initialized);
+
+        // Bucket 2 stays isolated even when bucket 1 is warm.
+        let mut rsamp_2 = [0u32; K_MAX_Q];
+        let mut rc_2 = init_spec_ema_priors_with(true).3;
+        assert!(!restore_ema_with_fallback(
+            &buckets_rev, 2, true, true, true, &mut rs, &init_surv, &mut rcp, &mut rca, &mut rc_2,
+            &mut rsamp_2,
+        ));
+        assert_eq!(rsamp_2[1], 0);
+    }
+
+    #[test]
+    fn suffix_cost_prop_scales_proportionally_and_respects_floor() {
+        if std::env::var_os("AFF_SUFFIX_COST_PROP").is_none() {
+            assert!(!suffix_cost_prop_enabled());
+        }
+        assert!((compute_suffix_cost_ms(150.0, 90.0, false, false) - 150.0).abs() < 1e-4);
+        assert!((compute_suffix_cost_ms(150.0, 90.0, false, true) - 150.0).abs() < 1e-4);
+        assert!((compute_suffix_cost_ms(150.0, 90.0, true, false) - 130.0).abs() < 1e-4);
+        assert!((compute_suffix_cost_ms(150.0, 90.0, true, true) - 120.0).abs() < 1e-4);
+        assert!((compute_suffix_cost_ms(100.0, 90.0, true, true) - 90.0).abs() < 1e-4);
+        assert!((compute_suffix_cost_ms(100.0, 90.0, true, false) - 90.0).abs() < 1e-4);
     }
 }

@@ -22,29 +22,29 @@
     </filter>
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#bgGrad)" stroke="#30363d" stroke-width="1.5" />
-  <text x="30" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cold &amp; Prefix-Cached Prefill Throughput (pp1 &amp; pp2, v4.2.0 → v6.15.0)</text>
-  <text x="30" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (gfx1201, TP=2, c8192) · Cold pp1 across all releases · 1017 ends v6.14 · v6.15.0 Blackfrost bf-q2 sets 2,746.6 cold l64k pp1 record</text>
+  <text x="30" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cold &amp; Prefix-Cached Prefill Throughput (pp1 &amp; pp2, v4.2.0 → v6.16.0)</text>
+  <text x="30" y="54" fill="#8b949e" font-size="10.2">Dual R9700 (gfx1201, TP=2, c8192) · v6.16.0 fixes AFF_PCACHE_THINK_CKPT typo &amp; NUMA-1 warm wait · True CKPT=0 l64k pp2 restored</text>
   <rect x="836" y="14" width="576" height="46" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="850" y="32" fill="#38bdf8" font-size="9.8" font-weight="700">v6.15.0 Blackfrost bf-q2: l64k 2,746.6 pp1 (1214 record) · CG8 2,722.5 · Radiance 1,212.3 (2.26×)</text>
-  <text x="850" y="49" fill="#34d399" font-size="9.8" font-weight="700">1214-v2 q2: l64k 2,705.1 (CKPT=0) / 2,703.1 (CKPT=1) · l16k 2,441.6 · 1214 mix: 2,670.6 / 2,681.3</text>
+  <text x="850" y="32" fill="#34d399" font-size="9.5" font-weight="700">v6.16.0 bf-q2 CKPT=0: l64k 2,718.5 pp1 / 5,585.3 pp2 · l16k 2,478.5 · l4k 1,229.3 pp1</text>
+  <text x="850" y="49" fill="#38bdf8" font-size="9.5" font-weight="700">1214-v2 q2: l64k 2,702.8 (C0) / 2,691.9 (C1) · l16k 2,483.2 · cold pp2 5,538.9 (C0)</text>
   <rect x="88" y="76" width="1324" height="452" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="102" y="98" fill="#e6edf3" font-size="13.0" font-weight="700">Prompt Processing / Prefill Throughput (tok/s · higher is better ↑)</text>
-  <rect x="574" y="81" width="824" height="24" rx="5" fill="#0d1117" fill-opacity="0.92" stroke="#30363d" />
-  <line x1="586" y1="93" x2="602" y2="93" stroke="#2dd4bf" stroke-width="2.2" stroke-dasharray="6,3" />
-  <circle cx="594" cy="93" r="3.2" fill="#2dd4bf" />
-  <text x="608" y="97" fill="#c9d1d9" font-size="10.0">q2 l64k pp2 (to v6.14)</text>
-  <line x1="740" y1="93" x2="756" y2="93" stroke="#a78bfa" stroke-width="2.2" />
-  <circle cx="748" cy="93" r="3.2" fill="#a78bfa" />
-  <text x="762" y="97" fill="#c9d1d9" font-size="10.0">q2 l64k pp1 (cold)</text>
-  <line x1="874" y1="93" x2="890" y2="93" stroke="#f472b6" stroke-width="2.2" />
-  <circle cx="882" cy="93" r="3.2" fill="#f472b6" />
-  <text x="896" y="97" fill="#c9d1d9" font-size="10.0">q2 l16k pp1 (cold)</text>
-  <line x1="1008" y1="93" x2="1024" y2="93" stroke="#f97316" stroke-width="2.2" stroke-dasharray="5,3" />
-  <polygon points="1016.0,89.0 1020.0,93.0 1016.0,97.0 1012.0,93.0" fill="#f97316" stroke="#0d1117" stroke-width="1.2" />
-  <text x="1030" y="97" fill="#c9d1d9" font-size="10.0">1017 mix pp2/pp1 (to v6.14)</text>
-  <line x1="1208" y1="93" x2="1224" y2="93" stroke="#fbbf24" stroke-width="2.2" />
-  <polygon points="1216.0,87.8 1217.3,91.2 1220.9,91.4 1218.1,93.7 1219.1,97.2 1216.0,95.2 1212.9,97.2 1213.9,93.7 1211.1,91.4 1214.7,91.2" fill="#fbbf24" stroke="#0d1117" stroke-width="1.0" />
-  <text x="1230" y="97" fill="#c9d1d9" font-size="10.0">bf-q2 record (2,746.6)</text>
+  <text x="102" y="98" fill="#e6edf3" font-size="12.6" font-weight="700">Prompt Processing / Prefill Throughput (tok/s · higher ↑)</text>
+  <rect x="536" y="81" width="862" height="24" rx="5" fill="#0d1117" fill-opacity="0.92" stroke="#30363d" />
+  <line x1="548" y1="93" x2="564" y2="93" stroke="#2dd4bf" stroke-width="2.2" stroke-dasharray="6,3" />
+  <circle cx="556" cy="93" r="3.2" fill="#2dd4bf" />
+  <text x="570" y="97" fill="#c9d1d9" font-size="9.6">q2 l64k pp2 (CKPT=0)</text>
+  <line x1="698" y1="93" x2="714" y2="93" stroke="#a78bfa" stroke-width="2.2" />
+  <circle cx="706" cy="93" r="3.2" fill="#a78bfa" />
+  <text x="720" y="97" fill="#c9d1d9" font-size="9.6">q2 l64k pp1 (cold)</text>
+  <line x1="830" y1="93" x2="846" y2="93" stroke="#f472b6" stroke-width="2.2" />
+  <circle cx="838" cy="93" r="3.2" fill="#f472b6" />
+  <text x="852" y="97" fill="#c9d1d9" font-size="9.6">q2 l16k pp1 (cold)</text>
+  <line x1="960" y1="93" x2="976" y2="93" stroke="#f97316" stroke-width="2.2" stroke-dasharray="5,3" />
+  <polygon points="968.0,89.0 972.0,93.0 968.0,97.0 964.0,93.0" fill="#f97316" stroke="#0d1117" stroke-width="1.2" />
+  <text x="982" y="97" fill="#c9d1d9" font-size="9.6">1017 mix (to v6.14)</text>
+  <line x1="1106" y1="93" x2="1122" y2="93" stroke="#fbbf24" stroke-width="2.2" />
+  <polygon points="1114.0,87.8 1115.3,91.2 1118.9,91.4 1116.1,93.7 1117.1,97.2 1114.0,95.2 1110.9,97.2 1111.9,93.7 1109.1,91.4 1112.7,91.2" fill="#fbbf24" stroke="#0d1117" stroke-width="1.0" />
+  <text x="1128" y="97" fill="#c9d1d9" font-size="9.6">bf-q2 pp1 (2,718.5 / v6.15: 2,746.6)</text>
   <line x1="88" y1="110" x2="1412" y2="110" stroke="#21262d" stroke-width="1" />
   <line x1="88" y1="460.0" x2="1412" y2="460.0" stroke="#21262d" stroke-width="1" />
   <text x="78" y="464.0" text-anchor="end" fill="#8b949e" font-size="11.2">1,000</text>
@@ -62,384 +62,404 @@
   <text x="24" y="318.0" transform="rotate(-90 24 318.0)" text-anchor="middle" fill="#8b949e" font-size="12.0" font-weight="600">Prefill Throughput (tok/s)</text>
   <line x1="122.0" y1="110" x2="122.0" y2="528" stroke="#1c2128" stroke-width="1" />
   <line x1="122.0" y1="528" x2="122.0" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="122.0" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v4.2.0</text>
-  <text x="122.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 1</text>
-  <line x1="155.6" y1="110" x2="155.6" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="155.6" y1="528" x2="155.6" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="155.6" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v4.3.0</text>
-  <text x="155.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 2</text>
-  <line x1="189.2" y1="110" x2="189.2" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="189.2" y1="528" x2="189.2" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="189.2" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v4.3.3</text>
-  <text x="189.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 15</text>
-  <line x1="222.8" y1="110" x2="222.8" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="222.8" y1="528" x2="222.8" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="222.8" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v4.4.0</text>
-  <text x="222.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 15</text>
-  <line x1="256.4" y1="110" x2="256.4" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="256.4" y1="528" x2="256.4" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="256.4" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v4.5.0</text>
-  <text x="256.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 16</text>
-  <line x1="290.1" y1="110" x2="290.1" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="290.1" y1="528" x2="290.1" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="290.1" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="700">v5.0.0</text>
-  <text x="290.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 16</text>
-  <line x1="323.7" y1="110" x2="323.7" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="323.7" y1="528" x2="323.7" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="323.7" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v5.1.2</text>
-  <text x="323.7" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 17</text>
-  <line x1="357.3" y1="110" x2="357.3" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="357.3" y1="528" x2="357.3" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="357.3" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="700">v5.2.0</text>
-  <text x="357.3" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 19</text>
-  <line x1="390.9" y1="110" x2="390.9" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="390.9" y1="528" x2="390.9" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="390.9" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v5.3.0</text>
-  <text x="390.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 20</text>
-  <line x1="424.5" y1="110" x2="424.5" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="424.5" y1="528" x2="424.5" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="424.5" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.4.0</text>
-  <text x="424.5" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 21</text>
-  <line x1="458.1" y1="110" x2="458.1" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="458.1" y1="528" x2="458.1" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="458.1" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v5.5.0</text>
-  <text x="458.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 22</text>
-  <line x1="491.7" y1="110" x2="491.7" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="491.7" y1="528" x2="491.7" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="491.7" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="600">v5.6.0</text>
-  <text x="491.7" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 22</text>
-  <line x1="525.3" y1="110" x2="525.3" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="525.3" y1="528" x2="525.3" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="525.3" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.6.1</text>
-  <text x="525.3" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 22</text>
-  <line x1="558.9" y1="110" x2="558.9" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="558.9" y1="528" x2="558.9" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="558.9" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.6.2</text>
-  <text x="558.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 22</text>
-  <line x1="592.6" y1="110" x2="592.6" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="592.6" y1="528" x2="592.6" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="592.6" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.7.0</text>
-  <text x="592.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 22</text>
-  <line x1="626.2" y1="110" x2="626.2" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="626.2" y1="528" x2="626.2" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="626.2" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.8.0</text>
-  <text x="626.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 24</text>
-  <line x1="659.8" y1="110" x2="659.8" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="659.8" y1="528" x2="659.8" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="659.8" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.9.0</text>
-  <text x="659.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 25</text>
-  <line x1="693.4" y1="110" x2="693.4" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="693.4" y1="528" x2="693.4" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="693.4" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.10.0</text>
-  <text x="693.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 25</text>
-  <line x1="727.0" y1="110" x2="727.0" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="727.0" y1="528" x2="727.0" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="727.0" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.11.0</text>
-  <text x="727.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 25</text>
-  <line x1="760.6" y1="110" x2="760.6" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="760.6" y1="528" x2="760.6" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="760.6" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.12.0</text>
-  <text x="760.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 28</text>
-  <line x1="794.2" y1="110" x2="794.2" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="794.2" y1="528" x2="794.2" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="794.2" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v5.13.0</text>
-  <text x="794.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 29</text>
-  <line x1="827.8" y1="110" x2="827.8" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="827.8" y1="528" x2="827.8" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="827.8" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.0.0</text>
-  <text x="827.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 30</text>
-  <line x1="861.4" y1="110" x2="861.4" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="861.4" y1="528" x2="861.4" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="861.4" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.1.0</text>
-  <text x="861.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Nov 30</text>
-  <line x1="895.1" y1="110" x2="895.1" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="895.1" y1="528" x2="895.1" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="895.1" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.2.0</text>
-  <text x="895.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 1</text>
-  <line x1="928.7" y1="110" x2="928.7" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="928.7" y1="528" x2="928.7" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="928.7" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.3.0</text>
-  <text x="928.7" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 1</text>
-  <line x1="962.3" y1="110" x2="962.3" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="962.3" y1="528" x2="962.3" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="962.3" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.4.0</text>
-  <text x="962.3" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 2</text>
-  <line x1="995.9" y1="110" x2="995.9" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="995.9" y1="528" x2="995.9" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="995.9" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.2" font-weight="700">v6.5.0</text>
-  <text x="995.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 3</text>
-  <line x1="1029.5" y1="110" x2="1029.5" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1029.5" y1="528" x2="1029.5" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1029.5" y="559" text-anchor="middle" fill="#f97316" font-size="8.2" font-weight="700">v6.6.0</text>
-  <text x="1029.5" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 3</text>
-  <line x1="1063.1" y1="110" x2="1063.1" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1063.1" y1="528" x2="1063.1" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1063.1" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.7.0</text>
-  <text x="1063.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 5</text>
-  <line x1="1096.7" y1="110" x2="1096.7" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1096.7" y1="528" x2="1096.7" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1096.7" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.8.0</text>
-  <text x="1096.7" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 5</text>
-  <line x1="1130.3" y1="110" x2="1130.3" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1130.3" y1="528" x2="1130.3" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1130.3" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.2" font-weight="700">v6.9.0</text>
-  <text x="1130.3" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 6</text>
-  <line x1="1163.9" y1="110" x2="1163.9" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1163.9" y1="528" x2="1163.9" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1163.9" y="559" text-anchor="middle" fill="#38bdf8" font-size="8.2" font-weight="700">v6.10.0</text>
-  <text x="1163.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 6</text>
-  <line x1="1197.6" y1="110" x2="1197.6" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1197.6" y1="528" x2="1197.6" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1197.6" y="546" text-anchor="middle" fill="#f472b6" font-size="8.2" font-weight="700">v6.11.0</text>
-  <text x="1197.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">D15</text>
-  <line x1="1231.2" y1="110" x2="1231.2" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1231.2" y1="528" x2="1231.2" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1231.2" y="559" text-anchor="middle" fill="#2dd4bf" font-size="8.2" font-weight="700">v6.12.0</text>
-  <text x="1231.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">D16</text>
-  <line x1="1264.8" y1="110" x2="1264.8" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1264.8" y1="528" x2="1264.8" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1264.8" y="546" text-anchor="middle" fill="#38bdf8" font-size="8.2" font-weight="700">v6.13.0</text>
-  <text x="1264.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">D16</text>
-  <line x1="1298.4" y1="110" x2="1298.4" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1298.4" y1="528" x2="1298.4" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1298.4" y="559" text-anchor="middle" fill="#34d399" font-size="8.2" font-weight="700">v6.14.0</text>
-  <text x="1298.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">D16</text>
-  <line x1="1332.0" y1="110" x2="1332.0" y2="528" stroke="#1c2128" stroke-width="1" />
-  <line x1="1332.0" y1="528" x2="1332.0" y2="533" stroke="#484f58" stroke-width="1" />
-  <text x="1332.0" y="546" text-anchor="middle" fill="#38bdf8" font-size="8.2" font-weight="700">v6.15.0</text>
-  <text x="1332.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.2">Dec 20</text>
-  <line x1="306.9" y1="112" x2="306.9" y2="528" stroke="#484f58" stroke-width="1.2" stroke-dasharray="5,5" />
-  <line x1="474.9" y1="112" x2="474.9" y2="528" stroke="#484f58" stroke-width="1.2" stroke-dasharray="5,5" />
-  <line x1="1012.7" y1="112" x2="1012.7" y2="528" stroke="#484f58" stroke-width="1.2" stroke-dasharray="5,5" />
-  <line x1="1180.8" y1="112" x2="1180.8" y2="528" stroke="#f472b6" stroke-width="1.2" stroke-dasharray="5,5" />
-  <text x="300.9" y="128" text-anchor="end" fill="#6e7681" font-size="9.5">← Legacy 64K</text>
-  <text x="312.9" y="128" text-anchor="start" fill="#8b949e" font-size="9.5">Standardized 64K / 16K →</text>
-  <text x="468.9" y="148" text-anchor="end" fill="#8b949e" font-size="9.4">← effort=60</text>
-  <text x="480.9" y="148" text-anchor="start" fill="#c4b5fd" font-size="9.4" font-weight="600">effort=75 →</text>
-  <text x="1018.7" y="128" text-anchor="start" fill="#fb923c" font-size="9.4" font-weight="700">1017 mxfp4mix →</text>
-  <text x="1185.8" y="128" text-anchor="start" fill="#f472b6" font-size="9.2" font-weight="700">1214★ →</text>
-  <path d="M 323.7,528 L 323.7,446.5 L 357.3,441.6 L 390.9,440.1 L 424.5,351.7 L 458.1,350.7 L 491.7,345.8 L 525.3,346.2 L 558.9,352.2 L 592.6,351.6 L 626.2,347.1 L 659.8,343.3 L 727.0,347.3 L 760.6,298.3 L 794.2,226.7 L 827.8,226.4 L 861.4,223.6 L 895.1,221.9 L 928.7,185.9 L 962.3,200.2 L 995.9,181.1 L 1029.5,181.5 L 1063.1,182.0 L 1096.7,157.5 L 1130.3,158.4 L 1163.9,158.3 L 1298.4,159.6 L 1298.4,528 Z" fill="url(#tealArea)" />
-  <line x1="659.8" y1="343.3" x2="727.0" y2="347.3" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <line x1="1163.9" y1="158.3" x2="1298.4" y2="159.6" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <polyline fill="none" stroke="#2dd4bf" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,3" points="323.7,446.5 357.3,441.6 390.9,440.1 424.5,351.7 458.1,350.7 491.7,345.8 525.3,346.2 558.9,352.2 592.6,351.6 626.2,347.1 659.8,343.3" />
-  <polyline fill="none" stroke="#2dd4bf" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,3" points="727.0,347.3 760.6,298.3 794.2,226.7 827.8,226.4 861.4,223.6 895.1,221.9 928.7,185.9 962.3,200.2 995.9,181.1 1029.5,181.5 1063.1,182.0 1096.7,157.5 1130.3,158.4 1163.9,158.3" />
-  <line x1="659.8" y1="429.4" x2="727.0" y2="431.1" stroke="#a78bfa" stroke-width="2.3" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <polyline fill="none" stroke="#a78bfa" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="122.0,446.4 155.6,447.8 189.2,446.0 222.8,445.9 256.4,445.4 290.1,460.6 323.7,442.3 357.3,437.8 390.9,436.3 424.5,432.2 458.1,432.5 491.7,429.1 525.3,429.3 558.9,432.4 592.6,432.0 626.2,430.1 659.8,429.4" />
-  <polyline fill="none" stroke="#a78bfa" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="727.0,431.1 760.6,413.9 794.2,388.6 827.8,387.0 861.4,380.9 895.1,379.7 928.7,363.5 962.3,370.1 995.9,361.3 1029.5,361.9 1063.1,370.0 1096.7,347.5 1130.3,348.5 1163.9,347.4 1197.6,354.0 1231.2,349.8 1264.8,354.2 1298.4,348.1 1332.0,344.1" />
-  <polyline fill="none" stroke="#f472b6" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="323.7,452.7 357.3,446.3 390.9,445.7 424.5,439.6 458.1,439.1 491.7,436.5 525.3,436.2 558.9,439.7 592.6,439.5 626.2,437.0 659.8,436.3 693.4,438.6 727.0,437.4 760.6,417.6 794.2,393.9 827.8,391.3 861.4,392.4 895.1,388.5 928.7,375.3 962.3,382.1 995.9,373.0 1029.5,372.8 1063.1,372.4 1096.7,362.9 1130.3,365.1 1163.9,364.3 1197.6,370.5 1231.2,404.9 1264.8,371.9 1298.4,364.2 1332.0,362.0" />
-  <line x1="1163.9" y1="181.4" x2="1298.4" y2="185.1" stroke="#f97316" stroke-width="1.8" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <polyline fill="none" stroke="#f97316" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="1029.5,200.7 1063.1,197.2 1096.7,179.5 1130.3,180.4 1163.9,181.4" />
-  <line x1="1197.6" y1="363.5" x2="1298.4" y2="360.0" stroke="#fb923c" stroke-width="1.7" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
-  <polyline fill="none" stroke="#fb923c" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,2" points="1029.5,371.5 1063.1,369.1 1096.7,357.9 1130.3,358.1 1163.9,358.5 1197.6,363.5" />
+  <text x="122.0" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v4.2.0</text>
+  <text x="122.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 1</text>
+  <line x1="154.4" y1="110" x2="154.4" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="154.4" y1="528" x2="154.4" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="154.4" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v4.3.0</text>
+  <text x="154.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 2</text>
+  <line x1="186.8" y1="110" x2="186.8" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="186.8" y1="528" x2="186.8" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="186.8" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v4.3.3</text>
+  <text x="186.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 15</text>
+  <line x1="219.1" y1="110" x2="219.1" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="219.1" y1="528" x2="219.1" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="219.1" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v4.4.0</text>
+  <text x="219.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 15</text>
+  <line x1="251.5" y1="110" x2="251.5" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="251.5" y1="528" x2="251.5" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="251.5" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v4.5.0</text>
+  <text x="251.5" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 16</text>
+  <line x1="283.9" y1="110" x2="283.9" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="283.9" y1="528" x2="283.9" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="283.9" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="700">v5.0.0</text>
+  <text x="283.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 16</text>
+  <line x1="316.3" y1="110" x2="316.3" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="316.3" y1="528" x2="316.3" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="316.3" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v5.1.2</text>
+  <text x="316.3" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 17</text>
+  <line x1="348.6" y1="110" x2="348.6" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="348.6" y1="528" x2="348.6" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="348.6" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="700">v5.2.0</text>
+  <text x="348.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 19</text>
+  <line x1="381.0" y1="110" x2="381.0" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="381.0" y1="528" x2="381.0" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="381.0" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v5.3.0</text>
+  <text x="381.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 20</text>
+  <line x1="413.4" y1="110" x2="413.4" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="413.4" y1="528" x2="413.4" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="413.4" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.4.0</text>
+  <text x="413.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 21</text>
+  <line x1="445.8" y1="110" x2="445.8" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="445.8" y1="528" x2="445.8" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="445.8" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v5.5.0</text>
+  <text x="445.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 22</text>
+  <line x1="478.2" y1="110" x2="478.2" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="478.2" y1="528" x2="478.2" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="478.2" y="559" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="600">v5.6.0</text>
+  <text x="478.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 22</text>
+  <line x1="510.5" y1="110" x2="510.5" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="510.5" y1="528" x2="510.5" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="510.5" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.6.1</text>
+  <text x="510.5" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 22</text>
+  <line x1="542.9" y1="110" x2="542.9" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="542.9" y1="528" x2="542.9" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="542.9" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.6.2</text>
+  <text x="542.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 22</text>
+  <line x1="575.3" y1="110" x2="575.3" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="575.3" y1="528" x2="575.3" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="575.3" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.7.0</text>
+  <text x="575.3" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 22</text>
+  <line x1="607.7" y1="110" x2="607.7" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="607.7" y1="528" x2="607.7" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="607.7" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.8.0</text>
+  <text x="607.7" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 24</text>
+  <line x1="640.1" y1="110" x2="640.1" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="640.1" y1="528" x2="640.1" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="640.1" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.9.0</text>
+  <text x="640.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 25</text>
+  <line x1="672.4" y1="110" x2="672.4" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="672.4" y1="528" x2="672.4" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="672.4" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.10.0</text>
+  <text x="672.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 25</text>
+  <line x1="704.8" y1="110" x2="704.8" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="704.8" y1="528" x2="704.8" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="704.8" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.11.0</text>
+  <text x="704.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 25</text>
+  <line x1="737.2" y1="110" x2="737.2" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="737.2" y1="528" x2="737.2" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="737.2" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.12.0</text>
+  <text x="737.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 28</text>
+  <line x1="769.6" y1="110" x2="769.6" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="769.6" y1="528" x2="769.6" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="769.6" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v5.13.0</text>
+  <text x="769.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 29</text>
+  <line x1="801.9" y1="110" x2="801.9" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="801.9" y1="528" x2="801.9" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="801.9" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.0.0</text>
+  <text x="801.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 30</text>
+  <line x1="834.3" y1="110" x2="834.3" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="834.3" y1="528" x2="834.3" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="834.3" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.1.0</text>
+  <text x="834.3" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Nov 30</text>
+  <line x1="866.7" y1="110" x2="866.7" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="866.7" y1="528" x2="866.7" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="866.7" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.2.0</text>
+  <text x="866.7" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 1</text>
+  <line x1="899.1" y1="110" x2="899.1" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="899.1" y1="528" x2="899.1" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="899.1" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.3.0</text>
+  <text x="899.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 1</text>
+  <line x1="931.5" y1="110" x2="931.5" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="931.5" y1="528" x2="931.5" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="931.5" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.4.0</text>
+  <text x="931.5" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 2</text>
+  <line x1="963.8" y1="110" x2="963.8" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="963.8" y1="528" x2="963.8" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="963.8" y="546" text-anchor="middle" fill="#c9d1d9" font-size="8.0" font-weight="700">v6.5.0</text>
+  <text x="963.8" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 3</text>
+  <line x1="996.2" y1="110" x2="996.2" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="996.2" y1="528" x2="996.2" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="996.2" y="559" text-anchor="middle" fill="#f97316" font-size="8.0" font-weight="700">v6.6.0</text>
+  <text x="996.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 3</text>
+  <line x1="1028.6" y1="110" x2="1028.6" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1028.6" y1="528" x2="1028.6" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1028.6" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.7.0</text>
+  <text x="1028.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 5</text>
+  <line x1="1061.0" y1="110" x2="1061.0" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1061.0" y1="528" x2="1061.0" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1061.0" y="559" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.8.0</text>
+  <text x="1061.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 5</text>
+  <line x1="1093.4" y1="110" x2="1093.4" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1093.4" y1="528" x2="1093.4" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1093.4" y="546" text-anchor="middle" fill="#58a6ff" font-size="8.0" font-weight="700">v6.9.0</text>
+  <text x="1093.4" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 6</text>
+  <line x1="1125.7" y1="110" x2="1125.7" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1125.7" y1="528" x2="1125.7" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1125.7" y="559" text-anchor="middle" fill="#38bdf8" font-size="8.0" font-weight="700">v6.10.0</text>
+  <text x="1125.7" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 6</text>
+  <line x1="1158.1" y1="110" x2="1158.1" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1158.1" y1="528" x2="1158.1" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1158.1" y="546" text-anchor="middle" fill="#f472b6" font-size="8.0" font-weight="700">v6.11.0</text>
+  <text x="1158.1" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">D15</text>
+  <line x1="1190.5" y1="110" x2="1190.5" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1190.5" y1="528" x2="1190.5" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1190.5" y="559" text-anchor="middle" fill="#2dd4bf" font-size="8.0" font-weight="700">v6.12.0</text>
+  <text x="1190.5" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">D16</text>
+  <line x1="1222.9" y1="110" x2="1222.9" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1222.9" y1="528" x2="1222.9" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1222.9" y="546" text-anchor="middle" fill="#38bdf8" font-size="8.0" font-weight="700">v6.13.0</text>
+  <text x="1222.9" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">D16</text>
+  <line x1="1255.2" y1="110" x2="1255.2" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1255.2" y1="528" x2="1255.2" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1255.2" y="559" text-anchor="middle" fill="#34d399" font-size="8.0" font-weight="700">v6.14.0</text>
+  <text x="1255.2" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">D16</text>
+  <line x1="1287.6" y1="110" x2="1287.6" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1287.6" y1="528" x2="1287.6" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1287.6" y="546" text-anchor="middle" fill="#38bdf8" font-size="8.0" font-weight="700">v6.15.0</text>
+  <text x="1287.6" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">D20</text>
+  <line x1="1320.0" y1="110" x2="1320.0" y2="528" stroke="#1c2128" stroke-width="1" />
+  <line x1="1320.0" y1="528" x2="1320.0" y2="533" stroke="#484f58" stroke-width="1" />
+  <text x="1320.0" y="559" text-anchor="middle" fill="#38bdf8" font-size="8.0" font-weight="700">v6.16.0</text>
+  <text x="1320.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.0">Dec 21</text>
+  <line x1="300.1" y1="112" x2="300.1" y2="528" stroke="#484f58" stroke-width="1.2" stroke-dasharray="5,5" />
+  <line x1="462.0" y1="112" x2="462.0" y2="528" stroke="#484f58" stroke-width="1.2" stroke-dasharray="5,5" />
+  <line x1="980.0" y1="112" x2="980.0" y2="528" stroke="#484f58" stroke-width="1.2" stroke-dasharray="5,5" />
+  <line x1="1141.9" y1="112" x2="1141.9" y2="528" stroke="#f472b6" stroke-width="1.2" stroke-dasharray="5,5" />
+  <line x1="1271.4" y1="112" x2="1271.4" y2="528" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5,5" />
+  <text x="294.1" y="128" text-anchor="end" fill="#6e7681" font-size="9.5">← Legacy 64K</text>
+  <text x="306.1" y="128" text-anchor="start" fill="#8b949e" font-size="9.5">Standardized 64K / 16K →</text>
+  <text x="456.0" y="148" text-anchor="end" fill="#8b949e" font-size="9.4">← effort=60</text>
+  <text x="468.0" y="148" text-anchor="start" fill="#c4b5fd" font-size="9.4" font-weight="600">effort=75 →</text>
+  <text x="986.0" y="128" text-anchor="start" fill="#fb923c" font-size="9.2" font-weight="700">1017 mxfp4mix →</text>
+  <text x="1145.9" y="128" text-anchor="start" fill="#f472b6" font-size="8.8" font-weight="700">1214★ →</text>
+  <text x="1275.4" y="128" text-anchor="start" fill="#fbbf24" font-size="8.2" font-weight="700">D18 OS powersave →</text>
+  <path d="M 316.3,528 L 316.3,446.5 L 348.6,441.6 L 381.0,440.1 L 413.4,351.7 L 445.8,350.7 L 478.2,345.8 L 510.5,346.2 L 542.9,352.2 L 575.3,351.6 L 607.7,347.1 L 640.1,343.3 L 704.8,347.3 L 737.2,298.3 L 769.6,226.7 L 801.9,226.4 L 834.3,223.6 L 866.7,221.9 L 899.1,185.9 L 931.5,200.2 L 963.8,181.1 L 996.2,181.5 L 1028.6,182.0 L 1061.0,157.5 L 1093.4,158.4 L 1125.7,158.3 L 1255.2,159.6 L 1255.2,528 Z" fill="url(#tealArea)" />
+  <line x1="640.1" y1="343.3" x2="704.8" y2="347.3" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <line x1="1125.7" y1="158.3" x2="1255.2" y2="159.6" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <polyline fill="none" stroke="#2dd4bf" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,3" points="316.3,446.5 348.6,441.6 381.0,440.1 413.4,351.7 445.8,350.7 478.2,345.8 510.5,346.2 542.9,352.2 575.3,351.6 607.7,347.1 640.1,343.3" />
+  <polyline fill="none" stroke="#2dd4bf" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="6,3" points="704.8,347.3 737.2,298.3 769.6,226.7 801.9,226.4 834.3,223.6 866.7,221.9 899.1,185.9 931.5,200.2 963.8,181.1 996.2,181.5 1028.6,182.0 1061.0,157.5 1093.4,158.4 1125.7,158.3" />
+  <line x1="640.1" y1="429.4" x2="704.8" y2="431.1" stroke="#a78bfa" stroke-width="2.3" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="122.0,446.4 154.4,447.8 186.8,446.0 219.1,445.9 251.5,445.4 283.9,460.6 316.3,442.3 348.6,437.8 381.0,436.3 413.4,432.2 445.8,432.5 478.2,429.1 510.5,429.3 542.9,432.4 575.3,432.0 607.7,430.1 640.1,429.4" />
+  <polyline fill="none" stroke="#a78bfa" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="704.8,431.1 737.2,413.9 769.6,388.6 801.9,387.0 834.3,380.9 866.7,379.7 899.1,363.5 931.5,370.1 963.8,361.3 996.2,361.9 1028.6,370.0 1061.0,347.5 1093.4,348.5 1125.7,347.4 1158.1,354.0 1190.5,349.8 1222.9,354.2 1255.2,348.1 1287.6,344.1 1320.0,345.0" />
+  <polyline fill="none" stroke="#f472b6" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" points="316.3,452.7 348.6,446.3 381.0,445.7 413.4,439.6 445.8,439.1 478.2,436.5 510.5,436.2 542.9,439.7 575.3,439.5 607.7,437.0 640.1,436.3 672.4,438.6 704.8,437.4 737.2,417.6 769.6,393.9 801.9,391.3 834.3,392.4 866.7,388.5 899.1,375.3 931.5,382.1 963.8,373.0 996.2,372.8 1028.6,372.4 1061.0,362.9 1093.4,365.1 1125.7,364.3 1158.1,370.5 1190.5,404.9 1222.9,371.9 1255.2,364.2 1287.6,362.0 1320.0,359.1" />
+  <line x1="1125.7" y1="181.4" x2="1255.2" y2="185.1" stroke="#f97316" stroke-width="1.8" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <polyline fill="none" stroke="#f97316" stroke-width="2.2" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="996.2,200.7 1028.6,197.2 1061.0,179.5 1093.4,180.4 1125.7,181.4" />
+  <line x1="1158.1" y1="363.5" x2="1255.2" y2="360.0" stroke="#fb923c" stroke-width="1.7" stroke-dasharray="4,4" stroke-opacity="0.65" stroke-linecap="round" />
+  <polyline fill="none" stroke="#fb923c" stroke-width="2.1" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="2,2" points="996.2,371.5 1028.6,369.1 1061.0,357.9 1093.4,358.1 1125.7,358.5 1158.1,363.5" />
+  <line x1="1255.2" y1="159.6" x2="1287.6" y2="147.3" stroke="#2dd4bf" stroke-width="1.6" stroke-dasharray="3,4" stroke-opacity="0.65" />
+  <line x1="1287.6" y1="147.3" x2="1320.0" y2="148.2" stroke="#34d399" stroke-width="2.0" stroke-dasharray="4,3" />
   <circle cx="122.0" cy="446.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="155.6" cy="447.8" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="189.2" cy="446.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="222.8" cy="445.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="256.4" cy="445.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="290.1" cy="460.6" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="323.7" cy="446.5" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="323.7" cy="442.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="323.7" cy="452.7" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="357.3" cy="441.6" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="357.3" cy="437.8" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="357.3" cy="446.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="390.9" cy="440.1" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="390.9" cy="436.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="390.9" cy="445.7" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="424.5" cy="351.7" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="424.5" cy="432.2" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="424.5" cy="439.6" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="458.1" cy="350.7" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="458.1" cy="432.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="458.1" cy="439.1" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="491.7" cy="345.8" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="491.7" cy="429.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="491.7" cy="436.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="525.3" cy="346.2" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="525.3" cy="429.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="525.3" cy="436.2" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="558.9" cy="352.2" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="558.9" cy="432.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="558.9" cy="439.7" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="592.6" cy="351.6" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="592.6" cy="432.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="592.6" cy="439.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="626.2" cy="347.1" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="626.2" cy="430.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="626.2" cy="437.0" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="659.8" cy="343.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="659.8" cy="429.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="659.8" cy="436.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="693.4" cy="438.6" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="727.0" cy="347.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="727.0" cy="431.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="727.0" cy="437.4" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="760.6" cy="298.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="760.6" cy="413.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="760.6" cy="417.6" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="794.2" cy="226.7" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="794.2" cy="388.6" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="794.2" cy="393.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="827.8" cy="226.4" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="827.8" cy="387.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="827.8" cy="391.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="861.4" cy="223.6" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="861.4" cy="380.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="861.4" cy="392.4" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="895.1" cy="221.9" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="895.1" cy="379.7" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="895.1" cy="388.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="928.7" cy="185.9" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="928.7" cy="363.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="928.7" cy="375.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="962.3" cy="200.2" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="962.3" cy="370.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="962.3" cy="382.1" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="995.9" cy="181.1" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="995.9" cy="361.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="995.9" cy="373.0" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1029.5" cy="181.5" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1029.5" cy="361.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1029.5" cy="372.8" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1029.5,196.8 1033.4,200.7 1029.5,204.6 1025.6,200.7" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1029.5,367.7 1033.3,371.5 1029.5,375.3 1025.7,371.5" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1063.1" cy="182.0" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1063.1" cy="370.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1063.1" cy="372.4" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1063.1,193.3 1067.0,197.2 1063.1,201.1 1059.2,197.2" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1063.1,365.3 1066.9,369.1 1063.1,372.9 1059.3,369.1" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1096.7" cy="157.5" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1096.7" cy="347.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1096.7" cy="362.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1096.7,175.6 1100.6,179.5 1096.7,183.4 1092.8,179.5" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1096.7,354.1 1100.5,357.9 1096.7,361.7 1092.9,357.9" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1130.3" cy="158.4" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1130.3" cy="348.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1130.3" cy="365.1" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1130.3,176.5 1134.2,180.4 1130.3,184.3 1126.4,180.4" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1130.3,354.3 1134.1,358.1 1130.3,361.9 1126.5,358.1" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1163.9" cy="158.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1163.9" cy="347.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1163.9" cy="364.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1163.9,177.5 1167.8,181.4 1163.9,185.3 1160.0,181.4" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1163.9,354.7 1167.7,358.5 1163.9,362.3 1160.1,358.5" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1197.6" cy="354.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1197.6" cy="370.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1197.6,359.7 1201.4,363.5 1197.6,367.3 1193.8,363.5" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1231.2" cy="349.8" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1231.2" cy="404.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1264.8" cy="354.2" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1264.8" cy="371.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1298.4" cy="159.6" r="4.8" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1298.4" cy="348.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1298.4" cy="364.2" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1298.4,180.5 1303.0,185.1 1298.4,189.7 1293.8,185.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
-  <polygon points="1298.4,355.6 1302.8,360.0 1298.4,364.4 1294.0,360.0" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
-  <circle cx="1332.0" cy="344.1" r="5.0" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
-  <circle cx="1332.0" cy="362.0" r="4.6" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
-  <polygon points="1332.0,334.6 1333.6,339.0 1338.3,339.2 1334.7,342.1 1335.9,346.6 1332.0,344.0 1328.1,346.6 1329.3,342.1 1325.7,339.2 1330.4,339.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
-  <polygon points="1332.0,341.5 1336.2,345.7 1332.0,349.9 1327.8,345.7" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
-  <text x="122.0" y="436.9" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1200</text>
-  <text x="155.6" y="462.8" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1180</text>
-  <text x="189.2" y="436.5" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1206</text>
-  <text x="222.8" y="436.4" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1208</text>
-  <text x="256.4" y="435.9" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1215</text>
-  <text x="290.1" y="475.6" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">991</text>
-  <text x="323.7" y="432.8" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1260</text>
-  <text x="323.7" y="467.2" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1108</text>
-  <text x="357.3" y="428.3" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1326</text>
-  <text x="385.9" y="426.8" text-anchor="end" fill="#c4b5fd" font-size="8.0" font-weight="600">1349</text>
-  <text x="390.9" y="460.2" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1211</text>
-  <text x="424.5" y="341.7" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,593</text>
-  <text x="424.5" y="422.7" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1409</text>
-  <text x="458.1" y="365.7" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,608</text>
-  <text x="458.1" y="423.0" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1405</text>
-  <text x="458.1" y="453.6" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1307</text>
-  <text x="491.7" y="335.8" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,679</text>
-  <text x="491.7" y="419.6" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1455</text>
-  <text x="525.3" y="336.2" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,673</text>
-  <text x="525.3" y="419.8" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1452</text>
-  <text x="525.3" y="450.7" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1350</text>
-  <text x="558.9" y="367.2" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,586</text>
-  <text x="558.9" y="422.9" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1406</text>
-  <text x="592.6" y="366.6" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,594</text>
-  <text x="592.6" y="422.5" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1412</text>
-  <text x="592.6" y="454.0" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1302</text>
-  <text x="626.2" y="362.1" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,660</text>
-  <text x="626.2" y="420.6" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1440</text>
-  <text x="659.8" y="333.3" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,716</text>
-  <text x="659.8" y="419.9" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1450</text>
-  <text x="659.8" y="450.8" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1349</text>
-  <text x="727.0" y="337.3" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">2,657</text>
-  <text x="727.0" y="421.6" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1425</text>
-  <text x="727.0" y="451.9" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1332</text>
-  <text x="753.6" y="288.3" text-anchor="end" fill="#5eead4" font-size="8.0" font-weight="700">3,378</text>
-  <text x="760.6" y="404.4" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">1678</text>
-  <text x="760.6" y="432.1" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1623</text>
-  <text x="794.2" y="216.7" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">4,431</text>
-  <text x="794.2" y="379.1" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2050</text>
-  <text x="794.2" y="408.4" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1972</text>
-  <text x="827.8" y="216.4" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">4,435</text>
-  <text x="827.8" y="377.5" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2073</text>
-  <text x="827.8" y="405.8" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2011</text>
-  <text x="861.4" y="213.6" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">4,477</text>
-  <text x="861.4" y="371.4" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2163</text>
-  <text x="861.4" y="406.9" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1994</text>
-  <text x="895.1" y="211.9" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">4,502</text>
-  <text x="895.1" y="370.2" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2181</text>
-  <text x="895.1" y="403.0" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2052</text>
-  <text x="928.7" y="175.9" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">5,031</text>
-  <text x="928.7" y="354.0" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2419</text>
-  <text x="928.7" y="389.8" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2245</text>
-  <text x="962.3" y="215.2" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">4,820</text>
-  <text x="962.3" y="360.6" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2322</text>
-  <text x="962.3" y="396.6" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2145</text>
-  <text x="995.9" y="171.1" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">5,101</text>
-  <text x="995.9" y="351.8" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2452</text>
-  <text x="995.9" y="387.5" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2279</text>
-  <text x="1029.5" y="171.0" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">5,096</text>
-  <text x="1029.5" y="216.2" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">4,813◇</text>
-  <text x="1029.5" y="352.4" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2442</text>
-  <text x="1029.5" y="387.3" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2282</text>
-  <text x="1063.1" y="171.5" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">5,088</text>
-  <text x="1063.1" y="212.7" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">4,864◇</text>
-  <text x="1063.1" y="360.5" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2324</text>
-  <text x="1063.1" y="386.9" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2288</text>
-  <text x="1096.7" y="147.0" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">5,449</text>
-  <text x="1096.7" y="195.0" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">5,124◇</text>
-  <text x="1096.7" y="338.0" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2655</text>
-  <text x="1096.7" y="377.4" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2428</text>
-  <text x="1130.3" y="147.9" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">5,436</text>
-  <text x="1130.3" y="195.9" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">5,112◇</text>
-  <text x="1130.3" y="339.0" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2639</text>
-  <text x="1130.3" y="379.6" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2395</text>
-  <text x="1163.9" y="147.8" text-anchor="middle" fill="#5eead4" font-size="8.0" font-weight="700">5,437</text>
-  <text x="1163.9" y="203.4" text-anchor="middle" fill="#fb923c" font-size="8.0" font-weight="700">5,097◇</text>
-  <text x="1163.9" y="337.9" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2656</text>
-  <text x="1163.9" y="378.8" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2407</text>
-  <text x="1197.6" y="344.5" text-anchor="middle" fill="#c4b5fd" font-size="8.0" font-weight="600">2559</text>
-  <text x="1197.6" y="385.0" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2316</text>
-  <text x="1227.2" y="340.3" text-anchor="end" fill="#c4b5fd" font-size="8.0" font-weight="600">2621</text>
-  <text x="1231.2" y="419.4" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">1811</text>
-  <text x="1262.8" y="344.7" text-anchor="end" fill="#c4b5fd" font-size="8.0" font-weight="600">2556</text>
-  <text x="1264.8" y="387.4" text-anchor="middle" fill="#f9a8d4" font-size="8.0" font-weight="600">2295</text>
-  <text x="1312.4" y="149.1" text-anchor="end" fill="#5eead4" font-size="8.0" font-weight="700">5,418</text>
-  <text x="1312.4" y="200.1" text-anchor="end" fill="#fb923c" font-size="8.0" font-weight="700">5,042◇</text>
-  <text x="1294.4" y="338.6" text-anchor="end" fill="#c4b5fd" font-size="8.0" font-weight="600">2645</text>
-  <text x="1294.4" y="379.7" text-anchor="end" fill="#f9a8d4" font-size="8.0" font-weight="600">2409</text>
-  <text x="1290.4" y="358.0" text-anchor="end" fill="#fdba74" font-size="7.8" font-weight="700">2471◇</text>
-  <text x="1340.0" y="339.2" text-anchor="start" fill="#fde047" font-size="8.2" font-weight="700">2,747★ (bf)</text>
-  <text x="1340.0" y="354.1" text-anchor="start" fill="#c4b5fd" font-size="8.0" font-weight="700">2,705 (q2)</text>
-  <text x="1340.0" y="368.0" text-anchor="start" fill="#f9a8d4" font-size="8.0" font-weight="600">2442</text>
+  <circle cx="154.4" cy="447.8" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="186.8" cy="446.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="219.1" cy="445.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="251.5" cy="445.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="283.9" cy="460.6" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="316.3" cy="446.5" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="316.3" cy="442.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="316.3" cy="452.7" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="348.6" cy="441.6" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="348.6" cy="437.8" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="348.6" cy="446.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="381.0" cy="440.1" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="381.0" cy="436.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="381.0" cy="445.7" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="413.4" cy="351.7" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="413.4" cy="432.2" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="413.4" cy="439.6" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="445.8" cy="350.7" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="445.8" cy="432.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="445.8" cy="439.1" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="478.2" cy="345.8" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="478.2" cy="429.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="478.2" cy="436.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="510.5" cy="346.2" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="510.5" cy="429.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="510.5" cy="436.2" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="542.9" cy="352.2" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="542.9" cy="432.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="542.9" cy="439.7" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="575.3" cy="351.6" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="575.3" cy="432.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="575.3" cy="439.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="607.7" cy="347.1" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="607.7" cy="430.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="607.7" cy="437.0" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="640.1" cy="343.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="640.1" cy="429.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="640.1" cy="436.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="672.4" cy="438.6" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="704.8" cy="347.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="704.8" cy="431.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="704.8" cy="437.4" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="737.2" cy="298.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="737.2" cy="413.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="737.2" cy="417.6" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="769.6" cy="226.7" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="769.6" cy="388.6" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="769.6" cy="393.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="801.9" cy="226.4" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="801.9" cy="387.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="801.9" cy="391.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="834.3" cy="223.6" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="834.3" cy="380.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="834.3" cy="392.4" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="866.7" cy="221.9" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="866.7" cy="379.7" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="866.7" cy="388.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="899.1" cy="185.9" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="899.1" cy="363.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="899.1" cy="375.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="931.5" cy="200.2" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="931.5" cy="370.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="931.5" cy="382.1" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="963.8" cy="181.1" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="963.8" cy="361.3" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="963.8" cy="373.0" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="996.2" cy="181.5" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="996.2" cy="361.9" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="996.2" cy="372.8" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="996.2,196.8 1000.1,200.7 996.2,204.6 992.3,200.7" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="996.2,367.7 1000.0,371.5 996.2,375.3 992.4,371.5" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1028.6" cy="182.0" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1028.6" cy="370.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1028.6" cy="372.4" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1028.6,193.3 1032.5,197.2 1028.6,201.1 1024.7,197.2" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1028.6,365.3 1032.4,369.1 1028.6,372.9 1024.8,369.1" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1061.0" cy="157.5" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1061.0" cy="347.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1061.0" cy="362.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1061.0,175.6 1064.9,179.5 1061.0,183.4 1057.1,179.5" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1061.0,354.1 1064.8,357.9 1061.0,361.7 1057.2,357.9" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1093.4" cy="158.4" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1093.4" cy="348.5" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1093.4" cy="365.1" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1093.4,176.5 1097.3,180.4 1093.4,184.3 1089.5,180.4" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1093.4,354.3 1097.2,358.1 1093.4,361.9 1089.6,358.1" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1125.7" cy="158.3" r="3.7" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1125.7" cy="347.4" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1125.7" cy="364.3" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1125.7,177.5 1129.6,181.4 1125.7,185.3 1121.8,181.4" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1125.7,354.7 1129.5,358.5 1125.7,362.3 1121.9,358.5" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1158.1" cy="354.0" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1158.1" cy="370.5" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1158.1,359.7 1161.9,363.5 1158.1,367.3 1154.3,363.5" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1190.5" cy="349.8" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1190.5" cy="404.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1222.9" cy="354.2" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1222.9" cy="371.9" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1255.2" cy="159.6" r="4.8" fill="#2dd4bf" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1255.2" cy="348.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1255.2" cy="364.2" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1255.2,180.5 1259.8,185.1 1255.2,189.7 1250.6,185.1" fill="#f97316" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
+  <polygon points="1255.2,355.6 1259.6,360.0 1255.2,364.4 1250.8,360.0" fill="#fb923c" stroke="#0d1117" stroke-width="1.5" filter="url(#glow)" />
+  <circle cx="1287.6" cy="344.1" r="3.7" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1287.6" cy="362.0" r="3.3" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1320.0" cy="345.0" r="5.0" fill="#a78bfa" stroke="#0d1117" stroke-width="1.5" />
+  <circle cx="1320.0" cy="359.1" r="4.6" fill="#f472b6" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1287.6,335.0 1289.1,339.1 1293.5,339.3 1290.1,342.0 1291.3,346.2 1287.6,343.8 1284.0,346.2 1285.1,342.0 1281.7,339.3 1286.1,339.1" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <circle cx="1287.6" cy="147.3" r="4.0" fill="#0d1117" stroke="#2dd4bf" stroke-width="1.9" />
+  <polygon points="1320.0,141.8 1321.6,146.0 1326.1,146.2 1322.6,149.0 1323.8,153.4 1320.0,150.9 1316.2,153.4 1317.4,149.0 1313.9,146.2 1318.4,146.0" fill="#34d399" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
+  <circle cx="1320.0" cy="151.4" r="4.0" fill="#0d1117" stroke="#2dd4bf" stroke-width="1.8" />
+  <polygon points="1320.0,149.8 1324.2,154.0 1320.0,158.2 1315.8,154.0" fill="#f97316" stroke="#0d1117" stroke-width="1.5" />
+  <polygon points="1320.0,336.7 1321.6,341.0 1326.1,341.2 1322.6,344.0 1323.8,348.3 1320.0,345.8 1316.2,348.3 1317.4,344.0 1313.9,341.2 1318.4,341.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" filter="url(#glow)" />
+  <text x="122.0" y="436.9" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1200</text>
+  <text x="154.4" y="462.8" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1180</text>
+  <text x="186.8" y="436.5" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1206</text>
+  <text x="219.1" y="436.4" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1208</text>
+  <text x="251.5" y="435.9" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1215</text>
+  <text x="283.9" y="475.6" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">991</text>
+  <text x="316.3" y="432.8" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1260</text>
+  <text x="316.3" y="467.2" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1108</text>
+  <text x="348.6" y="428.3" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1326</text>
+  <text x="376.0" y="426.8" text-anchor="end" fill="#c4b5fd" font-size="7.8" font-weight="600">1349</text>
+  <text x="381.0" y="460.2" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1211</text>
+  <text x="413.4" y="341.7" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,593</text>
+  <text x="413.4" y="422.7" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1409</text>
+  <text x="445.8" y="365.7" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,608</text>
+  <text x="445.8" y="423.0" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1405</text>
+  <text x="445.8" y="453.6" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1307</text>
+  <text x="478.2" y="335.8" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,679</text>
+  <text x="478.2" y="419.6" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1455</text>
+  <text x="510.5" y="336.2" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,673</text>
+  <text x="510.5" y="419.8" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1452</text>
+  <text x="510.5" y="450.7" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1350</text>
+  <text x="542.9" y="367.2" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,586</text>
+  <text x="542.9" y="422.9" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1406</text>
+  <text x="575.3" y="366.6" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,594</text>
+  <text x="575.3" y="422.5" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1412</text>
+  <text x="575.3" y="454.0" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1302</text>
+  <text x="607.7" y="362.1" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,660</text>
+  <text x="607.7" y="420.6" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1440</text>
+  <text x="640.1" y="333.3" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,716</text>
+  <text x="640.1" y="419.9" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1450</text>
+  <text x="640.1" y="450.8" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1349</text>
+  <text x="704.8" y="337.3" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">2,657</text>
+  <text x="704.8" y="421.6" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1425</text>
+  <text x="704.8" y="451.9" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1332</text>
+  <text x="730.2" y="288.3" text-anchor="end" fill="#5eead4" font-size="7.8" font-weight="700">3,378</text>
+  <text x="737.2" y="404.4" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">1678</text>
+  <text x="737.2" y="432.1" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1623</text>
+  <text x="769.6" y="216.7" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">4,431</text>
+  <text x="769.6" y="379.1" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2050</text>
+  <text x="769.6" y="408.4" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1972</text>
+  <text x="801.9" y="216.4" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">4,435</text>
+  <text x="801.9" y="377.5" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2073</text>
+  <text x="801.9" y="405.8" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2011</text>
+  <text x="834.3" y="213.6" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">4,477</text>
+  <text x="834.3" y="371.4" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2163</text>
+  <text x="834.3" y="406.9" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1994</text>
+  <text x="866.7" y="211.9" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">4,502</text>
+  <text x="866.7" y="370.2" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2181</text>
+  <text x="866.7" y="403.0" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2052</text>
+  <text x="899.1" y="175.9" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">5,031</text>
+  <text x="899.1" y="354.0" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2419</text>
+  <text x="899.1" y="389.8" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2245</text>
+  <text x="931.5" y="215.2" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">4,820</text>
+  <text x="931.5" y="360.6" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2322</text>
+  <text x="931.5" y="396.6" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2145</text>
+  <text x="963.8" y="171.1" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">5,101</text>
+  <text x="963.8" y="351.8" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2452</text>
+  <text x="963.8" y="387.5" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2279</text>
+  <text x="996.2" y="171.0" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">5,096</text>
+  <text x="996.2" y="216.2" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">4,813◇</text>
+  <text x="996.2" y="352.4" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2442</text>
+  <text x="996.2" y="387.3" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2282</text>
+  <text x="1028.6" y="171.5" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">5,088</text>
+  <text x="1028.6" y="212.7" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">4,864◇</text>
+  <text x="1028.6" y="360.5" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2324</text>
+  <text x="1028.6" y="386.9" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2288</text>
+  <text x="1061.0" y="147.0" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">5,449</text>
+  <text x="1061.0" y="195.0" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">5,124◇</text>
+  <text x="1061.0" y="338.0" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2655</text>
+  <text x="1061.0" y="377.4" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2428</text>
+  <text x="1093.4" y="147.9" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">5,436</text>
+  <text x="1093.4" y="195.9" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">5,112◇</text>
+  <text x="1093.4" y="339.0" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2639</text>
+  <text x="1093.4" y="379.6" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2395</text>
+  <text x="1125.7" y="147.8" text-anchor="middle" fill="#5eead4" font-size="7.8" font-weight="700">5,437</text>
+  <text x="1125.7" y="203.4" text-anchor="middle" fill="#fb923c" font-size="7.8" font-weight="700">5,097◇</text>
+  <text x="1125.7" y="337.9" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2656</text>
+  <text x="1125.7" y="378.8" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2407</text>
+  <text x="1158.1" y="344.5" text-anchor="middle" fill="#c4b5fd" font-size="7.8" font-weight="600">2559</text>
+  <text x="1158.1" y="385.0" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2316</text>
+  <text x="1186.5" y="340.3" text-anchor="end" fill="#c4b5fd" font-size="7.8" font-weight="600">2621</text>
+  <text x="1190.5" y="419.4" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">1811</text>
+  <text x="1220.9" y="344.7" text-anchor="end" fill="#c4b5fd" font-size="7.8" font-weight="600">2556</text>
+  <text x="1222.9" y="387.4" text-anchor="middle" fill="#f9a8d4" font-size="7.8" font-weight="600">2295</text>
+  <text x="1267.2" y="149.1" text-anchor="end" fill="#5eead4" font-size="7.8" font-weight="700">5,418</text>
+  <text x="1267.2" y="200.1" text-anchor="end" fill="#fb923c" font-size="7.8" font-weight="700">5,042◇</text>
+  <text x="1251.2" y="338.6" text-anchor="end" fill="#c4b5fd" font-size="7.8" font-weight="600">2645</text>
+  <text x="1251.2" y="379.7" text-anchor="end" fill="#f9a8d4" font-size="7.8" font-weight="600">2409</text>
+  <text x="1247.2" y="358.0" text-anchor="end" fill="#fdba74" font-size="7.6" font-weight="700">2471◇</text>
+  <text x="1287.6" y="330.2" text-anchor="middle" fill="#fde047" font-size="7.6" font-weight="700">2,747★</text>
+  <text x="1287.6" y="377.0" text-anchor="middle" fill="#f9a8d4" font-size="7.6" font-weight="600">2,442</text>
+  <text x="1328.0" y="339.1" text-anchor="start" fill="#fde047" font-size="8.0" font-weight="700">2,719★ (bf)</text>
+  <text x="1328.0" y="353.0" text-anchor="start" fill="#c4b5fd" font-size="7.8" font-weight="700">2,692 (q2)</text>
+  <text x="1328.0" y="365.1" text-anchor="start" fill="#f9a8d4" font-size="7.8" font-weight="700">2,483 (16k)</text>
+  <text x="1287.6" y="162.3" text-anchor="middle" fill="#5eead4" font-size="7.6" font-weight="700">5,599</text>
+  <text x="1328.0" y="147.2" text-anchor="start" fill="#6ee7b7" font-size="7.8" font-weight="700">5,585 (bf C0)</text>
+  <text x="1328.0" y="161.4" text-anchor="start" fill="#5eead4" font-size="7.6" font-weight="700">5,539 / 5,499◇</text>
   <rect x="274" y="182" width="484" height="58" rx="6" fill="#0d1117" fill-opacity="0.90" stroke="#30363d" />
   <text x="288" y="200" fill="#5eead4" font-size="10.0" font-weight="700">Milestone Architecture Jumps</text>
   <text x="288" y="216" fill="#c9d1d9" font-size="9.0">v5.4.0: 64-blk stride ckpt (+101% pp2) · v5.13.0: c8192 (+31% pp2)</text>
   <text x="288" y="231" fill="#c9d1d9" font-size="9.0">v6.3.0: D.b_y PCIe prefill staging (5,031) · v6.8.0: Wide Slot-Major MoE (5,449)</text>
-  <rect x="976" y="220" width="422" height="72" rx="6" fill="#0d1117" fill-opacity="0.93" stroke="#38bdf8" stroke-opacity="0.80" />
-  <text x="988" y="238" fill="#38bdf8" font-size="9.5" font-weight="700">v6.15.0 Cold pp1 Record &amp; Radiance v2.11.0 Head-to-Head</text>
-  <text x="988" y="253" fill="#fde047" font-size="8.4">Blackfrost bf-q2: 2,746.6 pp1 (1214 record) · CG8: 2,722.5 · q2: 2,705.1</text>
-  <text x="988" y="268" fill="#e6edf3" font-size="8.4">vs Radiance v2.11.0 (bakon3 .rad): 2.26× cold l64k pp1 (2,746.6 vs 1,212.3)</text>
-  <text x="988" y="283" fill="#5eead4" font-size="8.4">Warm l64k pp2: 528.8k CKPT=1 (38× vs 13.8k) · mix 494.0k · CKPT=0 459.3k</text>
-  <text x="30" y="608" fill="#6e7681" font-size="8.8">1017 models deleted prior to v6.15.0 (stride-64 pp2 ends v6.14.0 at 5,418). v6.15.0 1214-v2 mix pp1: 2,681.3 (CKPT=1) / 2,670.6 (CKPT=0). Warm CKPT=1 pp2 in Chart 4.</text>
-  <text x="1412" y="608" text-anchor="end" fill="#6e7681" font-size="9.6">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
+  <rect x="980" y="220" width="418" height="84" rx="6" fill="#0d1117" fill-opacity="0.93" stroke="#38bdf8" stroke-opacity="0.80" />
+  <text x="992" y="238" fill="#38bdf8" font-size="9.2" font-weight="700">v6.16.0 Harness Fixes &amp; Radiance v2.11.0 Head-to-Head</text>
+  <text x="992" y="253" fill="#fde047" font-size="8.0">• AFF_PCACHE_THINK_CKPT typo fixed → true C0 pp2: 5,585 bf / 5,539 q2</text>
+  <text x="992" y="268" fill="#e6edf3" font-size="8.0">• NUMA-1 warm wait fixed → l4k pp1 1,219–1,238 (was 196–457 mid-warm)</text>
+  <text x="992" y="282" fill="#5eead4" font-size="8.0">• vs Radiance v2.11.0: 2.24× cold l64k pp1 (2,718.5 vs 1,212.3)</text>
+  <text x="992" y="296" fill="#7dd3fc" font-size="8.0">• Warm l64k pp2 (C1): 550.3k q2 (39.9× vs 13.8k) · 465.2k 1214 mix</text>
+  <text x="30" y="608" fill="#6e7681" font-size="8.4">v6.15.0 &quot;CKPT=0&quot; had AFF_PCACHE_THINK_CKPT typo (corrected in paired ctrl_v615: 5,561 q2 / 5,599 bf). v6.16.0 1214 mix pp1: 2,675.8 (C1) / 2,670.9 (C0). Warm CKPT=1 pp2 in Chart 4.</text>
+  <text x="1412" y="608" text-anchor="end" fill="#6e7681" font-size="9.4">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

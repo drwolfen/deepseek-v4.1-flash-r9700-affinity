@@ -7,7 +7,8 @@
 //! - Parallel `posix_fadvise(DONTNEED)` across loaded experts to release duplicate page cache.
 
 use aff_core::{
-    detect_gpu_numa_node, mbind_preferred_node, numa::parse_cpulist, pin_thread_numa0, K_POOL_ALIGN,
+    detect_gpu_numa_node, mbind_preferred_node, numa::parse_cpulist, pin_thread_numa0,
+    pin_thread_numa1, K_POOL_ALIGN,
 };
 use aff_format::AffReader;
 use rayon::prelude::*;
@@ -493,6 +494,10 @@ impl HostExpertPool {
         }
         self.base = aligned_addr as *mut u8;
 
+        #[cfg(not(target_os = "linux"))]
+        let pretouch_numa_node = 0i32;
+        #[cfg(target_os = "linux")]
+        let pretouch_numa_node: i32;
         #[cfg(target_os = "linux")]
         {
             static NUMA_LOGGED: AtomicBool = AtomicBool::new(false);
@@ -502,6 +507,7 @@ impl HostExpertPool {
                 }
                 _ => (detect_gpu_numa_node(), "sysfs"),
             };
+            pretouch_numa_node = numa_node;
             if (0..63).contains(&numa_node) {
                 let res = unsafe {
                     mbind_preferred_node(self.base as *mut c_void, self.alloc_bytes as usize, numa_node)
@@ -605,7 +611,11 @@ impl HostExpertPool {
             thread::scope(|scope| {
                 for tid in 0..nt {
                     scope.spawn(move || {
-                        let _ = pin_thread_numa0();
+                        let _ = match pretouch_numa_node {
+                            0 => pin_thread_numa0(),
+                            1 => pin_thread_numa1(),
+                            _ => false,
+                        };
                         let p0 = (n_pages * (tid as u64)) / (nt as u64);
                         let p1 = (n_pages * ((tid + 1) as u64)) / (nt as u64);
                         let lo = p0 * K_TOUCH_STRIDE;
@@ -631,7 +641,7 @@ impl HostExpertPool {
                 }
             });
             aff_ui::log::err(&format!(
-                "host pool: hugepage-first populate of {:.1} GiB on {nt} NUMA0 threads in {:.2} s\n",
+                "host pool: hugepage-first populate of {:.1} GiB on {nt} NUMA{pretouch_numa_node} threads in {:.2} s\n",
                 (self.alloc_bytes as f64) / 1_073_741_824.0,
                 tp0.elapsed().as_secs_f64()
             ));
