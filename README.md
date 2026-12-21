@@ -103,7 +103,7 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 14. [What's New in `v5.3.0`: RDNA 4 (`gfx1201`) HIP Kernel Deep Dive](#whats-new-in-v530-rdna-4-gfx1201-hip-kernel-deep-dive)
 15. [`v5.3.0` 3-Arm Paired Benchmark & ROCm 10.1 vs 10.2 Evaluation](#v530-3-arm-paired-benchmark--rocm-101-vs-102-evaluation)
 16. [Wave 4 Bake-Off: `affinity` vs `StillDeadcode/radiance v2.1.0`](#wave-4-bake-off-affinity-vs-stilldeadcoderadiance-v210)
-17. [Rework and Patches (`v1.0.0` → `v6.10.0`)](#rework-and-patches-v100--v6100)
+17. [Rework and Patches (`v1.0.0` → `v6.16.0`)](#rework-and-patches-v100--v6160)
 18. [Production Safety Invariants & Environment Variable Reference](#production-safety-invariants--environment-variable-reference)
 19. [Build, Test & Deploy Guide](#build-test--deploy-guide)
 20. [Credits](#credits)
@@ -1035,11 +1035,56 @@ Offline evaluation of upstream `StillDeadcode/radiance v2.1.0` (`2a2b756`) on RO
 
 ---
 
-## Rework and Patches (`v1.0.0` → `v6.10.0`)
+## Rework and Patches (`v1.0.0` → `v6.16.0`)
 
 > **Every commit below is traceable.** Click any short SHA or release tag to inspect its full diff on GitHub.
 
 All historical forks (`StillDeadcode/affinity`, `neuromaniacMD/affinity`) and feature branches are unified on `main`.
+
+### v6.16.0 Patches (Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf`, Coalesced WHT6 & `FAST_SUM=0` Parity)
+
+| Patch / Commit | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`400a8db`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/400a8db) | **Post-Phase-2 `ev_moe_done`, HIP-Pinned `RollBuf`, Coalesced WHT6 Scales & Host Polish (`src/gpu/{static_placement,tp_allreduce,attention_gpu}.hip`, `crates/aff-pcache/src/lib.rs`, `crates/aff-engine/src/{model,prefill,spec_decode}.rs`, `crates/aff-placement/src/host_pool.rs`):** Adds `AFF_LOAN_ATTN_POST_P2=1` (records `ev_moe_done` after Phase-2 / `run_phase2_sdma_v2`), `AFF_PCACHE_PINNED_ROLL=1` (reusable unzeroed HIP-pinned `RollBuf` + `WriteTracker::in_flight_fast`), `AFF_TP_WHT6_COAL_SCALES=1` (64-bit peer scale stores), `AFF_TP_WHT6_STAGES1_LDS=1` (single-bank LDS when `stages == 1`), moves `next_eng_*` into `ModelScratch`, and routes hugepage pretouch threads to `pretouch_numa_node` | Eliminates Phase-2 PCIe 3.0 `x_down` SDMA collisions and per-checkpoint pageable alloc/zero tax; keeps `AFF_TP_WHT6_MIN_BYTES=262144`, `AFF_TP_AR_TLS_SYNC=0`, `AFF_SPEC_EMA_CLEAN_COMMIT=0`, `AFF_SPEC_EMA_CROSS_SEED=0`, and `AFF_SUFFIX_COST_PROP=0` opt-in |
+| [`bb24369`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/bb24369) | **Pre-Release `--kl-eval` Parity Fix (`src/gpu/attention_gpu.hip`):** Flips `AFF_KV_COMMIT_FAST_SUM` to opt-in default-OFF so `kv_norm_commit_fp8r_coalesced_kernel` keeps the bit-identical 64-bucket sequential shuffle RMS sum | Fixes `pos=55` 1-ULP FP8R rounding flip (`+0.003544` PPL drift caused by `batch_round(1)` padding `T=1` to `nb > 1`); restores **`99.95%` (`1214-v2 q2` `1.963601`), `100.00%` (`bf-q2` `1.967846`), and `100.00%` (`mxfp4mix` `1.966579`)** top-1 agreement vs `v6.15.0` |
+| [`e133a08`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/e133a08) · [`b521128`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/b521128) | **`v6.16.0` Release Merge & `performance`-Governor Refresh (`docs/`, `CHANGELOG.md`, `README.md`, 4 SVGs):** Documents `v6.15.0` harness/OS root causes (`AFF_PCACHE_THINK_CKPT` typo, missing `engram` warm wait, Dec 18 Ubuntu 26.04.1 / Linux `7.0` `powersave` reset) and refreshes all canonical arms & 4 Chromium-audited SVGs under `96/96` `performance` governor | **`1214-v2 CKPT=1` `66.97` `l64k tg2` (REC) / `63.27` `l16k` / `53.12` `l4k` / `524.9k` `l64k pp2`; `bf-q2 CKPT=0` `63.63` `l4k` / `34.59 s` `suite_c`; `mix CKPT=1` `44.39` `l16k` / `42.57` `l64k` / `27.6k` `p4k pp2` (`+36%`)**; `20/20` CTests (`94.44 s`), `58,263` ELF (`0` spills/`flash2`), `0` `hipError` |
+
+### v6.15.0 Patches (Radiance `CG=8` WHT6 Allreduce, `MXFP4_V2`, `Blackfrost-1214` Default & Radiance `v2.11.0` Comparison)
+
+| Patch / Commit | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`07c0367`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/07c0367) · [`5299b81`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/5299b81) | **Radiance `CG=8` WHT6, `MXFP4_V2`, 4-Bucket EMAs, Sampler Fix & Lock-Free Emit (`src/gpu/{tp_allreduce,expert_kernel,static_placement,batch_kernels,dense_gpu,sampler_gpu}.hip`, `crates/aff-engine/src/spec_decode.rs`, `crates/aff-cli/src/server_mode.rs`, `crates/aff-placement/src/host_pool.rs`, `deploy/`):** Ports `AFF_TP_WHT6_CG8=1` (`384 B`/chunk, `kWaveCache=4`), adds `AFF_MXFP4_PREFILL_V2=1` tail-tile skip, 4-bucket `SpecEmaBuckets` (`AFF_SPEC_FINE_BUCKETS=1`), `AFF_SKIP_DRAFT_MOE_EVT=1`, `AFF_MARKOV_ZERO_FUSED=1`, `sampler_gpu` `!(p > 0.0f)` draw fix, `Rc<RefCell>` + UTF-8 fast-path SSE emit, `host_pool` mlock advisory, and promotes `Blackfrost-1214` (`--experts-from`) as default | Pass-2 `p2_cg8_full`: `70.21` `l16k` / `68.46` `l64k` / `43.55 s` `4p`; `mxfp4mix` `l16k tg2` `35.91 -> 44.30`; **`Blackfrost bf-q2` `22/24 (91.67%)` `high`-thinking** (`0` refusals, `800.76 s`) vs Radiance `v2.11.0` (`20/24 = 83.33%`, `3` refusals, `1,449.76 s`); `148/148` Rust, `20/20` CTests (`95.76 s`), `58,036` ELF (`0` spills), `0` `hipError` |
+| [`003c3b9`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/003c3b9) | **Hugging Face Documentation Update (`README.md`):** Links `Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff` and updates Docker quickstart for `Blackfrost bf-q2` | Simplifies reproducible `model-bf-1214.aff` download & reassembly |
+
+### v6.14.0 Patches (Decode Recovery, `vram_loan` Turbo, Coalesced Opt 2 & Dual-Mode Restoration)
+
+| Patch / Commit | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`273c4c0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/273c4c0) · [`876176a`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/876176a) | **Opt 4a/4b/3 Rollback, Coalesced Opt 2, `vram_loan` Turbo & Scoped ViT Reclaim (`src/gpu/{dense_gpu,indexer_gpu,batch_kernels,static_placement,aff_gpu_capi}.hip`, `crates/aff-engine/src/{model,prefill,spec_decode}.rs`, `crates/aff-vision/src/vit.rs`, `deploy/`):** Rolls back `AFF_SHEXP_FUSE_GU_SWIGLU=0`, `AFF_IDX_TOPK_V3=0` (templated `idx_topk*_tie_kernel<bool V3>` so V2 uses `4 KiB` LDS), `AFF_HC_EXPAND_LDS=0`; rewrites `batch_hc_seed_draft_mapped_kernel` with coalesced `uint4` loads into `s_row0[272]` + zero-alloc `EngramRow0Prestage`; enables `AFF_LOAN_COLD_BURST=1`, `AFF_LOAN_ATTN_WINDOW=1`, `AFF_PERSIST_SPEC_EMA=1`, `1.6/3.0` hysteresis; scopes GPU-0 `b_q` ViT reclaim and guards `advise_willneed` to `<=2` shards | Cuts 11-prompt mean step latency **`-13.8%` (`148.3 -> 127.9 ms/blk`)**, recovers **`61.91` `l64k tg2` / `59.08` `l4k tg2` / `26.03 agg` (`39.34 s`) `suite_c`** on `1214-v2 CKPT=1`, **`52.58` `l64k tg2`** on `1017-q2` (`+12.9%` vs `v6.10.0`), `20/20` CTests (`95.62 s`), `0` `hipError` |
+
+### v6.13.0 Patches (Basalt Optimizations 1–4 Default-ON)
+
+| Patch / Commit | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`cd5822a`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/cd5822a) | **Zero-VRAM `gfx1201` GPU ViT, Mapped DSpark + Row-0 Engram Overlap, Top-K V3 & Fused Shexp (`src/gpu/{vit_gpu,batch_kernels,indexer_gpu,dense_gpu,aff_gpu_capi}.*`, `crates/aff-{gpu,engram,engine,vision,safetensors,cli}`, `CMakeLists.txt`):** Adds `AFF_VIT_GPU=1` borrowing idle GPU-0 `b_q` (`159.25 MiB` max scratch, `0` permanent VRAM), `DraftMappedStagePod` + `prepare_engram_row0` (`AFF_DSPARK_MAPPED_INPUT=1`, `AFF_DSPARK_ENGRAM_OVERLAP=1`, `AFF_UVA_EMBED_MIN_LIVE=64`), 2-pass `idx_topk_v3` (`kTieStride=2049`, `memcmp == 0`), and `AFF_SHEXP_FUSE_GU_SWIGLU=1` / `AFF_HC_EXPAND_LDS=1` (`Opt 3/4` rolled back to opt-in in `v6.14.0`) | Live uncached `560×518` ViT encode **`5.51×` faster (`5,788.5 -> 1,051.0 ms`, `4.195 s` wall)**, `546×546` **`224.1 ms`** (`rel_l2 <= 1.60e-4`), `suite_c` TTFT faster `4/4`, `code_edit tg2` `+9.9%` (`34.32 -> 37.71`), `20/20` CTests (`98.54 s`), `0` `hipError` |
+
+### v6.12.0 Patches (SHA-256 ViT Cache, Vision Prefix Cache, Literal Control Guard & Native `1214-v2`)
+
+| Patch / Commit | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`a991b93`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/a991b93) · [`fb3342b`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/fb3342b) | **ViT SHA-256 LRU Cache, Vision `pcache`, Control-Token Guard & Hysteresis (`crates/aff-{cli,pcache,tokenizer,chat}`, `deploy/`):** Adds `VitEmbedCache` (`AFF_VIT_CACHE_CAP=64`), `build_pcache_ids` image-span tagging (`0x8000_0000`) lifting `pv_count == 0` guards, `AFF_LITERAL_USER_TOKENS=1` (`Tokenizer::encode_literal` + `SegmentKind::{Delim, Literal}`), `--placement-hysteresis 2.2 --placement-min-gain 4.5`, and native GPU-calibrated `1214-v2` (`model-uc-1214.aff`) | Repeat ViT encode `7,185.6 ms -> 0.0 ms`, Turn-2 vision `pcache` **`16.9×` (`1,487/1,499` tok cached)**, literal control-token guard `finish=stop`, churn `97% -> 59–62%`, **`1214-v2` PPL `1.963556` (`-0.90%` vs `v1`)**, `143/143` Rust, `19/19` CTests (`86.95 s`), `0` `hipError` |
+
+### v6.11.1 Patches (Multi-Image Tool Vision, `pos0` Alignment & Remove `--repeat-penalty 1.1`)
+
+| Patch / Commit | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`090cef2`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/090cef2) · [`84b0fbb`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/84b0fbb) | **Tool-Vision Alignment & Repeat-Penalty Removal (`crates/aff-{server,cli,engine}`, `deploy/`, `README.md`):** Extracts single/multi-image `image_url` attachments from `role == "tool"` messages, uses global `pos0` across `&[PrefillVision<'_>]` after prefix-cache restoration (`s.pos > 0`), honors explicit `"repeat_penalty": 1.0`, drops `--repeat-penalty 1.1` from default manifests, and documents engine-to-files compatibility matrix | Fixes multi-image tool vision and cached-turn ViT alignment; eliminates `1.1` numeric/path mutation (`0/10` mutations vs `10/10` before); `138/138` Rust (`48` suites), `0` AVX leaks (`8` binaries), `0` `hipError` |
+
+### v6.11.0 Patches (`DeepSeek-V4.1-Flash-1214` & 34-Shard Index-Aware ViT)
+
+| Patch / Commit | Change | Measured Effect / Purpose |
+|---|---|---|
+| [`190ef1a`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/190ef1a) · [`5d9c09d`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/5d9c09d) · [`c4af78f`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/c4af78f) | **3-Tier `ViT::load()` & Parameterized `1214` Support (`crates/aff-vision/src/vit.rs`, `deploy/run.sh`, `docs/`):** Resolves standalone `vision.safetensors` (`0.7 ms`), `model.safetensors.index.json` filtered strictly to the `266` ViT tensors across `34` shards (`1214`, never touching Engram shards `00047`/`00048`), or legacy `00001`/`00002`; parameterizes `MODEL_PROFILE` in `deploy/run.sh` | Enables native `DeepSeek-V4.1-Flash-1214-UNCENSORED` serving with vision without canonical shard overlays (`40.84` `l64k tg2`, `2,558.7` `l64k pp1`, `71.3 s` boot, `1.9813` PPL); `137/137` Rust, `19/19` CTests (`89.47 s`), `57,419` ELF (`0` spills), `0` `hipError` |
 
 ### v6.10.0 Patches (Dual-PCIe3 SDMA Fast Startup, Decode-Only Fused GU+SwiGLU, MXFP4 PS V2 & `gfx1201` Track C)
 
