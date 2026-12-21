@@ -154,6 +154,9 @@ inline bool sp_lead_gate_nonblock_enabled() {
 inline bool sp_loan_attn_window_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_loan_attn_window, env_default_on("AFF_LOAN_ATTN_WINDOW"));
 }
+inline bool sp_loan_attn_post_p2_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_loan_attn_post_p2, env_default_on("AFF_LOAN_ATTN_POST_P2"));
+}
 inline bool sp_skip_draft_moe_evt_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_skip_draft_moe_evt, env_default_on("AFF_SKIP_DRAFT_MOE_EVT"));
 }
@@ -4305,7 +4308,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     // A2 (`AFF_LOAN_ATTN_WINDOW=1`, opt-in): record MoE completion on D.stream so background
     // vram_loan / mover SDMA execute during the next layer's Attention window. Draft ('S') layers
     // do not trigger async host->VRAM promotions, so skip recording ev_moe_done by default there.
-    if (!capturing && nb_tok <= 16u && sp_loan_attn_window_enabled() &&
+    if (!sp_loan_attn_post_p2_enabled() && !capturing && nb_tok <= 16u &&
+        sp_loan_attn_window_enabled() &&
         (!sp_skip_draft_moe_evt_enabled() || route_tag_ != 'S') &&
         dv < I.ev_moe_done.size() && I.ev_moe_done[dv] && dv < kMaxGpuDevices) {
       AFF_HIP_CHECK(hipEventRecord(I.ev_moe_done[dv], st));
@@ -4885,6 +4889,17 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
   }
 
   // Also restore any staged slots if !plan_on skipped early (`uniq.empty()`): done safely if loop exited cleanly.
+  if (sp_loan_attn_post_p2_enabled() && !capturing && nb_tok <= 16u &&
+      sp_loan_attn_window_enabled() &&
+      (!sp_skip_draft_moe_evt_enabled() || route_tag_ != 'S')) {
+    for (size_t dv = 0; dv < R && dv < I.ev_moe_done.size() && dv < kMaxGpuDevices; ++dv) {
+      if (rs[dv].active && rs[dv].st && I.ev_moe_done[dv]) {
+        AFF_HIP_CHECK(aff_set_device(devs_[dv]));
+        AFF_HIP_CHECK(hipEventRecord(I.ev_moe_done[dv], rs[dv].st));
+        I.ev_moe_done_valid[dv] = 1u;
+      }
+    }
+  }
   if (!capturing) ssd_stage_arm(streams);
   if (engine_on_ && !capturing) {
     const bool prefill_freeze_plc = sp_prefill_freeze_plc_enabled();

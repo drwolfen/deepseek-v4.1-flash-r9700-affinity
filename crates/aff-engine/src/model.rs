@@ -675,6 +675,9 @@ pub(crate) struct ModelScratch {
     pub eng_ids: Vec<i64>,
     pub eng_rows: Vec<f32>,
     pub eng_raw: Vec<u8>,
+    pub next_eng_ids: Vec<i64>,
+    pub next_eng_rows: Vec<f32>,
+    pub next_eng_raw: Vec<u8>,
     pub census_seen: Vec<u8>,
     pub census_seenm: Vec<u8>,
 }

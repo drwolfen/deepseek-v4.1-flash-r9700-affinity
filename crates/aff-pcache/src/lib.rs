@@ -8,8 +8,8 @@ use std::ffi::{c_void, CString};
 use std::mem::{offset_of, size_of};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Weak};
 use std::thread::JoinHandle;
 use thiserror::Error;
 
@@ -455,6 +455,16 @@ impl AlignedBuf {
         Some(Self { ptr: ptr as *mut u8 })
     }
 
+    fn new_uninit(len: usize) -> Option<Self> {
+        let alloc_len = len.max(K_ALIGN as usize);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let rc = unsafe { libc::posix_memalign(&mut ptr, K_ALIGN as usize, alloc_len) };
+        if rc != 0 || ptr.is_null() {
+            return None;
+        }
+        Some(Self { ptr: ptr as *mut u8 })
+    }
+
     #[inline]
     fn as_ptr(&self) -> *const u8 {
         self.ptr
@@ -482,6 +492,7 @@ struct WriterJob {
 }
 
 struct WriteTracker {
+    in_flight_fast: AtomicUsize,
     mu: Mutex<TrackerState>,
     cv: Condvar,
 }
@@ -494,6 +505,7 @@ struct TrackerState {
 impl WriteTracker {
     fn new() -> Self {
         Self {
+            in_flight_fast: AtomicUsize::new(0),
             mu: Mutex::new(TrackerState {
                 in_flight: 0,
                 active_slots: Vec::new(),
@@ -505,11 +517,13 @@ impl WriteTracker {
     fn inc_in_flight(&self) {
         let mut st = self.mu.lock();
         st.in_flight += 1;
+        self.in_flight_fast.store(st.in_flight, Ordering::Release);
     }
 
     fn dec_in_flight(&self) {
         let mut st = self.mu.lock();
         st.in_flight -= 1;
+        self.in_flight_fast.store(st.in_flight, Ordering::Release);
         if st.in_flight == 0 {
             self.cv.notify_all();
         }
@@ -529,15 +543,19 @@ impl WriteTracker {
             st.active_slots.swap_remove(pos);
         }
         st.in_flight -= 1;
+        self.in_flight_fast.store(st.in_flight, Ordering::Release);
         self.cv.notify_all();
     }
 
+    #[inline]
     fn has_active_work(&self) -> bool {
-        let st = self.mu.lock();
-        st.in_flight > 0
+        self.in_flight_fast.load(Ordering::Acquire) > 0
     }
 
     fn drain(&self) {
+        if self.in_flight_fast.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut st = self.mu.lock();
         while st.in_flight > 0 {
             self.cv.wait(&mut st);
@@ -583,6 +601,7 @@ struct ImplState {
     hdr_bytes: u64,
     use_async_save: bool,
     use_async_load: bool,
+    roll_pool: Arc<Mutex<Option<RollBuf>>>,
     pinned_ptrs: Vec<*mut c_void>,
     unpin_host: Option<KvUnpinHostFn>,
     unpin_ctx: *mut c_void,
@@ -645,9 +664,33 @@ fn writer_count() -> usize {
         .unwrap_or(K_DEFAULT_WRITERS)
 }
 
+struct RollBuf {
+    buf: AlignedBuf,
+    len: usize,
+}
+
+impl RollBuf {
+    fn new_uninit(len: usize) -> Option<Self> {
+        let alloc_len = round_up(len as u64, K_ALIGN) as usize;
+        let buf = AlignedBuf::new_uninit(alloc_len)?;
+        Some(Self { buf, len })
+    }
+
+    #[inline]
+    fn as_ptr(&self) -> *const u8 {
+        self.buf.as_ptr()
+    }
+
+    #[inline]
+    fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.buf.as_mut_ptr()
+    }
+}
+
 /// Saved device-to-host snapshot of rolling KV buffers (`self.roll`) captured before decode mutates them.
 pub struct DeferredRollSnapshot {
-    data: Vec<u8>,
+    buf: Option<RollBuf>,
+    pool: Weak<Mutex<Option<RollBuf>>>,
     roll_payload: u64,
     fp: u64,
 }
@@ -656,6 +699,25 @@ impl DeferredRollSnapshot {
     #[inline]
     pub fn bytes(&self) -> u64 {
         self.roll_payload
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn buf_ptr(&self) -> *const u8 {
+        self.buf.as_ref().map_or(std::ptr::null(), |rb| rb.as_ptr())
+    }
+}
+
+impl Drop for DeferredRollSnapshot {
+    fn drop(&mut self) {
+        if let Some(rb) = self.buf.take() {
+            if let Some(pool) = self.pool.upgrade() {
+                let mut slot = pool.lock();
+                if slot.is_none() {
+                    *slot = Some(rb);
+                }
+            }
+        }
     }
 }
 
@@ -948,6 +1010,12 @@ impl PrefixCache {
             bytes_written: AtomicU64::new(0),
         });
 
+        let pinned_roll = env_flag_enabled("AFF_PCACHE_PINNED_ROLL", true);
+        let mut init_roll_buf = if self.roll_payload > 0 {
+            RollBuf::new_uninit(self.roll_payload as usize)
+        } else {
+            None
+        };
         let mut pinned_ptrs = Vec::new();
         let mut unpin_host = None;
         let mut unpin_ctx = std::ptr::null_mut();
@@ -971,8 +1039,15 @@ impl PrefixCache {
                 if !rbuf.is_empty() {
                     try_pin(rbuf[0].ptr, self.blk_slot);
                 }
+                if pinned_roll {
+                    if let Some(ref rb) = init_roll_buf {
+                        let roll_alloc_bytes = round_up(self.roll_payload, K_ALIGN);
+                        try_pin(rb.buf.ptr, roll_alloc_bytes);
+                    }
+                }
             }
         }
+        let roll_pool = Arc::new(Mutex::new(init_roll_buf.take()));
 
         let blk_bucket_len = next_pow2(n_blk * 2) as usize;
         let ck_bucket_len = next_pow2(n_ck * 2) as usize;
@@ -1015,6 +1090,7 @@ impl PrefixCache {
             hdr_bytes,
             use_async_save,
             use_async_load,
+            roll_pool,
             pinned_ptrs,
             unpin_host,
             unpin_ctx,
@@ -2153,14 +2229,30 @@ impl PrefixCache {
         if !self.ready {
             return Ok(None);
         }
-        let use_async_save = self.imp.as_ref().is_some_and(|imp| imp.use_async_save);
-        let mut data = vec![0u8; self.roll_payload as usize];
+        let (use_async_save, pool) = {
+            let imp = self.imp.as_ref().unwrap();
+            (imp.use_async_save, Arc::clone(&imp.roll_pool))
+        };
+        let need_len = self.roll_payload as usize;
+        let rb = {
+            let mut slot = pool.lock();
+            slot.take().filter(|b| b.len == need_len)
+        }
+        .or_else(|| RollBuf::new_uninit(need_len))
+        .ok_or_else(|| PcacheError::Msg("prefix cache: cannot allocate roll snapshot buffer".into()))?;
+        let mut snap = DeferredRollSnapshot {
+            buf: Some(rb),
+            pool: Arc::downgrade(&pool),
+            roll_payload: self.roll_payload,
+            fp: self.fp,
+        };
+        let dst_base = snap.buf.as_mut().unwrap().as_mut_ptr();
         let mut off = 0usize;
         let mut queued = false;
         for r in &self.roll {
             let bytes = (r.rows * r.row_bytes) as usize;
             for rk in 0..K_SAVED_RANKS {
-                let dst_ptr = unsafe { data.as_mut_ptr().add(off + (rk as usize) * bytes) };
+                let dst_ptr = unsafe { dst_base.add(off + (rk as usize) * bytes) };
                 let ok = unsafe {
                     if use_async_save {
                         self.io.save_async.unwrap()(
@@ -2198,16 +2290,13 @@ impl PrefixCache {
             }
             off += (K_SAVED_RANKS as usize) * bytes;
         }
+        debug_assert_eq!(off, need_len);
         if queued && !unsafe { self.io.sync_all.unwrap()(self.io.ctx) } {
             return Err(PcacheError::Msg(
                 "prefix cache: async roll snapshot sync failed".into(),
             ));
         }
-        Ok(Some(DeferredRollSnapshot {
-            data,
-            roll_payload: self.roll_payload,
-            fp: self.fp,
-        }))
+        Ok(Some(snap))
     }
 
     /// Commits a deferred `ids[..n_pre]` publish using a pre-decode `DeferredRollSnapshot` for `self.roll`
@@ -2222,7 +2311,7 @@ impl PrefixCache {
         }
         if snap.fp != self.fp
             || snap.roll_payload != self.roll_payload
-            || snap.data.len() as u64 != self.roll_payload
+            || snap.buf.as_ref().is_none_or(|rb| rb.len as u64 != self.roll_payload)
         {
             return Err(PcacheError::Msg(
                 "prefix cache: deferred roll snapshot does not match active cache layout".into(),
@@ -2485,12 +2574,9 @@ impl PrefixCache {
 
         let mut off = hdr as u64;
         if let Some(snap) = roll_snap {
+            let rb = snap.buf.as_ref().unwrap();
             unsafe {
-                std::ptr::copy_nonoverlapping(
-                    snap.data.as_ptr(),
-                    buf_ptr.add(off as usize),
-                    snap.data.len(),
-                );
+                std::ptr::copy_nonoverlapping(rb.as_ptr(), buf_ptr.add(off as usize), rb.len);
             }
             off += snap.roll_payload;
         } else {
@@ -3543,5 +3629,202 @@ mod tests {
 
         cache_post.close();
         let _ = std::fs::remove_dir_all(&dir_post);
+    }
+
+    #[test]
+    fn snapshot_roll_reuses_buffer_with_byte_exact_parity_across_cycles() {
+        struct RollSimCtx {
+            ring: Vec<u8>,
+            app: Vec<u8>,
+            ring_row_bytes: u64,
+            app_row_bytes: u64,
+            pending_saves: Vec<(usize, *mut u8, usize)>,
+            pin_calls: Vec<(*mut c_void, u64)>,
+            unpin_calls: Vec<*mut c_void>,
+        }
+
+        unsafe extern "C" fn roll_save_sync(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            dst: *mut c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut RollSimCtx);
+            if part == 0 {
+                let len = (nrows * c.ring_row_bytes) as usize;
+                std::ptr::copy_nonoverlapping(c.ring.as_ptr(), dst as *mut u8, len);
+            } else {
+                let off = (row0 * c.app_row_bytes) as usize;
+                let len = (nrows * c.app_row_bytes) as usize;
+                std::ptr::copy_nonoverlapping(c.app.as_ptr().add(off), dst as *mut u8, len);
+            }
+            true
+        }
+
+        unsafe extern "C" fn roll_save_async(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            dst: *mut c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut RollSimCtx);
+            if part == 0 {
+                let len = (nrows * c.ring_row_bytes) as usize;
+                c.pending_saves.push((usize::MAX, dst as *mut u8, len));
+            } else {
+                let off = (row0 * c.app_row_bytes) as usize;
+                let len = (nrows * c.app_row_bytes) as usize;
+                c.pending_saves.push((off, dst as *mut u8, len));
+            }
+            true
+        }
+
+        unsafe extern "C" fn roll_load(
+            ctx: *mut c_void,
+            part: u8,
+            _layer: u32,
+            _rank: u32,
+            row0: u64,
+            nrows: u64,
+            src: *const c_void,
+        ) -> bool {
+            let c = &mut *(ctx as *mut RollSimCtx);
+            if part == 0 {
+                let len = (nrows * c.ring_row_bytes) as usize;
+                std::ptr::copy_nonoverlapping(src as *const u8, c.ring.as_mut_ptr(), len);
+            } else {
+                let off = (row0 * c.app_row_bytes) as usize;
+                let len = (nrows * c.app_row_bytes) as usize;
+                std::ptr::copy_nonoverlapping(src as *const u8, c.app.as_mut_ptr().add(off), len);
+            }
+            true
+        }
+
+        unsafe extern "C" fn roll_sync_all(ctx: *mut c_void) -> bool {
+            let c = &mut *(ctx as *mut RollSimCtx);
+            for (off, dst, len) in c.pending_saves.drain(..) {
+                if off == usize::MAX {
+                    std::ptr::copy_nonoverlapping(c.ring.as_ptr(), dst, len);
+                } else {
+                    std::ptr::copy_nonoverlapping(c.app.as_ptr().add(off), dst, len);
+                }
+            }
+            true
+        }
+
+        unsafe extern "C" fn roll_pin_host(ctx: *mut c_void, ptr: *mut c_void, bytes: u64) -> bool {
+            let c = &mut *(ctx as *mut RollSimCtx);
+            c.pin_calls.push((ptr, bytes));
+            true
+        }
+
+        unsafe extern "C" fn roll_unpin_host(ctx: *mut c_void, ptr: *mut c_void) {
+            let c = &mut *(ctx as *mut RollSimCtx);
+            c.unpin_calls.push(ptr);
+        }
+
+        let regions = vec![
+            KvRegion {
+                part: 0,
+                layer: 0,
+                row_bytes: 4096,
+                rows: 1,
+                ratio: 0,
+            },
+            KvRegion {
+                part: 1,
+                layer: 0,
+                row_bytes: 256,
+                rows: 512,
+                ratio: 1,
+            },
+        ];
+        let fp = 0x51a0_0002_1122_3344u64;
+        let ids: Vec<u32> = (0..128).map(|i| 9000 + i).collect();
+        let ring1: Vec<u8> = (0..4096).map(|i| ((i * 17 + 1) & 0xFF) as u8).collect();
+        let ring2: Vec<u8> = (0..4096).map(|i| ((i * 31 + 7) & 0xFF) as u8).collect();
+        let app: Vec<u8> = (0..512 * 256).map(|i| ((i * 23 + 3) & 0xFF) as u8).collect();
+
+        let dir = std::env::temp_dir().join(format!("aff_pcache_roll_reuse_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut sim = Box::new(RollSimCtx {
+            ring: ring1.clone(),
+            app: app.clone(),
+            ring_row_bytes: 4096,
+            app_row_bytes: 256,
+            pending_saves: Vec::new(),
+            pin_calls: Vec::new(),
+            unpin_calls: Vec::new(),
+        });
+        let opt = PrefixCacheOptions {
+            dir: dir.to_string_lossy().into_owned(),
+            budget_bytes: 64 << 20,
+            block_tokens: 64,
+            persistent: false,
+            queue_depth: 2,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let io = KvIo {
+            save: Some(roll_save_sync),
+            load: Some(roll_load),
+            save_async: Some(roll_save_async),
+            load_async: Some(roll_load),
+            sync_all: Some(roll_sync_all),
+            pin_host: Some(roll_pin_host),
+            unpin_host: Some(roll_unpin_host),
+            ctx: &mut *sim as *mut RollSimCtx as *mut c_void,
+        };
+        let mut cache = PrefixCache::new();
+        cache.open(opt, &regions, io, fp).unwrap();
+
+        // Cycle 1: snapshot -> drop returns buffer to pool.
+        let snap1 = cache.snapshot_roll().unwrap().unwrap();
+        let ptr1 = snap1.buf_ptr();
+        assert!(!ptr1.is_null());
+        if env_flag_enabled("AFF_PCACHE_PINNED_ROLL", true) {
+            assert!(
+                sim.pin_calls.iter().any(|&(p, b)| p == ptr1 as *mut c_void && b == 4096),
+                "roll snapshot buffer should be pinned on open"
+            );
+        }
+        drop(snap1);
+
+        // Cycle 2: reuses exact same buffer, mutates ring in between, commits and restores byte-exact.
+        sim.ring.copy_from_slice(&ring2);
+        let snap2 = cache.snapshot_roll().unwrap().unwrap();
+        let ptr2 = snap2.buf_ptr();
+        assert_eq!(ptr1, ptr2, "roll snapshot buffer must be reused across cycles");
+        sim.ring.fill(0xAA);
+        cache.commit_deferred(snap2, &ids[..96]).unwrap();
+        cache.drain();
+
+        // Cycle 3: commit_deferred dropped snap2 returning buffer back to pool -> still exact same ptr.
+        let snap3 = cache.snapshot_roll().unwrap().unwrap();
+        assert_eq!(ptr1, snap3.buf_ptr(), "commit_deferred must return buffer to pool");
+        drop(snap3);
+
+        // Verify ring2 restored byte-for-byte.
+        sim.ring.fill(0);
+        sim.app.fill(0);
+        cache.restore(&ids[..96], 96).unwrap();
+        assert_eq!(sim.ring, ring2);
+        assert_eq!(sim.app[..96 * 256], app[..96 * 256]);
+
+        cache.close();
+        if env_flag_enabled("AFF_PCACHE_PINNED_ROLL", true) {
+            assert!(
+                sim.unpin_calls.contains(&(ptr1 as *mut c_void)),
+                "roll snapshot buffer should be unpinned on close"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

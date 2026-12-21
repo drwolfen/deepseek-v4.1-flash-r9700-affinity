@@ -717,7 +717,7 @@ __device__ __forceinline__ float kv_pow2_ceil_pos(float x) {
 // Coalesced KV norm+rope+FP8R commit for width=512, n_rot=64: 16 tokens per WG read dim-major
 // kv in contiguous 64-byte chunks along the token axis, then each wave owns one token in registers
 // with bit-identical 64-bucket RMS sum, DPP RoPE/QAT, and coalesced 32-byte/128-byte slot writes.
-template <bool FAST>
+template <bool FAST, bool FAST_SUM = false>
 __global__ __launch_bounds__(256) void kv_norm_commit_fp8r_coalesced_kernel(
     const float* __restrict__ kv, uint32_t nb, uint32_t b0, uint32_t n, uint8_t* __restrict__ raw,
     uint64_t rb, uint32_t pos0, uint32_t ring, KvNorm nrm,
@@ -751,10 +751,14 @@ __global__ __launch_bounds__(256) void kv_norm_commit_fp8r_coalesced_kernel(
       acc1 += x1 * x1;
     }
     float s = 0.0f;
+    if constexpr (FAST && FAST_SUM) {
+      s = wave_reduce_add_dpp(acc0 + acc1);
+    } else {
 #pragma unroll
-    for (int k = 0; k < 32; ++k) s += __shfl(acc0, k, 32);
+      for (int k = 0; k < 32; ++k) s += __shfl(acc0, k, 32);
 #pragma unroll
-    for (int k = 0; k < 32; ++k) s += __shfl(acc1, k, 32);
+      for (int k = 0; k < 32; ++k) s += __shfl(acc1, k, 32);
+    }
     const float inv = rsqrtf(s / 512.0f + nrm.eps);
 #pragma unroll
     for (int m = 0; m < 8; ++m) {
@@ -886,6 +890,13 @@ bool kv_fuse_batch_norm_enabled() {
   }());
 }
 
+static inline bool kv_commit_fast_sum_enabled() {
+  return AFF_CACHED_ENV_BOOL(kv_commit_fast_sum, []() {
+    const char* const env = std::getenv("AFF_KV_COMMIT_FAST_SUM");
+    return !(env && *env && std::strcmp(env, "0") == 0);
+  }());
+}
+
 bool kv_norm_commit_batch_hip(KvDtype d, const float* latent, const float* nw, float eps,
                               uint32_t nb, uint32_t b0, uint32_t n, uint8_t* raw, uint32_t pos0,
                               uint32_t ring, uint32_t width, uint32_t n_rot, float freq_scale,
@@ -913,10 +924,15 @@ bool kv_norm_commit_batch_hip(KvDtype d, const float* latent, const float* nw, f
   }());
   if (use_coal && d == KvDtype::FP8R && width == 512u && n_rot == 64u && n >= 1u && nb > 1u) {
     if (use_fast) {
-      hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true>), dim3((n + 15u) / 16u),
-                         dim3(256), 0, st, latent, nb, b0, n, raw, rb, pos0, ring, nrm, nullptr);
+      if (kv_commit_fast_sum_enabled()) {
+        hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true, true>), dim3((n + 15u) / 16u),
+                           dim3(256), 0, st, latent, nb, b0, n, raw, rb, pos0, ring, nrm, nullptr);
+      } else {
+        hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true, false>), dim3((n + 15u) / 16u),
+                           dim3(256), 0, st, latent, nb, b0, n, raw, rb, pos0, ring, nrm, nullptr);
+      }
     } else {
-      hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<false>), dim3((n + 15u) / 16u),
+      hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<false, false>), dim3((n + 15u) / 16u),
                          dim3(256), 0, st, latent, nb, b0, n, raw, rb, pos0, ring, nrm, nullptr);
     }
     AFF_HIP_CHECK(hipGetLastError());
@@ -956,10 +972,15 @@ bool kv_norm_commit_batch_dynpos_hip(KvDtype d, const float* latent, const float
   }());
   hipStream_t st = (hipStream_t)stream;
   if (use_fast) {
-    hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true>), dim3((n + 15u) / 16u),
-                       dim3(256), 0, st, latent, nb, b0, n, raw, rb, 0u, ring, nrm, pos_dev);
+    if (kv_commit_fast_sum_enabled()) {
+      hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true, true>), dim3((n + 15u) / 16u),
+                         dim3(256), 0, st, latent, nb, b0, n, raw, rb, 0u, ring, nrm, pos_dev);
+    } else {
+      hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<true, false>), dim3((n + 15u) / 16u),
+                         dim3(256), 0, st, latent, nb, b0, n, raw, rb, 0u, ring, nrm, pos_dev);
+    }
   } else {
-    hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<false>), dim3((n + 15u) / 16u),
+    hipLaunchKernelGGL((kv_norm_commit_fp8r_coalesced_kernel<false, false>), dim3((n + 15u) / 16u),
                        dim3(256), 0, st, latent, nb, b0, n, raw, rb, 0u, ring, nrm, pos_dev);
   }
   AFF_HIP_CHECK(hipGetLastError());

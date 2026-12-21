@@ -863,11 +863,11 @@ impl Model {
             (cur_live, limit, is_img)
         };
 
-        // Second buffer + guard declared after `next_eng_*` so RAII drop waits for background
-        // worker before freeing `next_eng_*` on any early return.
-        let mut next_eng_ids: Vec<i64> = Vec::new();
-        let mut next_eng_raw: Vec<u8> = Vec::new();
-        let mut next_eng_rows: Vec<f32> = Vec::new();
+        // `eng_wait` is dropped before `forward_prefill` returns, syncing any background worker
+        // before `sc.next_eng_*` can be reused or dropped by the caller.
+        sc.next_eng_ids.clear();
+        sc.next_eng_raw.clear();
+        sc.next_eng_rows.clear();
         let mut eng_wait = EngramWaitGuard::new();
         let mut prehashed_base: Option<u32> = None;
         let mut prehashed_live: u32 = 0;
@@ -1011,11 +1011,11 @@ impl Model {
             if self.eng_on && eng_n_layer > 0 {
                 if prehashed_base == Some(base) && prehashed_live == live_orig && async_eng {
                     prehashed_base = None;
-                    std::mem::swap(&mut sc.eng_ids, &mut next_eng_ids);
+                    std::mem::swap(&mut sc.eng_ids, &mut sc.next_eng_ids);
                     if use_raw_eng {
-                        std::mem::swap(&mut sc.eng_raw, &mut next_eng_raw);
+                        std::mem::swap(&mut sc.eng_raw, &mut sc.next_eng_raw);
                     } else {
-                        std::mem::swap(&mut sc.eng_rows, &mut next_eng_rows);
+                        std::mem::swap(&mut sc.eng_rows, &mut sc.next_eng_rows);
                     }
                 } else {
                     eng_wait.sync();
@@ -1411,16 +1411,16 @@ impl Model {
                             let ids_need = (next_live_orig as usize)
                                 * (eng_n_layer as usize)
                                 * (eng_n_cols as usize);
-                            next_eng_ids.resize(ids_need, 0);
+                            sc.next_eng_ids.resize(ids_need, 0);
                             if use_raw_eng {
-                                next_eng_raw.resize(
+                                sc.next_eng_raw.resize(
                                     (eng_n_layer as usize)
                                         * (next_live_orig as usize)
                                         * (eng_raw_stride as usize),
                                     0,
                                 );
                             } else {
-                                next_eng_rows.resize(
+                                sc.next_eng_rows.resize(
                                     (eng_n_layer as usize)
                                         * (next_live_orig as usize)
                                         * (eng_in_dim as usize),
@@ -1437,7 +1437,7 @@ impl Model {
                             s.eng_h.push(
                                 &ids[next_base as usize..(next_base + next_live_orig) as usize],
                                 (pos0 + live_orig) as u64,
-                                &mut next_eng_ids,
+                                &mut sc.next_eng_ids,
                                 next_alive_opt,
                             );
                             let bg = self.eng_bg.get_or_init(EngramBgWorker::new);
@@ -1445,10 +1445,10 @@ impl Model {
                                 launch_engram_chunk(
                                     bg,
                                     Arc::clone(eng_t),
-                                    SendConstPtr(next_eng_ids.as_ptr()),
+                                    SendConstPtr(sc.next_eng_ids.as_ptr()),
                                     [SendPtr(ptr::null_mut()); 8],
-                                    SendPtr(next_eng_raw.as_mut_ptr()),
-                                    SendPtr(next_eng_rows.as_mut_ptr()),
+                                    SendPtr(sc.next_eng_raw.as_mut_ptr()),
+                                    SendPtr(sc.next_eng_rows.as_mut_ptr()),
                                     eng_n_layer as usize,
                                     eng_n_cols as usize,
                                     next_live_orig as usize,
@@ -1461,9 +1461,9 @@ impl Model {
                                 launch_engram_layer(
                                     bg,
                                     Arc::clone(eng_t),
-                                    SendConstPtr(next_eng_ids.as_ptr()),
-                                    SendPtr(next_eng_raw.as_mut_ptr()),
-                                    SendPtr(next_eng_rows.as_mut_ptr()),
+                                    SendConstPtr(sc.next_eng_ids.as_ptr()),
+                                    SendPtr(sc.next_eng_raw.as_mut_ptr()),
+                                    SendPtr(sc.next_eng_rows.as_mut_ptr()),
                                     0,
                                     eng_n_layer as usize,
                                     eng_n_cols as usize,
