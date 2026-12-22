@@ -70,6 +70,10 @@ __device__ __forceinline__ f8v mma_bf16(s8v a, s8v b, f8v c) {
 __device__ __forceinline__ f8v mma_fp8(i2v a, i2v b, f8v c) {
   return __builtin_amdgcn_wmma_f32_16x16x16_fp8_fp8_w32_gfx12(a, b, c);
 }
+// Operand A is BF8 (E5M2) and operand B is FP8 (E4M3); accumulator C/D is FP32.
+__device__ __forceinline__ f8v mma_bf8_fp8(i2v a, i2v b, f8v c) {
+  return __builtin_amdgcn_wmma_f32_16x16x16_bf8_fp8_w32_gfx12(a, b, c);
+}
 
 // ---- element conversion ------------------------------------------------------------------------
 

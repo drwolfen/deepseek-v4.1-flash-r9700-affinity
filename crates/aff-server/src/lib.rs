@@ -144,6 +144,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(80));
                 busy_clone.store(false, Ordering::Release);
             }
+            if txt == "err" {
+                r.error = "bad prompt".into();
+                return r;
+            }
             sink("ok", Delta::Content, false);
             r.content = format!("echo:{txt}");
             r.prompt_tokens = 10;
@@ -179,6 +183,17 @@ mod tests {
         assert!(sse.contains("text/event-stream"));
         assert!(sse.contains("\"reasoning_tokens\":18"));
         assert!(sse.contains("data: [DONE]"));
+
+        let err_body = "{\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"err\"}]}";
+        let err_sse = send_http(&format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+            err_body.len(),
+            err_body
+        ));
+        assert!(err_sse.contains("text/event-stream"));
+        assert!(err_sse.contains("\"error\""));
+        assert!(err_sse.contains("bad prompt"));
+        assert!(!err_sse.contains("data: [DONE]"));
 
         // 409 model_busy while holding slot
         let jh = std::thread::spawn(move || {

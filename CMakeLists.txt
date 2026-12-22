@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(affinity-engine VERSION 6.16.0 LANGUAGES CXX)
+project(affinity-engine VERSION 6.17.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -387,6 +387,7 @@ if(AFF_HIP)
     aff_hip_test(test_v640_kernels v640_kernels)
     aff_hip_test(test_v650_kernels v650_kernels)
     aff_hip_test(test_mxfp4_kernels mxfp4_kernels)
+    aff_hip_test(test_mxfp4_bf8_fold mxfp4_bf8_fold)
     aff_hip_test(test_vit_gpu vit_gpu)
   endif()
 

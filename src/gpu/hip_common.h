@@ -25,10 +25,14 @@
 #endif
 
 #include <hip/hip_runtime.h>
+#if defined(__HIP_PLATFORM_AMD__)
+#include <hip/hip_ext.h>
+#endif
 
 #include "ui/log.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdio>
 #include <cstdint>
@@ -72,6 +76,19 @@ inline bool env_cache_frozen() {
 }
 inline void set_env_cache_frozen(bool on) {
   env_cache_freeze_state().store(on, std::memory_order_release);
+}
+
+// Monotonic epoch bumped whenever StaticPlacement allocates/frees/reallocates device scratch or
+// arena pointers, allowing DenseGpu HIP graph caches (AFF_DSPARK_HIP_GRAPH_V2) to invalidate.
+inline std::atomic<uint64_t>& aff_sp_scratch_epoch_slot() noexcept {
+  static std::atomic<uint64_t> epoch{0u};
+  return epoch;
+}
+inline uint64_t aff_sp_scratch_epoch() noexcept {
+  return aff_sp_scratch_epoch_slot().load(std::memory_order_acquire);
+}
+inline void aff_sp_bump_scratch_epoch() noexcept {
+  aff_sp_scratch_epoch_slot().fetch_add(1u, std::memory_order_acq_rel);
 }
 
 template <typename Fn>
@@ -175,6 +192,77 @@ inline bool aff_stage_kick_enabled() {
   return AFF_CACHED_ENV_BOOL(aff_stage_kick, [] {
     const char* s = std::getenv("AFF_STAGE_KICK");
     return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+// Selective host synchronization mode (default 2 = hipDeviceScheduleSpin):
+//   0: blocking hipStreamSynchronize
+//   1: hot decode/verify spin-poll on pre-created hipEventDisableTiming event up to 5 ms
+//   2: hipSetDeviceFlags(hipDeviceScheduleSpin) during device init
+inline uint32_t aff_hip_spin_sync_mode() {
+  return AFF_CACHED_ENV_U32(aff_hip_spin_sync_mode, []() -> uint32_t {
+    const char* s = std::getenv("AFF_HIP_SPIN_SYNC");
+    if (!s || !*s) return 2u;
+    if (s[0] == '0' && s[1] == '\0') return 0u;
+    if (s[0] == '1' && s[1] == '\0') return 1u;
+    return 2u;
+  }());
+}
+
+inline void aff_hip_apply_device_spin_flag(int dev) {
+  if (aff_hip_spin_sync_mode() != 2u || dev < 0) return;
+  const hipError_t e = hipSetDeviceFlags(hipDeviceScheduleSpin);
+  if (e == hipErrorSetOnActiveProcess) {
+    (void)hipGetLastError();
+  } else if (e != hipSuccess) {
+    (void)hipGetLastError();
+  }
+}
+
+inline void aff_event_sync_hot(hipEvent_t ev) {
+  if (!ev) return;
+  if (aff_hip_spin_sync_mode() != 1u) {
+    AFF_HIP_CHECK(hipEventSynchronize(ev));
+    return;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  uint32_t iter = 0u;
+  for (;;) {
+    const hipError_t q = hipEventQuery(ev);
+    if (q == hipSuccess) return;
+    if (q != hipErrorNotReady) {
+      AFF_HIP_CHECK(q);
+      return;
+    }
+    (void)hipGetLastError();
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#endif
+    if ((++iter & 255u) == 0u) {
+      const auto elapsed = std::chrono::steady_clock::now() - t0;
+      if (elapsed >= std::chrono::milliseconds(5)) {
+        AFF_HIP_CHECK(hipEventSynchronize(ev));
+        return;
+      }
+    }
+  }
+}
+
+inline void aff_stream_sync_hot(hipStream_t st, hipEvent_t ev) {
+  if (!ev || aff_hip_spin_sync_mode() != 1u) {
+    AFF_HIP_CHECK(hipStreamSynchronize(st));
+    return;
+  }
+  AFF_HIP_CHECK(hipEventRecord(ev, st));
+  aff_event_sync_hot(ev);
+}
+
+// Opt-in empty CP barrier kernel launched with hipExtAnyOrderLaunch after heavy decode/verify
+// kernels (default OFF).
+inline bool aff_cp_bridge_enabled() {
+  return AFF_CACHED_ENV_BOOL(aff_cp_bridge_kernel, [] {
+    const char* s = std::getenv("AFF_CP_BRIDGE_KERNEL");
+    return s && *s && !(s[0] == '0' && s[1] == '\0');
   }());
 }
 
@@ -768,6 +856,20 @@ __device__ __forceinline__ void store_nt(T* p, T v) {
   }
 #endif
   *p = v;
+}
+
+#if defined(__HIP_PLATFORM_AMD__)
+static __global__ __launch_bounds__(32) void aff_cp_bridge_kernel() {}
+#endif
+
+inline void aff_launch_cp_bridge(hipStream_t st) {
+  if (!aff_cp_bridge_enabled()) return;
+#if defined(__HIP_PLATFORM_AMD__)
+  hipExtLaunchKernelGGL(aff_cp_bridge_kernel, dim3(1), dim3(32), 0, st,
+                        nullptr, nullptr, hipExtAnyOrderLaunch);
+#else
+  (void)st;
+#endif
 }
 #endif
 

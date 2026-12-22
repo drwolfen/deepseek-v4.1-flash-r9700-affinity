@@ -143,6 +143,21 @@ fn env_bool_default_on(k: &str) -> bool {
     }
 }
 
+fn env_bool_default_off(k: &str) -> bool {
+    match std::env::var(k) {
+        Ok(v) => {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
+        }
+        Err(_) => false,
+    }
+}
+
+fn pcache_stride_defer_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_PCACHE_STRIDE_DEFER"))
+}
+
 fn encode_chat_tokens(
     cache: Option<&RenderTokenCache>,
     tok: &aff_tokenizer::Tokenizer,
@@ -1104,13 +1119,15 @@ fn handle_request(
     let stride_blocks: u32 = std::env::var("AFF_PCACHE_STRIDE_BLOCKS")
         .ok()
         .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(64);
+        .unwrap_or(256);
+    let stride_defer_on = pcache_stride_defer_enabled();
     let prefill_ckpt_on = env_bool_default_on("AFF_PCACHE_PREFILL_CKPT");
     let prefill_ckpt_pos = if prefill_ckpt_on && pcache_ready {
         n_pre
     } else {
         0
     };
+    let mut deferred_pre_ckpt = DeferredPrefillCkptGuard::default();
 
     while n_pre > from {
         let mut target = n_pre;
@@ -1182,7 +1199,30 @@ fn handle_request(
             if will_publish {
                 let cache_slice = vis_pcache_ids.as_deref().unwrap_or(ids);
                 let mut pc = rt.prefix_cache.lock();
-                if let Err(e) = pc.publish(&cache_slice[..target as usize]) {
+                if stride_defer_on {
+                    deferred_pre_ckpt.commit_with_locked(&mut pc);
+                    let t_snap0 = Instant::now();
+                    match pc.snapshot_roll() {
+                        Ok(Some(snap)) => {
+                            let snap_mib = (snap.bytes() as f64) / 1_048_576.0;
+                            let snap_ms = t_snap0.elapsed().as_secs_f64() * 1000.0;
+                            last_ckpt_pos = target;
+                            deferred_pre_ckpt.inner = Some(DeferredPrefillCkpt {
+                                rt: Arc::clone(rt),
+                                slot,
+                                ids: cache_slice[..target as usize].to_vec(),
+                                snap,
+                            });
+                            aff_ui::log::err(&format!(
+                                "prefix cache: deferred stride roll snapshot at {target}/{n_pre} tokens ({snap_mib:.1} MiB in {snap_ms:.1} ms)\n"
+                            ));
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            aff_ui::log::err(&format!("prefix cache: {e}\n"));
+                        }
+                    }
+                } else if let Err(e) = pc.publish(&cache_slice[..target as usize]) {
                     aff_ui::log::err(&format!("prefix cache: {e}\n"));
                 } else {
                     last_ckpt_pos = target;
@@ -1203,7 +1243,6 @@ fn handle_request(
     }
 
     let defer_ckpt_on = env_bool_default_on("AFF_PCACHE_DEFER_CKPT");
-    let mut deferred_pre_ckpt = DeferredPrefillCkptGuard::default();
     if prefill_ckpt_pos == n_pre
         && pcache_ready
         && n_pre != 0
@@ -1234,6 +1273,8 @@ fn handle_request(
         let cache_slice = vis_pcache_ids.as_deref().unwrap_or(ids);
         let mut pc = rt.prefix_cache.lock();
         if defer_ckpt_on {
+            // Release any prior stride snapshot so `snapshot_roll` reuses the pooled `RollBuf`.
+            drop(deferred_pre_ckpt.inner.take());
             let t_snap0 = Instant::now();
             match pc.snapshot_roll() {
                 Ok(Some(snap)) => {
@@ -1258,6 +1299,7 @@ fn handle_request(
         } else if let Err(e) = pc.publish(&cache_slice[..n_pre as usize]) {
             aff_ui::log::err(&format!("prefix cache: {e}\n"));
         } else {
+            deferred_pre_ckpt.inner = None;
             last_ckpt_pos = n_pre;
             aff_ui::log::err(&format!(
                 "prefix cache: prefill checkpoint at {n_pre} tokens\n"

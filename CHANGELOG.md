@@ -6,6 +6,37 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`Blackfrost-1214-DERISKED`, `1214-UNCENSORED`, and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.17.0] - 2026-12-22
+
+### Added & Changed (Loom, Gufo `v0.44.0`, Lemonade & `antirez/ds4` Optimizations)
+- **Device Spin Sync (`AFF_HIP_SPIN_SYNC=2`, default ON — [`src/gpu/hip_common.h`](src/gpu/hip_common.h), [`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip)):**
+  - Applies `hipSetDeviceFlags(hipDeviceScheduleSpin)` during device init (`0.13%` idle CPU verified live on `:8000`, `-3.7%` `ce2`, `+4.3%` `p4k pp2`, `+0.7%` `4p`). Userspace busy-spin mode `1` stays opt-in.
+- **Multi-Token Router Preload & 16-Thread Prefill Top-K (`AFF_ROUTER_PRELOAD_MT=1`, `AFF_ROUTER_PREFILL_16T=1`, default ON — [`src/gpu/batch_kernels.hip`](src/gpu/batch_kernels.hip), [`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip)):**
+  - Preloads BF16 router weight rows once for `2 <= b_live_ <= 16` (`n_embd % 256 == 0`) and uses 26,112 B LDS (2 WGs/WGP) for `MAXOWN=12` prefill top-k (`-4.0%` `ce2`, `+13.4%` `p4k tg2`).
+- **Unrolled `k=6` MoE Scatter & Non-Logit Layer-39 Skip (`AFF_MOE_SCATTER_K6=1`, `AFF_SKIP_L39_NONLOGIT=1`, default ON — [`src/gpu/expert_kernel.hip`](src/gpu/expert_kernel.hip), [`crates/aff-engine/src/prefill.rs`](crates/aff-engine/src/prefill.rs)):**
+  - Unrolls exact `k=6` scatter and skips layer-39 FFN rows not required by `per_position_head` or `dspark_taps=[37,38,39]` (`-5.4%` `ce2`, `pp1` `+0.3%..+2.4%` across all prompts).
+- **Work-Stealing Engram Decode Gather (`AFF_ENGRAM_DEC_STEAL=1`, default ON — [`crates/aff-engine/src/prefill.rs`](crates/aff-engine/src/prefill.rs)):**
+  - 1-row-per-worker `AtomicUsize` work steal in `launch_engram_chunk` for `count <= 16` (solo `ms/vt=24.17`, `4p=23.82`, `ce2=205.2 ms/b`).
+- **Deferred Stride Snapshots (`AFF_PCACHE_STRIDE_DEFER=1`, `AFF_PCACHE_STRIDE_BLOCKS=256`, default ON — [`crates/aff-cli/src/server_mode.rs`](crates/aff-cli/src/server_mode.rs)):**
+  - Defers pinned `RollBuf` stride snapshots during prefill and skips the mid-prefill 32K stride sync (`l64k pp1` **`+7.5%..+10.2%`** across all 5 canonical arms, saving `1.67–2.22 s`). Trade-off: under `CKPT=0`, re-prefilling an identical 64K prompt runs cold (`~2,917` vs `~5,552`; override with `-e AFF_PCACHE_STRIDE_BLOCKS=64`).
+- **Decode-Only Shared-Expert Overlap (`AFF_OVERLAP_SHEXP=2`, `AFF_ROUTER_PRE_SHEXP=2`, default ON — [`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip), [`src/gpu/static_placement.hip`](src/gpu/static_placement.hip), [`crates/aff-engine/src/prefill.rs`](crates/aff-engine/src/prefill.rs)):**
+  - Gates overlap/router-pre-shexp to decode/verify (`b_nb_ <= kNarrowTok` / `live <= 16`), keeping `moe_pref_arena` enabled on prefill and achieving best combo `ms/vt=24.05` (`ce2=201.1 ms/b`, `4p=23.82`).
+- **Always-On Correctness & Safety Fixes:**
+  - Removed trailing `data: [DONE]` on SSE error streams ([`crates/aff-server/src/http.rs`](crates/aff-server/src/http.rs)).
+  - Replaced `isfinite` with bitmask finiteness in `logit_order_ok` ([`src/gpu/sampler_gpu.hip`](src/gpu/sampler_gpu.hip)).
+  - Fixed HIP Graph V2 scratch-realloc invalidation via `aff_sp_scratch_epoch()` ([`src/gpu/static_placement.hip`](src/gpu/static_placement.hip), [`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip)).
+- **Opt-In Experimental (`default=0`):**
+  - `AFF_MXFP4_BF8_SCALE_FOLD=0` (with Pass-2 `mxfp4_bf8_lut` precompute, `100.00%` top-1 agree, `7.64e-18` KL, kept OFF due to `+1.5%` `ms/vt` on `mxfp4mix`). Rejected: `AFF_CP_BRIDGE_KERNEL=0`, `AFF_PLC_SUFFIX_GUARD=0`, `AFF_PREF_MISS_GATE=0`, `AFF_SPEC_PLAIN_COST_CLAMP=0`.
+
+### Verification & Canonical Benchmarks (`v6.17.0`, `96/96` `performance` gov, `0` `hipError`)
+- **Static & Container Gates:** `audit_cpu_isa.py --mode avx` (`0/12` violations), `audit_elf.py` (`58,767` `gfx1201` kernels, `0` spills/`flash2`, `b96=86`), host `cargo test --workspace --offline` PASS, **`21/21` Container CTests (`92.43 s`, incl. `test_mxfp4_bf8_fold`)**, `aff-gpucheck --dq` (`988` matrices, `worst rel L2 = 2.183e-07`, `0` bad).
+- **`--kl-eval` (`l16k.txt`, `8,183` pos vs `v6.16.0` `bb24369`):** `1214-v2 q2` **`1.963595`** (`99.95%` top-1, `4.07e-06` KL), `Blackfrost bf-q2` **`1.967845`** (`100.00%` top-1, `9.66e-09` KL), `1214-v2 mxfp4mix` **`1.966580`** (`100.00%` top-1, `9.54e-10` KL).
+- **Canonical 5-Arm Suite (pure defaults vs `v6.16.0`):** `4p_agg` improved on **5/5** arms (`+0.1%..+2.9%`) and `l64k pp1` improved **`+7.5%..+10.2%`** on **5/5** arms (`2,905–2,935 tok/s`):
+  - `Blackfrost bf-q2 CKPT=0` (`:8000` default): **`67.28` `l16k tg2` (`+11.8%`)**, **`46.40` `ce tg2` (`+6.9%`)**, **`2,920` `l64k pp1` (`+7.5%`)**, `59.65` `l64k tg2`, `23.52` `4p`, **`24.32 ms/vt` (`-3.1%`)**, `34.82 s` `suite_c` (`122.2 ms/b`).
+  - `1214-v2 q2 CKPT=1` / `CKPT=0`: `2,912` `l64k pp1` (`+7.8%`), `55.18` `l4k`, `64.04` `l64k`, `47.91` `ce` (`+5.5%`), `118.2 ms/b` `suite_c` (`-5.0%`); `CKPT=0` `23.68` `4p` (`+2.9%`), `24.39 ms/vt` (`-5.0%`).
+  - `1214-v2 mix CKPT=1` / `CKPT=0`: **`2,934 / 2,935` `l64k pp1` (`+10.2% / +9.9%`)**, **`20.00 / 19.67` `4p` (`+1.6% / +1.7%`)**, `30.55 ms/vt`.
+- **Live `:8000` E2E (`deepseek-v41-affinity.service`):** `version=v6.17.0`, `resident=3725`, `engram` warm `39.94 s`, **`0.13%` idle CPU**, `arith=391`, `tool_calls`, `DRY`, `literal_guard`, Vision `1.27 s / 0.50 s cached=1125`, Elastic `3690 -> 1736 -> 3679`, `HIP_ERRORS=0`. Full report: [`docs/v6.17.0-loom-gufo-ds4-optimizations.md`](docs/v6.17.0-loom-gufo-ds4-optimizations.md).
+
 ## [6.16.0] - 2026-12-21
 
 ### Fixed & Changed (Regression Forensics, Post-Phase-2 `ev_moe_done` & Pinned Roll Snapshot)

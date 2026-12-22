@@ -580,6 +580,13 @@ void router_topk_hip(const float* logits, const float* bias, const uint8_t* resi
                      uint32_t live, uint32_t k, int norm_topk_prob, float routed_scaling,
                      void* stream, float res_bias = 0.0f);
 
+// Opt-in BF16 router GEMM preloading each weight chunk once across live in [2..16] tokens
+// (default OFF, gated by AFF_ROUTER_PRELOAD_MT=1).
+bool router_preload_mt_enabled();
+bool router_bf16_preload_logits_hip(const void* W, const float* X, float* Y,
+                                    uint32_t n_expert, uint32_t n_embd, uint32_t nb,
+                                    uint32_t live, void* stream);
+
 // The WEIGHTING half of the router, for a selection somebody else already made.
 //
 // Hash-routed layers pick their experts from a table keyed on the token id rather than from the

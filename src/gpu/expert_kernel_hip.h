@@ -57,6 +57,10 @@ bool expert_mxfp4_preshuffle_enabled();
 void expert_set_mxfp4_preshuffle(int mode);
 bool expert_mxfp4_plane_preshuffled(uint64_t rows, uint64_t cols, uint32_t quant,
                                     uint32_t row_parts = 1u);
+// Host-side range guard for AFF_MXFP4_BF8_SCALE_FOLD (tracks whether any E8M0 scale byte outside
+// [106, 132] was seen during MXFP4 host plane packing).
+void expert_mxfp4_reset_oor_flag();
+bool expert_mxfp4_oor_seen();
 
 // Load-time WMMA-lane preshuffle for AFF_Q2P875_Q4 weight planes (`AFF_Q2_PRESHUFFLE=1`, default OFF).
 bool expert_q2_preshuffle_enabled();
