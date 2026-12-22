@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 620" width="1440" height="620" role="img" aria-labelledby="imp5-title imp5-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+  <title id="imp5-title">v6.17.0 net speedup breakdown and 1-hour agentic session time impact</title>
+  <desc id="imp5-desc">Left: diverging bar chart showing v6.17.0 vs v6.16.0 percent speedup across all 5 canonical arms for cold l64k pp1, normalized decode Core ms/vt, and deterministic 4p speculative throughput. Right: 63,863-token 64K 2-turn CKPT=1 TTFT math and typical 1-hour agentic session LLM GPU time budget.</desc>
+  <defs>
+    <linearGradient id="imp5-bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#0d1117" />
+      <stop offset="100%" stop-color="#0b0f14" />
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#imp5-bg)" stroke="#30363d" stroke-width="1.5" />
+  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">v6.17.0 Net Speedup Breakdown &amp; Agentic Session Time Impact</text>
+  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2, 96/96 perf gov) · Normalized ms/vt isolates kernel speed from DSpark dr/blk variance · Real CKPT=1 wall-time math</text>
+  <rect x="954" y="14" width="460" height="46" rx="8" fill="#161b22" stroke="#30363d" />
+  <text x="968" y="32" fill="#34d399" font-size="9.6" font-weight="700">5/5 arms ↑ on l64k pp1 (+7.5%..+10.2%) &amp; 4p agg (+0.1%..+2.9%)</text>
+  <text x="968" y="49" fill="#38bdf8" font-size="9.6" font-weight="700">CKPT=1 64K 2-turn TTFT: -1.67 s q2 / -2.19 s mix (35–110× net win)</text>
+  <rect x="28" y="76" width="742" height="464" rx="8" fill="#161b22" stroke="#30363d" />
+  <text x="44" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">v6.17.0 vs v6.16.0 Speedup Across All 5 Arms</text>
+  <text x="754" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">% faster →</text>
+  <line x1="28" y1="110" x2="770" y2="110" stroke="#21262d" stroke-width="1" />
+  <rect x="794" y="76" width="620" height="464" rx="8" fill="#161b22" stroke="#30363d" />
+  <text x="810" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">Wall-Time Math: 64K 2-Turn TTFT &amp; 1-Hour Agentic Session</text>
+  <text x="1398" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">CKPT=1 · dual R9700</text>
+  <line x1="794" y1="110" x2="1414" y2="110" stroke="#21262d" stroke-width="1" />
+  <line x1="172.0" y1="122" x2="172.0" y2="512" stroke="#21262d" stroke-width="1" />
+  <text x="172.0" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">-2%</text>
+  <line x1="229.4" y1="122" x2="229.4" y2="512" stroke="#484f58" stroke-width="1.4" />
+  <text x="229.4" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">0%</text>
+  <line x1="286.9" y1="122" x2="286.9" y2="512" stroke="#21262d" stroke-width="1" />
+  <text x="286.9" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">+2%</text>
+  <line x1="344.3" y1="122" x2="344.3" y2="512" stroke="#21262d" stroke-width="1" />
+  <text x="344.3" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">+4%</text>
+  <line x1="401.7" y1="122" x2="401.7" y2="512" stroke="#21262d" stroke-width="1" />
+  <text x="401.7" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">+6%</text>
+  <line x1="459.1" y1="122" x2="459.1" y2="512" stroke="#21262d" stroke-width="1" />
+  <text x="459.1" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">+8%</text>
+  <line x1="516.6" y1="122" x2="516.6" y2="512" stroke="#21262d" stroke-width="1" />
+  <text x="516.6" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">+10%</text>
+  <line x1="574.0" y1="122" x2="574.0" y2="512" stroke="#21262d" stroke-width="1" />
+  <text x="574.0" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">+12%</text>
+  <text x="46" y="136" fill="#e6edf3" font-size="10.0" font-weight="700">Cold l64k pp1 — 5/5 improved (tok/s)</text>
+  <text x="160" y="159" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C1</text>
+  <rect x="229.4" y="148" width="292.9" height="13" rx="2.5" fill="#fb923c" />
+  <text x="529.3" y="158.5" fill="#fb923c" font-size="9.0" font-weight="700">+10.2% (2,664 → 2,934)</text>
+  <text x="160" y="178" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C0</text>
+  <rect x="229.4" y="167" width="284.3" height="13" rx="2.5" fill="#fb923c" />
+  <text x="520.7" y="177.5" fill="#fb923c" font-size="9.0" font-weight="700">+9.9% (2,670 → 2,935)</text>
+  <text x="160" y="197" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C1</text>
+  <rect x="229.4" y="186" width="224.0" height="13" rx="2.5" fill="#38bdf8" />
+  <text x="460.4" y="196.5" fill="#38bdf8" font-size="9.0" font-weight="700">+7.8% (2,701 → 2,912)</text>
+  <text x="160" y="216" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C0</text>
+  <rect x="229.4" y="205" width="224.0" height="13" rx="2.5" fill="#a78bfa" />
+  <text x="460.4" y="215.5" fill="#a78bfa" font-size="9.0" font-weight="700">+7.8% (2,695 → 2,905)</text>
+  <text x="160" y="235" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">bf-q2 C0 (:8000)</text>
+  <rect x="229.4" y="224" width="215.4" height="13" rx="2.5" fill="#fbbf24" />
+  <text x="451.8" y="234.5" fill="#fbbf24" font-size="9.0" font-weight="700">+7.5% (2,717 → 2,920)</text>
+  <line x1="44" y1="249" x2="754" y2="249" stroke="#21262d" stroke-width="1" />
+  <text x="46" y="263" fill="#e6edf3" font-size="10.0" font-weight="700">Normalized Decode — -Δ Core ms/vt (removes dr/blk variance)</text>
+  <text x="160" y="286" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C0</text>
+  <rect x="229.4" y="275" width="143.6" height="13" rx="2.5" fill="#a78bfa" />
+  <text x="380.0" y="285.5" fill="#a78bfa" font-size="9.0" font-weight="700">+5.0% (25.69 → 24.39 ms/vt)</text>
+  <text x="160" y="305" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">bf-q2 C0 (:8000)</text>
+  <rect x="229.4" y="294" width="89.0" height="13" rx="2.5" fill="#fbbf24" />
+  <text x="325.4" y="304.5" fill="#fbbf24" font-size="9.0" font-weight="700">+3.1% (25.08 → 24.32 ms/vt)</text>
+  <text x="160" y="324" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C1</text>
+  <rect x="229.4" y="313" width="8.6" height="13" rx="2.5" fill="#34d399" />
+  <text x="245.0" y="323.5" fill="#34d399" font-size="9.0" font-weight="700">+0.3% (30.64 → 30.55 ms/vt)</text>
+  <text x="160" y="343" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C0</text>
+  <rect x="223.7" y="332" width="5.7" height="13" rx="2.5" fill="#64748b" />
+  <text x="236.4" y="342.5" fill="#94a3b8" font-size="9.0" font-weight="700">-0.2% (31.02 → 31.08 · flat)</text>
+  <text x="160" y="362" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C1</text>
+  <rect x="215.1" y="351" width="14.4" height="13" rx="2.5" fill="#64748b" />
+  <text x="236.4" y="361.5" fill="#94a3b8" font-size="9.0" font-weight="700">-0.5% (24.33 → 24.44 · sc -5.0%)</text>
+  <line x1="44" y1="376" x2="754" y2="376" stroke="#21262d" stroke-width="1" />
+  <text x="46" y="390" fill="#e6edf3" font-size="10.0" font-weight="700">Deterministic 4p Speculative Throughput — 5/5 improved</text>
+  <text x="160" y="413" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C0</text>
+  <rect x="229.4" y="402" width="83.3" height="13" rx="2.5" fill="#a78bfa" />
+  <text x="319.7" y="412.5" fill="#a78bfa" font-size="9.0" font-weight="700">+2.9% (23.01 → 23.68)</text>
+  <text x="160" y="432" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C0</text>
+  <rect x="229.4" y="421" width="48.8" height="13" rx="2.5" fill="#fb923c" />
+  <text x="285.2" y="431.5" fill="#fb923c" font-size="9.0" font-weight="700">+1.7% (19.34 → 19.67)</text>
+  <text x="160" y="451" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C1</text>
+  <rect x="229.4" y="440" width="45.9" height="13" rx="2.5" fill="#fb923c" />
+  <text x="282.4" y="450.5" fill="#fb923c" font-size="9.0" font-weight="700">+1.6% (19.69 → 20.00)</text>
+  <text x="160" y="470" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">bf-q2 C0 (:8000)</text>
+  <rect x="229.4" y="459" width="11.5" height="13" rx="2.5" fill="#fbbf24" />
+  <text x="247.9" y="469.5" fill="#fbbf24" font-size="9.0" font-weight="700">+0.4% (23.43 → 23.52)</text>
+  <text x="160" y="489" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C1</text>
+  <rect x="229.4" y="478" width="2.9" height="13" rx="2.5" fill="#38bdf8" />
+  <text x="239.3" y="488.5" fill="#38bdf8" font-size="9.0" font-weight="700">+0.1% (23.53 → 23.56)</text>
+  <text x="812" y="132" fill="#e6edf3" font-size="10.4" font-weight="700">64K 2-Turn TTFT (CKPT=1: Cold T1 + Warm T2 · lower ↓)</text>
+  <rect x="812" y="143" width="11" height="9" rx="2" fill="#475569" />
+  <text x="828" y="151" fill="#94a3b8" font-size="9.0" font-weight="600">v6.16 cold pp1</text>
+  <rect x="918" y="143" width="11" height="9" rx="2" fill="#38bdf8" />
+  <text x="934" y="151" fill="#7dd3fc" font-size="9.0" font-weight="600">v6.17 cold pp1</text>
+  <rect x="1030" y="143" width="11" height="9" rx="2" fill="#34d399" />
+  <text x="1046" y="151" fill="#6ee7b7" font-size="9.0" font-weight="600">Warm T2 CKPT=1 restore (+20–48 ms)</text>
+  <line x1="900.0" y1="164" x2="900.0" y2="290" stroke="#21262d" stroke-width="1" />
+  <text x="900.0" y="304" text-anchor="middle" fill="#6e7681" font-size="9.0">0s</text>
+  <line x1="969.8" y1="164" x2="969.8" y2="290" stroke="#21262d" stroke-width="1" />
+  <text x="969.8" y="304" text-anchor="middle" fill="#6e7681" font-size="9.0">5s</text>
+  <line x1="1039.6" y1="164" x2="1039.6" y2="290" stroke="#21262d" stroke-width="1" />
+  <text x="1039.6" y="304" text-anchor="middle" fill="#6e7681" font-size="9.0">10s</text>
+  <line x1="1109.4" y1="164" x2="1109.4" y2="290" stroke="#21262d" stroke-width="1" />
+  <text x="1109.4" y="304" text-anchor="middle" fill="#6e7681" font-size="9.0">15s</text>
+  <line x1="1179.2" y1="164" x2="1179.2" y2="290" stroke="#21262d" stroke-width="1" />
+  <text x="1179.2" y="304" text-anchor="middle" fill="#6e7681" font-size="9.0">20s</text>
+  <line x1="1249.1" y1="164" x2="1249.1" y2="290" stroke="#21262d" stroke-width="1" />
+  <text x="1249.1" y="304" text-anchor="middle" fill="#6e7681" font-size="9.0">25s</text>
+  <text x="892" y="184" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">q2 C1 v6.16</text>
+  <rect x="900" y="172" width="330.2" height="17" rx="3" fill="#475569" />
+  <rect x="1230.2" y="172" width="3.5" height="17" rx="1" fill="#34d399" />
+  <text x="1240.7" y="184" fill="#94a3b8" font-size="9.1" font-weight="700">23.77 s (0.12s warm)</text>
+  <text x="892" y="213" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">q2 C1 v6.17</text>
+  <rect x="900" y="201" width="306.2" height="17" rx="3" fill="#38bdf8" />
+  <rect x="1206.2" y="201" width="3.5" height="17" rx="1" fill="#34d399" />
+  <text x="1216.7" y="213" fill="#6ee7b7" font-size="9.1" font-weight="700">22.10 s (-1.67 s net)</text>
+  <text x="892" y="242" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">mix C1 v6.16</text>
+  <rect x="900" y="230" width="334.7" height="17" rx="3" fill="#475569" />
+  <rect x="1234.7" y="230" width="3.5" height="17" rx="1" fill="#34d399" />
+  <text x="1245.2" y="242" fill="#94a3b8" font-size="9.1" font-weight="700">24.11 s (0.14s warm)</text>
+  <text x="892" y="271" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">mix C1 v6.17</text>
+  <rect x="900" y="259" width="303.8" height="17" rx="3" fill="#fb923c" />
+  <rect x="1203.8" y="259" width="3.5" height="17" rx="1" fill="#34d399" />
+  <text x="1214.3" y="271" fill="#6ee7b7" font-size="9.1" font-weight="700">21.92 s (-2.19 s net)</text>
+  <line x1="810" y1="328" x2="1398" y2="328" stroke="#21262d" stroke-width="1" />
+  <text x="812" y="350" fill="#e6edf3" font-size="10.4" font-weight="700">1-Hour Agentic Session LLM GPU Time Budget (CKPT=1)</text>
+  <text x="812" y="366" fill="#8b949e" font-size="9.0">Typical active hour: ~100 calls · ~98.5% prefix cache hit · 1–2 compactions · ~200K new tok · ~45K out tok</text>
+  <line x1="932.0" y1="382" x2="932.0" y2="490" stroke="#21262d" stroke-width="1" />
+  <text x="932.0" y="504" text-anchor="middle" fill="#6e7681" font-size="9.0">0%</text>
+  <line x1="1003.5" y1="382" x2="1003.5" y2="490" stroke="#21262d" stroke-width="1" />
+  <text x="1003.5" y="504" text-anchor="middle" fill="#6e7681" font-size="9.0">25%</text>
+  <line x1="1075.0" y1="382" x2="1075.0" y2="490" stroke="#21262d" stroke-width="1" />
+  <text x="1075.0" y="504" text-anchor="middle" fill="#6e7681" font-size="9.0">50%</text>
+  <line x1="1146.5" y1="382" x2="1146.5" y2="490" stroke="#21262d" stroke-width="1" />
+  <text x="1146.5" y="504" text-anchor="middle" fill="#6e7681" font-size="9.0">75%</text>
+  <line x1="1218.0" y1="382" x2="1218.0" y2="490" stroke="#21262d" stroke-width="1" />
+  <text x="1218.0" y="504" text-anchor="middle" fill="#6e7681" font-size="9.0">100%</text>
+  <text x="924" y="406" text-anchor="end" fill="#e6edf3" font-size="9.2" font-weight="600">Decode (tg2 / 4p)</text>
+  <rect x="932" y="392" width="248.8" height="20" rx="3" fill="#fbbf24" />
+  <text x="1188.8" y="401" fill="#fbbf24" font-size="9.2" font-weight="700">~87%  (~750–1,100 s/h)</text>
+  <text x="1188.8" y="413" fill="#8b949e" font-size="9.0">Dominates UX</text>
+  <text x="924" y="439" text-anchor="end" fill="#e6edf3" font-size="9.2" font-weight="600">Uncached pp1</text>
+  <rect x="932" y="425" width="28.6" height="20" rx="3" fill="#38bdf8" />
+  <text x="968.6" y="434" fill="#38bdf8" font-size="9.2" font-weight="700">~10%  (~80–120 s/h)</text>
+  <text x="968.6" y="446" fill="#8b949e" font-size="9.0">Init + compactions + tool deltas</text>
+  <text x="924" y="472" text-anchor="end" fill="#e6edf3" font-size="9.2" font-weight="600">Warm CKPT=1 restore</text>
+  <rect x="932" y="458" width="8.6" height="20" rx="3" fill="#34d399" />
+  <text x="948.6" y="467" fill="#34d399" font-size="9.2" font-weight="700">~3%   (~17–25 s/h)</text>
+  <text x="948.6" y="479" fill="#8b949e" font-size="9.0">+48 ms = +4.8 s/h</text>
+  <line x1="810" y1="500" x2="1398" y2="500" stroke="#21262d" stroke-width="1" />
+  <text x="812" y="521" fill="#6ee7b7" font-size="9.2" font-weight="700">CKPT=1 is default ON on :8000 (keeps warm restore &lt;3% vs &gt;25 min/h under CKPT=0).</text>
+  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: 63,863-tok l64k math from v6.17.0 canonical 5-arm bench (0 hipError). Pass -e AFF_PCACHE_STRIDE_BLOCKS=64 only if forcing CKPT=0 on repeated 32K–131K prompts.</text>
+  <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
+</svg>
