@@ -450,7 +450,11 @@ inline void aff_drain_stream_at(DevT& D, aff::BlockSite site) {
                                           std::chrono::steady_clock::now() - t0)
                                           .count();
               if (elapsed_ns >= 150000ll) {
-                AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
+                if (D.hot_sync && aff::aff_hip_spin_sync_mode() == 1u) {
+                  aff::aff_stream_sync_hot(D.stream, D.ev_hot_sync);
+                } else {
+                  AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
+                }
                 break;
               }
             }
@@ -462,7 +466,11 @@ inline void aff_drain_stream_at(DevT& D, aff::BlockSite site) {
       }
     }
     (void)aff::aff_set_device(D.id);
-    AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
+    if (D.hot_sync && aff::aff_hip_spin_sync_mode() == 1u) {
+      aff::aff_stream_sync_hot(D.stream, D.ev_hot_sync);
+    } else {
+      AFF_HIP_CHECK(hipStreamSynchronize(D.stream));
+    }
     AFF_HIP_CHECK(hipGetLastError());
     ++D.drained;
   };
@@ -715,6 +723,8 @@ struct DenseGpu::Impl {
     hipStream_t sstream = nullptr;
     hipEvent_t  ev_sx = nullptr;   // recorded on `stream`: d_norm is ready for the side stream
     hipEvent_t  ev_sd = nullptr;   // recorded on `sstream`: d_p holds the shared expert's partial
+    hipEvent_t  ev_hot_sync = nullptr; // pre-created event for AFF_HIP_SPIN_SYNC=1
+    bool hot_sync = false;         // true when live batch fits decode/verify (<= 16)
     bool shexp_side = false;       // this rank has a partial in d_p that collect() must fold in
     // ev_sd carries a record for THIS layer; waiting on one last recorded in some other layer, or
     // never, is a different ordering.
@@ -1231,6 +1241,7 @@ struct DenseGpu::Impl {
   std::vector<DraftGraphEntry> draft_graphs;
   std::vector<DraftWarmKey> draft_warms;
   uint64_t draft_graphs_splitk_epoch = 0;
+  uint64_t draft_graphs_sp_epoch = 0;
   bool capture_active = false;
   DraftGraphKey capture_key{};
   uint32_t capture_entry_ar_npart[kMaxRanks] = {};
@@ -1594,10 +1605,15 @@ inline bool moe_cross_alias_enabled() {
   return on;
 }
 
-inline bool overlap_shexp_enabled() {
-  return AFF_CACHED_ENV_BOOL(overlap_shexp, []() {
+// 0 = off, 1 = all batches (legacy), 2 = decode/verify only (b_nb_ <= kNarrowTok, default).
+inline uint32_t overlap_shexp_mode() {
+  return AFF_CACHED_ENV_U32(overlap_shexp_mode, []() -> uint32_t {
     const char* s = std::getenv("AFF_OVERLAP_SHEXP");
-    return s && *s && std::strcmp(s, "0") != 0;
+    if (!s || !*s) return 2u;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 ||
+        std::strcmp(s, "FALSE") == 0) return 0u;
+    if (std::strcmp(s, "1") == 0) return 1u;
+    return 2u;
   }());
 }
 
@@ -2504,6 +2520,7 @@ DenseGpu::~DenseGpu() {
     }
     if (D.ev_sx) (void)hipEventDestroy(D.ev_sx);
     if (D.ev_sd) (void)hipEventDestroy(D.ev_sd);
+    if (D.ev_hot_sync) (void)hipEventDestroy(D.ev_hot_sync);
     if (D.ev_eng) (void)hipEventDestroy(D.ev_eng);
     if (D.ev_eng_done) (void)hipEventDestroy(D.ev_eng_done);
     if (D.ev_idx) (void)hipEventDestroy(D.ev_idx);
@@ -2664,6 +2681,7 @@ bool DenseGpu::init(uint64_t max_rows, uint64_t max_cols, std::string* err, size
   for (size_t d = 0; d < use; ++d) {
     impl_->dev[d].id = plan[d];
     AFF_HIP_CHECK(aff_set_device_force(plan[d]));
+    aff::aff_hip_apply_device_spin_flag(plan[d]);
     // Each rank only ever writes its own row slice, but sizing to the full width keeps the
     // arithmetic obvious and costs half a megabyte.
     AFF_HIP_CHECK(hipStreamCreate(&impl_->dev[d].stream));
@@ -2732,6 +2750,7 @@ bool DenseGpu::init(uint64_t max_rows, uint64_t max_cols, std::string* err, size
     // and neither user waits on the other.
     AFF_HIP_CHECK(hipEventCreateWithFlags(&impl_->dev[d].ev_sx, hipEventDisableTiming));
     AFF_HIP_CHECK(hipEventCreateWithFlags(&impl_->dev[d].ev_sd, hipEventDisableTiming));
+    AFF_HIP_CHECK(hipEventCreateWithFlags(&impl_->dev[d].ev_hot_sync, hipEventDisableTiming));
     // Pre-allocate per-stream Split-K buffers to exact 2.00 MiB (524288 floats total incl.
     // 1028-float header: 1024 Split-K counters + 4 HCN barrier words) so steady-state decode GEMMs
     // fit inside a single 2 MiB KFD BO.
@@ -6712,7 +6731,7 @@ void DenseGpu::moe_pref_arena(size_t rank, void** ptr, size_t* bytes) const {
   const Impl::Dev& D = impl_->dev[rank];
   if (b_live_ > kNarrowTok && D.b_y && D.b_y_bytes &&
       (vram_loan_by_reclaimed_ || loan_range_clear(D.b_y_loan_lo, D.b_y_loan_hi, D.b_y_reclaimed_hi)) &&
-      !overlap_shexp_enabled()) {
+      (overlap_shexp_mode() != 1u)) {
     if (ptr) *ptr = D.b_y;
     if (bytes) *bytes = D.b_y_bytes;
   }
@@ -7369,6 +7388,7 @@ bool DenseGpu::batch_begin(uint32_t n_live, uint32_t pos0, const float* emb, uin
   if (nb > kNarrowTok) reclaim_vram_loan_for_prefill_n(nb);
   else release_vram_loan_for_decode();
   b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
   pending_pf1_ = -1;
@@ -7432,6 +7452,7 @@ bool DenseGpu::batch_begin_bf16(uint32_t n_live, uint32_t pos0, const uint16_t* 
   if (nb > kNarrowTok) reclaim_vram_loan_for_prefill_n(nb);
   else release_vram_loan_for_decode();
   b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
   pending_pf1_ = -1;
@@ -7490,6 +7511,7 @@ bool DenseGpu::batch_begin_draft_bf16(uint32_t n_live, uint32_t pos0, const uint
   if (nb > kNarrowTok) reclaim_vram_loan_for_prefill_n(nb);
   else release_vram_loan_for_decode();
   b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
   pending_pf1_ = -1;
@@ -7622,6 +7644,7 @@ bool DenseGpu::batch_begin_ids_uva(uint32_t n_live, uint32_t pos0, const uint32_
   if (nb > kNarrowTok) reclaim_vram_loan_for_prefill_n(nb);
   else release_vram_loan_for_decode();
   b_nb_ = nb; b_live_ = n_live; b_pos0_ = pos0;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   b_ar_pending_ = 0;
   pending_pf0_ = -1;
   pending_pf1_ = -1;
@@ -10096,6 +10119,12 @@ bool DenseGpu::batch_attend(uint32_t layer, uint32_t b0, uint32_t n, uint32_t po
                            /*q_bf16=*/!D.b_qtm_e4m3, &D.fsplit, comp_split_hint,
                            gather ? D.b_adm + (size_t)b0 * kAdmCap : nullptr, kAdmCap, raw_floor,
                            q_sc);
+      const uint32_t nraw_est =
+          std::min<uint32_t>((pos0 + n > raw_floor) ? (pos0 + n - raw_floor) : 0u, a_sliding_);
+      const uint32_t n_kv_est = nraw_est + comp_split_hint;
+      if (n <= 16u && !impl_->draft_graph_capturing && n_kv_est >= 4096u) {
+        aff::aff_launch_cp_bridge(D.stream);
+      }
     } else
       mqa_attend_batch_hip(a_dt_, D.b_qtm, D.a_raw_s[slot_][layer], D.a_comp_s[slot_][kvl(layer)],
                            dev_mask ? D.b_allow + (size_t)b0 * a_maxcomp_
@@ -11071,8 +11100,13 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
       }
       float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
       { AFF_TRACE(33);
-        batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
-                            (uint32_t)n_embd, b_nb_, b_live_, D.stream); }
+        if (!(router_preload_mt_enabled() && b_live_ >= 2u && b_live_ <= 16u &&
+              ((n_embd & 255u) == 0u) &&
+              router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
+                                             (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {
+          batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
+                              (uint32_t)n_embd, b_nb_, b_live_, D.stream);
+        } }
       { AFF_TRACE(34);
         router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
                         wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
@@ -11144,8 +11178,13 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
   const bool pack_alias = route_wt_alias_enabled() && b_live_ > 0 && (nk <= UINT32_MAX);
   float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
   { AFF_TRACE(33);
-    batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
-                        (uint32_t)n_embd, b_nb_, b_live_, D.stream); }
+    if (!(router_preload_mt_enabled() && b_live_ >= 2u && b_live_ <= 16u &&
+          ((n_embd & 255u) == 0u) &&
+          router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
+                                         (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {
+      batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
+                          (uint32_t)n_embd, b_nb_, b_live_, D.stream);
+    } }
   { AFF_TRACE(34);
     router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
                     wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
@@ -11227,7 +11266,8 @@ bool DenseGpu::batch_shexp(int32_t hg, int32_t hu, int32_t hd, uint64_t hidden, 
     max_li = std::max<uint64_t>(max_li, G.sh[d].nrows);
   }
   if (g_is_blk && !ensure_by((uint32_t)(shexp_off + 2ull * max_li))) return false;
-  const bool overlap_shexp = overlap_shexp_enabled();
+  const uint32_t ov_mode = overlap_shexp_mode();
+  const bool overlap_shexp = (ov_mode == 1u) || (ov_mode == 2u && b_nb_ <= kNarrowTok);
   const bool preserve_q8 = shexp_preserve_q8_enabled();
   const bool want_overlap =
       overlap_shexp && (!impl_->draft_graph_capturing || dspark_hip_graph_v2_enabled());
@@ -11883,6 +11923,9 @@ bool DenseGpu::batch_head_local_argmax(int32_t h, uint64_t vocab, uint64_t n_emb
                        (uint32_t)n_embd, b_nb_, D.stream);
       }
     }
+    if (n <= 16u && !impl_->draft_graph_capturing) {
+      aff::aff_launch_cp_bridge(D.stream);
+    }
     if (has_rep || has_dry) {
       uint32_t d_n_pen = 0;
       uint32_t d_n_dry = 0;
@@ -12159,6 +12202,9 @@ bool DenseGpu::batch_head_sample(int32_t h, uint64_t vocab, uint64_t n_embd, uin
                      shard_scales(e.sh[d], r0 - e.sh[d].row0), D.b_norm,
                      D.b_head + (size_t)r0 * b_nb_, (uint32_t)nr, (uint32_t)n_embd, b_nb_,
                      D.stream);
+    }
+    if (n <= 16u && !impl_->draft_graph_capturing) {
+      aff::aff_launch_cp_bridge(D.stream);
     }
     if (pack_tm && !tm_direct && d > 0) {
       if (hs_bf16) {
@@ -12548,6 +12594,7 @@ bool DenseGpu::draft_proj(int32_t h, int32_t norm_w, uint64_t rows, uint64_t col
     }
   }
   b_nb_ = nb; b_live_ = n;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   draft_seed_dm_in_by_ = wide;
   for (size_t d = 0; d < R; ++d) {
     Impl::Dev& D = impl_->dev[d];
@@ -12707,6 +12754,7 @@ bool DenseGpu::draft_kv(uint32_t layer, int32_t kv, int32_t kvnorm, uint32_t n, 
     }
   }
   b_nb_ = nb; b_live_ = n;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   const bool defer_bkvn = kv_fuse_batch_norm_enabled() && a_ring_ && width == a_width_ &&
                           n_rot == a_rot_ && width >= 256u && width <= 1024u &&
                           (width % 64u) == 0u && (n_rot % 2u) == 0u && n_rot <= width;
@@ -12903,6 +12951,7 @@ bool DenseGpu::draft_head(int32_t h_head, uint64_t vocab, uint64_t n_embd, uint3
   if (x) aff_invalidate_tls_device();
   const size_t R = impl_->dev.size();
   b_nb_ = kNarrowTok; b_live_ = n;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   uint64_t r0[kMaxRanks] = {0}, nr[kMaxRanks] = {0};
   // The multi-x matvec is bf16-only, needs the token-major activation draft_collapse leaves in
   // b_emb — so not when the caller staged its own — and is only the faster of the two kernels up to
@@ -13346,6 +13395,7 @@ bool DenseGpu::batch_slice_tail(uint32_t off, uint32_t keep, uint32_t n_embd, ui
   }
   b_live_ = keep;
   b_nb_ = new_nb;
+  for (auto& D : impl_->dev) D.hot_sync = (b_live_ <= 16u && b_nb_ <= 16u);
   b_pos0_ += off;
   b_kvn_pending_ = false;
   b_kvn_nb_ = 0;
@@ -14300,7 +14350,9 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
     if (!draft_flash) return false;
   }
   const uint64_t sk_ep = batch_splitk_epoch_hip();
-  if (!impl_->draft_graphs.empty() && sk_ep != impl_->draft_graphs_splitk_epoch) {
+  const uint64_t sp_ep = aff::aff_sp_scratch_epoch();
+  if (!impl_->draft_graphs.empty() &&
+      (sk_ep != impl_->draft_graphs_splitk_epoch || sp_ep != impl_->draft_graphs_sp_epoch)) {
     invalidate_draft_graphs();
   }
   for (size_t d = 0; d < R; ++d) {
@@ -14392,7 +14444,7 @@ bool DenseGpu::draft_graph_begin(uint32_t B, uint32_t stage, bool with_collapse)
   if (!warmed) return false;
 
   (void)ensure_router_biases_uploaded();
-  if (dspark_hip_graph_v2_enabled() && overlap_shexp_enabled()) {
+  if (dspark_hip_graph_v2_enabled() && (overlap_shexp_mode() != 0u)) {
     for (size_t d = 0; d < R; ++d) {
       (void)ensure_shexp_stream(d);
     }
@@ -14546,6 +14598,7 @@ bool DenseGpu::draft_graph_end(uint32_t B, uint32_t stage, bool with_collapse, b
   }
   impl_->draft_graphs.push_back(e);
   impl_->draft_graphs_splitk_epoch = batch_splitk_epoch_hip();
+  impl_->draft_graphs_sp_epoch = aff::aff_sp_scratch_epoch();
   for (size_t d = 0; d < R; ++d) {
     AFF_HIP_CHECK(aff_set_device(impl_->dev[d].id));
     AFF_HIP_CHECK(hipGraphLaunch(e.exec[d], impl_->dev[d].stream));

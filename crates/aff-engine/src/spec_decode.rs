@@ -79,6 +79,31 @@ fn update_cost_ema(
     adaptive_cost_rescale_on: bool,
     cost_recovery_v2: bool,
 ) {
+    update_cost_ema_inner(
+        cost_ema,
+        cost_samples,
+        cost_last_step,
+        q_off,
+        step_ms,
+        my_blocks,
+        adaptive_cost_rescale_on,
+        cost_recovery_v2,
+        spec_plain_cost_clamp_enabled(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_cost_ema_inner(
+    cost_ema: &mut [f32; K_MAX_Q],
+    cost_samples: &mut [u32; K_MAX_Q],
+    cost_last_step: &mut [u32; K_MAX_Q],
+    q_off: usize,
+    step_ms: f64,
+    my_blocks: u32,
+    adaptive_cost_rescale_on: bool,
+    cost_recovery_v2: bool,
+    plain_cost_clamp: bool,
+) {
     if q_off >= K_MAX_Q {
         return;
     }
@@ -151,6 +176,9 @@ fn update_cost_ema(
                     }
                 }
             }
+        }
+        if plain_cost_clamp && q_off >= 2 && new_c > 1.0 && cost_ema[1] > new_c * 0.99 {
+            cost_ema[1] = new_c * 0.99;
         }
     }
 }
@@ -581,6 +609,11 @@ fn probe_neighbor_enabled() -> bool {
 
 fn spec_cost_recovery_v2_enabled() -> bool {
     env_bool_default_on("AFF_SPEC_COST_RECOVERY_V2")
+}
+
+fn spec_plain_cost_clamp_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_off("AFF_SPEC_PLAIN_COST_CLAMP"))
 }
 
 fn spec_quad_init_enabled() -> bool {
@@ -2391,5 +2424,56 @@ mod tests {
         assert!((compute_suffix_cost_ms(150.0, 90.0, true, true) - 120.0).abs() < 1e-4);
         assert!((compute_suffix_cost_ms(100.0, 90.0, true, true) - 90.0).abs() < 1e-4);
         assert!((compute_suffix_cost_ms(100.0, 90.0, true, false) - 90.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn plain_cost_clamp_clamps_fresh_q1_when_enabled_only() {
+        if std::env::var_os("AFF_SPEC_PLAIN_COST_CLAMP").is_none() {
+            assert!(!spec_plain_cost_clamp_enabled());
+        }
+        // q=1 is freshly sampled (samples=5, last_step=10), so +8 staleness check skips it.
+        let (_, _, _, mut cost_off) = init_spec_ema_priors();
+        let mut samp_off = [0u32; K_MAX_Q];
+        let mut last_off = [0u32; K_MAX_Q];
+        cost_off[1] = 100.0;
+        samp_off[1] = 5;
+        last_off[1] = 10;
+        cost_off[2] = 90.0;
+        samp_off[2] = 5;
+        last_off[2] = 10;
+
+        let mut cost_on = cost_off;
+        let mut samp_on = samp_off;
+        let mut last_on = last_off;
+
+        update_cost_ema_inner(
+            &mut cost_off,
+            &mut samp_off,
+            &mut last_off,
+            2,
+            80.0,
+            11,
+            true,
+            true,
+            false,
+        );
+        update_cost_ema_inner(
+            &mut cost_on,
+            &mut samp_on,
+            &mut last_on,
+            2,
+            80.0,
+            11,
+            true,
+            true,
+            true,
+        );
+
+        // Disabled: fresh q=1 stays unclamped at 100.0.
+        assert!((cost_off[1] - 100.0).abs() < 1e-4);
+        // Enabled: q=1 clamps immediately to new_c * 0.99.
+        let expected_c1 = cost_on[2] * 0.99;
+        assert!((cost_on[1] - expected_c1).abs() < 1e-4);
+        assert!(cost_on[1] < 90.0);
     }
 }

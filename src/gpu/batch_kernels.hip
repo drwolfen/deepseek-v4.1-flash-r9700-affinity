@@ -8772,6 +8772,122 @@ static inline bool router_topk_v2_enabled() {
   }());
 }
 
+bool router_preload_mt_enabled() {
+  return AFF_CACHED_ENV_BOOL(router_preload_mt, [] {
+    const char* s = std::getenv("AFF_ROUTER_PRELOAD_MT");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+static inline bool router_prefill_16t_enabled() {
+  return AFF_CACHED_ENV_BOOL(router_prefill_16t, [] {
+    const char* s = std::getenv("AFF_ROUTER_PREFILL_16T");
+    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+// Preload BF16 router weight rows once across live in [2..16] tokens (4 waves/CTA, 1 wave/expert).
+// W: [n_expert][n_embd] row-major BF16 (n_embd % 256 == 0). X: [n_embd][nb] dim-major FP32.
+// Y: [n_expert][nb] dim-major FP32.
+template <uint32_t NB_MAX>
+__global__ __launch_bounds__(128) void router_bf16_preload_logits_kernel(
+    const uint16_t* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y,
+    uint32_t n_expert, uint32_t n_embd, uint32_t nb, uint32_t live) {
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t e = blockIdx.x * 4u + wave;
+  if (e >= n_expert) return;
+
+  const uint4* const wrow = reinterpret_cast<const uint4*>(W + (size_t)e * n_embd);
+  const uint32_t u_cnt = n_embd >> 8;
+
+  float acc[NB_MAX];
+#pragma unroll
+  for (uint32_t t = 0u; t < NB_MAX; ++t) acc[t] = 0.0f;
+
+  auto accum_u4 = [&](uint4 v, uint32_t c0) {
+    const float w0 = __uint_as_float((v.x & 0xFFFFu) << 16);
+    const float w1 = __uint_as_float(v.x & 0xFFFF0000u);
+    const float w2 = __uint_as_float((v.y & 0xFFFFu) << 16);
+    const float w3 = __uint_as_float(v.y & 0xFFFF0000u);
+    const float w4 = __uint_as_float((v.z & 0xFFFFu) << 16);
+    const float w5 = __uint_as_float(v.z & 0xFFFF0000u);
+    const float w6 = __uint_as_float((v.w & 0xFFFFu) << 16);
+    const float w7 = __uint_as_float(v.w & 0xFFFF0000u);
+    const float* const x0 = X + (size_t)(c0 + 0u) * nb;
+    const float* const x1 = X + (size_t)(c0 + 1u) * nb;
+    const float* const x2 = X + (size_t)(c0 + 2u) * nb;
+    const float* const x3 = X + (size_t)(c0 + 3u) * nb;
+    const float* const x4 = X + (size_t)(c0 + 4u) * nb;
+    const float* const x5 = X + (size_t)(c0 + 5u) * nb;
+    const float* const x6 = X + (size_t)(c0 + 6u) * nb;
+    const float* const x7 = X + (size_t)(c0 + 7u) * nb;
+#pragma unroll
+    for (uint32_t t = 0u; t < NB_MAX; ++t) {
+      if (t >= live) break;
+      {
+#pragma clang fp reassociate(off)
+        acc[t] += w0 * x0[t];
+        acc[t] += w1 * x1[t];
+        acc[t] += w2 * x2[t];
+        acc[t] += w3 * x3[t];
+        acc[t] += w4 * x4[t];
+        acc[t] += w5 * x5[t];
+        acc[t] += w6 * x6[t];
+        acc[t] += w7 * x7[t];
+      }
+    }
+  };
+
+  uint32_t u = 0u;
+  for (; u + 2u <= u_cnt; u += 2u) {
+    const uint32_t idx0 = (u + 0u) * 32u + lane;
+    const uint32_t idx1 = (u + 1u) * 32u + lane;
+    const uint4 v0 = wrow[idx0];
+    const uint4 v1 = wrow[idx1];
+    accum_u4(v0, idx0 * 8u);
+    accum_u4(v1, idx1 * 8u);
+  }
+  if (u < u_cnt) {
+    const uint32_t idx0 = u * 32u + lane;
+    const uint4 v0 = wrow[idx0];
+    accum_u4(v0, idx0 * 8u);
+  }
+
+  float* const yrow = Y + (size_t)e * nb;
+#pragma unroll
+  for (uint32_t t = 0u; t < NB_MAX; ++t) {
+    if (t >= live) break;
+    const float sum = aff::wave_reduce_add_dpp(acc[t]);
+    if (lane == 0u) yrow[t] = sum;
+  }
+}
+
+bool router_bf16_preload_logits_hip(const void* W, const float* X, float* Y,
+                                    uint32_t n_expert, uint32_t n_embd, uint32_t nb,
+                                    uint32_t live, void* stream) {
+  if (!W || !X || !Y || !n_expert || live < 2u || live > 16u || (n_embd & 255u) != 0u ||
+      nb < live) {
+    return false;
+  }
+  if ((((uintptr_t)W) & 15u) != 0u) return false;
+  const dim3 g((n_expert + 3u) / 4u);
+  const dim3 b(128u);
+  const uint16_t* const W16 = static_cast<const uint16_t*>(W);
+  if (live <= 4u) {
+    hipLaunchKernelGGL((router_bf16_preload_logits_kernel<4u>), g, b, 0, (hipStream_t)stream,
+                       W16, X, Y, n_expert, n_embd, nb, live);
+  } else if (live <= 8u) {
+    hipLaunchKernelGGL((router_bf16_preload_logits_kernel<8u>), g, b, 0, (hipStream_t)stream,
+                       W16, X, Y, n_expert, n_embd, nb, live);
+  } else {
+    hipLaunchKernelGGL((router_bf16_preload_logits_kernel<16u>), g, b, 0, (hipStream_t)stream,
+                       W16, X, Y, n_expert, n_embd, nb, live);
+  }
+  AFF_HIP_CHECK(hipGetLastError());
+  return true;
+}
+
 __device__ __forceinline__ uint64_t wave_min_u64_dpp(uint64_t v) {
   auto step = [&](auto tag) {
     constexpr uint32_t L = decltype(tag)::value;
@@ -8993,13 +9109,81 @@ __global__ __launch_bounds__(256) void router_topk_v2_prefill_kernel(
   }
 }
 
+template <uint32_t MAXOWN>
+__global__ __launch_bounds__(256) void router_topk_v2_prefill16_kernel(
+    const float* __restrict__ logits, const float* __restrict__ bias,
+    const uint8_t* __restrict__ resident, uint32_t* __restrict__ sel, float* __restrict__ wt,
+    uint32_t* __restrict__ nsel, uint32_t n_expert, uint32_t nb, uint32_t live, uint32_t k,
+    int norm_topk_prob, float routed_scaling, float res_bias) {
+  __shared__ float s_tile[MAXOWN][32][17];
+  const uint32_t tid = threadIdx.x;
+  const uint32_t lane = tid & 31u;
+  const uint32_t wave = tid >> 5;
+  const uint32_t t0 = blockIdx.x * 16u;
+
+  float bi_v[MAXOWN];
+  uint8_t res_v[MAXOWN];
+#pragma unroll
+  for (uint32_t i = 0; i < MAXOWN; ++i) {
+    const uint32_t e = lane + i * aff::kWave;
+    const uint32_t ee = (e < n_expert) ? e : 0u;
+    bi_v[i] = bias ? bias[ee] : 0.0f;
+    res_v[i] = resident ? resident[ee] : 1u;
+  }
+
+  const uint32_t tok = t0 + lane;
+  const bool tok_ok = (lane < 16u) && (tok < live);
+#pragma unroll
+  for (uint32_t i = 0; i < MAXOWN; ++i) {
+#pragma unroll
+    for (uint32_t r = 0; r < 4u; ++r) {
+      const uint32_t e_local = wave * 4u + r;
+      const uint32_t e = i * aff::kWave + e_local;
+      const uint32_t ee = (e < n_expert) ? e : 0u;
+      if (lane < 16u) {
+        s_tile[i][e_local][lane] = tok_ok ? logits[(size_t)ee * nb + tok] : 0.0f;
+      }
+    }
+  }
+  aff::lds_barrier();
+
+#pragma nounroll
+  for (uint32_t p = 0; p < 2u; ++p) {
+    const uint32_t tok_local = wave * 2u + p;
+    const uint32_t b = t0 + tok_local;
+    if (b >= live) break;
+    float sc[MAXOWN];
+#pragma unroll
+    for (uint32_t i = 0; i < MAXOWN; ++i) {
+      const uint32_t e = lane + i * aff::kWave;
+      const bool ok = e < n_expert;
+      const float x = s_tile[i][lane][tok_local];
+      const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+      sc[i] = ok ? sqrtf(sp) : 0.0f;
+    }
+    router_topk_finish_token(sc, bi_v, res_v, resident, sel, wt, nsel, n_expert, b, k,
+                             norm_topk_prob, routed_scaling, res_bias, lane);
+  }
+}
+
 void router_topk_hip(const float* logits, const float* bias, const uint8_t* resident,
                      uint32_t* sel, float* wt, uint32_t* nsel, uint32_t n_expert, uint32_t nb,
                      uint32_t live, uint32_t k, int norm_topk_prob, float routed_scaling,
                      void* stream, float res_bias) {
   if (!live || !n_expert || !k || k > kTopKMax) return;
   if (router_topk_v2_enabled() && n_expert <= 512u) {
-    if (nb > 16u) {
+    if (nb > 16u && n_expert > 256u && router_prefill_16t_enabled()) {
+      const dim3 g((live + 15u) / 16u);
+      if (n_expert <= 384u) {
+        hipLaunchKernelGGL((router_topk_v2_prefill16_kernel<12u>), g, dim3(256u), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           live, k, norm_topk_prob, routed_scaling, res_bias);
+      } else {
+        hipLaunchKernelGGL((router_topk_v2_prefill16_kernel<16u>), g, dim3(256u), 0,
+                           (hipStream_t)stream, logits, bias, resident, sel, wt, nsel, n_expert, nb,
+                           live, k, norm_topk_prob, routed_scaling, res_bias);
+      }
+    } else if (nb > 16u) {
       const dim3 g((live + 31u) / 32u);
       if (n_expert <= 256u) {
         hipLaunchKernelGGL((router_topk_v2_prefill_kernel<8u>), g, dim3(256u), 0,

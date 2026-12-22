@@ -215,7 +215,10 @@ __global__ __launch_bounds__(kThr) void sample_kernel(
   const float z = reduce_sum(sh, zs);
   const float inv_z = z > 0.0f ? 1.0f / z : 0.0f;
   auto prob_from_logit = [&](float x) { return __expf((x - m) * inv_t) * inv_z; };
-  const bool logit_order_ok = isfinite(m) && isfinite(z) && (z > 0.0f);
+  auto is_finite_bits = [](float v) -> bool {
+    return (__float_as_uint(v) & 0x7f800000u) != 0x7f800000u;
+  };
+  const bool logit_order_ok = is_finite_bits(m) && is_finite_bits(z) && (z > 0.0f);
   auto logit_key = [](float x) -> uint32_t {
     return mono((x == 0.0f) ? 0.0f : x);
   };

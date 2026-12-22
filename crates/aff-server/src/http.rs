@@ -1042,7 +1042,6 @@ fn serve_one(shared: &SharedState, mut stream: TcpStream) {
             json_escape_into(res.error.as_bytes(), &mut chunk_buf);
             chunk_buf.push_str("\",\"type\":\"invalid_request_error\"}}\n\n");
             send_all(fd, chunk_buf.as_bytes());
-            send_all(fd, b"data: [DONE]\n\n");
             drop(stream);
             return;
         }

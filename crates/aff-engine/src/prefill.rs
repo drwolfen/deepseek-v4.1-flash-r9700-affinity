@@ -20,6 +20,7 @@ use std::fs::File;
 use std::io::Write;
 use std::path::Path;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 
@@ -44,6 +45,52 @@ fn uva_embed_min_live() -> u32 {
 fn engram_dec_mt_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| env_bool_default_on("AFF_ENGRAM_DEC_MT"))
+}
+
+fn engram_dec_steal_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_ENGRAM_DEC_STEAL"))
+}
+
+#[inline]
+fn claim_next_row(next: &AtomicUsize, count: usize) -> Option<usize> {
+    let idx = next.fetch_add(1, Ordering::Relaxed);
+    if idx < count {
+        Some(idx)
+    } else {
+        None
+    }
+}
+
+fn skip_l39_nonlogit_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| env_bool_default_on("AFF_SKIP_L39_NONLOGIT"))
+}
+
+/// Returns the first row index within `0..live` that must execute layer 39's FFN.
+/// Returns `0` when `per_position_head` is set (verify / `--kl-eval`), and `live` when
+/// neither a DSpark tap nor the final-token logits head needs any row in this chunk.
+#[inline]
+fn l39_keep_from(
+    per_position_head: bool,
+    live: u32,
+    base_cur: u32,
+    tap_first: u32,
+    need_tap_layer: bool,
+    need_head: bool,
+) -> u32 {
+    if per_position_head || live == 0 {
+        return 0;
+    }
+    let need_tap = need_tap_layer && base_cur.saturating_add(live) > tap_first;
+    if need_tap {
+        let b_lo = tap_first.saturating_sub(base_cur);
+        b_lo.min(if need_head { live - 1 } else { live })
+    } else if need_head {
+        live - 1
+    } else {
+        live
+    }
 }
 
 fn prefill_unsliced_flash_enabled() -> bool {
@@ -95,16 +142,25 @@ fn engram_async_per_layer_enabled() -> bool {
     *ON.get_or_init(|| env_bool_default_on("AFF_ENGRAM_ASYNC_PER_LAYER"))
 }
 
-fn router_pre_shexp_enabled() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
+/// 0 = off, 1 = all batches, 2 = decode/verify only (live <= 16, default).
+fn router_pre_shexp_mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| {
         std::env::var("AFF_ROUTER_PRE_SHEXP")
             .ok()
             .map(|v| {
                 let s = v.trim();
-                !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+                if s.is_empty() {
+                    2
+                } else if s == "0" || s.eq_ignore_ascii_case("false") {
+                    0
+                } else if s == "1" {
+                    1
+                } else {
+                    2
+                }
             })
-            .unwrap_or(false)
+            .unwrap_or(2)
     })
 }
 
@@ -511,7 +567,36 @@ fn launch_engram_chunk(
                     return;
                 }
                 pool.install(|| {
-                    if use_raw_eng {
+                    if engram_dec_steal_enabled() && count <= 16 {
+                        let next_row = AtomicUsize::new(0);
+                        let n_spawn = n_workers.min(count);
+                        pool.scope(|s| {
+                            for _ in 0..n_spawn {
+                                s.spawn(|_| {
+                                    while let Some(dt) = claim_next_row(&next_row, count) {
+                                        let t = t_base + dt;
+                                        if use_raw_eng {
+                                            let dst_row = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    layer_raw_ptr.get().add(t * rstride),
+                                                    rstride,
+                                                )
+                                            };
+                                            run_slice_raw(t, 1, dst_row);
+                                        } else {
+                                            let dst_row = unsafe {
+                                                std::slice::from_raw_parts_mut(
+                                                    rows_ptr.get().add((si * lo + t) * idim),
+                                                    idim,
+                                                )
+                                            };
+                                            run_slice_deq(t, 1, dst_row);
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                    } else if use_raw_eng {
                         let dst_slice = unsafe {
                             std::slice::from_raw_parts_mut(
                                 layer_raw_ptr.get().add(t_base * rstride),
@@ -2308,6 +2393,45 @@ impl Model {
                     pt.record(&mut self.prof.lock().attn_out);
                 }
 
+                if skip_l39_nonlogit_enabled() && !per_pos_head && l + 1 == self.cfg.n_layer {
+                    let need_head = base + live_orig >= n && logits_opt.is_some();
+                    let need_tap_layer = !sc.tap_at.is_empty() && sc.tap_at[l as usize] >= 0;
+                    let keep_from = l39_keep_from(
+                        per_pos_head,
+                        live,
+                        base_cur,
+                        tap_first,
+                        need_tap_layer,
+                        need_head,
+                    );
+                    if keep_from >= live {
+                        continue;
+                    }
+                    if keep_from > 0 {
+                        if let Some(slice_tail_ex) = self.bops.slice_tail_ex {
+                            let keep_n = live - keep_from;
+                            if !unsafe {
+                                slice_tail_ex(
+                                    self.bops.ctx,
+                                    keep_from,
+                                    keep_n,
+                                    e,
+                                    hc,
+                                    nh,
+                                    w_qk,
+                                    qr,
+                                    true,
+                                )
+                            } {
+                                return false;
+                            }
+                            live = keep_n;
+                            pos0 += keep_from;
+                            base_cur += keep_from;
+                        }
+                    }
+                }
+
                 // FFN sublayer.
                 let hashed = self.cfg.uses_hash_routing(l) && !w.hash_table.is_empty();
                 let dev_route = !hashed
@@ -2372,7 +2496,8 @@ impl Model {
                 ensure_vec_len(&mut sc.nselb, live as usize);
                 sc.nselb[..live as usize].fill(0);
 
-                let router_pre_shexp = router_pre_shexp_enabled();
+                let rps_mode = router_pre_shexp_mode();
+                let router_pre_shexp = rps_mode == 1 || (rps_mode == 2 && live <= 16);
                 if !router_pre_shexp && w.shexp_gate.is_present() {
                     if !unsafe {
                         self.bops.shexp.unwrap()(
@@ -3341,5 +3466,52 @@ mod tests {
         assert!(!can_unsliced_prefill_attend(6, true, 1536, 2048, 0, sliding));
         // Single subchunk (live <= K_ATTN_BATCH): already unsliced.
         assert!(!can_unsliced_prefill_attend(1, true, 256, 2048, 0, sliding));
+    }
+
+    #[test]
+    fn l39_keep_from_respects_head_and_dspark_taps() {
+        // (a) per_position_head (verify / --kl-eval): never skip or slice.
+        assert_eq!(l39_keep_from(true, 200, 0, 72, true, true), 0);
+        // (b) dspark_taps=[37,38,39], live=200, tap_first=72, need_tap=true, need_head=true -> keep 128.
+        assert_eq!(l39_keep_from(false, 200, 0, 72, true, true), 72);
+        // (c) dspark_taps=[], live=200, need_tap=false, need_head=true -> keep 1 (row 199).
+        assert_eq!(l39_keep_from(false, 200, 0, 200, false, true), 199);
+        // (d) non-final chunk, need_tap=false, need_head=false -> skip all.
+        assert_eq!(l39_keep_from(false, 200, 0, 200, false, false), 200);
+        // Edge: tap_first beyond current chunk still skips or keeps only head row.
+        assert_eq!(l39_keep_from(false, 200, 0, 200, true, false), 200);
+        assert_eq!(l39_keep_from(false, 200, 0, 200, true, true), 199);
+        // Edge: chunk starts past tap_first -> keep all rows from 0.
+        assert_eq!(l39_keep_from(false, 100, 100, 72, true, true), 0);
+        // Edge: tap starts at row 199 with no head needed -> keep last row.
+        assert_eq!(l39_keep_from(false, 200, 0, 199, true, false), 199);
+    }
+
+    #[test]
+    fn engram_dec_steal_claims_each_row_once_matching_sequential() {
+        let count = 16usize;
+        let next_row = AtomicUsize::new(0);
+        let out = vec![0u32; count];
+        let out_ptr = SendPtr(out.as_ptr() as *mut u32);
+        let hits: Vec<AtomicUsize> = (0..count).map(|_| AtomicUsize::new(0)).collect();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(4).build().unwrap();
+        pool.install(|| {
+            pool.scope(|s| {
+                for _ in 0..4 {
+                    s.spawn(|_| {
+                        while let Some(dt) = claim_next_row(&next_row, count) {
+                            hits[dt].fetch_add(1, Ordering::Relaxed);
+                            unsafe {
+                                *out_ptr.get().add(dt) = (dt as u32) * 17 + 3;
+                            }
+                        }
+                    });
+                }
+            });
+        });
+        for dt in 0..count {
+            assert_eq!(hits[dt].load(Ordering::Relaxed), 1);
+            assert_eq!(out[dt], (dt as u32) * 17 + 3);
+        }
     }
 }

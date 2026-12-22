@@ -63,6 +63,11 @@ inline bool env_default_on(const char* name) {
   const char* s = std::getenv(name);
   return !s || !*s || std::strcmp(s, "0") != 0;
 }
+inline bool env_default_off(const char* name) {
+  const char* s = std::getenv(name);
+  return s && *s && std::strcmp(s, "0") != 0 && std::strcmp(s, "false") != 0 &&
+         std::strcmp(s, "FALSE") != 0;
+}
 inline bool batch_arena_alias_enabled() {
   return AFF_CACHED_ENV_BOOL(batch_arena_alias, env_default_on("AFF_BATCH_ARENA_ALIAS"));
 }
@@ -106,6 +111,12 @@ inline void sp_stage_kick(hipEvent_t ev) {
 inline bool sp_prefill_freeze_plc_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_prefill_freeze_plc, env_default_on("AFF_PREFILL_FREEZE_PLC"));
 }
+inline bool sp_pref_miss_gate_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_pref_miss_gate, env_default_off("AFF_PREF_MISS_GATE"));
+}
+inline bool sp_plc_suffix_guard_enabled() {
+  return AFF_CACHED_ENV_BOOL(sp_plc_suffix_guard, env_default_off("AFF_PLC_SUFFIX_GUARD"));
+}
 inline bool sp_moe_single_join_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_moe_single_join, [] {
     const char* s = std::getenv("AFF_MOE_SINGLE_JOIN");
@@ -143,11 +154,6 @@ inline uint32_t sp_res_tile128_min() {
     return v <= 0 ? 512u : (uint32_t)v;
   }());
 }
-inline bool env_default_off(const char* name) {
-  const char* s = std::getenv(name);
-  return s && *s && std::strcmp(s, "0") != 0 && std::strcmp(s, "false") != 0 &&
-         std::strcmp(s, "FALSE") != 0;
-}
 inline bool sp_lead_gate_nonblock_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_lead_gate_nonblock, env_default_off("AFF_LEAD_GATE_NONBLOCK"));
 }
@@ -163,8 +169,16 @@ inline bool sp_skip_draft_moe_evt_enabled() {
 inline bool sp_prefill_copy_after_res_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_prefill_copy_after_res, env_default_off("AFF_PREFILL_COPY_AFTER_RES"));
 }
-inline bool sp_router_pre_shexp_enabled() {
-  return AFF_CACHED_ENV_BOOL(sp_router_pre_shexp, env_default_off("AFF_ROUTER_PRE_SHEXP"));
+// 0 = off, 1 = all batches, 2 = decode/verify only (nb_tok <= 16, default).
+inline uint32_t sp_router_pre_shexp_mode() {
+  return AFF_CACHED_ENV_U32(sp_router_pre_shexp_mode, []() -> uint32_t {
+    const char* s = std::getenv("AFF_ROUTER_PRE_SHEXP");
+    if (!s || !*s) return 2u;
+    if (std::strcmp(s, "0") == 0 || std::strcmp(s, "false") == 0 ||
+        std::strcmp(s, "FALSE") == 0) return 0u;
+    if (std::strcmp(s, "1") == 0) return 1u;
+    return 2u;
+  }());
 }
 inline bool sp_prefill_sdma_ring_enabled() {
   return AFF_CACHED_ENV_BOOL(sp_prefill_sdma_ring, env_default_off("AFF_PREFILL_SDMA_RING"));
@@ -596,6 +610,7 @@ struct StaticPlacement::Impl {
 
   // A2: MoE completion event for shifting background loan/mover SDMA into next Attention window.
   std::vector<hipEvent_t> ev_moe_done;
+  std::vector<hipEvent_t> ev_hot_sync;
   std::array<uint8_t, kMaxGpuDevices> ev_moe_done_valid{};
   std::mutex mv_mu[8];
 
@@ -781,6 +796,11 @@ StaticPlacement::~StaticPlacement() {
       if (impl_->ev_moe_done[dv]) (void)hipEventDestroy(impl_->ev_moe_done[dv]);
     }
     impl_->ev_moe_done.clear();
+    for (size_t dv = 0; dv < impl_->ev_hot_sync.size(); ++dv) {
+      if (dv < devs_.size()) (void)aff_set_device_force(devs_[dv]);
+      if (impl_->ev_hot_sync[dv]) (void)hipEventDestroy(impl_->ev_hot_sync[dv]);
+    }
+    impl_->ev_hot_sync.clear();
     for (size_t dv = 0; dv < impl_->loan_slots.size(); ++dv) {
       if (dv < devs_.size()) (void)aff_set_device_force(devs_[dv]);
       if (dv < impl_->mv.size() && impl_->mv[dv]) (void)hipStreamSynchronize(impl_->mv[dv]);
@@ -1116,6 +1136,7 @@ bool StaticPlacement::plan_scratch(size_t dv, uint32_t total) {
     // Zeroed once and never again: `bad` and `over` are monotone counters over the whole run, so
     // clearing them per call would turn a fault the host has not looked at yet into no fault at all.
     AFF_HIP_CHECK(hipMemset(plan_st_[dv], 0, sizeof(MoePlanStatus)));
+    aff::aff_sp_bump_scratch_epoch();
   }
   if (plan_col_n_[dv] < total) {
     const uint32_t cap = total + (total >> 1) + 64u;
@@ -1127,6 +1148,7 @@ bool StaticPlacement::plan_scratch(size_t dv, uint32_t total) {
     plan_col_[dv] = nullptr;
     if (hipMalloc((void**)&plan_col_[dv], (size_t)cap * sizeof(uint32_t)) != hipSuccess) return false;
     plan_col_n_[dv] = cap;
+    aff::aff_sp_bump_scratch_epoch();
   }
   return true;
 }
@@ -1956,8 +1978,11 @@ bool StaticPlacement::init_view(const ReaderView& aff, const Codebook& cb, doubl
       n_tiles_init = (uint32_t)std::max<uint64_t>(
           bound, 8ull * aff::moe_plan_tile_cap(batch_tok, k, n_expert));
     }
+    impl_->ev_hot_sync.resize(devs_.size(), nullptr);
     for (size_t i = 0; i < devs_.size(); ++i) {
       AFF_HIP_CHECK(aff_set_device_force(devs_[i]));
+      aff::aff_hip_apply_device_spin_flag(devs_[i]);
+      (void)hipEventCreateWithFlags(&impl_->ev_hot_sync[i], hipEventDisableTiming);
       if (!grow_w8a8(i, (uint32_t)bound, n_tiles_init, batch_tok, hidden, inter_shard, batch_tok,
                      /*exact_cap=*/true, /*need_bpin=*/false)) {
         if (err) *err = "no VRAM for the batched routed arena at this prefill chunk";
@@ -2851,6 +2876,7 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
   auto sync_all_devs = [&] {
     if (!grew) {
       grew = true;
+      aff::aff_sp_bump_scratch_epoch();
       for (size_t i = 0; i < devs_.size(); ++i) {
         if (aff_set_device_force(devs_[i]) != hipSuccess) continue;
         AFF_BLOCK_AT(aff::BlockSite::ArenaGrow, (void)hipDeviceSynchronize());
@@ -2864,7 +2890,9 @@ bool StaticPlacement::grow_w8a8(size_t dv, uint32_t taken, uint32_t n_tiles, uin
       AFF_HIP_CHECK(hipFree(*p));
     }
     *p = nullptr;
-    return hipMalloc(p, bytes) == hipSuccess;
+    const bool ok = hipMalloc(p, bytes) == hipSuccess;
+    if (ok) aff::aff_sp_bump_scratch_epoch();
+    return ok;
   };
   auto free_bydn = [&] {
     if (bydn_[dv]) {
@@ -3533,7 +3561,9 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     // If AFF_ROUTER_PRE_SHEXP=1 was opted in, join async batch_shexp (D.sstream) onto D.stream
     // immediately so D.sstream's D.b_y / D.b_q / D.b_block += writes can never race MoE kernels
     // or expert_scatter_slots.
-    if (block_wait_ev && block_wait_ev[dv] && sp_router_pre_shexp_enabled()) {
+    const uint32_t rps_mode = sp_router_pre_shexp_mode();
+    if (block_wait_ev && block_wait_ev[dv] &&
+        (rps_mode == 1u || (rps_mode == 2u && nb_tok <= 16u))) {
       AFF_HIP_CHECK(hipStreamWaitEvent(st, (hipEvent_t)block_wait_ev[dv], 0));
       if (block_wait_done) block_wait_done[dv] = 1u;
       block_waited_early = true;
@@ -3727,8 +3757,9 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       A.slot_col = plan_col_[dv]; A.tiles = Tg; A.counts = plan_cnt_[dv];
       A.status = plan_st_[dv];
       const bool prefill_freeze_plc = sp_prefill_freeze_plc_enabled();
+      const bool plc_suffix_guard = sp_plc_suffix_guard_enabled() && nb_tok >= 8u && nb_tok <= 16u;
       const bool act_ring_v2 = sp_act_ring_v2_enabled();
-      const bool freeze_plc = prefill_freeze_plc && nb_tok > 16u;
+      const bool freeze_plc = (prefill_freeze_plc && nb_tok > 16u) || plc_suffix_guard;
       A.act = (!freeze_plc && dv == 0) ? act_dev_ : nullptr;
       A.act_head = (A.act && act_ring_v2) ? act_dev_head_ : nullptr;
       A.sparse_act = act_ring_v2;
@@ -3748,6 +3779,26 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         A.tile_cap = cap;
       }
       const uint32_t by_min_tok = sp_pref_by_min_tok();
+      bool pref_miss_skip = false;
+      if (sp_pref_miss_gate_enabled()) {
+        const uint32_t layer_pooled_cnt =
+            ((dv * n_layer_ + layer) < I.pooled_layer_cnt.size())
+                ? I.pooled_layer_cnt[dv * n_layer_ + layer]
+                : n_expert_;
+        if (layer_pooled_cnt == 0u) {
+          pref_miss_skip = true;
+        } else if (sel && total > 0u) {
+          uint32_t miss_slots = 0u;
+          for (size_t s = 0; s < total; ++s) {
+            const uint32_t e = sel[s];
+            if (e < n_expert_) {
+              const uint64_t pv = plc_at(dv, layer, e);
+              if (pv != 0ull && (pv & (kPlcResident | kPlcSkipPeer)) == 0ull) ++miss_slots;
+            }
+          }
+          if (miss_slots < total / 64u) pref_miss_skip = true;
+        }
+      }
       if (sdma_ring_on) {
         A.skip_pooled_tiles = true;
         A.pool_plan_out = I.sdma_d_pool_plan[dv];
@@ -3774,12 +3825,13 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         A.dec_mail_head = Dps.d_mail_head;
         A.dec_mail_seq = dec_seq;
         A.pool_tile_exp = Dps.d_tile_exp;
-      } else if (!dec_prestage_on && pref_cap_ > 0u && has_pooled) {
+      } else if (!pref_miss_skip && !dec_prestage_on && pref_cap_ > 0u && has_pooled) {
         A.pref_slab = d_pref_slab_[dv];
         A.pref_src  = d_pref_src_[dv];
         A.pref_cap  = pref_cap_;
-      } else if (has_pooled && nb_tok > 16u && nb_tok >= by_min_tok && d_pref_src_[dv] &&
-                 sp_pref_by_stage_enabled() && pref_by_ptr_[dv] && Lshard.stride > 0u) {
+      } else if (!pref_miss_skip && has_pooled && nb_tok > 16u && nb_tok >= by_min_tok &&
+                 d_pref_src_[dv] && sp_pref_by_stage_enabled() && pref_by_ptr_[dv] &&
+                 Lshard.stride > 0u) {
         const uint32_t single_cap =
             (pref_by_bytes_[dv] >= Lshard.stride)
                 ? std::min<uint32_t>(128u, (uint32_t)(pref_by_bytes_[dv] / Lshard.stride))
@@ -3978,8 +4030,13 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       if (bpin_[dv]) {
         const uint32_t ps = bpin_next_[dv];
         bpin_next_[dv] = (ps + 1) % kPinSlots;
-        AFF_BLOCK_AT(aff::BlockSite::PinRing,
-                     AFF_HIP_CHECK(hipEventSynchronize((hipEvent_t)bpin_ev_[dv][ps])));
+        AFF_BLOCK_AT(aff::BlockSite::PinRing, {
+          if (nb_tok <= 16u && aff::aff_hip_spin_sync_mode() == 1u) {
+            aff::aff_event_sync_hot((hipEvent_t)bpin_ev_[dv][ps]);
+          } else {
+            AFF_HIP_CHECK(hipEventSynchronize((hipEvent_t)bpin_ev_[dv][ps]));
+          }
+        });
         const PinLayout PL = pin_layout(bcap_tok_[dv], bcap_slot_[dv], bcap_nb_[dv], bcap_tile_[dv]);
         uint8_t* const slot = (uint8_t*)bpin_[dv] + (size_t)ps * bpin_stride_[dv];
         std::memcpy(slot + PL.tok, h_tok.data(), n_tok);
@@ -3996,7 +4053,12 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
         if (n_ord) AFF_HIP_CHECK(hipMemcpyAsync(bord_[dv], h_ord.data(), n_ord, hipMemcpyHostToDevice, st));
         if (n_run) AFF_HIP_CHECK(hipMemcpyAsync(brun_[dv], h_run.data(), n_run, hipMemcpyHostToDevice, st));
         if (n_tiles_b) AFF_HIP_CHECK(hipMemcpyAsync(btiles_[dv], h_tiles.data(), n_tiles_b, hipMemcpyHostToDevice, st));
-        AFF_HIP_CHECK(hipStreamSynchronize(st));
+        if (nb_tok <= 16u && aff::aff_hip_spin_sync_mode() == 1u &&
+            dv < I.ev_hot_sync.size() && I.ev_hot_sync[dv]) {
+          aff::aff_stream_sync_hot(st, I.ev_hot_sync[dv]);
+        } else {
+          AFF_HIP_CHECK(hipStreamSynchronize(st));
+        }
       }
       (void)Tg; }
     }
@@ -4088,7 +4150,7 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     auto launch_pool_copy_and_gu = [&] {
       if (sdma_ring_on || dec_prestage_on) return;
       AFF_XTRACE((int)dv, 8, hyb);
-      if (plan_on && has_pooled) {
+      if (plan_on && has_pooled && Rst.plan_args.pref_slab != nullptr) {
         if (pref_cap_ > 0u && d_pref_slab_[dv] && d_pref_src_[dv]) {
           moe_prefetch_pack_hip(d_pref_slab_[dv], d_pref_src_[dv], plan_st_[dv],
                                 Lshard.stride, pref_cap_, hyb);
@@ -4211,6 +4273,9 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                                (const uint32_t*)brun_[dv], hidden, nb_tok, nb_stride, arena_ld, st,
                                /*y_slot_major=*/dn_slot_major);
     } }
+    if (nb_tok <= 16u && !capturing) {
+      aff::aff_launch_cp_bridge(st);
+    }
 
     // A3 (`AFF_BONUS_EP_FULL=1`, opt-in): Prefill Pass 2 on EP-Full owner card computes shard 1
     // of bonus_slab experts in VRAM and accumulates (+=) into d_block[dv].
@@ -4303,6 +4368,9 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
                                  (const uint32_t*)bord_[dv], (const uint32_t*)brun_[dv], hidden,
                                  nb_tok, nb_stride, arena_ld, st, /*y_slot_major=*/dn_slot_major);
       } }
+      if (nb_tok <= 16u && !capturing) {
+        aff::aff_launch_cp_bridge(st);
+      }
     }
 
     // A2 (`AFF_LOAN_ATTN_WINDOW=1`, opt-in): record MoE completion on D.stream so background
@@ -4901,9 +4969,12 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
     }
   }
   if (!capturing) ssd_stage_arm(streams);
+  const bool plc_suffix_guard = sp_plc_suffix_guard_enabled() && nb_tok >= 8u && nb_tok <= 16u;
   if (engine_on_ && !capturing) {
     const bool prefill_freeze_plc = sp_prefill_freeze_plc_enabled();
-    if (prefill_freeze_plc && nb_tok > 16u) {
+    if (plc_suffix_guard) {
+      // Wide suffix burst guard: skip placement engine tick/moves during nb_tok in [8, 16].
+    } else if (prefill_freeze_plc && nb_tok > 16u) {
       engine_retire(streams);
       if (plan_on) act_drain();
     } else if (!pstage_active_) {
@@ -4916,8 +4987,8 @@ uint32_t StaticPlacement::run_batch_device(uint32_t layer, const uint32_t* sel, 
       }
     }
   }
-  if (!capturing && nb_tok <= 16u && loan_eligible_ && pool_full_ && sp_vram_loan_enabled() &&
-      route_tag_ != 'S') {
+  if (!capturing && !plc_suffix_guard && nb_tok <= 16u && loan_eligible_ && pool_full_ &&
+      sp_vram_loan_enabled() && route_tag_ != 'S') {
     loan_tick_admit(streams);
   }
   std::fill_n(I.last_ev_dn.begin(), R, nullptr);
@@ -6474,6 +6545,7 @@ bool StaticPlacement::ensure_sdma_ring(size_t dv, size_t max_tiles) {
       }
     }
     I.sdma_d_tiles_cap[dv] = need_tiles;
+    aff::aff_sp_bump_scratch_epoch();
   }
   auto mk_ev = [](hipEvent_t& ev) -> bool {
     if (ev) return true;
