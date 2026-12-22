@@ -702,6 +702,17 @@ fn soft_resident_bias_enabled() -> bool {
     })
 }
 
+fn vision_overlaps_range(vision: &[PrefillVision<'_>], start: u32, len: u32) -> bool {
+    let range_start = start as u64;
+    let range_end = range_start + (len as u64);
+    vision.iter().any(|v| {
+        v.count > 0
+            && !v.embeddings.is_empty()
+            && range_start < (v.start as u64) + (v.count as u64)
+            && range_end > (v.start as u64)
+    })
+}
+
 impl Model {
     #[allow(clippy::too_many_arguments)]
     pub fn forward_prefill<'a, F>(
@@ -821,7 +832,7 @@ impl Model {
         let mut replay_cut = self.cfg.n_layer;
         let mut replay_from = 0u32;
         let mut replay_floor_pos = 0u32;
-        let has_vision = vision.iter().any(|v| v.count > 0 && !v.embeddings.is_empty());
+        let has_vision = vision_overlaps_range(vision, s.pos, n);
         let per_pos_head = blk.as_ref().is_some_and(|b| b.per_position_head);
         if bounded_replay_enabled()
             && self.cfg.v41
@@ -3513,5 +3524,40 @@ mod tests {
             assert_eq!(hits[dt].load(Ordering::Relaxed), 1);
             assert_eq!(out[dt], (dt as u32) * 17 + 3);
         }
+    }
+
+    #[test]
+    fn vision_overlaps_range_scopes_to_prefill_window() {
+        let emb = vec![1.0f32; 4];
+        let empty: Vec<f32> = Vec::new();
+        let spans = [
+            PrefillVision {
+                start: 10,
+                count: 5,
+                embeddings: &emb,
+            },
+            PrefillVision {
+                start: 100,
+                count: 0,
+                embeddings: &emb,
+            },
+            PrefillVision {
+                start: 120,
+                count: 4,
+                embeddings: &empty,
+            },
+        ];
+        // Empty span list.
+        assert!(!vision_overlaps_range(&[], 0, 50));
+        // Strictly before [s.pos, s.pos + n) (already in prefix cache).
+        assert!(!vision_overlaps_range(&spans, 15, 300));
+        // Strictly after [s.pos, s.pos + n).
+        assert!(!vision_overlaps_range(&spans, 0, 10));
+        // Zero-count and empty-embeddings spans are ignored.
+        assert!(!vision_overlaps_range(&spans, 95, 40));
+        // Overlaps start, interior, and end.
+        assert!(vision_overlaps_range(&spans, 12, 10));
+        assert!(vision_overlaps_range(&spans, 0, 20));
+        assert!(vision_overlaps_range(&spans, 5, 6));
     }
 }
