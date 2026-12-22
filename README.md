@@ -27,7 +27,7 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 - **`1017-MoonMath` (`q2p875q4` + `mxfp4mix` + `.dspark.aff` + `.engram`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff)
 - **`1017-UNCENSORED` (`q2p875q4` + `.dspark.aff` + `.engram`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-UNCENSORED-affinity-2.875bpw)
 - **Legacy `0925-UNCENSORED` (`q2p875q4` + `.dspark.aff` + `.engram`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw)
-- **External Radiance `v2.11.0` Reference Container (`265.38 GiB` `.rad`):** [`bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance`](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance) *(for `StillDeadcode/radiance v2.11.0`, not `.aff` — see [Head-to-Head vs Radiance `v2.11.0`](#head-to-head-affinity-v6150-vs-radiance-v2110-high-thinking))*.
+- **External Radiance `v2.11.0` Reference Container (`265.38 GiB` `.rad`):** [`bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance`](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance) *(for `StillDeadcode/radiance v2.11.0`, not `.aff` — see [Head-to-Head vs Radiance `v2.11.0`](#head-to-head-affinity-v6170--v6160--v6150-vs-radiance-v2110-high-thinking))*.
 
 ### Engine Version to Model File Compatibility
 
@@ -142,7 +142,7 @@ Starting in `v6.10.0`, the progression visualization is split into four clean si
 
 > **`mxfp4mix` `PREFILL_V2`, Deferred Stride Snapshots & `--kl-eval` (`PPL`, lower `↓`):** In **`v6.17.0`**, **`1214-v2 mxfp4mix CKPT=1`** breaks **`2,934.4` `l64k pp1` (`+10.2%`)** and **`20.00 agg` `4p` (`+1.6%`, `30.55 ms/vt`)** (`403,479.6` `l64k pp2`), and `CKPT=0` hits **`2,934.9` `l64k pp1` (`+9.9%`)** and **`19.67` `4p` (`+1.7%`)**. All 3 `--kl-eval` gates hold **`99.95% / 100.00% / 100.00%` top-1 agreement** vs `v6.16.0` (`1.9636` `1214-v2 q2`, `1.9666` `mxfp4mix`, `1.9678` `bf-q2`).
 
-Full historical methodology and charts are in [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md), [`docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md`](docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md), [`docs/v6.13.0-basalt-optimizations-benchmark.md`](docs/v6.13.0-basalt-optimizations-benchmark.md), [`docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md`](docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md), [`docs/v6.11.0-deepseek-1214-vision-benchmark.md`](docs/v6.11.0-deepseek-1214-vision-benchmark.md), [`docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md`](docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md), [`docs/v6.9.0-rocm-bypass-r9700-benchmark.md`](docs/v6.9.0-rocm-bypass-r9700-benchmark.md), [`docs/v6.8.0-holistic-speedup-benchmark.md`](docs/v6.8.0-holistic-speedup-benchmark.md), [`docs/v6.7.0-mxfp4-speedup-benchmark.md`](docs/v6.7.0-mxfp4-speedup-benchmark.md), [`docs/v6.6.0-mxfp4-selective-benchmark.md`](docs/v6.6.0-mxfp4-selective-benchmark.md), [`docs/v6.5.0-design-engram-dspark-benchmark.md`](docs/v6.5.0-design-engram-dspark-benchmark.md), [`docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md`](docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md), [`docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md`](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md), [`docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md`](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md), [`docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md`](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md), [`docs/v6.0.0-rust-engine-rewrite-benchmark.md`](docs/v6.0.0-rust-engine-rewrite-benchmark.md), [`docs/v5.13.0-prefill-elastic-vram-benchmark.md`](docs/v5.13.0-prefill-elastic-vram-benchmark.md), [`docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md`](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md), [`docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md`](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md), [`docs/v5.10.0-kv-radiance22-dspark-benchmark.md`](docs/v5.10.0-kv-radiance22-dspark-benchmark.md), [`docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md`](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md), [`docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md`](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md), [`docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md`](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md), [`docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md`](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md), [`docs/v5.6.1-suffix-gate-benchmark.md`](docs/v5.6.1-suffix-gate-benchmark.md), [`docs/v5.6.0-fp8-e4m3-benchmark.md`](docs/v5.6.0-fp8-e4m3-benchmark.md), [`docs/v5.5.0-radiance-port-benchmark.md`](docs/v5.5.0-radiance-port-benchmark.md), [`docs/v5.4.0-optimization-and-engine-assessment.md`](docs/v5.4.0-optimization-and-engine-assessment.md), [`docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md`](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md), and [`docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md`](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md).
+Full historical methodology and charts are in [`docs/v6.17.0-loom-gufo-ds4-optimizations.md`](docs/v6.17.0-loom-gufo-ds4-optimizations.md), [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md), [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md), [`docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md`](docs/v6.14.0-decode-recovery-and-cache-opt-benchmark.md), [`docs/v6.13.0-basalt-optimizations-benchmark.md`](docs/v6.13.0-basalt-optimizations-benchmark.md), [`docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md`](docs/v6.12.0-vision-pcache-and-1214-vs-1017-benchmark.md), [`docs/v6.11.0-deepseek-1214-vision-benchmark.md`](docs/v6.11.0-deepseek-1214-vision-benchmark.md), [`docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md`](docs/v6.10.0-pcie-sdma-gfx1201-benchmark.md), [`docs/v6.9.0-rocm-bypass-r9700-benchmark.md`](docs/v6.9.0-rocm-bypass-r9700-benchmark.md), [`docs/v6.8.0-holistic-speedup-benchmark.md`](docs/v6.8.0-holistic-speedup-benchmark.md), [`docs/v6.7.0-mxfp4-speedup-benchmark.md`](docs/v6.7.0-mxfp4-speedup-benchmark.md), [`docs/v6.6.0-mxfp4-selective-benchmark.md`](docs/v6.6.0-mxfp4-selective-benchmark.md), [`docs/v6.5.0-design-engram-dspark-benchmark.md`](docs/v6.5.0-design-engram-dspark-benchmark.md), [`docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md`](docs/v6.4.0-radiance241-dual-gfx1201-benchmark.md), [`docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md`](docs/v6.3.0-pcie-prefill-dspark-numa1-benchmark.md), [`docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md`](docs/v6.2.0-holistic-gfx1201-engram-dataflow-benchmark.md), [`docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md`](docs/v6.1.0-gfx1201-cache-rust-opt-benchmark.md), [`docs/v6.0.0-rust-engine-rewrite-benchmark.md`](docs/v6.0.0-rust-engine-rewrite-benchmark.md), [`docs/v5.13.0-prefill-elastic-vram-benchmark.md`](docs/v5.13.0-prefill-elastic-vram-benchmark.md), [`docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md`](docs/v5.12.0-decode-recovery-prefill-radiance23-benchmark.md), [`docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md`](docs/v5.11.0-gfx1201-slab-cache-isa-avx-benchmark.md), [`docs/v5.10.0-kv-radiance22-dspark-benchmark.md`](docs/v5.10.0-kv-radiance22-dspark-benchmark.md), [`docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md`](docs/v5.9.0-gfx1201-xfer-codeedit-benchmark.md), [`docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md`](docs/v5.8.0-gfx1201-rust-asm-cache-benchmark.md), [`docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md`](docs/v5.7.0-wave2-dspark-fp8-pcie-benchmark.md), [`docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md`](docs/v5.6.2-dspark-bugfix-and-quickwins-benchmark.md), [`docs/v5.6.1-suffix-gate-benchmark.md`](docs/v5.6.1-suffix-gate-benchmark.md), [`docs/v5.6.0-fp8-e4m3-benchmark.md`](docs/v5.6.0-fp8-e4m3-benchmark.md), [`docs/v5.5.0-radiance-port-benchmark.md`](docs/v5.5.0-radiance-port-benchmark.md), [`docs/v5.4.0-optimization-and-engine-assessment.md`](docs/v5.4.0-optimization-and-engine-assessment.md), [`docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md`](docs/benchmarks/2026-11-15-v5.0-and-radiance-v2.1-bakeoff.md), and [`docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md`](docs/benchmarks/2026-11-18-v5.2-deepseek-optimization.md).
 
 ### Progression Summary Table
 
@@ -189,8 +189,7 @@ Full historical methodology and charts are in [`docs/v6.15.0-holistic-and-radian
 | **[v6.14.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.14.0)** (Decode Recovery, `vram_loan` Turbo, Coalesced Opt 2 & Dual-Mode `1214`/`1017` Restoration) | `876176a` | **`1214-v2 CKPT=1` (`NGEN=192`): `61.91` `l64k tg2`, `59.08` `l4k tg2`, `44.99` `code_edit`, `26.31` `p4k` (`NGEN=64`: `55.11` `l64k`, `47.58` `l16k`); `CKPT=0`: `50.71` `l64k`; `1017-q2 CKPT=0`: `52.58` `l64k` (`+12.9%` vs `v6.10`); `1017-mix`: `40.89 / 38.48`, `1.9636` PPL** | **`1214-v2 CKPT=1`: `39.34 s` (`26.03` agg, `133.4 ms/blk`; Pass-1 `130.1 ms/blk`); `1017-q2`: `25.19` agg (`40.65 s`); `1017-mix`: `21.91` agg (`+2.2%` vs `v6.10`)** | **`1214-v2 CKPT=0`: `2,645.1 / 5,418.0` `l64k`, `2,409.4` `l16k`; `CKPT=1`: `602,599.4` `l64k pp2`, `213,911.3` `l16k pp2`; `1017-mix`: `5,042.4 / 399,473.3`; `1017-q2`: `5,329.9`; GPU ViT `1,026.8 ms` / `221.4 ms` (`4.4 ms` cached)** | **`1214-v2 q2`: `3,455+166` (`3,621` + `464` loan `cold_burst=1, evict 1.35/1.5`, `AFF_LOAN_ATTN_WINDOW=1`, `hyst 1.6/3.0`); `1017-mix`: `3,211`** | **`--kl-eval` `1.9636` PPL (`0.674797` NLL) + `test_vit_gpu` (`<=1.60e-4`, `0` determ) + Elastic `2,831->3,443` + Literal Guard `"OK"` PASS** | **19/19 Rust crates + 12 CPU `0` AVX leaks + `0` ELF spills/`flash2` + 20/20 Container CTests (`95.62 s`) + `aff-gpucheck` `2.183e-07` + `0` `hipError`** |
 | **[v6.15.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.15.0)** (Radiance `CG=8` WHT6, `MXFP4_V2`, `Blackfrost-1214` Default & Radiance `v2.11.0` Comparison) | `v6.15.0` | **`Blackfrost bf-q2 CKPT=0`: `64.56` `l4k`, `65.36` `l16k`, `62.52` `l64k` (`26.76` `p4k`); `1214-v2 CKPT=1`: `63.98` `l64k`, `52.26` `l16k`, `46.55` `code_edit`; Pass-2 `p2_cg8_full`: `70.21` `l16k` / `68.46` `l64k`; `1214-mix V2`: `42.01` `l16k`, `1.9666` PPL** | **`1214-v2 CKPT=1`: `44.14 s` (`23.20` agg); `bf-q2 CKPT=0`: `44.22 s` (`23.16` agg); Pass-2 `p2_cg8_full`: `43.55 s` (`23.51` agg); `24`-task `high`: `bf-q2` `22/24 (91.67%)` `800.8 s`** | **`bf-q2 CKPT=0`: `2,746.6 / 446,050.4` `l64k` (`0.14 s`); `1214-v2 CKPT=0`: `2,441.6` `l16k`, `2,705.1` `l64k`; `1214-v2 CKPT=1`: `2,703.1 / 528,787.2` (`0.12 s`); `1214-mix V2`: `2,681.3 / 494,048.7`** | **`bf-q2` & `1214-v2`: `3,746` resident live (`:8000`); `--loan` `3,724->1,736->3,713` elastic** | **`22/24 (91.67%)` `high` (`0` ref) + `--kl-eval` `1.9636`/`1.9666`/`1.9678` PPL + `btn_docs` & `red/blue` Tool Vision + Elastic `12` GiB + `sampler_gpu` fix PASS** | **148/148 Rust (`48` suites) + `0` AVX leaks (`12` targets) + `58,036` ELF (`0` spills/`flash2`, `b96=86`) + `20/20` CTests (`95.76 s`) + `aff-gpucheck` `2.183e-07` + `0` `hipError`** |
 | **[v6.16.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.16.0)** (Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf` & `FAST_SUM=0` Parity) | `bb24369` | **`1214-v2 CKPT=1` (`perf`): `66.97` `l64k` (REC), `63.27` `l16k`, `53.12` `l4k`, `28.02` `p4k`, `45.40` `code_edit`; `bf-q2 CKPT=0`: `63.63` `l4k`, `60.18` `l16k`, `58.47` `l64k`, `27.96` `p4k`; `1214-v2 CKPT=0`: `54.19` `l16k`, `56.94` `l64k`, `46.95` `ce`; `mix CKPT=1`: `44.39` `l16k`, `42.57` `l64k`** | **`bf-q2 CKPT=0`: `34.59 s` `suite_c` (`283b`) / `43.70 s` `4p` (`23.43` agg); `1214-v2 CKPT=1`: `35.71 s` `suite_c` (`287b`) / `43.52 s` `4p` (`23.53` agg)** | **`bf-q2 CKPT=0`: `2,717.3 / 5,596.7` `l64k`, `1,234.5` `l4k`, `2,485.2` `l16k`; `1214-v2 CKPT=1`: `2,700.7 / 524,875.6` `l64k`, `40,865.8` `ce`, `47,303.6` `l4k`, `30,392.8` `p4k`; `mix CKPT=1`: `27,574.2` `p4k` / `48,106.8` `l4k` / `461,162.7` `l64k`** | **`bf-q2`: `3,725` resident live (`:8000`, `464` loan); Elastic `3,690->1,736->3,679`** | **`--kl-eval` `1.9636` (`99.95%`), `1.9678` (`100.00%`), `1.9666` (`100.00%`) + `arith=391` + `tool_calls` + `DRY` + `literal_guard` + Vision `4.69/0.52s` + Elastic PASS** | **`0` AVX leaks (`12` targets) + `58,263` ELF (`0` spills/`flash2`, `b96=86`) + `20/20` CTests (`94.44 s`) + `aff-gpucheck` `2.183e-07` + `0` `hipError`** |
-
-| **[v6.17.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.17.0)** (Loom, Gufo `v0.44.0`, Lemonade & `antirez/ds4` Opt) | `v6.17.0` | **`bf-q2 CKPT=0` (`:8000`): `67.28` `l16k` (`+11.8%`), `60.80` `l4k`, `59.65` `l64k`, `46.40` `ce` (`+6.9%`); `1214-v2 CKPT=1`: `55.18` `l4k`, `61.35` `l16k`, `64.04` `l64k`, `47.91` `ce`; `CKPT=0`: `55.88` `l4k`, `60.01` `l16k`; `mix CKPT=1`: `42.45` `l64k`** | **`4p` UP 5/5 arms:** `1214-v2 CKPT=0` **`23.68` (`+2.9%`)**, `CKPT=1` `23.56` (**`118.2 ms/b` `suite_c` `-5.0%`**), `bf-q2` **`23.52` (`34.82 s` `sc`)**, `mix CKPT=1` **`20.00` (`+1.6%`)**, `CKPT=0` **`19.67` (`+1.7%`)** | **`l64k pp1` UP `+7.5%..+10.2%` 5/5 arms:** `mix` **`2,934.9`**, `bf-q2` **`2,920.3`**, `1214-v2` **`2,912.0`** (`2.42×` vs Radiance); `CKPT=1 l4k pp2` **`59,198.8` (`+25.1%`)** | **`bf-q2`: `3,725` resident live (`:8000`, `464` loan); Elastic `3,690->1,736->3,679`; `0.13%` idle CPU** | **`--kl-eval` `1.9636` (`99.95%`), `1.9678` (`100.00%`), `1.9666` (`100.00%`) + `arith=391` + `tool_calls` + `DRY` + `literal_guard` + Vision `1.27/0.50s` + Elastic PASS** | **`0` AVX leaks (`12` targets) + `58,767` ELF (`0` spills/`flash2`, `b96=86`) + `21/21` CTests (`92.43 s`) + `aff-gpucheck` `2.183e-07` + `0` `hipError`** |
+| **[v6.17.0](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.17.0)** (Loom, Gufo `v0.44.0`, Lemonade & `antirez/ds4` Opt) | `a1d82c3` | **`bf-q2 CKPT=0` (`:8000`): `67.28` `l16k` (`+11.8%`), `60.80` `l4k`, `59.65` `l64k`, `46.40` `ce` (`+6.9%`); `1214-v2 CKPT=1`: `55.18` `l4k`, `61.35` `l16k`, `64.04` `l64k`, `47.91` `ce`; `CKPT=0`: `55.88` `l4k`, `60.01` `l16k`; `mix CKPT=1`: `42.45` `l64k`** | **`4p` UP 5/5 arms:** `1214-v2 CKPT=0` **`23.68` (`+2.9%`)**, `CKPT=1` `23.56` (**`118.2 ms/b` `suite_c` `-5.0%`**), `bf-q2` **`23.52` (`34.82 s` `sc`)**, `mix CKPT=1` **`20.00` (`+1.6%`)**, `CKPT=0` **`19.67` (`+1.7%`)** | **`l64k pp1` UP `+7.5%..+10.2%` 5/5 arms:** `mix` **`2,934.9`**, `bf-q2` **`2,920.3`**, `1214-v2` **`2,912.0`** (`2.42×` vs Radiance); `CKPT=1 l4k pp2` **`59,198.8` (`+25.1%`)** | **`bf-q2`: `3,725` resident live (`:8000`, `464` loan); Elastic `3,690->1,736->3,679`; `0.13%` idle CPU** | **`--kl-eval` `1.9636` (`99.95%`), `1.9678` (`100.00%`), `1.9666` (`100.00%`) + `arith=391` + `tool_calls` + `DRY` + `literal_guard` + Vision `1.27/0.50s` + Elastic PASS** | **`0` AVX leaks (`12` targets) + `58,767` ELF (`0` spills/`flash2`, `b96=86`) + `21/21` CTests (`92.43 s`) + `aff-gpucheck` `2.183e-07` + `0` `hipError`** |
 
 ### Head-to-Head: Affinity `v6.17.0` / `v6.16.0` / `v6.15.0` vs Radiance `v2.11.0` (`high` Thinking)
 
@@ -209,7 +208,7 @@ Evaluated identically on dual R9700 (`tp: 2`, `gfx1201`) with empty KFD, determi
 | **Affinity `v6.15.0` (`1214-v2 mxfp4mix`, `CKPT=0/1`)** | `213.72 GiB` | **`21/24 (87.50%)`** | **`0`** | `2.46 s` | `1,362.74 s` | `2,681.3 tok/s` | `494,048.7 tok/s` | `41.25 / 40.97 tok/s` |
 | **Radiance `v2.11.0` ([`bakon3` `.rad`](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance), `:8010`)** | `265.38 GiB` | `20/24 (83.33%)` | `3` (`rtok=12,288`) | `3.40 s` | `1,449.76 s` | `1,212.3 tok/s` | `13,849.3 tok/s` (`4.6 s`) | `43.75 tok/s` |
 
-*\*`24`-task `high`-thinking suite was executed on `v6.15.0`; `v6.16.0` (`bb24369`) matches `v6.15.0` logits with `99.95%` (`1214-v2 q2`), `100.00%` (`Blackfrost bf-q2`), and `100.00%` (`1214-v2 mxfp4mix`) top-1 agreement across `8,183` `--kl-eval` positions (`AFF_KV_COMMIT_FAST_SUM=0`). Full methodology and per-category breakdown in [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md) and [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).*
+*\*`24`-task `high`-thinking suite was executed on `v6.15.0`; `v6.16.0` (`bb24369`) matches `v6.15.0` logits with `99.95%` / `100.00%` / `100.00%` top-1 agreement (`AFF_KV_COMMIT_FAST_SUM=0`), and `v6.17.0` (`a1d82c3`) matches `v6.16.0` with `99.95%` (`1214-v2 q2`, `1.963595` PPL), `100.00%` (`Blackfrost bf-q2`, `1.967845` PPL), and `100.00%` (`1214-v2 mxfp4mix`, `1.966580` PPL) top-1 agreement across `8,183` `--kl-eval` positions (`0` `hipError`). Full methodology and per-category breakdown in [`docs/v6.15.0-holistic-and-radiance-comparison.md`](docs/v6.15.0-holistic-and-radiance-comparison.md), [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md), and [`docs/v6.17.0-loom-gufo-ds4-optimizations.md`](docs/v6.17.0-loom-gufo-ds4-optimizations.md).*
 
 ### Wave 3 / Wave 4 Long-Context Sparse Indexer (`v5.0.0`)
 
@@ -325,7 +324,7 @@ hf download MoonMath-ai/DeepSeek-V4.1-Flash-1017-uncensored \
 
 ### 3. Run the Docker Container
 
-Launch `v6.15.0` via [`deploy/run.sh`](deploy/run.sh) (`MODEL_PROFILE=1214-bf-q2` default for `Blackfrost-1214`, or `MODEL_PROFILE=1214-q2` / `1214-mxfp4mix`), or directly with Docker on port `8000` (`--prefill-chunk-size 8192`, NUMA Node 0 pinning, Elastic VRAM `--vram-elastic --vram-segment-mib 512`):
+Launch `v6.17.0` via [`deploy/run.sh`](deploy/run.sh) (`MODEL_PROFILE=1214-bf-q2` default for `Blackfrost-1214`, or `MODEL_PROFILE=1214-q2` / `1214-mxfp4mix`), or directly with Docker on port `8000` (`--prefill-chunk-size 8192`, NUMA Node 0 pinning, Elastic VRAM `--vram-elastic --vram-segment-mib 512`):
 
 ```sh
 docker run -d --name deepseek-affinity \
@@ -373,7 +372,7 @@ docker run -d --name deepseek-affinity \
 
 ### 4. Verify `/health` & Run a Chat Completions Smoke Test
 
-Wait ~78–88 s for host-pool THP pinning and batched dual-PCIe SDMA GPU slab publication (`docker logs -f deepseek-affinity`), then verify health and run a completion request:
+Wait ~75–80 s (`q2p875q4`, `1.76 s` dual-PCIe SDMA slab upload; `~111 s` `mxfp4mix`) for host-pool THP pinning and GPU slab publication (`~40 s` background NUMA-1 `PackedThp` Engram warm completes asynchronously after HTTP bind; `docker logs -f deepseek-affinity`), then verify health and run a completion request:
 
 ```sh
 # 1) Check server readiness and VRAM ledger
@@ -394,7 +393,7 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 
 ## Release Highlights (`v4.3` → `v6.17.0`)
 
-- **[`v6.17.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.17.0)** (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.17.0` — **backward-compatible with all `Blackfrost`, `1214`, `1017` & `0925` artifacts**):
+- **[`v6.17.0`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/releases/tag/v6.17.0)** (`a1d82c3`, feature `1e7af26` — `ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.17.0`, `sha256:2dec39508b15e735d20eae15c09e24d17ff22e85ff3cdd7adbdcefd36d3b8c13` — **backward-compatible with all `Blackfrost`, `1214`, `1017` & `0925` artifacts**):
   - **Upstream Audit (`Loom`, `Gufo v0.44.0`, `Lemonade`, `antirez/ds4`):** Implements 10 verified default-ON optimizations across two ablation passes (`AFF_HIP_SPIN_SYNC=2`, `AFF_ROUTER_PRELOAD_MT=1`, `AFF_ROUTER_PREFILL_16T=1`, `AFF_MOE_SCATTER_K6=1`, `AFF_SKIP_L39_NONLOGIT=1`, `AFF_ENGRAM_DEC_STEAL=1`, `AFF_PCACHE_STRIDE_DEFER=1`, `AFF_PCACHE_STRIDE_BLOCKS=256`, decode-only `AFF_OVERLAP_SHEXP=2` + `AFF_ROUTER_PRE_SHEXP=2`) plus 3 always-on fixes (SSE error `[DONE]` removal, bitmask `logit_order_ok`, HIP Graph V2 `aff_sp_scratch_epoch()`). Keeps `AFF_MXFP4_BF8_SCALE_FOLD=0` opt-in (`100.00%` top-1 agree with Pass-2 `mxfp4_bf8_lut`, `+1.5%` `ms/vt`).
   - **Canonical 5-Arm Gains & Gates (`performance` gov, `0` `hipError`):** **`4p_agg` improved on 5/5 arms (`+0.1%..+2.9%`)** and **cold `l64k pp1` jumped `+7.5%..+10.2%` on 5/5 arms (`2,905–2,935 tok/s`)**. Live `:8000` `bf-q2 CKPT=0` hits **`67.28` `l16k tg2` (`+11.8%`)**, **`46.40` `ce tg2` (`+6.9%`)**, **`24.32 ms/vt` (`-3.1%`)**, and **`0.13%` idle CPU**; `mix CKPT=1` hits **`2,934` `l64k pp1` / `20.00` `4p`**. Passes `audit_cpu_isa` (`0/12`), `audit_elf` (`58,767` kernels, `0` spills/`flash2`), **`21/21` CTests (`92.43 s`)**, `aff-gpucheck` (`2.183e-07`), `--kl-eval` (`99.95% / 100.00% / 100.00%` top-1 agree), and live E2E (`vision 1.27/0.50 s`). See [`docs/v6.17.0-loom-gufo-ds4-optimizations.md`](docs/v6.17.0-loom-gufo-ds4-optimizations.md).
 
@@ -499,40 +498,40 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
 | CPU | **2 × Intel Xeon Platinum 8160** (Skylake-SP), 48 cores / 96 threads total (`--cpuset-cpus=0-95`: NUMA Node 0 expert pool + NUMA Node 1 `PackedThp` Engram) |
 | Host RAM | **754 GiB DDR4** across 2 NUMA nodes (`376.6 GiB` Node 0 + `377.9 GiB` Node 1) |
 | PCIe Interconnect | GPUs negotiate **Gen5 ×16**, host/peer uplinks run at **2 × independent Gen3 ×16 (8.0 GT/s, `~13.8 GB/s/card`)** on NUMA Node 0 |
-| Host OS | **Ubuntu 24.04.5 LTS** (Noble Numbat), kernel 7.0 |
+| Host OS | **Ubuntu 26.04.1 LTS** (Resolute Raccoon), kernel `7.0.0-48-generic`, `96/96` CPUs at `performance` governor |
 | Container Base | **ROCm `10.1.0-full`** (`docker.io/rocm/dev-ubuntu-24.04:10.1.0-full`, `gfx1201`) + **Rust `1.99.0`** (`--profile minimal`) |
-| Image Tag | `deepseek-affinity:v6.10.0` (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.10.0`) |
-| Serving Topology | OpenAI-compatible HTTP/SSE container on `:8000` (with optional `aff-proxy` local reverse proxy on `:8080`) |
+| Image Tag | `deepseek-affinity:v6.17.0` (`ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.17.0` / `:latest`, `sha256:2dec39508b15e735d20eae15c09e24d17ff22e85ff3cdd7adbdcefd36d3b8c13`) |
+| Serving Topology | Direct OpenAI-compatible HTTP/SSE container on `:8000` (`GET /health`, Elastic `POST /v1/vram`, optional `aff-proxy` local reverse proxy) |
 
 ### DeepSeek-V4.1-Flash Memory & Placement Architecture
 
-DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token), `hidden_size = 5120`, and `vocab_size = 129,280`. Two quantized `.aff` containers are supported without engine changes: speed-first **`q2p875q4`** (`model-moonmath-1017.aff`, `190.4 GiB`, `2.875 bpw`) and quality-first selective **`mxfp4mix`** (`model-moonmath-1017-mxfp4mix.aff`, `213.72 GiB`, `4.25 bpw` `AFF_MXFP4` on `L24–30,32` + `down` of `L15,20,23,31,33,37,39`, remainder `2.875 bpw`, `1.9693` `--kl-eval` PPL). Because routed experts exceed 64 GiB aggregate VRAM, Affinity splits weights across dual-GPU GDDR6, NUMA Node 0 `2 MiB` THP host RAM, NUMA Node 1 `2 MiB` THP `PackedThp` Engram slabs, and persistent NVMe prefix caches:
+DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token), `hidden_size = 5120`, and `vocab_size = 129,280`. Current `v6.17.0` builds default to **`Blackfrost-1214-DERISKED`** (`model-bf-1214.aff`, `191.32 GiB`, `2.875 bpw` `q2p875q4`, `1.9678` `--kl-eval` PPL) and also support **`1214-UNCENSORED`** (`1214-v2` `model-uc-1214.aff`, `191.32 GiB`, `1.9636` PPL; selective `mxfp4mix` `model-uc-1214-mxfp4mix.aff`, `213.72 GiB`, `4.25 bpw` `AFF_MXFP4` on `L24–30,32` + `down` of `L15,20,23,31,33,37,39`, `1.9666` PPL) plus backward-compatible `1017-MoonMath` and `0925` containers without engine changes. Because routed experts exceed 64 GiB aggregate VRAM, Affinity splits weights across dual-GPU GDDR6, NUMA Node 0 `2 MiB` THP host RAM, NUMA Node 1 `2 MiB` THP `PackedThp` Engram slabs, and persistent NVMe prefix caches:
 
-| Subsystem | Placement / Backing | Measured Footprint (`v6.10.0` `29c8c6d` Live Ledger) |
+| Subsystem | Placement / Backing | Measured Footprint (`v6.17.0` `a1d82c3` Live Ledger) |
 |---|---|---|
-| **Dense Weights** | TP=2 sharded across both GPUs (`AFF_DENSE_WEIGHT_SLAB=1`, `AFF_ROUTER_RANK=split`, `AFF_ENGRAM_TP_SHARD=1`, shared `fp8_g128` LM head, single-BO consolidated finegrained P2P flags) | **`4,030 / 3,998 MiB`** GPU0/GPU1 |
-| **Routed MoE Experts (GPU)** | 2-way shards (`3` size classes on `mxfp4mix`, `6.08 MiB/shard` on `q2`), demand placement with `32` shadow slots (`0.00 GiB` D2H), multi-class **`AFF_VRAM_LOAN=1`** (`412` slots / `1,404.0 MiB/card` on `mxfp4mix`; `464` slots / `1,410.2 MiB/card` on `q2`), `--vram-elastic` `512 MiB` `VirtualSpan` segments, and batched dual-PCIe3 SDMA slab upload (`AFF_FAST_STARTUP=1`, **`1.77 s`**, `~8.3×` faster) | **`mxfp4mix`: `3,372` live `:8000` (`3,284` base + `88` bonus; `3,321` clean rel) + `412` loan = `3,784` decode experts** · **`q2`: `3,745` (`3,650+95`) + `464` loan = `4,209`** |
-| **Routed MoE Experts (Host Pool)** | Immutable zero-D2H `2 MiB` THP host pool (`AFF_POOL_FULL=1`, `AFF_FAST_STARTUP=1` `44`-thread pre-touch in `20.94 s`, `--cap-add SYS_NICE` -> `MPOL_PREFERRED` Node 0), unmasked `AFF_HYBRID_CU_FRAC=1.0` (`32/32` WGPs, `6` KFD queues) | **`mxfp4mix`: `15,360` experts in `204.7 GiB` RAM (`100.0%` Node 0)** · **`q2`: `182.4 GiB` (`100.0%` Node 0)**, `0` SSD tier |
-| **DSpark Speculative Drafter** | 3 stages, block width 5, taps `[37, 38, 39]`, `384/384` draft experts resident; `mtp_main_proj` col-sharded, `mtp_markov_w1` UVA host (`63.1 MiB`), `mtp_markov_w2` `fp8_g128`, `AFF_DSPARK_HIP_GRAPH_V2=1` + `AFF_LMHEAD_PS_V2=1` | `286 / 318 MiB` dense + `2,336 / 2,336 MiB` draft expert slab |
-| **KV Cache & Prefill Arena** | Virtual span `327,680` positions reserved / `262,144` backed (`128` raw/layer); `--prefill-chunk-size 8192` default; isolated decode arenas + `AFF_VRAM_LOAN=1` reclaim + `W8A8` comp/idx (`AFF_IDX_NT_SCORE=1`) | **`340 / 340 MiB`** KV + **`1,704 / 1,704 MiB`** `c8192` prefill arena + **`134 / 134 MiB`** comp/idx |
-| **Engram Tables & ViT** | `32`-layer BF16 DeepSeek ViT on CPU; **`188.83 GiB` `PackedThp` (`AFF_ENGRAM_THP_PACK=1`)** `[256 B E4M3 \| 8 B E8M0]` anonymous `2 MiB` THP bound to NUMA Node 1 (`MPOL_BIND`, `24`-thread background warm in **`42.7–44.1 s`**, `FilePmdMapped=0`, auto-fallback to page-cache mmap if `< 48 GiB` RAM headroom) | **`188.83 GiB` (`100.0%` Node 1, `0` legacy file mmap)** |
-| **Persistent Prefix Cache** | Multi-slot NVMe state-only delta checkpoints (`AFF_PCACHE_DELTA=1`, parallel block restore `AFF_PCACHE_PAR_RESTORE=1`, `AFF_PCACHE_PIPELINE=1`, optional deferred rolling `AFF_PCACHE_PREFILL_CKPT=1`) | `64.0 GiB` configured (`512`-tok blocks, `60,505` block slots, `1,793` checkpoint slots) |
-| **Total Card, Host & Power Profile** | **`[384, 386] MiB`** free VRAM at load (`gpu_headroom_mib=384`; live `POST /v1/vram` shrinks up to `~24.2 GiB` free when `--vram-elastic` enabled); 20 Hz virtual Hermes decode draws **`135–157 W`** (`57–67%` of `235 W` TDP) at **`99.6–99.8%` `gpu_busy`** and **`9.5–11.9%` GDDR6 `mem_busy`** (PCIe 3.0 x16 streaming ceiling) | **`32,624 MiB/card`** · **`392.47 GiB` `AnonHugePages` / `~397 GiB` RSS (`mxfp4mix` + `PackedThp`)** · `78.5–86 s` boot |
+| **Dense Weights** | TP=2 sharded across both GPUs (`AFF_DENSE_WEIGHT_SLAB=1`, `69` chunks, `2,553.8 / 2,586.0 MiB` slab/card; `AFF_ROUTER_RANK=split`, `AFF_ENGRAM_TP_SHARD=1`, `AFF_TP_WHT6_CG8=1`, shared `fp8_g128` LM head, single-BO consolidated finegrained P2P flags) | **`4,030 / 3,998 MiB`** GPU0/GPU1 (`506` tensors, `8.34 GiB` in `5.2 s`) |
+| **Routed MoE Experts (GPU)** | 2-way shards (`6.08 MiB/shard` on `q2`, `3` size classes on `mxfp4mix`), demand placement (`32` shadow slots, `--placement-hysteresis 1.6 --placement-min-gain 3.0`, `0.00 GiB` D2H), multi-class **`AFF_VRAM_LOAN=1`** + `AFF_LOAN_COLD_BURST=1` + `AFF_LOAN_ATTN_WINDOW=1` + `AFF_LOAN_ATTN_POST_P2=1` (`464` slots / `1,410.2 MiB/card` on `q2`; `406` slots / `1,406.9 MiB/card` on `mxfp4mix`), `--vram-elastic` `512 MiB` `VirtualSpan` segments, and batched dual-PCIe3 SDMA slab upload (`AFF_FAST_STARTUP=1`, **`1.76 s`**) | **`bf-q2` / `1214-v2 q2`: `3,725` at load (`3,690` sym + `35` Card-1 bonus `212.8 MiB`, `22,628 / 22,842 MiB`) + `464` loan = `4,189` decode experts** (`3,679 + 23 = 3,702` post-elastic regrow) · **`mxfp4mix`: `3,500` (`3,466+34`) + `406` loan = `3,906`** |
+| **Routed MoE Experts (Host Pool)** | Immutable zero-D2H `2 MiB` THP host pool (`AFF_POOL_FULL=1`, `AFF_FAST_STARTUP=1` `44`-thread NUMA-0 hugepage populate in `27.94 s` / `32.0 s` `6.13 GB/s`, `--cap-add SYS_NICE` -> `MPOL_PREFERRED` Node 0), unmasked `AFF_HYBRID_CU_FRAC=1.0` (`32/32` WGPs, `6` KFD queues) | **`bf-q2` / `1214-v2 q2`: `15,360` experts in `182.36 GiB` RAM (`100.0%` Node 0, `100%` `2 MiB` pages)** · **`mxfp4mix`: `204.7 GiB` (`100.0%` Node 0)**, `0` SSD tier |
+| **DSpark Speculative Drafter** | 3 stages, block width 5, taps `[37, 38, 39]`, `384/384` draft experts resident (`1.5 s`, `4.56 GiB`); `mtp_main_proj` col-sharded, `mtp_markov_w1` UVA host (`63.1 MiB`), `mtp_markov_w2` `fp8_g128` (`16.0 MiB/shard`), `AFF_DSPARK_HIP_GRAPH_V2=1` (+ `aff_sp_scratch_epoch()`), `AFF_DSPARK_MAPPED_INPUT=1`, `AFF_DSPARK_ENGRAM_OVERLAP=1`, `AFF_LMHEAD_PS_V2=1`, `AFF_SPEC_FINE_BUCKETS=1`, `AFF_SKIP_DRAFT_MOE_EVT=1` | `286 / 318 MiB` dense + `2,336 / 2,336 MiB` draft expert slab + `2 / 2 MiB` draft arena |
+| **KV Cache & Prefill Arena** | Virtual span `327,680` positions reserved / `262,144` backed (`0.66 GiB`, `128` raw/layer); `--prefill-chunk-size 8192` default (`1.54 GiB/card`, `196 KiB/tok`); isolated decode arenas + `AFF_VRAM_LOAN=1` reclaim + `W8A8` comp/idx (`AFF_IDX_NT_SCORE=1`, `AFF_KV_COMMIT_FAST_SUM=0` exact RMS) | **`340 / 340 MiB`** KV + **`1,704 / 1,704 MiB`** `c8192` prefill arena + **`134 / 134 MiB`** comp/idx |
+| **Engram Tables & GPU ViT** | **`32`-layer BF16 DeepSeek ViT on GPU 0 (`AFF_VIT_GPU=1`)** borrowing idle prefill `b_q` (`159.25 MiB` max scratch at `96×96`, **`0` permanent VRAM**; `34`-shard index-aware or `925.6 MiB` `vision.safetensors`; SHA-256 LRU `AFF_VIT_CACHE_CAP=64` `0.0 ms` hits; `217.9 ms` `546×546` / `970.6 ms` `560×518` uncached; vision-aware prefix cache) + **`188.83 GiB` `PackedThp` Engram (`AFF_ENGRAM_THP_PACK=1`)** `[256 B E4M3 \| 8 B E8M0]` anonymous `2 MiB` THP bound to NUMA Node 1 (`MPOL_BIND`, `24`-thread background warm in **`39.94 s`**, `AFF_ENGRAM_DEC_STEAL=1`, auto-fallback to page-cache mmap if `< 48 GiB` RAM headroom) | **`0 MiB` permanent ViT VRAM · `188.83 GiB` Engram (`100.0%` Node 1, `0` legacy file mmap)** |
+| **Persistent Prefix Cache** | Multi-slot NVMe state-only delta checkpoints (`AFF_PCACHE_DELTA=1`, `AFF_PCACHE_PAR_RESTORE=1`, `AFF_PCACHE_PIPELINE=1`, `AFF_PCACHE_PINNED_ROLL=1` reusable HIP-pinned `RollBuf`, `AFF_PCACHE_STRIDE_DEFER=1`, `AFF_PCACHE_STRIDE_BLOCKS=256`, vision-aware `build_pcache_ids`, optional `AFF_PCACHE_PREFILL_CKPT=1`) | `64.0 GiB` configured (`512`-tok blocks, `0.81 MiB` each, `60,505` block slots, `9.13 MiB` checkpoint / `1,793` slots) |
+| **Total Card, Host & Power Profile** | **`31,718 / 31,932 MiB`** in use at boot (`[383, 381] MiB` placement headroom, `hip context + staging 150`, `runtime 108`, `unattributed 0`; live `POST /v1/vram` shrinks up to `~24.2 GiB` free); **`0.13%` idle CPU** (`AFF_HIP_SPIN_SYNC=2`); 20 Hz virtual Hermes decode draws **`135–157 W`** (`57–67%` of `235 W` TDP) at **`99.6–99.8%` `gpu_busy`** and **`9.5–11.9%` GDDR6 `mem_busy`** (PCIe 3.0 x16 streaming ceiling) | **`32,624 MiB/card`** · **`~374.5 GiB` container RSS (`bf-q2` + `PackedThp`) / `~397 GiB` (`mxfp4mix`)** · `~75–80 s` (`q2`) / `~111 s` (`mix`) boot |
 
-> **Residency progression (`v5.4.0 -> v6.10.0`):** `v5.4.0` held `3,563` clean (`3,593` live) experts -> `v5.8.0` `3,813` -> `v5.11.0` `3,948` (`c4096`) -> `v5.13.0` `3,775 + 436 loan = 4,211` (`c8192`) -> `v6.6.0` introduced selective `mxfp4mix` (`3,325 + 294 loan`) -> `v6.7.0` added multi-class `vram_loan` (`412` `mxfp4mix` / `464` `q2`) -> `v6.9.0` consolidated P2P finegrained buffers into 1 BO/card -> **`v6.10.0`** serves **`mxfp4mix` at `3,372` live `:8000` (`3,284 + 88 bonus`) + `412` loan = `3,784` decode experts** (`3,321 + 412` clean release gate) and **`q2p875q4` at `3,745` (`3,650 + 95`) + `464` loan = `4,209` decode experts**, with **`N0=100.0%` / `N1=100.0%`** NUMA isolation.
+> **Residency progression (`v5.4.0 -> v6.17.0`):** `v5.4.0` held `3,563` clean (`3,593` live) experts -> `v5.8.0` `3,813` -> `v5.11.0` `3,948` (`c4096`) -> `v5.13.0` `3,775 + 436 loan = 4,211` (`c8192`) -> `v6.6.0` introduced selective `mxfp4mix` (`3,325 + 294 loan`) -> `v6.7.0` added multi-class `vram_loan` (`412` `mxfp4mix` / `464` `q2`) -> `v6.9.0` consolidated P2P finegrained buffers into 1 BO/card -> `v6.13.0` moved the `32`-layer ViT to GPU 0 at `0` permanent VRAM -> `v6.15.0` promoted `Blackfrost-1214` default with `CG=8` WHT6 -> `v6.16.0` added post-P2 `ev_moe_done` and pinned `RollBuf` -> **`v6.17.0`** serves **`bf-q2` live `:8000` at `3,725` (`3,690 + 35` bonus) + `464` loan = `4,189` decode experts** (`3,679 + 23 = 3,702` post-elastic regrow) and **`mxfp4mix` at `3,500` (`3,466 + 34`) + `406` loan = `3,906` decode experts**, with **`N0=100.0%` / `N1=100.0%`** NUMA isolation.
 
 ### Minimum RAM Floor
 
-- **Speed-first `q2p875q4` (`model-moonmath-1017.aff`):** **~200 GiB RAM** (`--host-pool-mib 200000`) is recommended for the zero-D2H `AFF_POOL_FULL=1` immutable host pool (`182.4 GiB` pinned for all `15,360` experts + OS headroom). Hosts with tighter RAM can set `AFF_POOL_FULL=0` (`~160 GiB` floor, pinning only non-resident experts at `140–143 GiB`).
-- **Quality-first `mxfp4mix` (`model-moonmath-1017-mxfp4mix.aff`):** **~240 GiB RAM** (`--host-pool-mib 240000`) is recommended for the full `204.7 GiB` immutable host pool (`AFF_POOL_FULL=1`).
-- **Full RAM-resident `PackedThp` Engram (`AFF_ENGRAM_THP_PACK=1`):** Packing the `188.83 GiB` Engram tables into anonymous `2 MiB` THP on NUMA Node 1 requires **~400–450+ GiB total system RAM** (`204.7 GiB` pool + `188.83 GiB` Engram + OS headroom). Hosts with `< 48 GiB` free headroom automatically fall back to demand-paged NVMe mmap with zero manual tuning.
-- Below the host-pool threshold, demand-paged experts spill to the SSD staging tier (`4` slots / `48.6 MiB`) and generation collapses toward SSD read latency (`~8 tok/s` instead of `~22–51 tok/s`).
+- **Speed-first `q2p875q4` (`model-bf-1214.aff` / `model-uc-1214.aff`, `191.32 GiB`):** **~200 GiB RAM** (`--host-pool-mib 200000`) is recommended for the zero-D2H `AFF_POOL_FULL=1` immutable host pool (`182.36 GiB` pinned for all `15,360` experts + OS headroom). Hosts with tighter RAM can set `AFF_POOL_FULL=0` (`~160 GiB` floor, pinning only non-resident experts at `140–143 GiB`).
+- **Quality-first `mxfp4mix` (`model-uc-1214-mxfp4mix.aff`, `213.72 GiB`):** **~240 GiB RAM** (`--host-pool-mib 240000`) is recommended for the full `204.7 GiB` immutable host pool (`AFF_POOL_FULL=1`).
+- **Full RAM-resident `PackedThp` Engram (`AFF_ENGRAM_THP_PACK=1`):** Packing the `188.83 GiB` Engram tables into anonymous `2 MiB` THP on NUMA Node 1 requires **~400–450+ GiB total system RAM** (`182.36–204.7 GiB` pool + `188.83 GiB` Engram + OS headroom). Hosts with `< 48 GiB` free headroom automatically fall back to demand-paged NVMe mmap with zero manual tuning.
+- Below the host-pool threshold, demand-paged experts spill to the SSD staging tier (`4` slots / `48.6 MiB`) and generation collapses toward SSD read latency (`~8 tok/s` instead of `~24–67 tok/s`).
 
 ### Minimum CPU Floor
 
 - **Release / Docker Minimum ISA (`AVX1`, `-DAFF_CPU_ARCH=avx` default):** Starting in `v5.11.0`, every prebuilt release and container image compiles baseline C++ and Rust (`libaff_rust.a`, `aff-*`, `affinity`) translation units strictly for **`AVX` (`-mavx -mno-avx2 -mno-fma -mno-f16c -mno-avx512f`)**, eliminating host `SIGILL` crashes when deploying across older Xeon/EPYC or non-AVX-512 consumer chips.
-- **Runtime Multi-ISA Dispatch (`crates/aff-core/src/cpu_dispatch.rs`, `crates/aff-cpu-ops`):** At startup, Affinity queries `CPUID` + `OSXSAVE`/`XGETBV` (`hw_max_cpu_isa()`) and dynamically routes CPU hot paths (`aff-engram::EngramTables::gather_mxfp8`, `aff-cpu-ops` `expert_gemv` / `matvec_bf16` / `matvec_fp8` / `blockquant`, AVX2 `json_escape`, `aff-vision` 32-layer ViT, and `aff-draft` SAM) to the highest safe SIMD tier supported by the host (`AFF_CPU_ISA=scalar|avx1|avx2|avx512|avx512vbmi` overrides automatic selection for debugging or regression testing).
-- **Non-AVX Fallback (`-DAFF_CPU_ARCH=portable`):** CPUs lacking `AVX1` (SSE2-only `x86-64` / `qemu64`) are supported by rebuilding from source with `-DAFF_CPU_ARCH=portable` (`Scalar` fallback). Both `avx` and `portable` builds are statically audited with `audit_cpu_isa.py` (`0` out-of-band instructions across all `12` `v6.10.0` Rust and C++ targets).
+- **Runtime Multi-ISA Dispatch (`crates/aff-core/src/cpu_dispatch.rs`, `crates/aff-cpu-ops`):** At startup, Affinity queries `CPUID` + `OSXSAVE`/`XGETBV` (`hw_max_cpu_isa()`) and dynamically routes CPU hot paths (`aff-engram::EngramTables::gather_mxfp8`, `aff-cpu-ops` `expert_gemv` / `matvec_bf16` / `matvec_fp8` / `blockquant`, AVX2 `json_escape`, `aff-vision` 32-layer ViT CPU fallback, and `aff-draft` SAM) to the highest safe SIMD tier supported by the host (`AFF_CPU_ISA=scalar|avx1|avx2|avx512|avx512vbmi` overrides automatic selection for debugging or regression testing).
+- **Non-AVX Fallback (`-DAFF_CPU_ARCH=portable`):** CPUs lacking `AVX1` (SSE2-only `x86-64` / `qemu64`) are supported by rebuilding from source with `-DAFF_CPU_ARCH=portable` (`Scalar` fallback). Both `avx` and `portable` builds are statically audited with `audit_cpu_isa.py` (`0` out-of-band instructions across all `12` `v6.17.0` Rust and C++ targets).
 
 | Dispatch Tier (`CpuIsa`) | Build Requirement | Required x86 Features | Compatible Intel Models | Compatible AMD Models |
 |---|---|---|---|---|
@@ -542,7 +541,7 @@ DeepSeek-V4.1-Flash uses 40 layers, 384 routed experts (top-6 active per token),
 | **`Avx512Vbmi` (Full Speedup)** | Included in `avx` binary | `+ AVX-512VBMI` | **Cannon Lake**, **Ice Lake-SP/X** (`Xeon Scalable 3rd Gen`), **Tiger Lake / Rocket Lake** (`11xxx`), **Sapphire Rapids / Emerald Rapids / Granite Rapids** (`Xeon Scalable 4th–6th Gen`, `Xeon W-2400/3400/3500`) | **Zen 4 / Zen 5** (`Ryzen 7000/8000/9000`, `Threadripper 7000`, `EPYC 9004 Genoa/Bergamo/Siena`, `EPYC 9005 Turin`) |
 | **`Scalar` (SSE2 Build Floor)** | `-DAFF_CPU_ARCH=portable` (source build) | `x86-64` (`SSE2`) | **Core 2**, **Nehalem**, **Westmere** (`Xeon 5500/5600`), pre-AVX Pentium/Celeron, `qemu64` | **K8 / K10** (`Athlon 64`, `Phenom II`, `Opteron 2xxx/8xxx/61xx`), `qemu64` |
 
-> **Practical Platform Note:** While any `AVX1` CPU executes the binary cleanly without illegal-instruction traps, serving full `DeepSeek-V4.1-Flash` (`190.4 GiB` `q2p875q4` or `213.72 GiB` `mxfp4mix` hybrid MoE + `188.83 GiB` Engram + `32`-layer CPU ViT) practically favors multi-channel DDR4/DDR5 ECC server or workstation platforms with **`>= 24–32+` physical cores**, **`>= 256–512 GiB` RAM**, and dedicated PCIe x16 slots per R9700 (e.g., dual `Xeon E5 v3/v4`, `Xeon Scalable`, `AMD EPYC 7002/7003/9004/9005`, or `Threadripper`).
+> **Practical Platform Note:** While any `AVX1` CPU executes the binary cleanly without illegal-instruction traps, serving full `DeepSeek-V4.1-Flash` (`191.32 GiB` `Blackfrost bf-q2` / `1214-v2 q2p875q4` or `213.72 GiB` `mxfp4mix` hybrid MoE + `188.83 GiB` Engram + `32`-layer GPU/CPU ViT) practically favors multi-channel DDR4/DDR5 ECC server or workstation platforms with **`>= 24–32+` physical cores**, **`>= 256–512 GiB` RAM**, and dedicated PCIe x16 slots per R9700 (e.g., dual `Xeon E5 v3/v4`, `Xeon Scalable`, `AMD EPYC 7002/7003/9004/9005`, or `Threadripper`).
 
 ---
 
@@ -555,18 +554,7 @@ Full Pass-1/Pass-2 ablations, retrospective of mistakes & wrong assumptions, can
 - **Pass-2 `mxfp4_bf8_lut` & Opt-In Guardrails:** Eliminated `+24` dependent VALU ops/16 weights in `BF8_FOLD` (`+8.1 ms/b` recovered on `ce2`, `100.00%` top-1 agree, `7.64e-18` KL), kept `AFF_MXFP4_BF8_SCALE_FOLD=0` opt-in because `mxfp4mix` `ms/vt` remained `+1.5%`. Rejected `AFF_CP_BRIDGE_KERNEL`, `AFF_PLC_SUFFIX_GUARD`, `AFF_PREF_MISS_GATE`, and `AFF_SPEC_PLAIN_COST_CLAMP`.
 - **Canonical 5-Arm Trade-off Disclosure:** `AFF_PCACHE_STRIDE_BLOCKS=256` boosts cold `l64k pp1` `+7.5%..+10.2%` (`2,905–2,935 tok/s`) and `CKPT=1` `l4k pp2` `+25.1%` (`59,199`), while `CKPT=0` `l64k pp2` re-prefills cold (`~2,917` vs `~5,552` mid-stride hit; pass `-e AFF_PCACHE_STRIDE_BLOCKS=64` to restore 32K mid-stride caching).
 
-## What's New in `v6.16.0`: Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf` & `FAST_SUM=0` Parity
-
-Full 12-class historical issue taxonomy, upstream engine audit (`radiance`, `affinity`, `basalt`, `lucebox`, `zinc`, `Avalon`, `SmallTide`, `project-maya`, `Strata`), Pass-1/Pass-2 ablations, retrospective, and paired `powersave` vs `performance` canonical tables are in [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).
-
-- **Harness & OS Root Causes Resolved:** Fixed `AFF_PCACHE_THINK_CKPT` typo (`v615-bench/run_docker_arm.sh` silently forced `CKPT=1` on all "`CKPT=0`" runs), waited for `engram: background NUMA-1 warm complete` (`l4k pp1` `195.6–456.8` → `1,214.1–1,234.5`), and restored `scaling_governor=performance` on `96/96` CPUs after the Dec 18 Ubuntu 26.04.1 / Linux `7.0.0-48-generic` upgrade.
-- **Post-Phase-2 `ev_moe_done` (`AFF_LOAN_ATTN_POST_P2=1`, default ON — `src/gpu/static_placement.hip`):** Moves `hipEventRecord(I.ev_moe_done[dv], ...)` after `run_phase2` / `run_phase2_sdma_v2` so background `vram_loan` / mover H2D SDMA no longer collides with Phase-2 PCIe 3.0 `x_down` streaming.
-- **Reusable HIP-Pinned `RollBuf` (`AFF_PCACHE_PINNED_ROLL=1`, default ON — `crates/aff-pcache/src/lib.rs`):** Replaces per-checkpoint pageable zero-initialized `vec![0u8; roll_payload]` allocations in `snapshot_roll()` with a reusable unzeroed HIP-pinned buffer + `WriteTracker::in_flight_fast`.
-- **Coalesced WHT6 Scales & Single-Stage LDS (`src/gpu/tp_allreduce.hip`):** Enables `AFF_TP_WHT6_COAL_SCALES=1` (64-bit `uint64_t` peer scale writes) and `AFF_TP_WHT6_STAGES1_LDS=1` (drops unused second LDS bank when `stages == 1`). Retains `AFF_TP_WHT6_MIN_BYTES=262144` and `AFF_TP_AR_TLS_SYNC=0`.
-- **Pre-Release `--kl-eval` Catch (`AFF_KV_COMMIT_FAST_SUM=0`, opt-in default-OFF — `bb24369`):** Because `batch_round(1)` pads `T=1` to `nb > 1`, `wave_reduce_add_dpp(acc0 + acc1)` flipped a 1-ULP FP8R rounding boundary at `pos=55` (`+0.003544` PPL drift, `95.91%` top-1). Reverting to opt-in OFF restored **`99.95%` (`1214-v2 q2` `1.963601`), `100.00%` (`bf-q2` `1.967846`), and `100.00%` (`mxfp4mix` `1.966579`)** top-1 agreement vs `v6.15.0`.
-- **Host Scratch & NUMA Pretouch:** Moved `next_eng_*` into `ModelScratch` (`crates/aff-engine/src/{model,prefill}.rs`) and routed hugepage pretouch threads to `pretouch_numa_node` (`crates/aff-placement/src/host_pool.rs`). Kept `AFF_SPEC_EMA_CLEAN_COMMIT=0`, `AFF_SPEC_EMA_CROSS_SEED=0`, and `AFF_SUFFIX_COST_PROP=0` opt-in OFF.
-
-#### `1214` / `Blackfrost` Progression (`v6.11.0` → `v6.16.0`, `0` `hipError`)
+#### `1214` / `Blackfrost` Progression (`v6.11.0` → `v6.17.0`, `0` `hipError`)
 
 | Version / Profile | `p4k pp2 / tg2` | `l4k pp1 / tg2` | `l16k pp1 / tg2` | `l64k pp1 / pp2 / tg2` | `code_edit tg2` | `4p` / `suite_c` | `--kl-eval` PPL |
 |---|---:|---:|---:|---:|---:|---:|---:|
@@ -578,6 +566,20 @@ Full 12-class historical issue taxonomy, upstream engine audit (`radiance`, `aff
 | **`v6.16.0` (`1214-v2 q2`, `CKPT=1`, `perf`)** | `30.4k / 28.02` | `1,228.6 / 53.12` | `2,477.9 /` **`63.27`** | `2,700.7 / 524.9k /` **`66.97`** | `45.40` | `43.52 s` (`23.53`) | **`1.9636`** (`99.95%`) |
 | **`v6.16.0` (`bf-q2`, `CKPT=0`, `perf`, `:8000`)** | `1,208.2 / 27.96` | **`1,234.5 / 63.63`** | **`2,485.2`** `/ 60.18` | **`2,717.3 / 5,596.7`** `/ 58.47` | `43.40` | **`34.59 s` `sc`** (`23.43`) | **`1.9678`** (`100.00%`) |
 | **`v6.16.0` (`1214-v2 mix`, `CKPT=1`, `perf`)** | **`27.6k`** `/ 23.22` | `1,108.7 / 39.90` | `2,382.2 /` **`44.39`** | `2,664.0 / 461.2k /` **`42.57`** | `38.28` | `52.02 s` (`19.69`) | **`1.9666`** (`100.00%`) |
+| **`v6.17.0` (`1214-v2 q2`, `CKPT=1`, `perf`)** | `— / 27.71` | `1,227 /` **`55.18`** | `2,487 / 61.35` | **`2,912.0`** `/ 375.8k / 64.04` | **`47.91`** | **`23.56`** (`118.2 ms/b` `sc`) | **`1.9636`** (`99.95%`) |
+| **`v6.17.0` (`bf-q2`, `CKPT=0`, `perf`, `:8000`)** | `— / 27.93` | **`1,248.7`** `/ 60.80` | **`2,524.2 / 67.28`** | **`2,920.3`** `/ 2,917.3 / 59.65` | **`46.40`** | **`23.52`** (`34.82 s` `sc`) | **`1.9678`** (`100.00%`) |
+| **`v6.17.0` (`1214-v2 mix`, `CKPT=1`, `perf`)** | `— / 24.13` | `1,133 / 37.85` | `2,408 / 39.76` | **`2,934.4`** `/ 403.5k / 42.45` | `37.76` | **`20.00`** (`43.63 s` `sc`) | **`1.9666`** (`100.00%`) |
+
+## What's New in `v6.16.0`: Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf` & `FAST_SUM=0` Parity
+
+Full 12-class historical issue taxonomy, upstream engine audit (`radiance`, `affinity`, `basalt`, `lucebox`, `zinc`, `Avalon`, `SmallTide`, `project-maya`, `Strata`), Pass-1/Pass-2 ablations, retrospective, and paired `powersave` vs `performance` canonical tables are in [`docs/v6.16.0-regression-recovery-and-holistic-opt.md`](docs/v6.16.0-regression-recovery-and-holistic-opt.md).
+
+- **Harness & OS Root Causes Resolved:** Fixed `AFF_PCACHE_THINK_CKPT` typo (`v615-bench/run_docker_arm.sh` silently forced `CKPT=1` on all "`CKPT=0`" runs), waited for `engram: background NUMA-1 warm complete` (`l4k pp1` `195.6–456.8` → `1,214.1–1,234.5`), and restored `scaling_governor=performance` on `96/96` CPUs after the Dec 18 Ubuntu 26.04.1 / Linux `7.0.0-48-generic` upgrade.
+- **Post-Phase-2 `ev_moe_done` (`AFF_LOAN_ATTN_POST_P2=1`, default ON — `src/gpu/static_placement.hip`):** Moves `hipEventRecord(I.ev_moe_done[dv], ...)` after `run_phase2` / `run_phase2_sdma_v2` so background `vram_loan` / mover H2D SDMA no longer collides with Phase-2 PCIe 3.0 `x_down` streaming.
+- **Reusable HIP-Pinned `RollBuf` (`AFF_PCACHE_PINNED_ROLL=1`, default ON — `crates/aff-pcache/src/lib.rs`):** Replaces per-checkpoint pageable zero-initialized `vec![0u8; roll_payload]` allocations in `snapshot_roll()` with a reusable unzeroed HIP-pinned buffer + `WriteTracker::in_flight_fast`.
+- **Coalesced WHT6 Scales & Single-Stage LDS (`src/gpu/tp_allreduce.hip`):** Enables `AFF_TP_WHT6_COAL_SCALES=1` (64-bit `uint64_t` peer scale writes) and `AFF_TP_WHT6_STAGES1_LDS=1` (drops unused second LDS bank when `stages == 1`). Retains `AFF_TP_WHT6_MIN_BYTES=262144` and `AFF_TP_AR_TLS_SYNC=0`.
+- **Pre-Release `--kl-eval` Catch (`AFF_KV_COMMIT_FAST_SUM=0`, opt-in default-OFF — `bb24369`):** Because `batch_round(1)` pads `T=1` to `nb > 1`, `wave_reduce_add_dpp(acc0 + acc1)` flipped a 1-ULP FP8R rounding boundary at `pos=55` (`+0.003544` PPL drift, `95.91%` top-1). Reverting to opt-in OFF restored **`99.95%` (`1214-v2 q2` `1.963601`), `100.00%` (`bf-q2` `1.967846`), and `100.00%` (`mxfp4mix` `1.966579`)** top-1 agreement vs `v6.15.0`.
+- **Host Scratch & NUMA Pretouch:** Moved `next_eng_*` into `ModelScratch` (`crates/aff-engine/src/{model,prefill}.rs`) and routed hugepage pretouch threads to `pretouch_numa_node` (`crates/aff-placement/src/host_pool.rs`). Kept `AFF_SPEC_EMA_CLEAN_COMMIT=0`, `AFF_SPEC_EMA_CROSS_SEED=0`, and `AFF_SUFFIX_COST_PROP=0` opt-in OFF.
 
 ## What's New in `v6.15.0`: Radiance `CG=8` WHT6 Allreduce, `MXFP4_V2`, `Blackfrost-1214` Default & Radiance `v2.11.0` Comparison
 
@@ -1065,7 +1067,7 @@ All historical forks (`StillDeadcode/affinity`, `neuromaniacMD/affinity`) and fe
 
 | Patch / Commit | Change | Measured Effect / Purpose |
 |---|---|---|
-| `v6.17.0` (`v6.17-loom-gufo-ds4-opt`) | **10 Default-ON Optimizations + 3 Safety Fixes (`src/gpu/{hip_common.h,batch_kernels.{h,hip},expert_kernel.{hip,h},dense_gpu.hip,static_placement.hip,sampler_gpu.hip,wmma.h}`, `crates/aff-engine/src/{prefill,spec_decode}.rs`, `crates/aff-cli/src/server_mode.rs`, `crates/aff-server/src/{http,lib}.rs`, `tests/test_mxfp4_bf8_fold.hip`):** Enables `AFF_HIP_SPIN_SYNC=2`, `AFF_ROUTER_PRELOAD_MT=1`, `AFF_ROUTER_PREFILL_16T=1`, `AFF_MOE_SCATTER_K6=1`, `AFF_SKIP_L39_NONLOGIT=1`, `AFF_ENGRAM_DEC_STEAL=1`, `AFF_PCACHE_STRIDE_DEFER=1`, `AFF_PCACHE_STRIDE_BLOCKS=256`, decode-only `AFF_OVERLAP_SHEXP=2` + `AFF_ROUTER_PRE_SHEXP=2`; adds SSE error `[DONE]` fix, bitmask `logit_order_ok`, `aff_sp_scratch_epoch()` HIP Graph V2 invalidation, and Pass-2 `mxfp4_bf8_lut` (kept opt-in `AFF_MXFP4_BF8_SCALE_FOLD=0`) | **`4p_agg` UP 5/5 arms (`+0.1%..+2.9%`), `l64k pp1` UP `+7.5%..+10.2%` (`2,905–2,935 tok/s`); `bf-q2 CKPT=0` `67.28` `l16k` (`+11.8%`) / `46.40` `ce` (`+6.9%`) / `24.32 ms/vt` (`-3.1%`) / `0.13%` idle CPU**; `mix CKPT=1` `20.00` `4p`; `99.95% / 100.00% / 100.00%` `--kl-eval` top-1 agree; `21/21` CTests (`92.43 s`), `58,767` ELF (`0` spills/`flash2`), `0` `hipError` |
+| [`1e7af26`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/1e7af26) · [`a1d82c3`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/a1d82c3) | **10 Default-ON Optimizations + 3 Safety Fixes (`src/gpu/{hip_common.h,batch_kernels.{h,hip},expert_kernel.{hip,h},dense_gpu.hip,static_placement.hip,sampler_gpu.hip,wmma.h}`, `crates/aff-engine/src/{prefill,spec_decode}.rs`, `crates/aff-cli/src/server_mode.rs`, `crates/aff-server/src/{http,lib}.rs`, `tests/test_mxfp4_bf8_fold.hip`):** Enables `AFF_HIP_SPIN_SYNC=2`, `AFF_ROUTER_PRELOAD_MT=1`, `AFF_ROUTER_PREFILL_16T=1`, `AFF_MOE_SCATTER_K6=1`, `AFF_SKIP_L39_NONLOGIT=1`, `AFF_ENGRAM_DEC_STEAL=1`, `AFF_PCACHE_STRIDE_DEFER=1`, `AFF_PCACHE_STRIDE_BLOCKS=256`, decode-only `AFF_OVERLAP_SHEXP=2` + `AFF_ROUTER_PRE_SHEXP=2`; adds SSE error `[DONE]` fix, bitmask `logit_order_ok`, `aff_sp_scratch_epoch()` HIP Graph V2 invalidation, and Pass-2 `mxfp4_bf8_lut` (kept opt-in `AFF_MXFP4_BF8_SCALE_FOLD=0`) | **`4p_agg` UP 5/5 arms (`+0.1%..+2.9%`), `l64k pp1` UP `+7.5%..+10.2%` (`2,905–2,935 tok/s`); `bf-q2 CKPT=0` `67.28` `l16k` (`+11.8%`) / `46.40` `ce` (`+6.9%`) / `24.32 ms/vt` (`-3.1%`) / `0.13%` idle CPU**; `mix CKPT=1` `20.00` `4p`; `99.95% / 100.00% / 100.00%` `--kl-eval` top-1 agree; `21/21` CTests (`92.43 s`), `58,767` ELF (`0` spills/`flash2`), `0` `hipError` |
 
 ### v6.16.0 Patches (Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf`, Coalesced WHT6 & `FAST_SUM=0` Parity)
 
@@ -1388,12 +1390,16 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 | Summed MoE Down | `AFF_MOE_SUMMED_DOWN=0` | Rejected: extra PCIe reduction overhead without speedup. |
 | MoE Execution Tier | **100% GPU Tensor Cores** | Never offload routed MoE compute to CPU. |
 | KV Commit Lifespan | **Monotonic Commit** | Never unmap KV pages live (`kv_shrink_to`) to avoid page-table deadlock during streaming. |
+| KV Commit Fast RMS Sum | `AFF_KV_COMMIT_FAST_SUM=0` | Reverted to opt-in default-OFF in `v6.16.0` (`bb24369`): `batch_round(1)` pads `T=1` to `nb > 1`, causing a 1-ULP FP8R rounding flip at `pos=55` (`+0.003544` PPL drift, `95.91%` top-1 vs `99.95%–100.00%` with sequential 64-bucket shuffle). |
+| MXFP4 BF8 Scale Fold | `AFF_MXFP4_BF8_SCALE_FOLD=0` | Opt-in default-OFF in `v6.17.0`: bit-identical (`100.00%` top-1, `7.64e-18` KL) with Pass-2 `mxfp4_bf8_lut`, but remained `+1.5%` slower `ms/vt` (`31.10` vs `30.64`) and `+2.2%` slower `4p_vt` on `mxfp4mix`. |
+| Placement Suffix & Miss Gates | `AFF_PLC_SUFFIX_GUARD=0`, `AFF_PREF_MISS_GATE=0` | Rejected in `v6.17.0`: starved `code_edit` of `~457` promotions (`ce2` collapsed `45.40 -> 29.02 tok/s`). |
+| Userspace Busy-Spin Sync & CP Bridge | `AFF_HIP_SPIN_SYNC=2` (never `1`), `AFF_CP_BRIDGE_KERNEL=0` | Mode `1` userspace busy-spin lost `-3.3%` `4p` / `-7.4%` `l64k` (superseded by mode `2` `hipDeviceScheduleSpin`, `0.13%` idle CPU); `AFF_CP_BRIDGE_KERNEL=1` added `+2.1%` `4p_vt`. |
 
 ### Production Environment Knobs
 
 | Variable | Value in Production | Purpose |
 |---|---|---|
-| `AFF_ENGRAM_WARM` | `1` | Pre-warm `188.83 GiB` NUMA-1 `PackedThp` Engram tables (`24` threads in `~42.7–44.1 s` via `AFF_FAST_STARTUP=1`) |
+| `AFF_ENGRAM_WARM` | `1` | Pre-warm `188.83 GiB` NUMA-1 `PackedThp` Engram tables (`24` threads in `~39.9–44.1 s` via `AFF_FAST_STARTUP=1`) |
 | `AFF_SPEC_BACKOFF` | `2` | Adaptive DSpark draft backoff after zero-accept streak |
 | `AFF_ADAPTIVE_WIDTH` | `1` | Adaptive speculative verify block width |
 | `AFF_BOUNDED_REPLAY` | `1` | Bounded context replay recovery |
@@ -1415,6 +1421,34 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 | `AFF_ATTN_LOOKAHEAD` | `0` | Disabled decode KV lookahead |
 | `AFF_PCACHE_DELTA` | `1` | State-only persistent prefix cache delta checkpoints |
 
+### `v6.17.0` Loom, Gufo `v0.44.0`, Lemonade & `antirez/ds4` Controls
+
+| Variable / Flag | Default Behavior | Description |
+|---|---|---|
+| `AFF_HIP_SPIN_SYNC` | **`2`** (`hipDeviceScheduleSpin`; never `1`) | Applies `hipSetDeviceFlags(hipDeviceScheduleSpin)` at device init (`-3.7%` `ce2`, `+4.3%` `p4k pp2`, `+0.7%` `4p`, `0.13%` idle CPU live on `:8000`; userspace busy-spin mode `1` regressed `-3.3%` `4p` / `-7.4%` `l64k`) |
+| `AFF_ROUTER_PRELOAD_MT` / `AFF_ROUTER_PREFILL_16T` | Enabled (`1`) / Enabled (`1`) | Preloads BF16 router weights once for `2 <= b_live_ <= 16` (`n_embd % 256 == 0`) and uses `26,112 B` LDS (2 WGs/WGP) for `MAXOWN=12` prefill top-k (`-4.0%` `ce2`, `+13.4%` `p4k tg2`) |
+| `AFF_MOE_SCATTER_K6` / `AFF_SKIP_L39_NONLOGIT` | Enabled (`1`) / Enabled (`1`) | Unrolls exact `k=6` MoE scatter and skips layer-39 FFN rows not needed by `per_position_head` or `dspark_taps=[37,38,39]` (`-5.4%` `ce2`, `pp1` `+0.3%..+2.4%`) |
+| `AFF_ENGRAM_DEC_STEAL` | Enabled (`1`, `"0"` disables) | 1-row-per-worker `AtomicUsize` work steal in `launch_engram_chunk` for `count <= 16` (solo `ms/vt=24.17`, `4p=23.82`, `ce2=205.2 ms/b`) |
+| `AFF_PCACHE_STRIDE_DEFER` / `AFF_PCACHE_STRIDE_BLOCKS` | Enabled (`1`) / **`256`** | Defers pinned `RollBuf` stride snapshots during prefill and skips the 32K mid-prefill stride sync (`l64k pp1` `+7.5%..+10.2%`, `CKPT=1` `l4k pp2` `+25.1%`; set `-e AFF_PCACHE_STRIDE_BLOCKS=64` to restore 32K mid-stride hits under `CKPT=0`) |
+| `AFF_OVERLAP_SHEXP` / `AFF_ROUTER_PRE_SHEXP` | **`2`** / **`2`** (decode/verify only) | Gates shared-expert overlap and router pre-shexp strictly to decode/verify (`b_nb_ <= kNarrowTok` / `live <= 16`), keeping `moe_pref_arena` enabled on prefill (`ms/vt=24.05` combo) |
+| `AFF_MXFP4_BF8_SCALE_FOLD` | Disabled (`0`, `"1"` opts in) | Opt-in MXFP4 E8M0-to-BF8 scale folding with Pass-2 `mxfp4_bf8_lut` (`100.00%` top-1 agree, `7.64e-18` KL, kept OFF due to `+1.5%` `ms/vt` on `mxfp4mix`) |
+| `AFF_CP_BRIDGE_KERNEL` / `AFF_PLC_SUFFIX_GUARD` / `AFF_PREF_MISS_GATE` / `AFF_SPEC_PLAIN_COST_CLAMP` | Disabled (`0`) | Rejected in `v6.17.0` ablations (`+2.1%` `4p_vt` bridge overhead; `ce2` collapsed `45.40 -> 29.02` under placement guards; draft width dropped `9.70 -> 6.08` under cost clamp) |
+
+### `v6.12.0` – `v6.16.0` Vision, Placement, WHT6 `CG=8`, Pinned Roll & Parity Controls
+
+| Variable / Flag | Default Behavior | Description |
+|---|---|---|
+| `AFF_VIT_GPU` / `AFF_VIT_CACHE_CAP` | Enabled (`1`) / **`64`** | Runs 32-layer BF16 DeepSeek ViT on GPU 0 borrowing idle prefill `b_q` (`159.25 MiB` max scratch, `0` permanent VRAM; `5.51×` faster uncached `560×518`, `rel_l2 <= 1.60e-4`) with SHA-256 LRU embedding cache (`0.0–4.4 ms` hits) |
+| `AFF_LITERAL_USER_TOKENS` | Enabled (`1`, `"0"` disables) | Encodes untrusted user/tool strings literally (`SegmentKind::Literal`) so embedded delimiters (`<｜Assistant｜>`, `<|dsml|>`) cannot forge roles or tool calls |
+| `AFF_DSPARK_MAPPED_INPUT` / `AFF_DSPARK_ENGRAM_OVERLAP` / `AFF_UVA_EMBED_MIN_LIVE` | Enabled (`1`) / Enabled (`1`) / **`64`** | Coalesced `uint4` host-mapped `DraftMappedStagePod` (`s_row0[272]`) + zero-alloc `EngramRow0Prestage` overlap; locks `MIN_LIVE=64` after `=1` regressed `l64k tg2` |
+| `AFF_LOAN_COLD_BURST` / `AFF_LOAN_ATTN_WINDOW` / `AFF_LOAN_ATTN_POST_P2` | Enabled (`1`) / Enabled (`1`) / Enabled (`1`) | Promotes re-tuned `vram_loan` burst (`stride=2`, `admit=4`, `max=128`, decoupled `1.35/1.5` eviction), hides loan SDMA in the Attention window, and records `ev_moe_done` post-Phase-2 (`v6.16.0`) |
+| `AFF_PERSIST_SPEC_EMA` | Enabled (`1`, `"0"` disables) | Persists speculative draft cost EMAs across turns/restarts (`v6.14.0`) |
+| `AFF_TP_WHT6_CG8` / `AFF_TP_WHT6_COAL_SCALES` / `AFF_TP_WHT6_STAGES1_LDS` / `AFF_TP_WHT6_MIN_BYTES` | Enabled (`1`) / (`1`) / (`1`) / **`262144`** | Radiance `v2.11.0` `CG=8` WHT6 TP=2 allreduce (`384 B`/chunk, `kWaveCache=4`), 64-bit coalesced peer scale stores, and single-bank LDS when `stages == 1` (`v6.15.0`–`v6.16.0`) |
+| `AFF_MXFP4_PREFILL_V2` / `AFF_SPEC_FINE_BUCKETS` / `AFF_SKIP_DRAFT_MOE_EVT` / `AFF_MARKOV_ZERO_FUSED` | Enabled (`1`) | Skips dead tail sub-tiles in wide `NT >= 2` MXFP4 prefill, expands `SpecEmaBuckets` to 4 context buckets, skips draft `ev_moe_done`, and fuses 1-card Markov `*own = 0ull` zeroing (`v6.15.0`) |
+| `AFF_PCACHE_PINNED_ROLL` | Enabled (`1`, `"0"` disables) | Replaces per-checkpoint pageable zeroed allocations in `snapshot_roll()` with a reusable unzeroed HIP-pinned `RollBuf` + `WriteTracker::in_flight_fast` (`v6.16.0`) |
+| `AFF_KV_COMMIT_FAST_SUM` / `AFF_SHEXP_FUSE_GU_SWIGLU` / `AFF_IDX_TOPK_V3` / `AFF_HC_EXPAND_LDS` | Disabled (`0`, opt-in) | Parity/regression guardrails: `FAST_SUM=1` caused `pos=55` 1-ULP FP8R drift (`+0.003544` PPL); Basalt Opt 3/4 rolled back in `v6.14.0` to restore `4 KiB` LDS Top-K V2 and 128-WG `batch_gemm_fp8_multi_hip` |
+| `AFF_TP_AR_TLS_SYNC` / `AFF_SPEC_EMA_CLEAN_COMMIT` / `AFF_SPEC_EMA_CROSS_SEED` / `AFF_SUFFIX_COST_PROP` | Disabled (`0`, opt-in) | Kept OFF after `v6.16.0` Pass-1 ablations showed no gain or regressions on `code_edit` pass 1 and `math_proof` |
+
 ### `v6.10.0` Dual-PCIe3 Fast Startup, Decode MoE Fusion, Track C & Opt-In Ablation Controls
 
 | Variable / Flag | Default Behavior | Description |
@@ -1429,7 +1463,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 | `AFF_LMHEAD_PS_V2` / `AFF_LMHEAD_PS_TARGET` | Enabled (`1`, draft) / Disabled (`0`) | Preshuffles FP8 LM head with FP8×FP8 WMMA on **`draft_head`**, while locking target `output.weight` in exact FP32 input precision (`AFF_LMHEAD_PS_TARGET=0`, `AFF_LMHEAD_BF16_WMMA_MIN_T=4`) |
 | `AFF_PREFETCH_BESIDE` (`AFF_PREFETCH_{BLOCKS,MB}`) | Disabled (`0`, `16` / `8`) | Reverted from `1` in Round 3 `diag_gv2` and guarded `!impl_->capture_active` in `tp_allreduce.hip` after adding `+10–41 ms/blk` inside `AFF_DSPARK_HIP_GRAPH_V2=1` |
 | `AFF_PREFILL_SDMA_RING` (`MIN_TOK`) / `AFF_DECODE_SDMA_PRESTAGE` | Disabled (`0`, `1024`) / Disabled (`0`) | Opt-in SDMA prefill ring (`ab_rc2`: `-25%` `l16k pp1`) and decode SDMA prestage modes 1/2 (`ab_rc3`: `36.23 -> 27.06 / 31.89` `l16k tg2`); locked `=0` on dual PCIe 3.0 x16 |
-| `AFF_ROUTER_PRE_SHEXP` / `AFF_LEAD_GATE_NONBLOCK` / `AFF_LOAN_ATTN_WINDOW` / `AFF_BONUS_EP_FULL` | Disabled (`0`) | Opt-in Track A experimental gates locked `=0` after Round 1/2 ablations (`D.stream` race / placement tick starvation `2,280 -> 255` / Pass-2 serial cost) |
+| `AFF_ROUTER_PRE_SHEXP` / `AFF_LEAD_GATE_NONBLOCK` / `AFF_LOAN_ATTN_WINDOW` / `AFF_BONUS_EP_FULL` | Disabled (`0`) | Opt-in Track A experimental gates locked `=0` after Round 1/2 ablations (`D.stream` race / placement tick starvation `2,280 -> 255` / Pass-2 serial cost) *(later promoted: `AFF_LOAN_ATTN_WINDOW=1` in `v6.14.0`, decode-only `AFF_ROUTER_PRE_SHEXP=2` in `v6.17.0`)* |
 | `AFF_EXPERT_HALFTR_DEDUP` / `AFF_EXPERT_BUF_V2` / `AFF_MOE_LOWM_SPLITK` / `AFF_FLASH_PREFILL_2T` | Disabled (`0`) | Opt-in Track B/C candidates locked `=0` after Round 1 regressions (`-13%/-19%` `l4k`, GPU1 scratch/sync overhead fixed + disabled, `-4.3%` prefill occupancy) |
 
 ### `v6.9.0` ROCm CLR Bypass, CWSR-Safe Signal Drain, HIP Graph V2 & Ablation Controls
@@ -1447,7 +1481,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 | `AFF_SAM_PROGRESSION` | Enabled (`1`, `"0"` disables) | Enables canonical `DigitVocabTable` (`"0".."9999"` ASCII integers only, `<= 24` tail tokens) arithmetic progression drafting in `aff-draft` |
 | `AFF_SPEC_QUAD_INIT` / `AFF_DRAFT_CONF_STOP` | Enabled (`1`) / Disabled (`0`, `tau=0.06`) | Enables gentle quadratic cost prior (`ALPHA=0.08, GAMMA=0.006`) + monotonic `surv_ema` floor restore across requests; keeps static confidence cutoff opt-in `=0` |
 | `AFF_KFD_PREFLIGHT` | Enabled (`1`, `"0"` disables) | Inspects `/sys/class/kfd/kfd/topology/nodes`, PCIe BDFs, and `/sys/class/kfd/kfd/proc` contenders upfront and applies `gfx12xx` `GPU_MAX_HW_QUEUES=1` |
-| `AFF_TP_AR_WHT6` / `AFF_TP_AR_WHT6_STAGES` | Disabled (`0`) / `1` | Opt-in WHT-64 Hadamard FP8 TP=2 AllReduce (`r4d_ar_oneshot_2rank_wht6`); kept `0` (`STAGES=1`) after 4-stage PCIe 3.0 syncs regressed `-5.5%..-8.8%` prefill |
+| `AFF_TP_AR_WHT6` / `AFF_TP_AR_WHT6_STAGES` | Disabled (`0`) / `1` | Opt-in WHT-64 Hadamard FP8 TP=2 AllReduce (`r4d_ar_oneshot_2rank_wht6`); kept `0` (`STAGES=1`) after 4-stage PCIe 3.0 syncs regressed `-5.5%..-8.8%` prefill *(superseded by `AFF_TP_WHT6_CG8=1` in `v6.15.0`)* |
 | `AFF_HCN_V41_SINGLE_LAUNCH` | Disabled (`0`, `"1"` opts in) | Opt-in co-resident single-launch `hcn_v41_collapse_norm_fused_kernel`; kept `0` after 20-block agent-scope barrier spin added `+17.48 ms/blk` |
 
 ### `v6.8.0` Holistic Speedup, Slot-Major MoE, Cost Recovery V2 & Opt-In Ablation Controls
@@ -1463,7 +1497,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 | `AFF_LOAN_PER_CLASS_CAND` / `AFF_LOAN_PAIR_SYMMETRIC` | Enabled (`1`) / Enabled (`1`) | Enables per-class `128`-entry loan candidate caches + independent per-class `evict_tick` and lockstep TP=2 `bonus_slab`/loan pairing (with same-tick `copying_cur` visibility) |
 | `AFF_Q2_PRESHUFFLE` | Disabled (`0`, `"1"` opts in) | Opt-in Q2 load-time preshuffle; kept `0` on dual R9700 because `320 B` block stride misaligns `256 B` cachelines and fragments PCIe 3.0 reads |
 | `AFF_Q2_DIRECT_B` / `AFF_MXFP4_PS_DIRECT_B` / `AFF_FP8_DIRECT_B` | Disabled (`0`, `"1"` opts in) | Opt-in register-direct `B` (`x8`) loads bypassing `stage_b` LDS; kept `0` after `32x` cacheline sector amplification added `+51 ms/verify-block` |
-| `AFF_MOE_GU_Z_OUTER` / `AFF_LOAN_COLD_BURST` | Disabled (`0`) / Disabled (`0`) | Opt-in Z-outer `gate`→`up` scheduling (`evicts x8` between passes) and `stride=2, burst=2` cold loan refills (`doubled H2D 21.5 -> 42.7 GiB` on PCIe 3.0) |
+| `AFF_MOE_GU_Z_OUTER` / `AFF_LOAN_COLD_BURST` | Disabled (`0`) / Disabled (`0`) | Opt-in Z-outer `gate`→`up` scheduling (`evicts x8` between passes) and `stride=2, burst=2` cold loan refills (`doubled H2D 21.5 -> 42.7 GiB` on PCIe 3.0) *(re-tuned & promoted to `AFF_LOAN_COLD_BURST=1` in `v6.14.0`)* |
 | `AFF_LOAN_EXTRA_RANGES` / `AFF_FLASH_TOK_CAP16` / `AFF_PREFILL_UNSLICED_FLASH` | Disabled (`0`) / Disabled (`0`) / Disabled (`0`) | Kept `0` to preserve `34 MiB/card` (`-4` resident experts) and `64 MiB` MALL containment on `4k` prefill |
 
 ### `v6.7.0` Selective MXFP4 Speedup, Preshuffled WMMA, Native `b32` Engram & Multi-Class Loan Controls
@@ -1664,7 +1698,7 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 | `AFF_HYBRID_CU_FRAC` | `0.25` | Fraction of device WGPs/CUs assigned to the hybrid PCIe stream (`0.25` = single SE0 `0x000000ff` on 32-WGP `gfx1201`) |
 | `AFF_HYBRID_CU_STRIPE` | Disabled (`0`) | Set `1` to stripe across Shader Engines instead of contiguous single-SE allocation |
 | `AFF_POOL_FULL` | Enabled (`1`) | Pins all `15,360` experts in immutable host THP RAM for `0.00 GiB` D2H placement (`"0"` disables) |
-| `AFF_PCACHE_STRIDE_BLOCKS` | `64` | Chunk-aligned mid-prefill prefix-cache checkpoint interval in blocks (`64` -> `33,792` tokens at chunk `2816`) |
+| `AFF_PCACHE_STRIDE_BLOCKS` | `64` | Chunk-aligned mid-prefill prefix-cache checkpoint interval in blocks (`64` -> `33,792` tokens at chunk `2816`) *(raised to `256` with `AFF_PCACHE_STRIDE_DEFER=1` in `v6.17.0`)* |
 | `AFF_PCACHE_THINK_CKPT` | Enabled (`1`) | Publishes a prefix-cache resume checkpoint when `</think>` closes before tool calls or reply text |
 | `AFF_PCACHE_PREFILL_CKPT` | Disabled (`0`) | Optional prefill-end checkpoint before decode (`"1"` enables) |
 | `AFF_PCACHE_BATCH_IO` / `AFF_PCACHE_POST_SSE` | Enabled (`1`) | Pinned async batched KV save/load and post-SSE client flush prefix-cache publish |
@@ -1687,11 +1721,11 @@ See [`CHANGELOG.md`](CHANGELOG.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for fu
 
 ### Pulling the Prebuilt Docker Image (GHCR)
 
-A full sanitized container image containing engine source (`/opt/affinity-src`), ROCm `10.1.0-full` runtime, prebuilt `gfx1201` + portable **`AFF_CPU_ARCH=avx`** binaries, and all unit/GPU test suites (with zero credentials, API keys, host paths, or non-code local docs) is published on GitHub Container Registry (`v6.14.0` / `:latest` `sha256:1852dee4559c7e997ce0babb846b49fe83880e3a4140f861fe2660a6ac2a6388`):
+A full sanitized container image containing engine source (`/opt/affinity-src`), ROCm `10.1.0-full` runtime, prebuilt `gfx1201` + portable **`AFF_CPU_ARCH=avx`** binaries, and all unit/GPU test suites (with zero credentials, API keys, host paths, or non-code local docs) is published on GitHub Container Registry (`v6.17.0` / `:latest` `sha256:2dec39508b15e735d20eae15c09e24d17ff22e85ff3cdd7adbdcefd36d3b8c13`):
 
 ```sh
-docker pull ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.14.0
-docker tag ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.14.0 deepseek-affinity:v6.14.0
+docker pull ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.17.0
+docker tag ghcr.io/drwolfen/deepseek-v4.1-flash-r9700-affinity:v6.17.0 deepseek-affinity:v6.17.0
 ```
 
 ### Building the Docker Image & Portable CPU ISA Selection
@@ -1701,9 +1735,9 @@ Default production toolchain is **`docker.io/rocm/dev-ubuntu-24.04:10.1.0-full`*
 ```sh
 SHORT_SHA=$(git rev-parse --short HEAD)
 docker build -f Dockerfile \
-  --build-arg AFF_VERSION=v6.14.0 \
+  --build-arg AFF_VERSION=v6.17.0 \
   --build-arg AFF_GIT_SHA="$SHORT_SHA" \
-  -t deepseek-affinity:v6.14.0 .
+  -t deepseek-affinity:v6.17.0 .
 ```
 
 Optional non-AVX (`portable` x86-64 SSE2) offline CMake build:
@@ -1720,9 +1754,9 @@ Optional ROCm `10.2.0-full` comparison build:
 ```sh
 docker build -f Dockerfile \
   --build-arg BASE_IMAGE=docker.io/rocm/dev-ubuntu-24.04:10.2.0-full \
-  --build-arg AFF_VERSION=v6.14.0 \
+  --build-arg AFF_VERSION=v6.17.0 \
   --build-arg AFF_GIT_SHA="$SHORT_SHA" \
-  -t deepseek-affinity:v6.14.0-rocm10.2 .
+  -t deepseek-affinity:v6.17.0-rocm10.2 .
 ```
 
 ### Verification Commands
@@ -1731,25 +1765,25 @@ Rust workspace tests on host (`--offline --release`, all 19 crates) and CPU / of
 
 ```sh
 cargo test --workspace --offline --release
-docker run --rm --security-opt label=disable --entrypoint bash deepseek-affinity:v6.14.0 -c '
+docker run --rm --security-opt label=disable --entrypoint bash deepseek-affinity:v6.17.0 -c '
   ldd /opt/affinity-src/build/affinity | grep -i "not found" && exit 1 || true
   ctest --test-dir /opt/affinity-src/build -R "^(expert_heat|server|o_fp8_qdq|w4_head|suffix_draft|cpu_dispatch)$" --output-on-failure
 '
 ```
 
-Full GPU+CPU kernel test suite (`20/20` CTests in `deepseek-affinity:v6.14.0`, requires exclusive GPU access):
+Full GPU+CPU kernel test suite (`21/21` CTests in `deepseek-affinity:v6.17.0`, `92.43 s`, incl. `test_mxfp4_bf8_fold`; requires exclusive GPU access):
 
 ```sh
 docker run --rm --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
   --security-opt label=disable --entrypoint bash -e HSA_ENABLE_COREDUMP=0 \
-  deepseek-affinity:v6.14.0 -c '
+  deepseek-affinity:v6.17.0 -c '
     ctest --test-dir /opt/affinity-src/build -E "^cargo_workspace$" --output-on-failure
   '
 ```
 
 ### Serving DeepSeek-V4.1-Flash
 
-Run via [`deploy/run.sh`](deploy/run.sh) (`MODEL_PROFILE=1214-q2` default, or `1214-mxfp4mix`, `1017-mxfp4mix`, `1017-q2`) or systemd unit [`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service) (add `--vram-elastic --vram-segment-mib 512` to enable live `/v1/vram` resizing):
+Run via [`deploy/run.sh`](deploy/run.sh) (`MODEL_PROFILE=1214-bf-q2` default, or `1214-q2`, `1214-mxfp4mix`, `1017-mxfp4mix`, `1017-q2`) or systemd unit [`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service) (add `--vram-elastic --vram-segment-mib 512` to enable live `/v1/vram` resizing):
 
 ```sh
 docker run --name deepseek-affinity \
@@ -1767,17 +1801,17 @@ docker run --name deepseek-affinity \
   -e AFF_DRAFT_SKIP_MASKED=1 -e AFF_ATTN_LOOKAHEAD=0 -e AFF_PCACHE_DELTA=1 \
   -p 8000:8000 \
   -v /models:/models \
-  deepseek-affinity:v6.14.0 \
-    -m /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/model-uc-1214.aff \
-    --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8/tokenizer.json \
+  deepseek-affinity:v6.17.0 \
+    -m /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/model-bf-1214.aff \
+    --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tokenizer.json \
     --host 0.0.0.0 --port 8000 \
     --raw-completions \
     --gpu-headroom-mib 384 \
     --dspark on \
-    --dspark-model /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/model-uc-1214.dspark.aff \
-    --engram /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/model-uc-1214.engram \
-    --engram-tables /models/LLM-Models/DeepSeek-V4.1-Flash-1214-UNCENSORED-FP8 \
-    --prefix-cache-dir /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/pcache-1214-q2 \
+    --dspark-model /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/model-bf-1214.dspark.aff \
+    --engram /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/model-bf-1214.engram \
+    --engram-tables /models/LLM-Models/DeepSeek-V4.1-Flash-1214-DERISKED-FP8 \
+    --prefix-cache-dir /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/pcache-bf-1214-q2 \
     --prefix-cache-gib 64 \
     --persistent-prefix-cache \
     --kv-size 327680 \
@@ -1785,7 +1819,7 @@ docker run --name deepseek-affinity \
     --host-pool-mib 200000 --host-pool-reserve-mib 1024 \
     --placement-strategy demand \
     --placement-hysteresis 1.6 --placement-min-gain 3.0 \
-    --placement-save /models/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/placement-1214-q2.affprof \
+    --placement-save /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/placement-bf-1214-q2.affprof \
     --prefill-chunk-size 8192 \
     --vram-elastic --vram-segment-mib 512 \
     --default-effort 75 \
@@ -1796,9 +1830,9 @@ docker run --name deepseek-affinity \
 Health check & live elastic VRAM control (`POST /v1/vram`, requires `--vram-elastic`):
 
 ```sh
-# Health + live elastic VRAM telemetry (mxfp4mix live :8000 example; q2p875q4 holds 3,745 resident)
+# Health + live elastic VRAM telemetry (Blackfrost bf-q2 live :8000 example: 3,725 at boot / 3,702 post-elastic regrow; mxfp4mix holds 3,500)
 curl -sS http://127.0.0.1:8000/health
-# {"status":"ok","version":"v6.10.0","git_sha":"29c8c6d","resident_experts":3372,"free_vram_mib":[384,386],"vram_elastic":{"enabled":true,"reserve_mib":384,"expert_slots":3284,"expert_slots_full":3284,"expert_cache_mib":45340,"expert_cache_full_mib":45340,...}}
+# {"status":"ok","version":"v6.17.0","git_sha":"v6.17.0","resident_experts":3725,"free_vram_mib":[383,380],"vram_elastic":{"enabled":true,"reserve_mib":384,"expert_slots":3690,"expert_slots_full":3690,"expert_cache_mib":45466,"expert_cache_full_mib":45466,...}}
 
 # Shrink expert cache at runtime to leave >= 12000 MiB free VRAM per GPU (returns 409 model_busy if requests are active)
 curl -sS -X POST http://127.0.0.1:8000/v1/vram \
@@ -1816,7 +1850,7 @@ curl -sS -X POST http://127.0.0.1:8000/v1/vram \
 ## Credits
 
 ### Upstream Engine, Kernels & Copied / Adapted Code
-- **Yoshi Exeler / StillDeadcode** — Upstream clean-room [**`StillDeadcode/affinity`**](https://codeberg.org/StillDeadcode/affinity) (MIT; base Rust/HIP engine architecture, `.aff` container, DSpark, Engram, dynamic placement) and [**`StillDeadcode/radiance`**](https://codeberg.org/StillDeadcode/radiance) (`radiance_ar_ext` adapted in `src/gpu/tp_allreduce.hip`, plus `v2.2`–`v2.6` RDNA 4 HIP kernel ports including `exp2`/late-K FlashAttention, coalesced KV commit, radix top-K indexer, BF16×12/INT4 LM head, prefill checkpointing, `waves_per_eu` tuning, and Cactus length-faded/capped speculative acceptance).
+- **Yoshi Exeler / StillDeadcode** — Upstream clean-room [**`StillDeadcode/affinity`**](https://codeberg.org/StillDeadcode/affinity) (MIT; base Rust/HIP engine architecture, `.aff` container, DSpark, Engram, dynamic placement) and [**`StillDeadcode/radiance`**](https://codeberg.org/StillDeadcode/radiance) (`radiance_ar_ext` adapted in `src/gpu/tp_allreduce.hip`, plus `v2.2`–`v2.11.0` RDNA 4 HIP kernel ports including `CG=8` WHT6 TP=2 allreduce, `exp2`/late-K FlashAttention, coalesced KV commit, radix top-K indexer, BF16×12/INT4 LM head, prefill checkpointing, `waves_per_eu` tuning, and Cactus length-faded/capped speculative acceptance).
 - **`ik_llama.cpp` (Iwan Kawrakow)** ([`ikawrakow/ik_llama.cpp`](https://github.com/ikawrakow/ik_llama.cpp), MIT) — `IQ_K` (`IQ2_K` / `IQ3_K` / `IQ4_KS`) block-quantization lineage, grid-shift codebook concept, and bpw geometry (`src/format/aff_format.h`, `src/quant/blockquant.{h,cpp}`).
 - **`llama.cpp` / `ggml`** ([`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp), MIT) — GGUF `imatrix` layout (`src/quant/imatrix.h`), OpenAI-compatible sampling, and DRY repetition-penalty mechanics (`src/engine/sampler.h`, `src/gpu/sampler_gpu.hip`).
 - **Avalon** ([`freriadoc/Avalon`](https://github.com/freriadoc/Avalon)) — MoE Down-GEMM and `TAIL_SKIP` control (`n_tokens > 16` guard, commits `e09e775`, `3370955`, `4021443`, `9e4f26f` in `src/gpu/expert_kernel.{hip,_hip.h}`).
@@ -1828,6 +1862,10 @@ curl -sS -X POST http://127.0.0.1:8000/v1/vram \
 - **Project Maya** ([`mw00/project-maya`](https://github.com/mw00/project-maya)) — Early async Engram prefetch, online `DraftPolicy` cost calibration (`crates/aff-engine/src/{spec_decode,prefill}.rs`), and parity-safe speculative drafting cross-checks.
 - **05yuki** ([`05yuki/deepseek-v4.1-flash-1017-ktransformers`](https://github.com/05yuki/deepseek-v4.1-flash-1017-ktransformers)) — INT4 LM head, block-32 `ue8m0` E4M3 `o_fp8_qdq` alignment before `wo_a`, and DeepSeek-V4.1-Flash-1017 tool `namespace::name` encoding specifications.
 - **Basalt** ([`jesdga95/basalt`](https://github.com/jesdga95/basalt)) — Inspiration for `v6.13.0` Opts 1–4 (zero-VRAM pure `gfx1201` GPU ViT via borrowed scratch `vit_gpu.hip`, host-mapped DSpark seeding + row-0 Engram overlap, 2-pass coarse+fine in-LDS Indexer Top-K V3, and fused shared-expert `GU+SwiGLU+FP8` + LDS `hc_expand`).
+- **Loom / HRX** ([`ROCm/hrx-system`](https://github.com/ROCm/hrx-system)) — Selective HIP host-sync scheduling (`AFF_HIP_SPIN_SYNC=2` `hipDeviceScheduleSpin`, `0.13%` idle CPU) and `gfx1201` occupancy/CP-bridge audits (`v6.17.0`).
+- **Gufo `v0.44.0`** ([`gufo-org/gufo`](https://github.com/gufo-org/gufo)) — Multi-token BF16 router weight preload (`AFF_ROUTER_PRELOAD_MT=1`), 16-thread prefill top-k (`AFF_ROUTER_PREFILL_16T=1`), unrolled `k=6` MoE scatter (`AFF_MOE_SCATTER_K6=1`), non-logit layer-39 FFN skip (`AFF_SKIP_L39_NONLOGIT=1`), and opt-in MXFP4 E8M0-to-BF8 scale folding (`v6.17.0`).
+- **Lemonade** ([`lemonade-sdk/lemonade`](https://github.com/lemonade-sdk/lemonade)) — OpenAI SSE error-stream compliance (no trailing `data: [DONE]` after error payloads) and deferred prefill stride snapshots (`AFF_PCACHE_STRIDE_DEFER=1`, `AFF_PCACHE_STRIDE_BLOCKS=256`, `v6.17.0`).
+- **`antirez/ds4`** ([`antirez/ds4`](https://github.com/antirez/ds4)) — Lock-free work-stealing Engram decode gathers (`AFF_ENGRAM_DEC_STEAL=1`) and bitmask finiteness sampling (`logit_order_ok`, `v6.17.0`).
 - **SuffixDecoding** (Oliaro et al., [`arXiv:2411.04975`](https://arxiv.org/abs/2411.04975)) — Suffix Automaton speculative drafting (`src/engine/suffix_draft.h`, `crates/aff-draft/src/sam.rs`) and LRU session-pool LCP architecture.
 
 ### RDNA 4 / R9700 Ecosystem Research & References
@@ -1835,7 +1873,7 @@ curl -sS -X POST http://127.0.0.1:8000/v1/vram \
 
 ### Models, Weights & Engineering
 - **DeepSeek** for the DeepSeek-V4.1-Flash base model architecture (MLA, Engram, DSpark, sparse indexer) and reference code.
-- **[OpenUncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored)** (`DeepSeek-V4.1-Flash-1214-Uncensored`) and **[MoonMath-ai](https://huggingface.co/MoonMath-ai)** (`DeepSeek-V4.1-Flash-1017-uncensored`) for the edited model weights used by this engine.
+- **[Blackfrost-Research](https://huggingface.co/Blackfrost-Research/DeepSeek-V4.1-Flash-1214-DERISKED-FP8)** (`DeepSeek-V4.1-Flash-1214-DERISKED-FP8`), **[OpenUncensored](https://huggingface.co/OpenUncensored/DeepSeek-V4.1-Flash-1214-Uncensored)** (`DeepSeek-V4.1-Flash-1214-Uncensored`), and **[MoonMath-ai](https://huggingface.co/MoonMath-ai)** (`DeepSeek-V4.1-Flash-1017-uncensored`) for the edited model weights used by this engine.
 - **`dealignai`** and **`pqhaz`** for the uncensored and abliterated base weights.
-- **[Muoniolalusta](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff)** for hosting the quantized [`1214`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff) and [`1017-MoonMath`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff) `.aff`, `mxfp4mix`, `.dspark.aff`, `.engram`, and standalone `vision.safetensors` containers.
-- Transformation of Affinity into this dual-R9700-tuned engine was executed with DeepSeek-V4.1-Flash, Gemini Neon, Gemini 4 Carbon, Gemini 4 Argon, and Gemini 4 Hydrogen.
+- **[Muoniolalusta](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff)** for hosting the quantized [`Blackfrost-1214-DERISKED`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-DERISKED-aff), [`1214`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff), and [`1017-MoonMath`](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-1017-MoonMath-aff) `.aff`, `mxfp4mix`, `.dspark.aff`, `.engram`, and standalone `vision.safetensors` containers.
+- Transformation of Affinity into this dual-R9700-tuned engine was executed with DeepSeek-V4.1-Flash, Gemini Neon, Gemini 4 Carbon, Gemini 4 Argon, Gemini 4 Hydrogen, and Gemini Helium.
