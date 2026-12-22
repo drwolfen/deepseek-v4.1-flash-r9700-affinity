@@ -29,6 +29,45 @@ This repository captures the full stack: 19-crate Rust host engine & CLI suite, 
 - **Legacy `0925-UNCENSORED` (`q2p875q4` + `.dspark.aff` + `.engram`):** [huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw](https://huggingface.co/Muoniolalusta/DeepSeek-V4.1-Flash-UNCENSORED-affinity-2.875bpw)
 - **External Radiance `v2.11.0` Reference Container (`265.38 GiB` `.rad`):** [`bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance`](https://huggingface.co/bakon3/DeepSeek-V4.1-Flash-1214-Uncensored-Radiance) *(for `StillDeadcode/radiance v2.11.0`, not `.aff` — see [Head-to-Head vs Radiance `v2.11.0`](#head-to-head-affinity-v6170--v6160--v6150-vs-radiance-v2110-high-thinking))*.
 
+#### Anatomy of a Complete Model Bundle
+
+Every served checkpoint consists of up to four coordinated file groups that must come from the same base revision:
+
+| Component | Filename Pattern & Size | Role |
+|---|---|---|
+| **Main MoE container** | `model-*.aff` (`191.32 GiB` `q2p875q4` or `213.72 GiB` `mxfp4mix`; shipped as `.part-*` + `SHA256SUMS.parts` / `SHA256SUM.full`) | Holds `15,360` quantized routed experts plus `925` dense, attention, and router tensors. |
+| **DSpark draft head** | `model-*.dspark.aff` (`~5.22 GiB`) | Checkpoint-matched speculative draft head for multi-token verification (`--dspark on`). |
+| **Engram index & tables** | `model-*.engram` (`518 KiB`) + `model-00047-of-00048.safetensors`, `model-00048-of-00048.safetensors` (`188.83 GiB`) + `tokenizer.json` | The `.engram` file is only the prime/hash lookup index pointing into that checkpoint's own `188.83 GiB` MXFP8 n-gram shards. |
+| **Vision weights** *(optional)* | `vision.safetensors` (`925.6 MiB` standalone in both `1214` `-aff` repos, `v6.11.0+`) *or* `model-00001` + `model-00002` (`1017`/`0925`) | Enables the 32-layer GPU/CPU ViT encoder without downloading `221.2 GiB` of `1214` shards `00001..00034`. Omit if serving text only. |
+
+#### Quantization Formats: `q2p875q4` vs `mxfp4mix` (Pros & Cons)
+
+| Format | Bitrate / Disk / Host Pool | Resident Experts (`2×32 GiB`) | Pros | Cons |
+|---|---|---|---|---|
+| **`q2p875q4`** (`1214-bf-q2`, `1214-q2`, `1017-q2`) | `2.875 bpw` · `191.32 GiB` · `--host-pool-mib 200000` (`~160 GiB` floor with `AFF_POOL_FULL=0`) | `~3,690–3,725` | Fastest warm decode (`59.65–67.28 tok/s` `l16k`/`l64k`, `23.52–23.68` `4p`), lowest RAM and disk footprint, works across all engine versions. With native `512×512` calibration, hits `1.9636` PPL (`1214-v2`) and `22/24` `high`-thinking (`bf-q2`). | Slightly higher quantization noise on sensitive MoE layers compared to selective `4.25-bpw` MXFP4. |
+| **`mxfp4mix`** (`1214-mxfp4mix`, `1017-mxfp4mix`) | Selective `4.25 bpw` `AFF_MXFP4` (`L24–30,32` full MXFP4 + `L15,20,23,31,33,37,39` down MXFP4) · `213.72 GiB` · `--host-pool-mib 240000` | `~3,466` (`1214-v2`) / `~3,372` (`1017`) | Highest cold `l64k pp1` (`2,934.9 tok/s` in `v6.17.0`) and warm `l64k pp2` (`403.5k` `CKPT=1`), strong tail precision (`1.9666` PPL on `1214-v2`, `21/24` `high`-thinking, lower `p95_top64_kl` on `1017`). | `~30–35%` slower warm decode (`37.85–42.45 tok/s` `tg2`, `19.67–20.00` `4p`), `+40 GiB` pool RAM, `+22.4 GiB` disk, requires `v6.6.0+`. |
+
+#### Available Model Checkpoints: Differences, Pros & Cons
+
+| Checkpoint (`MODEL_PROFILE`) | Format(s) & Key Difference | Measured Quality & `v6.17.0` Speed | Pros | Cons |
+|---|---|---|---|---|
+| **`Blackfrost-1214-DERISKED`** (`1214-bf-q2`, **Default**) | `191.32 GiB` `q2p875q4`. Uses `26` `wo_b` DWM dense edits in `L14–39` from Blackfrost FP8 (`53/53` `SHA256SUMS`) paired with `1214-v2`'s routed experts (`--experts-from`, `0` routed diffs). | `22/24 (91.7%)` `high`-thinking (`0` refusals, `800.76 s`), `1.9678` PPL; `67.28` `l16k` / `60.80` `l4k` / `59.65` `l64k` / `2,920.3` `pp1` / `23.52` `4p` | Top task accuracy, `0` refusals, `-26.5%` fewer reasoning tokens & `-24.3%` faster task wall time vs `1214-v2`, fastest `l16k`/`l4k` decode, bundled `925.6 MiB` `vision.safetensors`. | Slightly higher raw text PPL than `1214-v2 q2` (`1.9678` vs `1.9636`); `q2p875q4` only (no `mxfp4mix` build). |
+| **`1214-UNCENSORED` (`1214-v2`)** (`1214-q2` / `1214-mxfp4mix`) | `191.32 GiB` `q2p875q4` or `213.72 GiB` `mxfp4mix`, native `512×512` GPU calibration. | `1.9636` PPL (`q2`, lowest) / `1.9666` (`mix`); `21/24 (87.5%)` `high` (`0` refusals, `1,058.4 s` `q2` / `1,362.7 s` `mix`); `q2 C1`: `64.04` `l64k` / `47.91` `ce` / `23.56` `4p`; `mix C0`: `2,934.9` `pp1` | Lowest `--kl-eval` PPL overall, offers both `q2` and `mxfp4mix`, highest `CKPT=1` `l64k`/`ce` decode (`q2`) and cold `l64k pp1` (`mix`), bundled `vision.safetensors`. | `21/24` vs `22/24` (missed `code_6_c_ub_trace`); more verbose reasoning traces (`41,344` vs `30,392` tokens). |
+| **`1017-MoonMath`** (`1017-q2` / `1017-mxfp4mix`) | Legacy Oct-17 revision (`191.32` or `213.72 GiB`), 2-shard ViT (`00001` + `00002`). | `1.9693` PPL (`mix`); `v6.14.0` ref `52.58` `l64k` (`q2`) | Compatible with older engines (`v5.0–v6.10`) and 2-shard ViT; both `q2` and `mxfp4mix` builds available. | Retired/superseded by `1214`; higher PPL, older base training, no standalone `vision.safetensors`. |
+| **`1017-UNCENSORED`** (`model-uc-1017.aff`) | Legacy `dealignai` Oct-17 `q2p875q4` (`191.32 GiB`). | Historical `v4.x–v6.5` baseline | Drop-in historical baseline for legacy `v4.x–v6.5` comparisons. | Superseded by `1017-MoonMath` and `1214`; `q2p875q4` only, no standalone `vision.safetensors`. |
+| **`0925-UNCENSORED`** (`model-uc.aff`) | Initial Sept-25 `q2p875q4` (`191.32 GiB`). | Historical `v1–v4` baseline | Reproduces the original release-era baseline. | Oldest revision; superseded by `1214`, `q2p875q4` only, no standalone `vision.safetensors`. |
+| **`1214-Uncensored-Radiance`** (`.rad`, external) | `265.38 GiB` `IQ2_XXS`/`IQ3_XXS` for **`StillDeadcode/radiance v2.11.0+` only** (not `.aff`). | `20/24 (83.3%)` `high` (`3` budget-exhausted, `1,449.8 s`); `1,212.3` `pp1` / `13.8k` `pp2` / `43.75` `tg2` | Single self-contained file with embedded `bf16` ViT; faster decode rate during uninterrupted 8K–12K monologues (`47.10` vs `40.37–40.97 tok/s`). | Incompatible with Affinity, `+74 GiB` larger on disk, lower `high` accuracy (`3` `rtok=12,288` failures), `2.4×` slower cold `l64k pp1` and `27–29×` slower warm `l64k pp2`. |
+
+#### Why `Blackfrost-1214-DERISKED` (`1214-bf-q2`) Is the Default
+
+`deploy/run.sh` defaults to `MODEL_PROFILE=1214-bf-q2` (`model-bf-1214.aff`) because it delivers the best overall accuracy, latency, and footprint trade-off on dual R9700 hardware:
+
+- **Highest verified reasoning accuracy (`22/24 = 91.67%`):** Beats `1214-v2 q2` (`21/24`), `1214-v2 mxfp4mix` (`21/24`), and Radiance `v2.11.0` (`20/24`) on the deterministic `high`-thinking suite with **`0` refusals**.
+- **More concise, faster end-to-end answers:** Uses **`-26.5%` fewer completion tokens** (`30,392` vs `41,344`) and finishes the 24-task suite **`-24.3%` faster** (`800.76 s` vs `1,058.42 s`) than `1214-v2 q2`, and `-44.8%` faster than Radiance `v2.11.0` (`1,449.76 s`).
+- **Top interactive `v6.17.0` speed inside the smaller footprint:** Reaches **`67.28` `l16k tg2`**, **`60.80` `l4k tg2`**, **`2,920.3` `l64k pp1`**, and **`24.32 ms/vt`** while fitting in the standard `191.32 GiB` / `--host-pool-mib 200000` budget (`3,725` resident experts).
+- **Drop-in vision & verified parity:** Ships with standalone **`vision.safetensors` (`925.6 MiB`)** and holds **`100.00%` top-1 agreement** vs `v6.16.0` on `--kl-eval` (`1.9678` PPL, `mean_top64_kl = 9.66e-09`, `0` `hipError`).
+- **When to choose another profile:** Pick **`1214-q2`** if you want the lowest raw text PPL (`1.9636`) or slightly higher `CKPT=1` `l64k`/`ce` decode (`64.04` / `47.91`); pick **`1214-mxfp4mix`** if you have `>= 240 GiB` pool RAM and prioritize selective `4.25-bpw` MXFP4 MoE precision or peak cold `l64k pp1` (`2,934.9`); pick **`1017-MoonMath`** only when running legacy engine releases older than `v6.11.0`.
+
 ### Engine Version to Model File Compatibility
 
 | Engine Version / Image | Supported Checkpoints & `.aff` Formats | Required Base FP8 Files (`--tokenizer` / `--engram-tables`) | DeepSeek ViT Vision Files | Key Behavioral Notes |
