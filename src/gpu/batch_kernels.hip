@@ -8779,6 +8779,28 @@ bool router_preload_mt_enabled() {
   }());
 }
 
+bool router_preload_v2_enabled() {
+  return AFF_CACHED_ENV_BOOL(router_preload_v2, [] {
+    const char* s = std::getenv("AFF_ROUTER_PRELOAD_V2");
+    return s && *s && !(s[0] == '0' && s[1] == '\0');
+  }());
+}
+
+// 0 = off, 1 = default live in [2..16] (bit-exact with preload V1 + topk), 2/"all" = live in [1..16].
+static inline uint32_t router_fused_topk_mode() {
+  return AFF_CACHED_ENV_U32(router_fused_topk_mode, []() -> uint32_t {
+    const char* s = std::getenv("AFF_ROUTER_FUSED_TOPK");
+    if (!s || !*s) return 1u;
+    if (std::strcmp(s, "0") == 0) return 0u;
+    if (std::strcmp(s, "2") == 0 || std::strcmp(s, "all") == 0) return 2u;
+    return 1u;
+  }());
+}
+
+bool router_fused_topk_enabled() {
+  return router_fused_topk_mode() != 0u;
+}
+
 static inline bool router_prefill_16t_enabled() {
   return AFF_CACHED_ENV_BOOL(router_prefill_16t, [] {
     const char* s = std::getenv("AFF_ROUTER_PREFILL_16T");
@@ -8863,17 +8885,175 @@ __global__ __launch_bounds__(128) void router_bf16_preload_logits_kernel(
   }
 }
 
+// V2 BF16 router GEMM (`AFF_ROUTER_PRELOAD_V2=1`, 2 waves/CTA, 1 wave/expert, live in [1..16]).
+// Cooperatively stages each 256-col X tile into bank-conflict-free swizzled LDS (`k + (k >> 5)`)
+// while issuing coalesced 16B BF16 weight loads, preserving bit-identical FP32 accumulation order.
+template <uint32_t NB_MAX>
+__global__ __launch_bounds__(64) void router_bf16_preload_v2_logits_kernel(
+    const uint16_t* __restrict__ W, const float* __restrict__ X, float* __restrict__ Y,
+    uint32_t n_expert, uint32_t n_embd, uint32_t nb, uint32_t live, int x_vec16) {
+  constexpr uint32_t kLdsStride = (NB_MAX == 16u) ? 266u : ((NB_MAX == 8u) ? 268u : 264u);
+  __shared__ float s_x[NB_MAX][kLdsStride];
+
+  const uint32_t tid = threadIdx.x;
+  const uint32_t wave = tid >> 5;
+  const uint32_t lane = tid & 31u;
+  const uint32_t e = blockIdx.x * 2u + wave;
+  const bool active = (e < n_expert);
+
+  const uint4* const wrow =
+      active ? reinterpret_cast<const uint4*>(W + (size_t)e * n_embd) : nullptr;
+  const uint32_t u_cnt = n_embd >> 8;
+  const uint32_t sx_base = lane * 8u + (lane >> 2);
+
+  float acc[NB_MAX];
+#pragma unroll
+  for (uint32_t t = 0u; t < NB_MAX; ++t) acc[t] = 0.0f;
+
+  auto stage_x = [&](uint32_t c_base) {
+    if constexpr (NB_MAX == 16u) {
+      if (x_vec16 && nb >= 16u && (nb & 3u) == 0u) {
+        for (uint32_t i = tid; i < 1024u; i += 64u) {
+          const uint32_t k = i >> 2;
+          const uint32_t q = i & 3u;
+          const uint32_t t0 = q * 4u;
+          const uint32_t sidx = k + (k >> 5);
+          const float4 vf = *reinterpret_cast<const float4*>(X + (size_t)(c_base + k) * nb + t0);
+          s_x[t0 + 0u][sidx] = vf.x;
+          s_x[t0 + 1u][sidx] = vf.y;
+          s_x[t0 + 2u][sidx] = vf.z;
+          s_x[t0 + 3u][sidx] = vf.w;
+        }
+        return;
+      }
+    } else if constexpr (NB_MAX == 8u) {
+      if (x_vec16 && nb >= 8u && (nb & 3u) == 0u) {
+        for (uint32_t i = tid; i < 512u; i += 64u) {
+          const uint32_t k = i >> 1;
+          const uint32_t q = i & 1u;
+          const uint32_t t0 = q * 4u;
+          const uint32_t sidx = k + (k >> 5);
+          const float4 vf = *reinterpret_cast<const float4*>(X + (size_t)(c_base + k) * nb + t0);
+          s_x[t0 + 0u][sidx] = vf.x;
+          s_x[t0 + 1u][sidx] = vf.y;
+          s_x[t0 + 2u][sidx] = vf.z;
+          s_x[t0 + 3u][sidx] = vf.w;
+        }
+        return;
+      }
+    } else if constexpr (NB_MAX == 4u) {
+      if (x_vec16 && nb >= 4u && (nb & 3u) == 0u) {
+        for (uint32_t k = tid; k < 256u; k += 64u) {
+          const uint32_t sidx = k + (k >> 5);
+          const float4 vf = *reinterpret_cast<const float4*>(X + (size_t)(c_base + k) * nb);
+          s_x[0u][sidx] = vf.x;
+          s_x[1u][sidx] = vf.y;
+          s_x[2u][sidx] = vf.z;
+          s_x[3u][sidx] = vf.w;
+        }
+        return;
+      }
+    }
+    for (uint32_t k = tid; k < 256u; k += 64u) {
+      const float* const xp = X + (size_t)(c_base + k) * nb;
+      const uint32_t sidx = k + (k >> 5);
+#pragma unroll
+      for (uint32_t t = 0u; t < NB_MAX; ++t) {
+        if (t >= live) break;
+        s_x[t][sidx] = xp[t];
+      }
+    }
+  };
+
+  for (uint32_t u = 0u; u < u_cnt; ++u) {
+    const uint32_t c_base = u * 256u;
+    uint4 wv = make_uint4(0u, 0u, 0u, 0u);
+    if (active) {
+      wv = wrow[u * 32u + lane];
+    }
+    if (u > 0u) aff::lds_barrier();
+    stage_x(c_base);
+    aff::lds_barrier();
+
+    if (active) {
+      const float w0 = __uint_as_float((wv.x & 0xFFFFu) << 16);
+      const float w1 = __uint_as_float(wv.x & 0xFFFF0000u);
+      const float w2 = __uint_as_float((wv.y & 0xFFFFu) << 16);
+      const float w3 = __uint_as_float(wv.y & 0xFFFF0000u);
+      const float w4 = __uint_as_float((wv.z & 0xFFFFu) << 16);
+      const float w5 = __uint_as_float(wv.z & 0xFFFF0000u);
+      const float w6 = __uint_as_float((wv.w & 0xFFFFu) << 16);
+      const float w7 = __uint_as_float(wv.w & 0xFFFF0000u);
+#pragma unroll
+      for (uint32_t t = 0u; t < NB_MAX; ++t) {
+        if (t >= live) break;
+        const float* const sx = &s_x[t][sx_base];
+        const float x0 = sx[0];
+        const float x1 = sx[1];
+        const float x2 = sx[2];
+        const float x3 = sx[3];
+        const float x4 = sx[4];
+        const float x5 = sx[5];
+        const float x6 = sx[6];
+        const float x7 = sx[7];
+        {
+#pragma clang fp reassociate(off)
+          acc[t] += w0 * x0;
+          acc[t] += w1 * x1;
+          acc[t] += w2 * x2;
+          acc[t] += w3 * x3;
+          acc[t] += w4 * x4;
+          acc[t] += w5 * x5;
+          acc[t] += w6 * x6;
+          acc[t] += w7 * x7;
+        }
+      }
+    }
+  }
+
+  if (!active) return;
+  float* const yrow = Y + (size_t)e * nb;
+#pragma unroll
+  for (uint32_t t = 0u; t < NB_MAX; ++t) {
+    if (t >= live) break;
+    const float sum = aff::wave_reduce_add_dpp(acc[t]);
+    if (lane == 0u) yrow[t] = sum;
+  }
+}
+
 bool router_bf16_preload_logits_hip(const void* W, const float* X, float* Y,
                                     uint32_t n_expert, uint32_t n_embd, uint32_t nb,
                                     uint32_t live, void* stream) {
-  if (!W || !X || !Y || !n_expert || live < 2u || live > 16u || (n_embd & 255u) != 0u ||
+  const bool v2 = router_preload_v2_enabled();
+  const uint32_t min_live = v2 ? 1u : 2u;
+  if (!W || !X || !Y || !n_expert || live < min_live || live > 16u || (n_embd & 255u) != 0u ||
       nb < live) {
     return false;
   }
   if ((((uintptr_t)W) & 15u) != 0u) return false;
+  const uint16_t* const W16 = static_cast<const uint16_t*>(W);
+  if (v2) {
+    const dim3 g((n_expert + 1u) / 2u);
+    const dim3 b(64u);
+    const int x_vec16 = ((((uintptr_t)X) & 15u) == 0u) ? 1 : 0;
+    if (live == 1u) {
+      hipLaunchKernelGGL((router_bf16_preload_v2_logits_kernel<1u>), g, b, 0, (hipStream_t)stream,
+                         W16, X, Y, n_expert, n_embd, nb, live, x_vec16);
+    } else if (live <= 4u) {
+      hipLaunchKernelGGL((router_bf16_preload_v2_logits_kernel<4u>), g, b, 0, (hipStream_t)stream,
+                         W16, X, Y, n_expert, n_embd, nb, live, x_vec16);
+    } else if (live <= 8u) {
+      hipLaunchKernelGGL((router_bf16_preload_v2_logits_kernel<8u>), g, b, 0, (hipStream_t)stream,
+                         W16, X, Y, n_expert, n_embd, nb, live, x_vec16);
+    } else {
+      hipLaunchKernelGGL((router_bf16_preload_v2_logits_kernel<16u>), g, b, 0, (hipStream_t)stream,
+                         W16, X, Y, n_expert, n_embd, nb, live, x_vec16);
+    }
+    AFF_HIP_CHECK(hipGetLastError());
+    return true;
+  }
   const dim3 g((n_expert + 3u) / 4u);
   const dim3 b(128u);
-  const uint16_t* const W16 = static_cast<const uint16_t*>(W);
   if (live <= 4u) {
     hipLaunchKernelGGL((router_bf16_preload_logits_kernel<4u>), g, b, 0, (hipStream_t)stream,
                        W16, X, Y, n_expert, n_embd, nb, live);
@@ -9221,6 +9401,168 @@ void router_topk_hip(const float* logits, const float* bias, const uint8_t* resi
                      bias, resident, sel, wt, nsel, n_expert, nb, k, norm_topk_prob,
                      routed_scaling, res_bias);
   AFF_HIP_CHECK(hipGetLastError());
+}
+
+// Single-launch arrival-fused BF16 router GEMM + sqrtsoftplus top-k (NemoChonk v2.4.0 P2.4-4a port).
+// Phase 1: 4 waves/CTA (1 wave/expert), zero LDS for X and zero K-loop barriers, 2x unrolled uint4
+//          weight preload with bit-identical FP32 accumulation order matching preload V1.
+// Phase 2: Agent-scope release + self-resetting atomic arrival counter + acquire on last CTA only.
+// Phase 3: Last CTA runs router_topk_finish_token<MAXOWN> verbatim across 4 waves in parallel.
+// NOTE: `Y` is intentionally neither const nor __restrict__ (all CTAs write, last CTA reads back).
+template <uint32_t NB_MAX, uint32_t MAXOWN>
+__global__ __launch_bounds__(128) void router_bf16_fused_topk_kernel(
+    const uint16_t* __restrict__ W, const float* __restrict__ X, float* Y,
+    const float* __restrict__ bias, const uint8_t* __restrict__ resident,
+    uint32_t* __restrict__ sel, float* __restrict__ wt, uint32_t* __restrict__ nsel,
+    uint32_t* arrive, uint32_t n_expert, uint32_t n_embd, uint32_t nb, uint32_t live, uint32_t k,
+    int norm_topk_prob, float routed_scaling, float res_bias) {
+  __shared__ unsigned int s_last;
+  const uint32_t wave = threadIdx.x >> 5;
+  const uint32_t lane = threadIdx.x & 31u;
+  const uint32_t e = blockIdx.x * 4u + wave;
+  const bool active = (e < n_expert);
+
+  if (active) {
+    const uint4* const wrow = reinterpret_cast<const uint4*>(W + (size_t)e * n_embd);
+    const uint32_t u_cnt = n_embd >> 8;
+
+    float acc[NB_MAX];
+#pragma unroll
+    for (uint32_t t = 0u; t < NB_MAX; ++t) acc[t] = 0.0f;
+
+    auto accum_u4 = [&](uint4 v, uint32_t c0) {
+      const float w0 = __uint_as_float((v.x & 0xFFFFu) << 16);
+      const float w1 = __uint_as_float(v.x & 0xFFFF0000u);
+      const float w2 = __uint_as_float((v.y & 0xFFFFu) << 16);
+      const float w3 = __uint_as_float(v.y & 0xFFFF0000u);
+      const float w4 = __uint_as_float((v.z & 0xFFFFu) << 16);
+      const float w5 = __uint_as_float(v.z & 0xFFFF0000u);
+      const float w6 = __uint_as_float((v.w & 0xFFFFu) << 16);
+      const float w7 = __uint_as_float(v.w & 0xFFFF0000u);
+      const float* const x0 = X + (size_t)(c0 + 0u) * nb;
+      const float* const x1 = X + (size_t)(c0 + 1u) * nb;
+      const float* const x2 = X + (size_t)(c0 + 2u) * nb;
+      const float* const x3 = X + (size_t)(c0 + 3u) * nb;
+      const float* const x4 = X + (size_t)(c0 + 4u) * nb;
+      const float* const x5 = X + (size_t)(c0 + 5u) * nb;
+      const float* const x6 = X + (size_t)(c0 + 6u) * nb;
+      const float* const x7 = X + (size_t)(c0 + 7u) * nb;
+#pragma unroll
+      for (uint32_t t = 0u; t < NB_MAX; ++t) {
+        if (t >= live) break;
+        {
+#pragma clang fp reassociate(off)
+          acc[t] += w0 * x0[t];
+          acc[t] += w1 * x1[t];
+          acc[t] += w2 * x2[t];
+          acc[t] += w3 * x3[t];
+          acc[t] += w4 * x4[t];
+          acc[t] += w5 * x5[t];
+          acc[t] += w6 * x6[t];
+          acc[t] += w7 * x7[t];
+        }
+      }
+    };
+
+    uint32_t u = 0u;
+    for (; u + 2u <= u_cnt; u += 2u) {
+      const uint32_t idx0 = (u + 0u) * 32u + lane;
+      const uint32_t idx1 = (u + 1u) * 32u + lane;
+      const uint4 v0 = wrow[idx0];
+      const uint4 v1 = wrow[idx1];
+      accum_u4(v0, idx0 * 8u);
+      accum_u4(v1, idx1 * 8u);
+    }
+    if (u < u_cnt) {
+      const uint32_t idx0 = u * 32u + lane;
+      const uint4 v0 = wrow[idx0];
+      accum_u4(v0, idx0 * 8u);
+    }
+
+    float* const yrow = Y + (size_t)e * nb;
+#pragma unroll
+    for (uint32_t t = 0u; t < NB_MAX; ++t) {
+      if (t >= live) break;
+      const float sum = aff::wave_reduce_add_dpp(acc[t]);
+      if (lane == 0u) yrow[t] = sum;
+    }
+  }
+
+  __builtin_amdgcn_fence(__ATOMIC_RELEASE, "agent");
+  aff::lds_barrier();
+  if (threadIdx.x == 0u) {
+    const unsigned int prev =
+        __hip_atomic_fetch_add(arrive, 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
+    const unsigned int is_last = (prev + 1u == gridDim.x) ? 1u : 0u;
+    if (is_last) __hip_atomic_store(arrive, 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    s_last = is_last;
+  }
+  aff::lds_barrier();
+  if (s_last == 0u) return;
+  __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "agent");
+
+  float bi_v[MAXOWN];
+  uint8_t res_v[MAXOWN];
+#pragma unroll
+  for (uint32_t i = 0u; i < MAXOWN; ++i) {
+    const uint32_t ee_idx = lane + i * aff::kWave;
+    const uint32_t ee = (ee_idx < n_expert) ? ee_idx : 0u;
+    bi_v[i] = bias ? bias[ee] : 0.0f;
+    res_v[i] = resident ? resident[ee] : 1u;
+  }
+
+  for (uint32_t b = wave; b < live; b += 4u) {
+    float sc[MAXOWN];
+#pragma unroll
+    for (uint32_t i = 0u; i < MAXOWN; ++i) {
+      const uint32_t ee_idx = lane + i * aff::kWave;
+      const bool ok = ee_idx < n_expert;
+      const uint32_t ee = ok ? ee_idx : 0u;
+      const float x = Y[(size_t)ee * nb + b];
+      const float sp = (x > 20.0f) ? x : log1pf(expf(x));
+      sc[i] = ok ? sqrtf(sp) : 0.0f;
+    }
+    router_topk_finish_token<MAXOWN>(sc, bi_v, res_v, resident, sel, wt, nsel, n_expert, b, k,
+                                     norm_topk_prob, routed_scaling, res_bias, lane);
+  }
+}
+
+bool router_bf16_fused_topk_hip(const void* W, const float* X, float* Y,
+                                const float* bias, const uint8_t* resident,
+                                uint32_t* sel, float* wt, uint32_t* nsel,
+                                uint32_t* arrive, uint32_t n_expert, uint32_t n_embd,
+                                uint32_t nb, uint32_t live, uint32_t k,
+                                int norm_topk_prob, float routed_scaling,
+                                void* stream, float res_bias) {
+  const uint32_t fused_mode = router_fused_topk_mode();
+  const uint32_t min_live = (fused_mode >= 2u) ? 1u : 2u;
+  if (fused_mode == 0u || !router_topk_v2_enabled() || !W || !X || !Y || !sel ||
+      !wt || !nsel || !arrive || !n_expert || n_expert > 512u || live < min_live || live > 16u ||
+      !k || k > kTopKMax || (n_embd & 255u) != 0u || nb < live || (((uintptr_t)W) & 15u) != 0u) {
+    return false;
+  }
+  const uint16_t* const W16 = static_cast<const uint16_t*>(W);
+  const dim3 g((n_expert + 3u) / 4u);
+  const dim3 b(128u);
+#define AFF_LAUNCH_FUSED_ROUTER(NB_, MO_)                                                          \
+  hipLaunchKernelGGL((router_bf16_fused_topk_kernel<NB_, MO_>), g, b, 0, (hipStream_t)stream,      \
+                     W16, X, Y, bias, resident, sel, wt, nsel, arrive, n_expert, n_embd, nb, live, \
+                     k, norm_topk_prob, routed_scaling, res_bias)
+#define AFF_DISPATCH_FUSED_ROUTER_MO(NB_)                                                          \
+  do {                                                                                             \
+    if (n_expert <= 128u)      AFF_LAUNCH_FUSED_ROUTER(NB_, 4u);                                   \
+    else if (n_expert <= 256u) AFF_LAUNCH_FUSED_ROUTER(NB_, 8u);                                   \
+    else if (n_expert <= 384u) AFF_LAUNCH_FUSED_ROUTER(NB_, 12u);                                  \
+    else                       AFF_LAUNCH_FUSED_ROUTER(NB_, 16u);                                  \
+  } while (0)
+  if (live == 1u)      AFF_DISPATCH_FUSED_ROUTER_MO(1u);
+  else if (live <= 4u) AFF_DISPATCH_FUSED_ROUTER_MO(4u);
+  else if (live <= 8u) AFF_DISPATCH_FUSED_ROUTER_MO(8u);
+  else                 AFF_DISPATCH_FUSED_ROUTER_MO(16u);
+#undef AFF_DISPATCH_FUSED_ROUTER_MO
+#undef AFF_LAUNCH_FUSED_ROUTER
+  AFF_HIP_CHECK(hipGetLastError());
+  return true;
 }
 
 

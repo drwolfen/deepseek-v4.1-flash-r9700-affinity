@@ -6,6 +6,31 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`Blackfrost-1214-DERISKED`, `1214-UNCENSORED`, and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [6.18.0] - 2026-12-27
+
+### Added, Fixed & Changed (Holistic Ling32 `v3.0–v3.5` & NemoChonk `v1.0–v2.4` Radiance Cross-Port, Two-Pass Tuning)
+- **Chunked 16-Core `Barrier` `HostExpertPool` & Engram Startup (`9.2×–9.7×` faster populate — [`crates/aff-placement/src/host_pool.rs`](crates/aff-placement/src/host_pool.rs), [`crates/aff-engram/src/lib.rs`](crates/aff-engram/src/lib.rs)):**
+  - Caps NUMA-0 populate to `<=16` physical cores behind a `Barrier` with `64 MiB` `MADV_POPULATE_WRITE` chunk stealing and adds `<=16`-worker `Barrier` in `pretouch_packed_thp_slab`. Cuts cold server boot **`80.38 s → 56.45 s` (`-29.8%`)** on `1214-q2` (`pop 25.35 s → 2.74–2.75 s`) and **`111.18 s → 61.12 s` (`-45.0%`)** on `1214-mxfp4mix` (`pop 29.94 s → 3.06–3.09 s`).
+- **Docker NUMA `mbind` & Graceful Stop Hardening ([`deploy/deepseek-v41-affinity.service`](deploy/deepseek-v41-affinity.service), [`deploy/run.sh`](deploy/run.sh)):**
+  - Adds `--security-opt seccomp=unconfined --ulimit memlock=-1 --group-add 44 --group-add 992` (fixes `NUMA mbind skipped errno=1` -> `MPOL_PREFERRED -> node 0`), `TimeoutStopSec=120` / `docker stop -t 90`, `-e GPU_MAX_HW_QUEUES=1`, **`-e AFF_OVERLAP_SHEXP=0`** (`100.00%` bit-exact, `4p_agg 24.22` vs `23.60`), `-e AFF_DRY_SKIP_THINK=1`, `-e AFF_THINK_SOFT_CLOSE_FRAC=0.70`, and **`--gpu-headroom-mib 192`** (`+62` resident experts on `1214-q2`: `3,725 → 3,787`, `+57` on `mxfp4mix`: `3,500 → 3,557`).
+- **Single-Launch Arrival-Fused Router+Top-K (NemoChonk `v2.4.0` `P2.4-4a` port — [`src/gpu/batch_kernels.h`](src/gpu/batch_kernels.h), [`src/gpu/batch_kernels.hip`](src/gpu/batch_kernels.hip), [`src/gpu/dense_gpu.hip`](src/gpu/dense_gpu.hip)):**
+  - Implements `router_bf16_fused_topk_kernel<NB_MAX, MAXOWN>` (zero LDS for `X`, zero K-loop barriers, 4 waves/CTA, agent-scope release + self-resetting atomic counter + acquire on last CTA only, reusing `router_topk_finish_token<MAXOWN>` verbatim; `lds=4 B`, `0` spills/scratch across all 16 instantiations).
+  - Default `AFF_ROUTER_FUSED_TOPK=1` gates to **`live in [2..16]`** (100% bit-exact with preload V1 + top-k across all DSpark verify decode blocks; mode `2`/`all` opts in `live==1`).
+- **Atomic Prefix Cache `.bak` Durability ([`crates/aff-pcache/src/lib.rs`](crates/aff-pcache/src/lib.rs)):**
+  - Adds empty-save guard, atomic `unlink`/`link` `.bak` rotation on save, and corrupt-`index.bin` fallback recovery without clobbering `.bak`.
+- **OpenAI Parity, Decisiveness & DRY/DSML/JSON Fixes ([`crates/aff-server/src/json.rs`](crates/aff-server/src/json.rs), [`crates/aff-draft/src/thinking_budget.rs`](crates/aff-draft/src/thinking_budget.rs), [`crates/aff-engine/src/spec_decode.rs`](crates/aff-engine/src/spec_decode.rs), [`crates/aff-cli/src/server_mode.rs`](crates/aff-cli/src/server_mode.rs)):**
+  - Parses `thinking_token_budget` (top-level & `chat_template_kwargs`) and `dry_multiplier`; adds `soft_close_tokens` (default `0.70` when `thinking_token_budget > 0`) and opt-in `HesitationTracker` (`AFF_THINK_HESITATION_MAX_NGRAM_REPEAT=0`); fixes `AFF_DRY_PROMPT_PROTECT_THINK=1` (preserves repeated paths/`0x35c` inside `<think>`); adds `AFF_DRY_SKIP_TOOL_CALLS=1`, `AFF_RECOVER_UNCLOSED_THINK_JSON=1`, `AFF_DRY_SKIP_THINK`, `AFF_PEN_SKIP_THINK`.
+- **Opt-In / Reverted After Two-Pass A/B & `--kl-eval` Bisect (`default=0` / preserved):**
+  - `AFF_MOE_GU_DIRECT_B=0` (modes `1`/`2` regressed `4p_mv +1.66..+2.02 ms/vt`), `AFF_ROUTER_PRELOAD_V2=0` (`+0.82 ms/vt` from K-loop LDS barrier), `AFF_SMALL_M_DOT2=1` preserved (`0` shifted borderline MoE routes to `1.9716` PPL / `95.25%` top-1 on 4-arm bisect).
+
+### Verification & Canonical Benchmarks (`v6.18.0 @ 582a0a9`, `96/96` `performance` gov, `0` `hipError`)
+- **Static & Container Gates:** `cargo test --workspace --offline --release` (`163/163`, `0` warnings), `audit_cpu_isa.py --mode avx` (`0/12` violations), `audit_elf.py` (`59,349` `gfx1201` kernels, `0` new spills/scratch, `0` `flash2`), **`6/6` CPU + `22/22` GPU+CPU CTests (`96.50 s`, incl. `test_v618_kernels`)**, `aff-gpucheck --dq` (`988` matrices, worst `rel L2 = 2.183e-07`).
+- **Pure-Default `--kl-eval` (`l16k.txt`, `8,183` pos vs `v6.17.0`):** `uc1214_q2` **`1.963595`** (**`100.00%`** top-1, `2.23e-11` KL), `uc1214_mix` **`1.966580`** (**`100.00%`** top-1, **`0.0` KL**). *(Note: `bf1214_q2` skipped on host — `DERISKED-FP8` shards pruned Dec 23 15:04.)*
+- **Canonical Intact Arms (`h=192` vs `v6.17.0` `h=384`):**
+  - `1214-q2 CKPT=1`: **`70.02` `l16k tg2` (`+14.1%`)**, **`68.05` `l4k tg2` (`+23.3%`)**, **`65.30` `l64k tg2` (`+2.0%`)**, **`50.23` `ce tg2` (`+4.8%`)**, **`448,531` `l64k pp2` (`+19.4%`)**, **`220,136` `l16k pp2` (`+33.7%`)**, **`2,939` `l64k pp1`**, `boot 56.63 s` (`pop 2.74 s`), `res 3,787`.
+  - `1214-mxfp4mix CKPT=1`: **`562,662` `l64k pp2` (`+39.5%`)**, **`51,997` `l4k pp2` (`+31.6%`)**, **`179,679` `l16k pp2` (`+14.7%`)**, **`44.21` `l16k tg2` (`+11.2%`)**, **`41.43` `l4k tg2` (`+9.5%`)**, **`20.13` `4p`**, `boot 61.12 s` (`pop 3.06 s`), `res 3,557`.
+- **Live `:8000` 11-Gate E2E (`1214-q2`, `h=192`):** `res=3787`, `free=[190,195]`, **`0.14%` idle CPU**, `arith=391`, `dsml_tools=2`, `thinking_budget rc=470c ct=319c`, `dry_and_paths`, `literal_guard`, `vision 6.02 s / 0.44 s cached2=1259`, `elastic_vram 3787->3787`, **`index.bin` + `index.bin.bak` rotated on stop**, `hip_errors=0`, `numa_mbind_ok=True`, `pop=2.76 s`. Full report: [`docs/v6.18.0-radiance-cross-port-and-tuning.md`](docs/v6.18.0-radiance-cross-port-and-tuning.md).
+
 ## [6.17.0] - 2026-12-22
 
 ### Added & Changed (Loom, Gufo `v0.44.0`, Lemonade & `antirez/ds4` Optimizations)

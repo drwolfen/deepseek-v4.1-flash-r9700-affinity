@@ -1012,6 +1012,7 @@ struct DenseGpu::Impl {
     uint32_t r_k_cap = 0;
     uint32_t r_bias_stride = 0;
     uint8_t* b_rres = nullptr;
+    uint32_t* b_rarrive = nullptr;               // 4-byte zero-restored arrival counter for fused router+topk
     // ---- THE SELECTION, ON EVERY CARD ------------------------------------------------------------
     //
     // The top-k runs on rank 0 over the whole gate replica, so rank 0 owns the answer and every
@@ -2497,6 +2498,7 @@ DenseGpu::~DenseGpu() {
     free_rt(D.b_rsel);
     free_rt(D.b_rbias);
     free_rt(D.b_rres);
+    free_rt(D.b_rarrive);
     free_rt(D.m_ring);
     free_rt(D.m_ring_dec);
     free_rt(D.m_route_fg);
@@ -10539,8 +10541,10 @@ bool DenseGpu::router_scratch(size_t rank, uint32_t n_expert, uint32_t k) {
   void* b_rsel_new = nullptr;
   void* b_rbias_new = nullptr;
   void* b_rres_new = nullptr;
+  void* b_rarrive_new = nullptr;
   const bool need_bias = first_alloc || bias_stride > D.r_bias_stride ||
                          D.rbias_src.size() < n_router_;
+  const bool need_arrive = (D.b_rarrive == nullptr);
   // One slice per router handle with uniform bias_stride (max n_expert across target
   // and draft stages), so draft stages (n_expert=128) never alias target layers' slots.
   const size_t bias_bytes = (size_t)n_router_ * bias_stride * sizeof(float);
@@ -10550,8 +10554,9 @@ bool DenseGpu::router_scratch(size_t rank, uint32_t n_expert, uint32_t k) {
       {&b_rsel_new, back, false},
       {&b_rbias_new, bias_bytes, false},
       {&b_rres_new, res_bytes, false},
+      {&b_rarrive_new, sizeof(uint32_t), false},
     };
-    if (!runtime_slab_alloc(D, items, 3, "router scratch slab", nullptr)) {
+    if (!runtime_slab_alloc(D, items, 4, "router scratch slab", nullptr)) {
       (void)hipHostFree(hb_raw);
       return false;
     }
@@ -10561,10 +10566,14 @@ bool DenseGpu::router_scratch(size_t rank, uint32_t n_expert, uint32_t k) {
       ok = hipMalloc(&b_rbias_new, bias_bytes) == hipSuccess &&
            hipMalloc(&b_rres_new, res_bytes) == hipSuccess;
     }
+    if (ok && need_arrive) {
+      ok = hipMalloc(&b_rarrive_new, sizeof(uint32_t)) == hipSuccess;
+    }
     if (!ok) {
       if (b_rsel_new) (void)hipFree(b_rsel_new);
       if (b_rbias_new) (void)hipFree(b_rbias_new);
       if (b_rres_new) (void)hipFree(b_rres_new);
+      if (b_rarrive_new) (void)hipFree(b_rarrive_new);
       (void)hipHostFree(hb_raw);
       return false;
     }
@@ -10583,6 +10592,10 @@ bool DenseGpu::router_scratch(size_t rank, uint32_t n_expert, uint32_t k) {
     D.b_rbias = (float*)b_rbias_new; D.b_rres = (uint8_t*)b_rres_new;
     D.rbias_src.assign(n_router_, nullptr);
     D.r_bias_stride = bias_stride;
+  }
+  if (need_arrive) {
+    D.b_rarrive = (uint32_t*)b_rarrive_new;
+    AFF_HIP_CHECK(hipMemsetAsync(D.b_rarrive, 0, sizeof(uint32_t), D.stream));
   }
   D.r_back = back; D.r_woff = o_wt; D.r_noff = o_n;
   D.r_k = k;
@@ -11099,18 +11112,30 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
         }
       }
       float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
-      { AFF_TRACE(33);
-        if (!(router_preload_mt_enabled() && b_live_ >= 2u && b_live_ <= 16u &&
-              ((n_embd & 255u) == 0u) &&
-              router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
-                                             (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {
-          batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
-                              (uint32_t)n_embd, b_nb_, b_live_, D.stream);
-        } }
-      { AFF_TRACE(34);
-        router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
-                        wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
-                        D.stream, kResBias); }
+      bool fused_done = false;
+      if (router_preload_mt_enabled() && b_live_ >= 1u && b_live_ <= 16u &&
+          ((n_embd & 255u) == 0u)) {
+        AFF_TRACE(33);
+        fused_done = router_bf16_fused_topk_hip(
+            D.router[h], D.b_norm, D.b_y, dbias, resident ? D.b_rres : nullptr,
+            D.b_rsel, wt_dst, D.b_rn, D.b_rarrive, n_expert, (uint32_t)n_embd,
+            b_nb_, b_live_, k, norm_topk_prob, routed_scaling, D.stream, kResBias);
+      }
+      if (!fused_done) {
+        { AFF_TRACE(33);
+          if (!(router_preload_mt_enabled() &&
+                b_live_ >= (router_preload_v2_enabled() ? 1u : 2u) && b_live_ <= 16u &&
+                ((n_embd & 255u) == 0u) &&
+                router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
+                                               (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {
+            batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
+                                (uint32_t)n_embd, b_nb_, b_live_, D.stream);
+          } }
+        { AFF_TRACE(34);
+          router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
+                          wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
+                          D.stream, kResBias); }
+      }
       D.b_rsel_m = D.b_rsel;
       D.b_rwt_m = wt_dst;
       D.route_wt_packed = pack_alias;
@@ -11177,18 +11202,30 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
   const size_t nk = (size_t)b_live_ * k;
   const bool pack_alias = route_wt_alias_enabled() && b_live_ > 0 && (nk <= UINT32_MAX);
   float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
-  { AFF_TRACE(33);
-    if (!(router_preload_mt_enabled() && b_live_ >= 2u && b_live_ <= 16u &&
-          ((n_embd & 255u) == 0u) &&
-          router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
-                                         (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {
-      batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
-                          (uint32_t)n_embd, b_nb_, b_live_, D.stream);
-    } }
-  { AFF_TRACE(34);
-    router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
-                    wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
-                    D.stream, kResBias); }
+  bool fused_done = false;
+  if (router_preload_mt_enabled() && b_live_ >= 1u && b_live_ <= 16u &&
+      ((n_embd & 255u) == 0u)) {
+    AFF_TRACE(33);
+    fused_done = router_bf16_fused_topk_hip(
+        D.router[h], D.b_norm, D.b_y, dbias, resident ? D.b_rres : nullptr,
+        D.b_rsel, wt_dst, D.b_rn, D.b_rarrive, n_expert, (uint32_t)n_embd,
+        b_nb_, b_live_, k, norm_topk_prob, routed_scaling, D.stream, kResBias);
+  }
+  if (!fused_done) {
+    { AFF_TRACE(33);
+      if (!(router_preload_mt_enabled() &&
+            b_live_ >= (router_preload_v2_enabled() ? 1u : 2u) && b_live_ <= 16u &&
+            ((n_embd & 255u) == 0u) &&
+            router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
+                                           (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {
+        batch_gemm_live_hip(AFF_BF16, D.router[h], nullptr, D.b_norm, D.b_y, n_expert,
+                            (uint32_t)n_embd, b_nb_, b_live_, D.stream);
+      } }
+    { AFF_TRACE(34);
+      router_topk_hip(D.b_y, dbias, resident ? D.b_rres : nullptr, D.b_rsel,
+                      wt_dst, D.b_rn, n_expert, b_nb_, b_live_, k, norm_topk_prob, routed_scaling,
+                      D.stream, kResBias); }
+  }
   D.b_rwt_m = wt_dst;
   D.route_wt_packed = pack_alias;
   // ---- the push, before the readback -------------------------------------------------------------

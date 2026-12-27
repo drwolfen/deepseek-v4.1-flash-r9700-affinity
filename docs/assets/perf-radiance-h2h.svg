@@ -34,7 +34,7 @@
   <text x="690" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">Accuracy ↑ · Wall Time ↓</text>
   <line x1="28" y1="110" x2="706" y2="110" stroke="#21262d" stroke-width="1" />
   <rect x="732" y="76" width="682" height="426" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="748" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">v6.17.0 Throughput &amp; Storage vs Radiance v2.11.0</text>
+  <text x="748" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">v6.18.0 Throughput &amp; Storage vs Radiance v2.11.0</text>
   <text x="1398" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">dual R9700 · TP=2</text>
   <line x1="732" y1="110" x2="1414" y2="110" stroke="#21262d" stroke-width="1" />
   <text x="46" y="134" fill="#e6edf3" font-size="10.6" font-weight="700">Task Accuracy (%, higher ↑ · 0 vs 3 refusals)</text>
@@ -70,32 +70,32 @@
   <text x="856" y="153" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">Radiance v2.11</text>
   <rect x="864" y="142" width="150.2" height="14" rx="3" fill="#64748b" />
   <text x="1021.2" y="153" fill="#64748b" font-size="9.2" font-weight="700">1,212.3</text>
-  <text x="856" y="173" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">bf-q2 C0</text>
-  <rect x="864" y="162" width="361.7" height="14" rx="3" fill="#fbbf24" />
-  <text x="1232.7" y="173" fill="#fbbf24" font-size="9.2" font-weight="700">2,920.3 (2.41×)</text>
-  <text x="856" y="193" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">mix C0</text>
-  <rect x="864" y="182" width="363.5" height="14" rx="3" fill="#fb923c" />
-  <text x="1234.5" y="193" fill="#fb923c" font-size="9.2" font-weight="700">2,934.9 (2.42×)</text>
+  <text x="856" y="173" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C1</text>
+  <rect x="864" y="162" width="364.1" height="14" rx="3" fill="#34d399" />
+  <text x="1235.1" y="173" fill="#34d399" font-size="9.2" font-weight="700">2,939.3 (2.42×)</text>
+  <text x="856" y="193" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C1</text>
+  <rect x="864" y="182" width="365.2" height="14" rx="3" fill="#fb923c" />
+  <text x="1236.2" y="193" fill="#fb923c" font-size="9.2" font-weight="700">2,948.6 (2.43×)</text>
   <text x="750" y="224" fill="#e6edf3" font-size="10.2" font-weight="700">Warm l64k pp2 (k tok/s · higher ↑)</text>
   <text x="856" y="245" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">Radiance v2.11</text>
-  <rect x="864" y="234" width="12.1" height="14" rx="3" fill="#64748b" />
-  <text x="883.1" y="245" fill="#64748b" font-size="9.2" font-weight="700">13.8k (4.6 s)</text>
+  <rect x="864" y="234" width="8.6" height="14" rx="3" fill="#64748b" />
+  <text x="879.6" y="245" fill="#64748b" font-size="9.2" font-weight="700">13.8k (4.6 s)</text>
   <text x="856" y="265" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C1</text>
-  <rect x="864" y="254" width="327.9" height="14" rx="3" fill="#38bdf8" />
-  <text x="1198.9" y="265" fill="#38bdf8" font-size="9.2" font-weight="700">375.8k (27.1×)</text>
+  <rect x="864" y="254" width="277.8" height="14" rx="3" fill="#34d399" />
+  <text x="1148.8" y="265" fill="#34d399" font-size="9.2" font-weight="700">448.5k (32.4×)</text>
   <text x="856" y="285" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 mix C1</text>
-  <rect x="864" y="274" width="352.1" height="14" rx="3" fill="#fb923c" />
-  <text x="1223.1" y="285" fill="#fb923c" font-size="9.2" font-weight="700">403.5k (29.1×)</text>
+  <rect x="864" y="274" width="348.5" height="14" rx="3" fill="#fb923c" />
+  <text x="1219.5" y="285" fill="#fb923c" font-size="9.2" font-weight="700">562.7k (40.6×)</text>
   <text x="750" y="316" fill="#e6edf3" font-size="10.2" font-weight="700">Warm l64k tg2 (tok/s · higher ↑)</text>
   <text x="856" y="337" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">Radiance v2.11</text>
-  <rect x="864" y="326" width="240.0" height="14" rx="3" fill="#64748b" />
-  <text x="1111.0" y="337" fill="#64748b" font-size="9.2" font-weight="700">43.75</text>
-  <text x="856" y="357" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">bf-q2 C0</text>
-  <rect x="864" y="346" width="327.2" height="14" rx="3" fill="#fbbf24" />
-  <text x="1198.2" y="357" fill="#fbbf24" font-size="9.2" font-weight="700">59.65 (+36.3%)</text>
-  <text x="856" y="377" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C1</text>
-  <rect x="864" y="366" width="351.3" height="14" rx="3" fill="#38bdf8" />
-  <text x="1222.3" y="377" fill="#38bdf8" font-size="9.2" font-weight="700">64.04 (+46.4%)</text>
+  <rect x="864" y="326" width="233.3" height="14" rx="3" fill="#64748b" />
+  <text x="1104.3" y="337" fill="#64748b" font-size="9.2" font-weight="700">43.75</text>
+  <text x="856" y="357" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 C1</text>
+  <rect x="864" y="346" width="348.3" height="14" rx="3" fill="#34d399" />
+  <text x="1219.3" y="357" fill="#34d399" font-size="9.2" font-weight="700">65.30 (+49.3%)</text>
+  <text x="856" y="377" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">1214-v2 q2 l16k</text>
+  <rect x="864" y="366" width="373.4" height="14" rx="3" fill="#38bdf8" />
+  <text x="1244.4" y="377" fill="#38bdf8" font-size="9.2" font-weight="700">70.02 (+60.0%)</text>
   <text x="750" y="408" fill="#e6edf3" font-size="10.2" font-weight="700">Model Storage on Disk (GiB · lower ↓)</text>
   <text x="856" y="429" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">Radiance .rad</text>
   <rect x="864" y="418" width="351.4" height="14" rx="3" fill="#64748b" />

@@ -9,7 +9,8 @@ use aff_chat::{
 };
 use aff_core::SamplerConfig;
 use aff_draft::{reply_reserve_within, BudgetHook, ThinkingBudget};
-use aff_engine::{launch_suffix_acquire, spec_decode, BlockOut, PrefillVision, SeqState};
+use aff_engine::spec_decode::spec_decode_with_tool_flag;
+use aff_engine::{launch_suffix_acquire, BlockOut, PrefillVision, SeqState};
 use aff_gpu::{
     free_vram_checked, gfx12_devices, pci_bus_id, AffKvPart, AFF_GPU_MAX_DEVICES,
 };
@@ -143,14 +144,65 @@ fn env_bool_default_on(k: &str) -> bool {
     }
 }
 
-fn env_bool_default_off(k: &str) -> bool {
-    match std::env::var(k) {
-        Ok(v) => {
-            let s = v.trim();
-            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
-        }
-        Err(_) => false,
+/// Extracts a trailing balanced JSON object (`{...}`) or array (`[...]`) from `text`,
+/// returning `(prefix_trimmed, json_slice)` when valid per `aff_chat::json::is_valid_json_non_string`.
+fn extract_trailing_json_block(text: &str) -> Option<(&str, &str)> {
+    let trimmed = text.trim_end();
+    let bytes = trimmed.as_bytes();
+    let last = *bytes.last()?;
+    if last != b'}' && last != b']' {
+        return None;
     }
+
+    let mut stack: Vec<u8> = Vec::new();
+    let mut in_str = false;
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        let b = bytes[i];
+        if in_str {
+            if b == b'"' {
+                let mut bs = 0usize;
+                let mut j = i;
+                while j > 0 && bytes[j - 1] == b'\\' {
+                    bs += 1;
+                    j -= 1;
+                }
+                if bs % 2 == 0 {
+                    in_str = false;
+                }
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'}' | b']' => stack.push(b),
+            b'{' | b'[' => {
+                let want = if b == b'{' { b'}' } else { b']' };
+                if stack.pop() != Some(want) {
+                    return None;
+                }
+                if stack.is_empty() {
+                    let cand = &trimmed[i..];
+                    let next_non_ws = cand[1..].trim_start().as_bytes().first().copied();
+                    let starts_like_json = if b == b'{' {
+                        matches!(next_non_ws, Some(b'"' | b'}'))
+                    } else {
+                        matches!(
+                            next_non_ws,
+                            Some(b']' | b'"' | b'{' | b'[' | b't' | b'f' | b'n' | b'-' | b'0'..=b'9')
+                        )
+                    };
+                    if starts_like_json && aff_chat::json::is_valid_json_non_string(cand) {
+                        return Some((trimmed[..i].trim_end(), cand));
+                    }
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn pcache_stride_defer_enabled() -> bool {
@@ -1447,6 +1499,14 @@ fn handle_request(
             0.0
         } else if req.dry_delta > 0.0 {
             req.dry_delta
+        } else if !req.has_dry_delta && req.has_dry_multiplier {
+            if req.dry_multiplier <= 0.0 {
+                0.0
+            } else if rt.args.sample_cfg.dry_delta == 0.0 {
+                (req.dry_multiplier * 40.0).clamp(0.0, 100.0)
+            } else {
+                rt.args.sample_cfg.dry_delta
+            }
         } else {
             rt.args.sample_cfg.dry_delta
         },
@@ -1461,20 +1521,47 @@ fn handle_request(
     };
     let _ = &mut sc;
 
+    let env_think_budget = env_int("AFF_THINKING_TOKEN_BUDGET", 0).max(0);
+    let eff_think_budget = if req.has_thinking_token_budget {
+        req.thinking_token_budget.min(i32::MAX as u32) as i32
+    } else {
+        env_think_budget
+    };
+    let default_soft_close_frac = if eff_think_budget > 0 { 0.70 } else { 0.0 };
+    let soft_close_frac = env_f32("AFF_THINK_SOFT_CLOSE_FRAC", default_soft_close_frac).clamp(0.0, 1.0);
+    let eff_soft_close = if soft_close_frac > 0.0 {
+        let base = if eff_think_budget > 0 {
+            eff_think_budget
+        } else {
+            let reserve = if rt.args.think_reply_reserve > 0 {
+                reply_reserve_within(rt.args.think_reply_reserve, total_budget as i32)
+            } else {
+                0
+            };
+            (total_budget as i32).saturating_sub(reserve)
+        };
+        ((base as f32) * soft_close_frac).round() as i32
+    } else {
+        0
+    };
+    let hesitation_max_4gram_repeat = env_int("AFF_THINK_HESITATION_MAX_NGRAM_REPEAT", 0).max(0);
+    let hesitation_min_tokens = env_int("AFF_THINK_HESITATION_MIN_TOK", 384).max(4);
+
     let arm_budget = !raw_mode
         && eo.thinking_mode == ThinkingMode::Thinking
         && !eo.suppress_final_think
         && !rt.think_close_ids.is_empty()
         && (total_budget as usize) > rt.think_close_ids.len() + 1
-        && rt.args.think_reply_reserve > 0;
+        && (rt.args.think_reply_reserve > 0 || eff_think_budget > 0);
     let mut budget_opt = if arm_budget {
         let hook = BudgetHook {
             close_token_ids: rt.think_close_ids.clone(),
             marker_token_ids: rt.think_marker_ids.clone(),
-            hard_limit_remaining: reply_reserve_within(
-                rt.args.think_reply_reserve,
-                total_budget as i32,
-            ),
+            hard_limit_remaining: if rt.args.think_reply_reserve > 0 {
+                reply_reserve_within(rt.args.think_reply_reserve, total_budget as i32)
+            } else {
+                0
+            },
             loop_span: 64,
             loop_repeats: rt.args.think_loop_repeats,
             freeze_enabled: rt.args.think_freeze_breaker,
@@ -1493,6 +1580,11 @@ fn handle_request(
             short_novelty_window: env_int("AFF_THINK_SHORT_NOVELTY_WINDOW", 128).max(0),
             short_novelty_min_tokens: env_int("AFF_THINK_SHORT_NOVELTY_MIN_TOKENS", 160).max(0),
             short_novelty_min_ratio: env_f32("AFF_THINK_SHORT_NOVELTY_MIN", 0.20).clamp(0.0, 1.0),
+            max_thinking_tokens: eff_think_budget,
+            soft_close_tokens: eff_soft_close,
+            hesitation_max_4gram_repeat,
+            hesitation_min_tokens,
+            hesitation_window: 256,
         };
         Some(ThinkingBudget::new(Some(hook), total_budget as i32))
     } else {
@@ -1513,6 +1605,8 @@ fn handle_request(
     let dry_reset_on_think_close = env_bool_default_on("AFF_DRY_RESET_ON_THINK_CLOSE");
     let dry_floor_val = Arc::new(AtomicU64::new(prompt_len as u64));
     let dry_floor_emit = Arc::clone(&dry_floor_val);
+    let in_tool_block = Arc::new(AtomicBool::new(false));
+    let in_tool_block_emit = Arc::clone(&in_tool_block);
     let hist_len_tracker = Arc::new(AtomicU64::new(prompt_len as u64));
     let hist_len_emit = Arc::clone(&hist_len_tracker);
 
@@ -1558,7 +1652,7 @@ fn handle_request(
         owned_ids
     };
 
-    let made = spec_decode(
+    let made = spec_decode_with_tool_flag(
         &rt.model,
         rt.as_ref(),
         &rt.ema_buckets,
@@ -1679,6 +1773,7 @@ fn handle_request(
             }
             if let Some(pos) = at {
                 saw_marker = true;
+                in_tool_block_emit.store(true, Ordering::Relaxed);
                 if marker_at.is_none() {
                     marker_at = Some(pos);
                 }
@@ -1772,6 +1867,7 @@ fn handle_request(
         },
         Some(dry_floor_val.as_ref()),
         sfx_handle,
+        Some(in_tool_block.as_ref()),
     );
 
     let t_dec_end = Instant::now();
@@ -1907,6 +2003,7 @@ fn handle_request(
 
     let with_eos = format!("{clean_raw}{K_EOS_STR}");
     let pm = parse_completion(&with_eos, gen_tm);
+    let recover_unclosed_think_json = env_bool_default_on("AFF_RECOVER_UNCLOSED_THINK_JSON");
     if gen_tm == ThinkingMode::Thinking && !clean_raw.contains(K_THINK_END) {
         let recovered = parse_completion(&with_eos, ThinkingMode::Chat);
         if recovered.ok && !recovered.tool_calls.is_empty() {
@@ -1922,6 +2019,19 @@ fn handle_request(
                 });
             }
             res.finish_reason = "tool_calls".into();
+        } else if let Some((prefix, json_blk)) = (recover_unclosed_think_json
+            && !req.response_format.is_empty()
+            && recovered.tool_calls.is_empty())
+        .then(|| extract_trailing_json_block(&clean_raw))
+        .flatten()
+        {
+            res.reasoning_content = prefix.to_string();
+            res.content = json_blk.to_string();
+            res.finish_reason = if hit_budget { "length" } else { "stop" }.into();
+            aff_ui::log::err(&format!(
+                "server: recovered trailing JSON block ({} bytes) from unclosed <think> response\n",
+                res.content.len()
+            ));
         } else if hit_budget {
             res.reasoning_content = clean_raw;
             res.finish_reason = "length".into();
@@ -2430,5 +2540,24 @@ mod tests {
 
         pc.close();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_trailing_json_block_handles_nested_and_strings() {
+        let obj_text = "Let me think... done.\n{\"answer\": \"brace } inside\", \"nested\": {\"k\": [1, 2]}}\n  ";
+        let (p, j) = extract_trailing_json_block(obj_text).expect("should recover object");
+        assert_eq!(p, "Let me think... done.");
+        assert_eq!(j, "{\"answer\": \"brace } inside\", \"nested\": {\"k\": [1, 2]}}");
+
+        let arr_text = "Plan: [1, \"escaped \\\"quote\\\" ]\", {\"a\": true}]";
+        let (pa, ja) = extract_trailing_json_block(arr_text).expect("should recover array");
+        assert_eq!(pa, "Plan:");
+        assert_eq!(ja, "[1, \"escaped \\\"quote\\\" ]\", {\"a\": true}]");
+
+        assert!(extract_trailing_json_block("just plain text without json").is_none());
+        assert!(extract_trailing_json_block("broken {\"a\": 1").is_none());
+        assert!(extract_trailing_json_block("mismatched {\"a\": [1, 2}").is_none());
+        assert!(extract_trailing_json_block("invalid {not: json}").is_none());
+        assert!(extract_trailing_json_block("cite [ref]").is_none());
     }
 }

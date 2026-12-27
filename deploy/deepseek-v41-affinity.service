@@ -1,17 +1,22 @@
 [Unit]
-Description=Affinity Server (DeepSeek-V4.1-Flash-1214-DERISKED q2p875q4, 320k/256k kv, Dual R9700 ROCm 10.1 v6.17.0)
+Description=Affinity Server (DeepSeek-V4.1-Flash-1214-DERISKED q2p875q4, 320k/256k kv, Dual R9700 ROCm 10.1 v6.18.0)
 After=network.target
 
 [Service]
 Type=simple
 TimeoutStartSec=300
+TimeoutStopSec=120
 ExecStartPre=-/usr/bin/docker stop deepseek-affinity
 ExecStartPre=-/usr/bin/docker rm deepseek-affinity
 ExecStart=/usr/bin/docker run --name deepseek-affinity \
     --security-opt label=disable \
+    --security-opt seccomp=unconfined \
+    --ulimit memlock=-1 \
     --cap-add SYS_NICE \
-    --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
+    --device=/dev/kfd --device=/dev/dri --group-add 44 --group-add 992 --ipc=host \
     --cpuset-cpus=0-95 \
+    -e GPU_MAX_HW_QUEUES=1 \
+    -e AFF_OVERLAP_SHEXP=0 \
     -e AFF_ENGRAM_WARM=1 \
     -e AFF_SPEC_BACKOFF=2 \
     -e AFF_ADAPTIVE_WIDTH=1 \
@@ -27,6 +32,8 @@ ExecStart=/usr/bin/docker run --name deepseek-affinity \
     -e AFF_THINK_REPLY_RESERVE=4096 \
     -e AFF_THINK_LOOP_REPEATS=3 \
     -e AFF_THINK_FREEZE_BREAKER=1 \
+    -e AFF_THINK_SOFT_CLOSE_FRAC=0.70 \
+    -e AFF_DRY_SKIP_THINK=1 \
     -e AFF_SPARSE_INDEXER=1 \
     -e AFF_INDEXER_SCORE_BUDGET_MB=36 \
     -e AFF_DRAFT_SKIP_MASKED=1 \
@@ -34,12 +41,12 @@ ExecStart=/usr/bin/docker run --name deepseek-affinity \
     -e AFF_PCACHE_DELTA=1 \
     -p 8000:8000 \
     -v /models:/models \
-    deepseek-affinity:v6.17.0 \
+    deepseek-affinity:v6.18.0 \
     -m /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/model-bf-1214.aff \
     --tokenizer /models/LLM-Models/DeepSeek-V4.1-Flash-1214-DERISKED-FP8/tokenizer.json \
     --host 0.0.0.0 --port 8000 \
     --raw-completions \
-    --gpu-headroom-mib 384 \
+    --gpu-headroom-mib 192 \
     --dspark on \
     --dspark-model /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/model-bf-1214.dspark.aff \
     --engram /models/DeepSeek-V4.1-Flash-1214-DERISKED-aff/model-bf-1214.engram \
@@ -58,7 +65,7 @@ ExecStart=/usr/bin/docker run --name deepseek-affinity \
     --default-effort 75 \
     --dry-delta 40 \
     --max-tokens-floor 0
-ExecStop=/usr/bin/docker stop deepseek-affinity
+ExecStop=/usr/bin/docker stop -t 90 deepseek-affinity
 Restart=always
 RestartSec=5
 

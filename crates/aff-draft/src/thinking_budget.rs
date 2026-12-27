@@ -35,6 +35,11 @@ pub struct BudgetHook {
     pub short_novelty_window: i32,
     pub short_novelty_min_tokens: i32,
     pub short_novelty_min_ratio: f32,
+    pub max_thinking_tokens: i32,
+    pub soft_close_tokens: i32,
+    pub hesitation_max_4gram_repeat: i32,
+    pub hesitation_min_tokens: i32,
+    pub hesitation_window: i32,
 }
 
 impl Default for BudgetHook {
@@ -61,6 +66,11 @@ impl Default for BudgetHook {
             short_novelty_window: 0,
             short_novelty_min_tokens: 160,
             short_novelty_min_ratio: 0.20,
+            max_thinking_tokens: 0,
+            soft_close_tokens: 0,
+            hesitation_max_4gram_repeat: 0,
+            hesitation_min_tokens: 384,
+            hesitation_window: 256,
         }
     }
 }
@@ -69,10 +79,13 @@ impl Default for BudgetHook {
 pub enum CloseReason {
     None,
     HardLimit,
+    ThinkingBudgetCap,
+    SoftClose,
     FreezeChurn,
     ShortLoop,
     ShortLowNovelty,
     LowNovelty,
+    HesitationRepeat,
     LoopRepeat,
 }
 
@@ -81,10 +94,13 @@ impl CloseReason {
         match self {
             Self::None => "",
             Self::HardLimit => "hard_limit",
+            Self::ThinkingBudgetCap => "thinking_budget",
+            Self::SoftClose => "soft_close",
             Self::FreezeChurn => "freeze_churn",
             Self::ShortLoop => "short_loop",
             Self::ShortLowNovelty => "short_low_novelty",
             Self::LowNovelty => "low_novelty",
+            Self::HesitationRepeat => "hesitation_repeat",
             Self::LoopRepeat => "loop_repeat",
         }
     }
@@ -93,10 +109,13 @@ impl CloseReason {
         match self {
             Self::None => b"\0",
             Self::HardLimit => b"hard_limit\0",
+            Self::ThinkingBudgetCap => b"thinking_budget\0",
+            Self::SoftClose => b"soft_close\0",
             Self::FreezeChurn => b"freeze_churn\0",
             Self::ShortLoop => b"short_loop\0",
             Self::ShortLowNovelty => b"short_low_novelty\0",
             Self::LowNovelty => b"low_novelty\0",
+            Self::HesitationRepeat => b"hesitation_repeat\0",
             Self::LoopRepeat => b"loop_repeat\0",
         }
     }
@@ -305,6 +324,94 @@ impl BigramNoveltyTracker {
     }
 }
 
+#[inline]
+fn distinct_count_4(a: i32, b: i32, c: i32, d: i32) -> usize {
+    let mut n = 1usize;
+    if b != a {
+        n += 1;
+    }
+    if c != a && c != b {
+        n += 1;
+    }
+    if d != a && d != b && d != c {
+        n += 1;
+    }
+    n
+}
+
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn hash_4gram(a: i32, b: i32, c: i32, d: i32) -> u64 {
+    let mut h = mix64(a as u32 as u64);
+    h = mix64(h.rotate_left(17) ^ (b as u32 as u64));
+    h = mix64(h.rotate_left(17) ^ (c as u32 as u64));
+    mix64(h.rotate_left(17) ^ (d as u32 as u64))
+}
+
+struct HesitationTracker {
+    ring: Vec<Option<u64>>,
+    counts: FlatCountMap<u64>,
+    prev: [i32; 3],
+    prev_len: usize,
+    seen: usize,
+}
+
+impl HesitationTracker {
+    fn new(window: usize) -> Self {
+        let mut counts = FlatCountMap::default();
+        if window > 0 {
+            counts.reserve(window);
+        }
+        Self {
+            ring: vec![None; window],
+            counts,
+            prev: [0; 3],
+            prev_len: 0,
+            seen: 0,
+        }
+    }
+
+    fn update(&mut self, token: i32, min_tokens: i32, max_repeat: i32, thought_tokens: i32) -> bool {
+        if self.ring.is_empty() {
+            return false;
+        }
+        if self.prev_len < 3 {
+            self.prev[self.prev_len] = token;
+            self.prev_len += 1;
+            return false;
+        }
+        let [t0, t1, t2] = self.prev;
+        let t3 = token;
+        self.prev = [t1, t2, t3];
+
+        let w = self.ring.len();
+        let at = self.seen % w;
+        if self.seen >= w {
+            if let Some(old_key) = self.ring[at] {
+                self.counts.dec_erase(old_key);
+            }
+        }
+        self.seen += 1;
+
+        if distinct_count_4(t0, t1, t2, t3) < 3 {
+            self.ring[at] = None;
+            return false;
+        }
+
+        let key = hash_4gram(t0, t1, t2, t3);
+        self.ring[at] = Some(key);
+        let cnt = self.counts.inc(key);
+        thought_tokens >= min_tokens.max(4) && cnt >= max_repeat
+    }
+}
+
 pub struct ThinkingBudget {
     hook: Option<BudgetHook>,
     phase: BudgetPhase,
@@ -314,6 +421,7 @@ pub struct ThinkingBudget {
     short_loop_triggered: bool,
     novelty_triggered: bool,
     short_novelty_triggered: bool,
+    hesitation_triggered: bool,
     marker_tail: Vec<i32>,
     loop_ring: Vec<i32>,
     loop_windows: FlatCountMap<u64>,
@@ -335,6 +443,7 @@ pub struct ThinkingBudget {
     short_loop_seen: usize,
     novelty: BigramNoveltyTracker,
     short_novelty: BigramNoveltyTracker,
+    hesitation: HesitationTracker,
 }
 
 impl ThinkingBudget {
@@ -352,6 +461,7 @@ impl ThinkingBudget {
         let mut short_loop_drop = 0u64;
         let mut novelty_w = 0usize;
         let mut short_novelty_w = 0usize;
+        let mut hesitation_w = 0usize;
 
         if let Some(ref h) = hook {
             if !h.close_token_ids.is_empty() {
@@ -390,6 +500,9 @@ impl ThinkingBudget {
                 if h.short_novelty_window > 0 {
                     short_novelty_w = h.short_novelty_window as usize;
                 }
+                if h.hesitation_max_4gram_repeat >= 2 && h.hesitation_window > 0 {
+                    hesitation_w = h.hesitation_window as usize;
+                }
             }
         }
 
@@ -402,6 +515,7 @@ impl ThinkingBudget {
             short_loop_triggered: false,
             novelty_triggered: false,
             short_novelty_triggered: false,
+            hesitation_triggered: false,
             marker_tail,
             loop_ring,
             loop_windows,
@@ -423,6 +537,7 @@ impl ThinkingBudget {
             short_loop_seen: 0,
             novelty: BigramNoveltyTracker::new(novelty_w),
             short_novelty: BigramNoveltyTracker::new(short_novelty_w),
+            hesitation: HesitationTracker::new(hesitation_w),
         }
     }
 
@@ -480,6 +595,11 @@ impl ThinkingBudget {
     }
 
     #[inline]
+    pub fn hesitation_triggered(&self) -> bool {
+        self.hesitation_triggered
+    }
+
+    #[inline]
     pub fn close_reason_enum(&self) -> CloseReason {
         match self.phase {
             BudgetPhase::Injecting { reason, .. } | BudgetPhase::ForcedSettled { reason } => reason,
@@ -522,7 +642,12 @@ impl ThinkingBudget {
                 || self.short_loop_triggered
                 || self.novelty_triggered
                 || self.short_novelty_triggered
-                || self.remaining - h.hard_limit_remaining <= max_block_tokens)
+                || self.hesitation_triggered
+                || self.remaining - h.hard_limit_remaining <= max_block_tokens
+                || (h.max_thinking_tokens > 0
+                    && h.max_thinking_tokens - self.thought_tokens <= max_block_tokens)
+                || (h.soft_close_tokens > 0
+                    && self.thought_tokens + max_block_tokens >= h.soft_close_tokens))
     }
 
     pub fn arm_loop_close(&mut self) {
@@ -531,6 +656,7 @@ impl ThinkingBudget {
             || self.short_loop_triggered
             || self.novelty_triggered
             || self.short_novelty_triggered
+            || self.hesitation_triggered
         {
             self.loop_armed = true;
         }
@@ -598,7 +724,12 @@ impl ThinkingBudget {
             };
         }
 
-        let hard_limit = self.hook.as_ref().map_or(0, |h| h.hard_limit_remaining);
+        let (hard_limit, max_think, soft_close) = self
+            .hook
+            .as_ref()
+            .map_or((0, 0, 0), |h| {
+                (h.hard_limit_remaining, h.max_thinking_tokens, h.soft_close_tokens)
+            });
         if remaining <= hard_limit || self.loop_armed {
             let reason = if self.loop_armed {
                 if self.freeze_triggered {
@@ -609,6 +740,8 @@ impl ThinkingBudget {
                     CloseReason::ShortLowNovelty
                 } else if self.novelty_triggered {
                     CloseReason::LowNovelty
+                } else if self.hesitation_triggered {
+                    CloseReason::HesitationRepeat
                 } else {
                     CloseReason::LoopRepeat
                 }
@@ -616,6 +749,12 @@ impl ThinkingBudget {
                 CloseReason::HardLimit
             };
             return self.force_close(reason);
+        }
+        if max_think > 0 && self.thought_tokens >= max_think {
+            return self.force_close(CloseReason::ThinkingBudgetCap);
+        }
+        if soft_close > 0 && self.thought_tokens >= soft_close && self.is_nl_token(candidate) {
+            return self.force_close(CloseReason::SoftClose);
         }
 
         self.remember(candidate);
@@ -655,6 +794,17 @@ impl ThinkingBudget {
         {
             self.novelty_triggered = true;
             return self.force_close(CloseReason::LowNovelty);
+        }
+        let (h_min, h_max) = {
+            let h = self.hook.as_ref().unwrap();
+            (h.hesitation_min_tokens, h.hesitation_max_4gram_repeat)
+        };
+        if self
+            .hesitation
+            .update(candidate, h_min, h_max, self.thought_tokens)
+        {
+            self.hesitation_triggered = true;
+            return self.force_close(CloseReason::HesitationRepeat);
         }
 
         ThinkingDecision {
@@ -900,5 +1050,121 @@ mod tests {
             }
         }
         assert!(sn_fired && b_sn.short_novelty_triggered() && b_sn.close_reason() == "short_low_novelty");
+    }
+
+    #[test]
+    fn test_hesitation_4gram_respects_min_tokens_and_ignores_uniform() {
+        let mut h = make_hook(64, 0, false);
+        h.hesitation_max_4gram_repeat = 3;
+        h.hesitation_min_tokens = 384;
+        h.hesitation_window = 256;
+        let mut b = ThinkingBudget::new(Some(h.clone()), 4096);
+
+        // Repeat a non-uniform 4-gram 4 times before 384 tokens: must NOT trip!
+        for _ in 0..4 {
+            for tok in [101, 102, 103, 104] {
+                assert!(!b.apply(tok).cut);
+            }
+        }
+        // Pad with distinct tokens up to 384 (evicting earlier 4-grams from the 256-entry ring).
+        let mut next = 2000;
+        while b.thought_tokens() < 384 {
+            assert!(!b.apply(next).cut);
+            next += 1;
+        }
+        assert!(!b.hesitation_triggered());
+
+        // Uniform [77, 77, 77, 77] and 2-token alternating [88, 89, 88, 89] must be ignored.
+        for _ in 0..10 {
+            assert!(!b.apply(77).cut);
+        }
+        for _ in 0..10 {
+            assert!(!b.apply(88).cut);
+            assert!(!b.apply(89).cut);
+        }
+        assert!(!b.hesitation_triggered());
+
+        // Repeating a 4-gram with >= 3 distinct tokens 3 times at >= 384 must trip.
+        let phrase = [501, 502, 503, 504];
+        let mut fired = false;
+        for rep in 0..3 {
+            for &tok in &phrase {
+                let d = b.apply(tok);
+                if d.cut {
+                    assert_eq!(rep, 2);
+                    assert_eq!(d.token, 201);
+                    assert!(b.hesitation_triggered());
+                    assert_eq!(b.close_reason_enum(), CloseReason::HesitationRepeat);
+                    assert_eq!(b.close_reason(), "hesitation_repeat");
+                    fired = true;
+                    break;
+                }
+            }
+            if fired {
+                break;
+            }
+        }
+        assert!(fired);
+
+        // Verify ring eviction handles None entries cleanly when window is short.
+        let mut h_short = make_hook(64, 0, false);
+        h_short.hesitation_max_4gram_repeat = 2;
+        h_short.hesitation_min_tokens = 384;
+        h_short.hesitation_window = 16;
+        let mut b_short = ThinkingBudget::new(Some(h_short), 4096);
+        for i in 0..384 {
+            assert!(!b_short.apply(3000 + i).cut);
+        }
+        for &tok in &[601, 602, 603, 604] {
+            assert!(!b_short.apply(tok).cut);
+        }
+        // Push 20 uniform tokens (pushes None entries, evicting the earlier 4-gram).
+        for _ in 0..20 {
+            assert!(!b_short.apply(77).cut);
+        }
+        // Re-emitting the evicted 4-gram once must NOT trigger repeat count 2.
+        for &tok in &[601, 602, 603, 604] {
+            assert!(!b_short.apply(tok).cut);
+        }
+    }
+
+    #[test]
+    fn test_soft_close_and_max_thinking_tokens() {
+        // soft_close_tokens waits for a newline token (201 or 271).
+        let mut h_soft = make_hook(64, 0, false);
+        h_soft.soft_close_tokens = 10;
+        let mut b_soft = ThinkingBudget::new(Some(h_soft), 256);
+        for i in 0..10 {
+            assert!(!b_soft.apply(1000 + i).cut);
+        }
+        assert!(b_soft.needs_ar_tail(4));
+        // Non-newline tokens after soft_close_tokens must NOT close.
+        assert!(!b_soft.apply(1050).cut);
+        assert!(!b_soft.apply(1051).cut);
+        assert!(!b_soft.forced_close());
+        // Newline token triggers SoftClose.
+        let d_nl = b_soft.apply(271);
+        assert!(d_nl.cut && d_nl.token == 201);
+        assert_eq!(b_soft.close_reason_enum(), CloseReason::SoftClose);
+        assert_eq!(b_soft.close_reason(), "soft_close");
+
+        // max_thinking_tokens caps <think> while preserving full remaining reply budget.
+        let mut h_cap = make_hook(0, 0, false);
+        h_cap.max_thinking_tokens = 20;
+        let mut b_cap = ThinkingBudget::new(Some(h_cap), 100);
+        for i in 0..16 {
+            assert!(!b_cap.apply(4000 + i).cut);
+        }
+        assert!(b_cap.needs_ar_tail(4));
+        for i in 16..20 {
+            assert!(!b_cap.apply(4000 + i).cut);
+        }
+        let d_cap = b_cap.apply(4020);
+        assert!(d_cap.cut && d_cap.token == 201);
+        assert_eq!(b_cap.thought_tokens(), 20);
+        assert_eq!(b_cap.close_reason_enum(), CloseReason::ThinkingBudgetCap);
+        assert_eq!(b_cap.close_reason(), "thinking_budget");
+        // Remaining budget after 20 thought tokens + 1st injected close token = 79.
+        assert_eq!(b_cap.remaining(), 79);
     }
 }
