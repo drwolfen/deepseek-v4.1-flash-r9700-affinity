@@ -109,9 +109,10 @@ Every served checkpoint consists of up to four coordinated file groups that must
 2. [Measured Performance Progression (`v4.2` → `v6.17.0`)](#measured-performance-progression-v42--v6170)
    - [Head-to-Head: Affinity `v6.17.0` / `v6.16.0` / `v6.15.0` vs Radiance `v2.11.0` (`high` Thinking)](#head-to-head-affinity-v6170--v6160--v6150-vs-radiance-v2110-high-thinking)
 3. [Step-by-Step Quickstart: Download & Run via Docker](#step-by-step-quickstart-download--run-via-docker)
-4. [Release Highlights (`v4.3` → `v6.17.0`)](#release-highlights-v43--v6170)
-5. [Architecture, Memory Topology & Hardware Platform](#architecture-memory-topology--hardware-platform)
-6. [What's New in `v6.17.0` → `v5.9.0`](#whats-new-in-v6170-loom-gufo-v0440-lemonade--antirezds4-optimizations)
+4. [Recommended Agent & Harness Configuration (Orchestrator + Tiered Subagents)](#recommended-agent--harness-configuration-orchestrator--tiered-subagents)
+5. [Release Highlights (`v4.3` → `v6.17.0`)](#release-highlights-v43--v6170)
+6. [Architecture, Memory Topology & Hardware Platform](#architecture-memory-topology--hardware-platform)
+7. [What's New in `v6.17.0` → `v5.9.0`](#whats-new-in-v6170-loom-gufo-v0440-lemonade--antirezds4-optimizations)
    - [`v6.17.0`: Loom, Gufo `v0.44.0`, Lemonade & `antirez/ds4` Optimizations](#whats-new-in-v6170-loom-gufo-v0440-lemonade--antirezds4-optimizations)
    - [`v6.16.0`: Regression Recovery, Post-P2 `ev_moe_done`, Pinned `RollBuf` & `FAST_SUM=0` Parity](#whats-new-in-v6160-regression-recovery-post-p2-ev_moe_done-pinned-rollbuf--fast_sum0-parity)
    - [`v6.15.0`: Radiance `CG=8` WHT6 Allreduce, `MXFP4_V2`, `Blackfrost-1214` Default & Radiance `v2.11.0` Comparison](#whats-new-in-v6150-radiance-cg8-wht6-allreduce-mxfp4_v2-blackfrost-1214-default--radiance-v2110-comparison)
@@ -135,20 +136,20 @@ Every served checkpoint consists of up to four coordinated file groups that must
    - [`v5.11.0`: `gfx1201` Slab, Cache, ISA & Portable AVX](#whats-new-in-v5110-gfx1201-slab-cache-isa--portable-avx)
    - [`v5.10.0`: `/btw` KV Storage, Radiance `v2.2` & DSpark](#whats-new-in-v5100-btw-kv-storage-radiance-v22--dspark)
    - [`v5.9.0`: `gfx1201` Transfer/VRAM Reclamation & `code_edit` Recovery](#whats-new-in-v590-gfx1201-transfervram-reclamation--code_edit-recovery)
-7. [What's New in `v5.8.0`: `gfx1201` Rust/HIP/AVX2 & VRAM Arena Optimization](#whats-new-in-v580-gfx1201-rusthipavx2--vram-arena-optimization)
-8. [What's New in `v5.7.0`: Wave 2 DSpark, FP8 & PCIe Optimizations (`W2-1..W2-9`)](#whats-new-in-v570-wave-2-dspark-fp8--pcie-optimizations-w2-1w2-9)
-9. [What's New in `v5.6.2`: DSpark Bug Fixes, Shared FP8 LM Head & Wave 10A Quick Wins](#whats-new-in-v562-dspark-bug-fixes-shared-fp8-lm-head--wave-10a-quick-wins)
-10. [What's New in `v5.6.1`: Dynamic DSpark-Aware `SuffixGate`](#whats-new-in-v561-dynamic-dspark-aware-suffixgate)
-11. [What's New in `v5.6.0`: Wave 9 FP8 E4M3 Native Conversions (`F1–F8`), NUMA `SYS_NICE` & Effort 75](#whats-new-in-v560-wave-9-fp8-e4m3-native-conversions-f1f8-numa-sys_nice--effort-75)
-12. [What's New in `v5.5.0`: Radiance Wave 8 Ports (`R1–R7`)](#whats-new-in-v550-radiance-wave-8-ports-r1r7)
-13. [What's New in `v5.4.0`: `gfx1201` Stabilization, Zero-D2H Pool & Agentic Fixes](#whats-new-in-v540-gfx1201-stabilization-zero-d2h-pool--agentic-fixes)
-14. [What's New in `v5.3.0`: RDNA 4 (`gfx1201`) HIP Kernel Deep Dive](#whats-new-in-v530-rdna-4-gfx1201-hip-kernel-deep-dive)
-15. [`v5.3.0` 3-Arm Paired Benchmark & ROCm 10.1 vs 10.2 Evaluation](#v530-3-arm-paired-benchmark--rocm-101-vs-102-evaluation)
-16. [Wave 4 Bake-Off: `affinity` vs `StillDeadcode/radiance v2.1.0`](#wave-4-bake-off-affinity-vs-stilldeadcoderadiance-v210)
-17. [Rework and Patches (`v1.0.0` → `v6.17.0`)](#rework-and-patches-v100--v6170)
-18. [Production Safety Invariants & Environment Variable Reference](#production-safety-invariants--environment-variable-reference)
-19. [Build, Test & Deploy Guide](#build-test--deploy-guide)
-20. [Credits](#credits)
+8. [What's New in `v5.8.0`: `gfx1201` Rust/HIP/AVX2 & VRAM Arena Optimization](#whats-new-in-v580-gfx1201-rusthipavx2--vram-arena-optimization)
+9. [What's New in `v5.7.0`: Wave 2 DSpark, FP8 & PCIe Optimizations (`W2-1..W2-9`)](#whats-new-in-v570-wave-2-dspark-fp8--pcie-optimizations-w2-1w2-9)
+10. [What's New in `v5.6.2`: DSpark Bug Fixes, Shared FP8 LM Head & Wave 10A Quick Wins](#whats-new-in-v562-dspark-bug-fixes-shared-fp8-lm-head--wave-10a-quick-wins)
+11. [What's New in `v5.6.1`: Dynamic DSpark-Aware `SuffixGate`](#whats-new-in-v561-dynamic-dspark-aware-suffixgate)
+12. [What's New in `v5.6.0`: Wave 9 FP8 E4M3 Native Conversions (`F1–F8`), NUMA `SYS_NICE` & Effort 75](#whats-new-in-v560-wave-9-fp8-e4m3-native-conversions-f1f8-numa-sys_nice--effort-75)
+13. [What's New in `v5.5.0`: Radiance Wave 8 Ports (`R1–R7`)](#whats-new-in-v550-radiance-wave-8-ports-r1r7)
+14. [What's New in `v5.4.0`: `gfx1201` Stabilization, Zero-D2H Pool & Agentic Fixes](#whats-new-in-v540-gfx1201-stabilization-zero-d2h-pool--agentic-fixes)
+15. [What's New in `v5.3.0`: RDNA 4 (`gfx1201`) HIP Kernel Deep Dive](#whats-new-in-v530-rdna-4-gfx1201-hip-kernel-deep-dive)
+16. [`v5.3.0` 3-Arm Paired Benchmark & ROCm 10.1 vs 10.2 Evaluation](#v530-3-arm-paired-benchmark--rocm-101-vs-102-evaluation)
+17. [Wave 4 Bake-Off: `affinity` vs `StillDeadcode/radiance v2.1.0`](#wave-4-bake-off-affinity-vs-stilldeadcoderadiance-v210)
+18. [Rework and Patches (`v1.0.0` → `v6.17.0`)](#rework-and-patches-v100--v6170)
+19. [Production Safety Invariants & Environment Variable Reference](#production-safety-invariants--environment-variable-reference)
+20. [Build, Test & Deploy Guide](#build-test--deploy-guide)
+21. [Credits](#credits)
 
 ---
 
@@ -450,6 +451,211 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
     "max_tokens": 256
   }'
 ```
+
+---
+
+## Recommended Agent & Harness Configuration (Orchestrator + Tiered Subagents)
+
+This section provides a **harness-agnostic contract** for running **DeepSeek-V4.1-Flash** on Affinity (`v6.18.0+`) inside agentic coding and research frameworks, plus a copy-paste reference configuration for **Hermes Agent**. Both humans and AI tooling can adapt the tables and JSON contract directly to any OpenAI-compatible agent harness.
+
+### Why These Settings Matter
+
+1. **Numeric effort scale (`1–100`) lives at token index 0:** Affinity maps `"low" → 50`, `"medium" → 60`, `"high" → 75`, `"xhigh" → 90`, `"max" → 100` (or raw integers `1–100`) into `<｜System｜>Reasoning Effort: {budget} ...` at position `0`. Keep effort **constant within a session or subagent route** — changing effort mid-conversation invalidates `aff-pcache` from token `0` and forces a full cold prefill.
+2. **Couple `thinking_token_budget` and `max_tokens`:** Always raise `thinking_token_budget` and `max_tokens` together with `reasoning_effort`, leaving at least `4,096` reply tokens (`max_tokens - thinking_token_budget >= 4096` to stay above `AFF_THINK_REPLY_RESERVE=4096`). With `AFF_THINK_SOFT_CLOSE_FRAC=0.70`, Affinity cleanly injects `</think>` at the first newline after `70%` of `thinking_token_budget` and hard-closes at `100%`.
+3. **Tool-calling retains `<think>` in KV history:** DeepSeek-V4.1-Flash automatically disables `drop_thinking` whenever `tools` are declared, so every turn's reasoning stays in context until compaction. Running the main orchestrator at **`medium` (`60`)** and delegating deeper work to isolated subagents keeps parent KV compact and interactive turns fast.
+4. **Sampling & DRY invariants for `q2p875q4` / `mxfp4mix`:** Use `temperature: 1.0`, `top_p: 0.95`, `top_k: 0`, `min_p: 0.0`, `presence_penalty: 0.0`, and `repeat_penalty: 1.0` (avoid `temperature: 0.6` or `repeat_penalty > 1.0` in thinking mode, as they increase `<think>` repetition loops). Pair client `dry_multiplier: 1.0` with server `--dry-delta 40`, `AFF_DRY_SKIP_THINK=1`, `AFF_DRY_PROMPT_PROTECT_THINK=1`, `AFF_DRY_SKIP_TOOL_CALLS=1`, and `AFF_DRY_RESET_ON_THINK_CLOSE=1`.
+5. **Never place `reasoning_effort` inside shared `extra_body`:** OpenAI-compatible SDKs merge `extra_body` last, silently clobbering top-level `reasoning_effort` set by an orchestrator or subagent router.
+
+### Harness-Agnostic Parameter Contract
+
+#### Baseline Server & Client Settings
+
+| Layer | Parameter | Recommended Value | Purpose |
+|---|---|---|---|
+| **Server CLI** | `--kv-size` / `--kv-commit` | `327680` / `262144` | Reserves 320K KV with 256K committed context window |
+| **Server CLI** | `--default-effort` | `75` | Fallback effort (`high`) when client omits `reasoning_effort` |
+| **Server CLI** | `--dry-delta` | `40` | Server-side DRY strength paired with client `dry_multiplier: 1.0` |
+| **Server CLI** | `--gpu-headroom-mib` | `192` | Maximizes resident experts on dual R9700 (`v6.18.0+`) |
+| **Server Env** | `AFF_NOBUDGET_MAX_TOKENS` | `32768` | Matches client `max_tokens` when requests omit a cap |
+| **Server Env** | `AFF_THINK_REPLY_RESERVE` | `4096` | Guarantees visible reply room after forced `</think>` |
+| **Server Env** | `AFF_THINK_SOFT_CLOSE_FRAC` | `0.70` | Soft-closes `</think>` cleanly at next newline after 70% of budget |
+| **Server Env** | `AFF_DRY_SKIP_THINK` | `1` | Prevents DRY from distorting repeated identifiers inside `<think>` |
+| **Server Env** | `AFF_THINK_LOOP_REPEATS` | `3` | Cuts exact repeated 64-token `<think>` spans |
+| **Server Env** | `AFF_THINK_FREEZE_BREAKER` | `1` | Breaks low-diversity Executive-Freeze churn inside `<think>` |
+| **Server Env** *(opt-in)* | `AFF_THINK_HESITATION_MAX_NGRAM_REPEAT` / `MIN_TOK` | `4` / `1024` | Optional 4-gram hesitation breaker for long `xhigh`/`max` runs |
+| **Client** | `context_length` / `max_tokens` | `262144` / `32768` | Fits `heavy-xhigh` (`20,480` think + `12,288` reply) without truncation |
+| **Client** | `temperature` / `top_p` / `top_k` / `min_p` | `1.0` / `0.95` / `0` / `0.0` | Canonical DeepSeek-V4.1 thinking-mode sampling |
+| **Client** | `presence_penalty` / `repeat_penalty` | `0.0` / `1.0` (omit) | Avoids corrupting syntax, numbers, and `<think>` chains |
+| **Client** | `dry_multiplier` | `1.0` | Activates server `--dry-delta 40` (`0.0` disables DRY) |
+| **Client** | `chat_template_kwargs.enable_thinking` | `true` | Enables native `<think>...</think>` reasoning |
+| **Client** | `stream_stale_timeout` / `subagent_timeout` | `>= 900s` / `>= 1200s` | Prevents premature aborts on `high`/`xhigh` monologues (`2–5 min/turn`) |
+| **Client** | `compaction_threshold` | `0.85` | Compacts near ~222K of 262K committed context |
+
+#### Orchestrator + 4-Tier Subagent Reasoning Ladder
+
+| Role / Route | Wire `reasoning_effort` | Affinity Effort (`1–100`) | `thinking_token_budget` | Soft-Close (`0.70`) | Reply Headroom (`32,768` cap) | Recommended Use |
+|---|---|---|---|---|---|---|
+| **Orchestrator (Main)** | `medium` | `60` | `8,192` | `5,734` | `24,576` | Default session planning, tool dispatch, and synthesis; keeps parent KV lean |
+| **`heavy-low`** | `low` | `50` | `4,096` | `2,867` | `28,672` | Fast heavy tasks, straightforward edits, large-context (`>60K`) summaries, vision queries |
+| **`heavy-medium`** | `medium` | `60` | `8,192` | `5,734` | `24,576` | Multi-file engineering, standard debugging, technical analysis, code review |
+| **`heavy-high`** | `high` | `75` | `12,288` | `8,602` | `20,480` | Architecture design, root-cause debugging, security review, cross-file verification |
+| **`heavy-xhigh`** | `xhigh` | `90` | `20,480` | `14,336` | `12,288` | Hardest multi-hop root-cause traces, formal algorithms/proofs, critical audits *(slow `2–5 min/turn`; use selectively)* |
+
+#### Minimal Wire Payload Example (`POST /v1/chat/completions`)
+
+```json
+{
+  "model": "DeepSeek-V4.1-Flash",
+  "messages": [{"role": "user", "content": "..."}],
+  "reasoning_effort": "high",
+  "thinking_token_budget": 12288,
+  "max_tokens": 32768,
+  "temperature": 1.0,
+  "top_p": 0.95,
+  "top_k": 0,
+  "min_p": 0.0,
+  "presence_penalty": 0.0,
+  "dry_multiplier": 1.0,
+  "chat_template_kwargs": {
+    "enable_thinking": true
+  }
+}
+```
+
+### Adapting This Pattern to Any Agent / Harness
+
+- **Harnesses with native per-role request overrides:** Point every role at one `http://127.0.0.1:8000/v1` provider and attach each tier's `(reasoning_effort, thinking_token_budget)` pair directly to the role or tool call.
+- **Harnesses that attach `extra_body` per named provider:** Define one provider alias per tier pointing to the same `http://127.0.0.1:8000/v1` endpoint (for example `local-heavy`, `local-heavy-low`, `local-heavy-high`, `local-heavy-xhigh`). If the harness resolves generic custom providers by **URL order**, list the orchestrator's default provider (`local-heavy`, budget `8192`) **first** so it matches before the other aliases.
+- **Concurrency & latency budgeting:** Dual-R9700 Affinity is tuned for 1–2 concurrent heavy streams. Cap parallel heavy subagents at `<= 2`, set subagent timeouts to `>= 1200s`, and reserve `heavy-xhigh` for genuinely hard tasks so one long monologue does not serialize interactive work.
+- **Prefix-cache hygiene:** Each named subagent tier keeps a constant index-0 `Reasoning Effort` header and its own system prompt, so `aff-pcache` stays hot independently per tier without invalidating the orchestrator's cached prefix.
+
+### Reference Configuration: Hermes Agent (`model_map` Tiered Delegation)
+
+The excerpt below configures **Hermes Agent** (with the `advanced-delegation` plugin) so the main orchestrator runs at **`medium` (`60`, `8,192` budget)** and dynamically selects **`heavy-low`**, **`heavy-medium`**, **`heavy-high`**, or **`heavy-xhigh`** per subagent task:
+
+```yaml
+model:
+  base_url: http://127.0.0.1:8000/v1
+  context_length: 262144
+  default: DeepSeek-V4.1-Flash
+  max_tokens: 32768
+  provider: custom
+  supports_vision: true
+  temperature: 1.0
+  top_p: 0.95
+  top_k: 0
+  min_p: 0.0
+  presence_penalty: 0.0
+
+providers:
+  # IMPORTANT: keep local-heavy FIRST so provider: custom matches budget 8192 first.
+  local-heavy:
+    api_key: not-needed
+    base_url: http://127.0.0.1:8000/v1
+    context_length: 262144
+    model: DeepSeek-V4.1-Flash
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: true
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 0
+      min_p: 0.0
+      presence_penalty: 0.0
+      dry_multiplier: 1.0
+      thinking_token_budget: 8192
+  local-heavy-low:
+    api_key: not-needed
+    base_url: http://127.0.0.1:8000/v1
+    context_length: 262144
+    model: DeepSeek-V4.1-Flash
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: true
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 0
+      min_p: 0.0
+      presence_penalty: 0.0
+      dry_multiplier: 1.0
+      thinking_token_budget: 4096
+  local-heavy-high:
+    api_key: not-needed
+    base_url: http://127.0.0.1:8000/v1
+    context_length: 262144
+    model: DeepSeek-V4.1-Flash
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: true
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 0
+      min_p: 0.0
+      presence_penalty: 0.0
+      dry_multiplier: 1.0
+      thinking_token_budget: 12288
+  local-heavy-xhigh:
+    api_key: not-needed
+    base_url: http://127.0.0.1:8000/v1
+    context_length: 262144
+    model: DeepSeek-V4.1-Flash
+    extra_body:
+      chat_template_kwargs:
+        enable_thinking: true
+      temperature: 1.0
+      top_p: 0.95
+      top_k: 0
+      min_p: 0.0
+      presence_penalty: 0.0
+      dry_multiplier: 1.0
+      thinking_token_budget: 20480
+
+agent:
+  reasoning_effort: medium
+  image_input_mode: native
+  local_stream_stale_timeout: 900
+  gateway_timeout: 1800
+
+compression:
+  enabled: true
+  threshold: 0.85
+
+delegation:
+  backend: model_map
+  model: DeepSeek-V4.1-Flash
+  context_length: 262144
+  reasoning_effort: medium
+  child_timeout_seconds: 1200
+  max_concurrent_children: 2
+  backends:
+    model_map:
+      options:
+        # Ordered cheapest -> strongest for model_map routing.
+        - name: heavy-low
+          description: "Fast DS-V4.1-Flash (effort 50, thinking_token_budget 4096 / soft-close 2867): quick heavy tasks, straightforward code edits, large-context (>60k) summaries, or vision queries on 262k ctx."
+          provider: local-heavy-low
+          model: DeepSeek-V4.1-Flash
+          reasoning_effort: low
+        - name: heavy-medium
+          description: "Standard DS-V4.1-Flash (effort 60, thinking_token_budget 8192 / soft-close 5734): multi-file engineering, debugging, analysis, and code review on 262k ctx."
+          provider: local-heavy
+          model: DeepSeek-V4.1-Flash
+          reasoning_effort: medium
+        - name: heavy-high
+          description: "Deep DS-V4.1-Flash (effort 75, thinking_token_budget 12288 / soft-close 8602): hard reasoning, architecture, root-cause debugging, security review, and cross-file verification on 262k ctx."
+          provider: local-heavy-high
+          model: DeepSeek-V4.1-Flash
+          reasoning_effort: high
+        - name: heavy-xhigh
+          description: "Exhaustive DS-V4.1-Flash (effort 90, thinking_token_budget 20480 / soft-close 14336): hardest multi-hop root-cause traces, formal algorithms/proofs, and critical audits (slow 2-5 min/turn; use selectively)."
+          provider: local-heavy-xhigh
+          model: DeepSeek-V4.1-Flash
+          reasoning_effort: xhigh
+```
+
+> **Hermes-specific gotchas:**
+> 1. **Provider ordering:** Keep `local-heavy` **before** `local-heavy-low`, `local-heavy-high`, and `local-heavy-xhigh` under `providers:`. When `model.provider` is `custom`, Hermes picks the first entry matching `base_url` and `model` to attach `extra_body`.
+> 2. **No `reasoning_effort` inside `extra_body`:** Leave `reasoning_effort` out of every `providers.<name>.extra_body` block so top-level `agent.reasoning_effort` (`medium`) and each `model_map` option's `reasoning_effort` (`low`/`medium`/`high`/`xhigh`) are sent verbatim on the wire.
 
 ---
 
