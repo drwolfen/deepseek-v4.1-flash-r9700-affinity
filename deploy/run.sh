@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.17.0.
+# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.18.0.
 # Set STORAGE_DIR (root holding both model directories) OR override MODELS_DIR /
 # ENGRAM_TABLES_DIR / PCACHE_DIR / TOKENIZER / MODEL_PROFILE with host paths; this script
 # mounts those host directories into /data/{aff,fp8,pcache} inside Docker.
@@ -72,7 +72,7 @@ DSPARK_FILE=${DSPARK_FILE:-$DEFAULT_DSPARK_FILE}
 ENGRAM_FILE=${ENGRAM_FILE:-$DEFAULT_ENGRAM_FILE}
 PLACEMENT_FILE=${PLACEMENT_FILE:-$DEFAULT_PLACEMENT_FILE}
 HOST_POOL_MIB=${HOST_POOL_MIB:-$DEFAULT_HOST_POOL_MIB}
-IMAGE=${IMAGE:-deepseek-affinity:v6.17.0}
+IMAGE=${IMAGE:-deepseek-affinity:v6.18.0}
 NAME=${NAME:-deepseek-affinity}
 CPUSET_CPUS=${CPUSET_CPUS:-}
 
@@ -143,6 +143,8 @@ if [ "$(readlink -f "$TOKENIZER_FILE" 2>/dev/null || printf '%s' "$TOKENIZER_FIL
 fi
 
 exec docker run "${DOCKER_ARGS[@]}" \
+  -e GPU_MAX_HW_QUEUES=1 \
+  -e AFF_OVERLAP_SHEXP=0 \
   -e AFF_ENGRAM_WARM=1 \
   -e AFF_SPEC_BACKOFF=2 \
   -e AFF_ADAPTIVE_WIDTH=1 \
@@ -158,6 +160,8 @@ exec docker run "${DOCKER_ARGS[@]}" \
   -e AFF_THINK_REPLY_RESERVE=4096 \
   -e AFF_THINK_LOOP_REPEATS=3 \
   -e AFF_THINK_FREEZE_BREAKER=1 \
+  -e AFF_THINK_SOFT_CLOSE_FRAC=0.70 \
+  -e AFF_DRY_SKIP_THINK=1 \
   -e AFF_SPARSE_INDEXER=1 \
   -e AFF_INDEXER_SCORE_BUDGET_MB=36 \
   -e AFF_DRAFT_SKIP_MASKED=1 \
@@ -172,7 +176,7 @@ exec docker run "${DOCKER_ARGS[@]}" \
     --tokenizer "$TOKENIZER_CONTAINER" \
     --host 0.0.0.0 --port 8000 \
     --raw-completions \
-    --gpu-headroom-mib 384 \
+    --gpu-headroom-mib 192 \
     --dspark on \
     --dspark-model "/data/aff/$DSPARK_FILE" \
     --engram "/data/aff/$ENGRAM_FILE" \

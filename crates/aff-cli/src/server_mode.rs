@@ -144,16 +144,6 @@ fn env_bool_default_on(k: &str) -> bool {
     }
 }
 
-fn env_bool_default_off(k: &str) -> bool {
-    match std::env::var(k) {
-        Ok(v) => {
-            let s = v.trim();
-            s == "1" || s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("on")
-        }
-        Err(_) => false,
-    }
-}
-
 /// Extracts a trailing balanced JSON object (`{...}`) or array (`[...]`) from `text`,
 /// returning `(prefix_trimmed, json_slice)` when valid per `aff_chat::json::is_valid_json_non_string`.
 fn extract_trailing_json_block(text: &str) -> Option<(&str, &str)> {
@@ -1537,7 +1527,8 @@ fn handle_request(
     } else {
         env_think_budget
     };
-    let soft_close_frac = env_f32("AFF_THINK_SOFT_CLOSE_FRAC", 0.0).clamp(0.0, 1.0);
+    let default_soft_close_frac = if eff_think_budget > 0 { 0.70 } else { 0.0 };
+    let soft_close_frac = env_f32("AFF_THINK_SOFT_CLOSE_FRAC", default_soft_close_frac).clamp(0.0, 1.0);
     let eff_soft_close = if soft_close_frac > 0.0 {
         let base = if eff_think_budget > 0 {
             eff_think_budget

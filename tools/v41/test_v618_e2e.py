@@ -184,7 +184,7 @@ def main():
         )}],
         "temperature": 0.0,
         "max_tokens": 768,
-        "thinking_mode": "chat",
+        "thinking_mode": "thinking",
         "thinking_token_budget": 256,
     })
     m5 = r5["choices"][0]["message"]
@@ -210,7 +210,7 @@ def main():
         )}],
         "temperature": 0.0,
         "max_tokens": 640,
-        "thinking_mode": "chat",
+        "thinking_mode": "thinking",
         "thinking_token_budget": 320,
     })
     c6 = r6["choices"][0]["message"].get("content", "")

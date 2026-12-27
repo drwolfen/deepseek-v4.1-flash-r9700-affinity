@@ -28,6 +28,7 @@ import urllib.request
 
 BASE_ENV = [
     "GPU_MAX_HW_QUEUES=1",
+    "AFF_OVERLAP_SHEXP=0",
     "AFF_ENGRAM_WARM=1",
     "AFF_SPEC_BACKOFF=2",
     "AFF_ADAPTIVE_WIDTH=1",
@@ -43,6 +44,8 @@ BASE_ENV = [
     "AFF_THINK_REPLY_RESERVE=4096",
     "AFF_THINK_LOOP_REPEATS=3",
     "AFF_THINK_FREEZE_BREAKER=1",
+    "AFF_THINK_SOFT_CLOSE_FRAC=0.70",
+    "AFF_DRY_SKIP_THINK=1",
     "AFF_SPARSE_INDEXER=1",
     "AFF_INDEXER_SCORE_BUDGET_MB=36",
     "AFF_DRAFT_SKIP_MASKED=1",
@@ -681,7 +684,7 @@ def main():
     ap.add_argument("--profile", choices=list(PROFILES.keys()), default="1214-q2")
     ap.add_argument("--ckpt", choices=["0", "1"], default="0")
     ap.add_argument("--out-root", default="/mnt/fast-storage/DeepSeek-V4.1-Flash-1214-UNCENSORED-aff/v618-bench")
-    ap.add_argument("--headroom", type=int, default=384)
+    ap.add_argument("--headroom", type=int, default=192)
     ap.add_argument("--default-effort", type=int, default=75)
     ap.add_argument("--thinking-budget", type=int, default=0)
     ap.add_argument("--decisive-thinking-mode", choices=["chat", "thinking"], default="thinking")
