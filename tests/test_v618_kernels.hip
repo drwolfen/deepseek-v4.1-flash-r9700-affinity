@@ -688,8 +688,8 @@ int test_small_m_bf16x_live() {
     CHECK(run_dot2("0", y_0) == 0, "small_m dot2=0 failed live=%u", live);
     CHECK(run_dot2("1", y_1) == 0, "small_m dot2=1 failed live=%u", live);
 
-    CHECK(std::memcmp(y_def.data(), y_0.data(), y_elems * sizeof(float)) == 0,
-          "AFF_SMALL_M_DOT2 default must equal 0 (scalar FMA) live=%u", live);
+    CHECK(std::memcmp(y_def.data(), y_1.data(), y_elems * sizeof(float)) == 0,
+          "AFF_SMALL_M_DOT2 default must equal 1 (DOT2) live=%u", live);
 
     auto check_vs_ref = [&](const std::vector<float>& got, const char* tag) -> int {
       double err_sq = 0.0;
@@ -714,15 +714,15 @@ int test_small_m_bf16x_live() {
       return 0;
     };
 
-    CHECK(check_vs_ref(y_def, "default(dot2=0)") == 0, "default ref check failed live=%u", live);
-    CHECK(check_vs_ref(y_1, "dot2=1") == 0, "dot2=1 ref check failed live=%u", live);
+    CHECK(check_vs_ref(y_def, "default(dot2=1)") == 0, "default ref check failed live=%u", live);
+    CHECK(check_vs_ref(y_0, "dot2=0") == 0, "dot2=0 ref check failed live=%u", live);
   }
 
   CHECK_HIP(hipFree(d_w));
   CHECK_HIP(hipFree(d_x));
   CHECK_HIP(hipFree(d_y));
 
-  std::printf("PASS: test_small_m_bf16x_live (rows=24, cols=5120, nb=16, live=1,6,16; default==0)\n");
+  std::printf("PASS: test_small_m_bf16x_live (rows=24, cols=5120, nb=16, live=1,6,16; default==1)\n");
   return 0;
 }
 
@@ -837,8 +837,18 @@ int test_router_fused_topk() {
         CHECK_HIP(hipMemcpy(hwt_ref.data(), d_wt_ref, nk * sizeof(float), hipMemcpyDeviceToHost));
         CHECK_HIP(hipMemcpy(hn_ref.data(), d_n_ref, live * sizeof(uint32_t), hipMemcpyDeviceToHost));
 
-        // Fused: 3 back-to-back launches reusing d_arrive without host reset between them.
-        ::setenv("AFF_ROUTER_FUSED_TOPK", "1", 1);
+        // Fused: default (unset/1) must reject live==1 (100% kl-eval parity with v6.17);
+        // mode "2" enables live==1. For live>=2, default runs bit-exact vs preload V1 + topk.
+        if (live == 1u) {
+          ::unsetenv("AFF_ROUTER_FUSED_TOPK");
+          CHECK(!aff::router_bf16_fused_topk_hip(d_w, d_x, d_y_f, d_bias, d_res, d_sel_f, d_wt_f,
+                                                 d_n_f, d_arrive, n_expert, n_embd, nb, live, k, 1,
+                                                 routed_scaling, nullptr, res_bias),
+                "fused router default must reject live==1 (e=%u rb=%.3f)", n_expert, res_bias);
+          ::setenv("AFF_ROUTER_FUSED_TOPK", "2", 1);
+        } else {
+          ::unsetenv("AFF_ROUTER_FUSED_TOPK");
+        }
         for (int rep = 0; rep < 3; ++rep) {
           CHECK_HIP(hipMemset(d_y_f, 0x00, y_elems * sizeof(float)));
           CHECK_HIP(hipMemset(d_sel_f, 0xAA, nk_max * sizeof(uint32_t)));

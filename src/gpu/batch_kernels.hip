@@ -6649,7 +6649,7 @@ void gemm_launch(uint32_t quant, const void* W, const uint8_t* S, const void* X,
     const bool nt_load = aff::dense_nt_load_enabled();
     const bool use_dot2 = x_bf16 && AFF_CACHED_ENV_BOOL(small_m_dot2, []() {
       const char* s = std::getenv("AFF_SMALL_M_DOT2");
-      return s && *s && std::strcmp(s, "0") != 0;
+      return !s || !*s || !(s[0] == '0' && s[1] == '\0');
     }());
 #define AFF_SM_BF16_L(MT_, XB_, NTL_, WV_, D2_)                                                    \
   AFF_BLAUNCH((batch_gemm_bf16_small_m_kernel<MT_, XB_, NTL_, WV_, D2_>), grid, thr, 0, st, W, X,  \
@@ -8786,11 +8786,19 @@ bool router_preload_v2_enabled() {
   }());
 }
 
-bool router_fused_topk_enabled() {
-  return AFF_CACHED_ENV_BOOL(router_fused_topk, [] {
+// 0 = off, 1 = default live in [2..16] (bit-exact with preload V1 + topk), 2/"all" = live in [1..16].
+static inline uint32_t router_fused_topk_mode() {
+  return AFF_CACHED_ENV_U32(router_fused_topk_mode, []() -> uint32_t {
     const char* s = std::getenv("AFF_ROUTER_FUSED_TOPK");
-    return !s || !*s || !(s[0] == '0' && s[1] == '\0');
+    if (!s || !*s) return 1u;
+    if (std::strcmp(s, "0") == 0) return 0u;
+    if (std::strcmp(s, "2") == 0 || std::strcmp(s, "all") == 0) return 2u;
+    return 1u;
   }());
+}
+
+bool router_fused_topk_enabled() {
+  return router_fused_topk_mode() != 0u;
 }
 
 static inline bool router_prefill_16t_enabled() {
@@ -9526,9 +9534,11 @@ bool router_bf16_fused_topk_hip(const void* W, const float* X, float* Y,
                                 uint32_t nb, uint32_t live, uint32_t k,
                                 int norm_topk_prob, float routed_scaling,
                                 void* stream, float res_bias) {
-  if (!router_fused_topk_enabled() || !router_topk_v2_enabled() || !W || !X || !Y || !sel ||
-      !wt || !nsel || !arrive || !n_expert || n_expert > 512u || !live || live > 16u || !k ||
-      k > kTopKMax || (n_embd & 255u) != 0u || nb < live || (((uintptr_t)W) & 15u) != 0u) {
+  const uint32_t fused_mode = router_fused_topk_mode();
+  const uint32_t min_live = (fused_mode >= 2u) ? 1u : 2u;
+  if (fused_mode == 0u || !router_topk_v2_enabled() || !W || !X || !Y || !sel ||
+      !wt || !nsel || !arrive || !n_expert || n_expert > 512u || live < min_live || live > 16u ||
+      !k || k > kTopKMax || (n_embd & 255u) != 0u || nb < live || (((uintptr_t)W) & 15u) != 0u) {
     return false;
   }
   const uint16_t* const W16 = static_cast<const uint16_t*>(W);
