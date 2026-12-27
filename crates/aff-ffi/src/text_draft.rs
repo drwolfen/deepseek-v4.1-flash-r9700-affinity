@@ -1040,6 +1040,7 @@ pub unsafe extern "C" fn aff_rust_think_new(
             short_novelty_window: h.short_novelty_window,
             short_novelty_min_tokens: h.short_novelty_min_tokens,
             short_novelty_min_ratio: h.short_novelty_min_ratio,
+            ..Default::default()
         })
     };
     Box::into_raw(Box::new(ThinkingBudget::new(rust_hook, n_gen)))

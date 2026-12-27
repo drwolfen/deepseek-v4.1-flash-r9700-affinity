@@ -12,11 +12,13 @@ use aff_core::{
 };
 use aff_format::AffReader;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::fs;
 use std::os::unix::io::RawFd;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Barrier;
 use std::thread;
 use std::time::Instant;
 use thiserror::Error;
@@ -67,16 +69,68 @@ pub fn numa0_cpu_count() -> usize {
     }
 }
 
-/// Scalable NUMA0 pre-touch thread count: `min(cores / 2, cap)` clamped to `[1, n_pages]`,
-/// where `cap` is `min(numa0_cpus, 44)` under `AFF_FAST_STARTUP=1` (default) or `16` when off.
+/// Returns the count of unique physical cores on NUMA node 0 from sysfs,
+/// falling back to `(numa0_cpu_count() / 2).max(1)` when logical CPUs are known, or `0`.
+pub fn numa0_phys_core_count() -> usize {
+    #[cfg(target_os = "linux")]
+    {
+        let mut cores = HashSet::<u32>::new();
+        if let Ok(entries) = fs::read_dir("/sys/devices/system/node/node0") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(s) = name.to_str() else {
+                    continue;
+                };
+                let Some(rest) = s.strip_prefix("cpu") else {
+                    continue;
+                };
+                if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+                    continue;
+                }
+                let core_id_path = entry.path().join("topology/core_id");
+                if let Ok(text) = fs::read_to_string(core_id_path) {
+                    if let Ok(id) = text.trim().parse::<u32>() {
+                        cores.insert(id);
+                    }
+                }
+            }
+        }
+        if !cores.is_empty() {
+            return cores.len();
+        }
+        let n0 = numa0_cpu_count();
+        if n0 > 0 {
+            (n0 / 2).max(1)
+        } else {
+            0
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0
+    }
+}
+
+/// Scalable NUMA0 pre-touch thread count: honors `AFF_POOL_PRETOUCH_THREADS` when set to a
+/// positive integer (clamped to `[1, 64]`), otherwise `min(cores / 2, cap)` clamped to
+/// `[1, n_pages]`, where `cap` is `numa0_phys_core_count().clamp(4, 16)` under `AFF_FAST_STARTUP=1`
+/// (default) or `16` when off. Capping to physical cores avoids `mmap_lock` / SMT convoys during
+/// parallel `MADV_POPULATE_WRITE`.
 #[inline]
 pub fn pretouch_thread_count(cores: usize, n_pages: u64) -> usize {
+    if let Ok(v) = std::env::var("AFF_POOL_PRETOUCH_THREADS") {
+        if let Ok(n) = v.trim().parse::<usize>() {
+            if n > 0 {
+                return (n.clamp(1, 64) as u64).min(n_pages).max(1) as usize;
+            }
+        }
+    }
     if n_pages == 0 {
         return 1;
     }
     let cap = if fast_startup_enabled() {
-        let n0 = numa0_cpu_count();
-        if n0 > 0 { n0.min(44) } else { 44 }
+        let phys = numa0_phys_core_count();
+        if phys > 0 { phys.clamp(4, 16) } else { 16 }
     } else {
         16
     };
@@ -591,60 +645,77 @@ impl HostExpertPool {
             }
         }
 
-        // Scalable parallel NUMA0 hugepage pre-touch: up to min(numa0_cpus, 44) under AFF_FAST_STARTUP=1.
+        // Scalable parallel NUMA hugepage pre-touch: capped to physical cores (<= 16 by default)
+        // with a launch barrier so all pthread stack mmap/mprotect calls complete before any
+        // thread enters MADV_POPULATE_WRITE, avoiding mm->mmap_lock convoys.
         if thp_first {
             let tp0 = Instant::now();
             const K_TOUCH_STRIDE: u64 = 2u64 << 20;
+            const K_POPULATE_CHUNK: u64 = 64u64 << 20;
             const MADV_POPULATE_WRITE: libc::c_int = 23;
             let n_pages = self.alloc_bytes.div_ceil(K_TOUCH_STRIDE);
-            let cores = thread::available_parallelism().map_or(1, |n| n.get());
-            let eff_cores = if fast_startup_enabled() {
-                let n0 = numa0_cpu_count();
-                if n0 > 0 { cores.max(n0.saturating_mul(2)) } else { cores }
-            } else {
-                cores
-            };
-            let nt = pretouch_thread_count(eff_cores, n_pages);
-            let base_addr = self.base as usize;
-            let alloc_bytes = self.alloc_bytes;
+            let n_chunks = self.alloc_bytes.div_ceil(K_POPULATE_CHUNK);
+            if n_chunks > 0 {
+                let cores = thread::available_parallelism().map_or(1, |n| n.get());
+                let eff_cores = if fast_startup_enabled() {
+                    let phys = numa0_phys_core_count();
+                    if phys > 0 { cores.max(phys.saturating_mul(2)) } else { cores }
+                } else {
+                    cores
+                };
+                let nt = pretouch_thread_count(eff_cores, n_pages)
+                    .min(n_chunks as usize)
+                    .max(1);
+                let base_addr = self.base as usize;
+                let alloc_bytes = self.alloc_bytes;
+                let start_barrier = Barrier::new(nt);
+                let next_chunk = AtomicU64::new(0);
 
-            thread::scope(|scope| {
-                for tid in 0..nt {
-                    scope.spawn(move || {
-                        let _ = match pretouch_numa_node {
-                            0 => pin_thread_numa0(),
-                            1 => pin_thread_numa1(),
-                            _ => false,
-                        };
-                        let p0 = (n_pages * (tid as u64)) / (nt as u64);
-                        let p1 = (n_pages * ((tid + 1) as u64)) / (nt as u64);
-                        let lo = p0 * K_TOUCH_STRIDE;
-                        let hi = (p1 * K_TOUCH_STRIDE).min(alloc_bytes);
-                        if lo >= hi {
-                            return;
-                        }
-                        let ptr = (base_addr + lo as usize) as *mut u8;
-                        let len = (hi - lo) as usize;
-                        let rc = unsafe {
-                            libc::madvise(ptr as *mut c_void, len, MADV_POPULATE_WRITE)
-                        };
-                        if rc != 0 {
-                            let mut off = 0usize;
-                            while off < len {
-                                unsafe {
-                                    ptr::write_volatile(ptr.add(off), 0u8);
+                thread::scope(|scope| {
+                    let barrier_ref = &start_barrier;
+                    let next_ref = &next_chunk;
+                    for _ in 0..nt {
+                        scope.spawn(move || {
+                            let _ = match pretouch_numa_node {
+                                0 => pin_thread_numa0(),
+                                1 => pin_thread_numa1(),
+                                _ => false,
+                            };
+                            barrier_ref.wait();
+                            loop {
+                                let cidx = next_ref.fetch_add(1, Ordering::Relaxed);
+                                if cidx >= n_chunks {
+                                    break;
                                 }
-                                off += K_TOUCH_STRIDE as usize;
+                                let lo = cidx * K_POPULATE_CHUNK;
+                                let hi = (lo + K_POPULATE_CHUNK).min(alloc_bytes);
+                                if lo >= hi {
+                                    continue;
+                                }
+                                let ptr = (base_addr + lo as usize) as *mut u8;
+                                let len = (hi - lo) as usize;
+                                let rc = unsafe {
+                                    libc::madvise(ptr as *mut c_void, len, MADV_POPULATE_WRITE)
+                                };
+                                if rc != 0 {
+                                    let mut off = 0usize;
+                                    while off < len {
+                                        unsafe {
+                                            ptr::write_volatile(ptr.add(off), 0u8);
+                                        }
+                                        off += K_TOUCH_STRIDE as usize;
+                                    }
+                                }
                             }
-                        }
-                    });
-                }
-            });
-            aff_ui::log::err(&format!(
-                "host pool: hugepage-first populate of {:.1} GiB on {nt} NUMA{pretouch_numa_node} threads in {:.2} s\n",
-                (self.alloc_bytes as f64) / 1_073_741_824.0,
-                tp0.elapsed().as_secs_f64()
-            ));
+                        });
+                    }
+                });
+                aff_ui::log::err(&format!(
+                    "host pool: hugepage-first chunked populate of {:.1} GiB on {nt} NUMA{pretouch_numa_node} threads in {:.2} s\n",
+                    (self.alloc_bytes as f64) / 1_073_741_824.0,
+                    tp0.elapsed().as_secs_f64()
+                ));
+            }
         }
 
         // Parallel pread + optional transform/shard across workers.
@@ -945,20 +1016,77 @@ mod tests {
     use aff_core::{compute_expert_layout, AffMatrixDesc, AffQuant, ExpertGeometry};
     use aff_format::{AffWriter, ExpertData, LayerDecl, MatrixData};
 
+    static PRETOUCH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn numa0_phys_core_count_bounded_by_logical_cpus() {
+        let logical = numa0_cpu_count();
+        let phys = numa0_phys_core_count();
+        if logical > 0 {
+            assert!(phys > 0);
+            assert!(phys <= logical);
+        } else {
+            assert_eq!(phys, 0);
+        }
+    }
+
     #[test]
     fn pretouch_threads_scale_up_to_cap() {
+        let _guard = PRETOUCH_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("AFF_POOL_PRETOUCH_THREADS");
+        std::env::remove_var("AFF_POOL_PRETOUCH_THREADS");
+
         let cap = if fast_startup_enabled() {
-            let n0 = numa0_cpu_count();
-            if n0 > 0 { n0.min(44) } else { 44 }
+            let phys = numa0_phys_core_count();
+            if phys > 0 { phys.clamp(4, 16) } else { 16 }
         } else {
             16
         };
+        assert!(cap <= 16);
         assert_eq!(pretouch_thread_count(1, 100), 1);
         assert_eq!(pretouch_thread_count(8, 100), 4.min(cap).max(1));
         assert_eq!(pretouch_thread_count(32, 100), 16.min(cap).max(1));
         assert_eq!(pretouch_thread_count(128, 100), cap);
         assert_eq!(pretouch_thread_count(64, 5), 5.min(cap).max(1));
         assert_eq!(pretouch_thread_count(64, 0), 1);
+
+        match prev {
+            Some(v) => std::env::set_var("AFF_POOL_PRETOUCH_THREADS", v),
+            None => std::env::remove_var("AFF_POOL_PRETOUCH_THREADS"),
+        }
+    }
+
+    #[test]
+    fn pretouch_threads_respect_env_override() {
+        let _guard = PRETOUCH_ENV_LOCK.lock().unwrap();
+        let prev = std::env::var_os("AFF_POOL_PRETOUCH_THREADS");
+
+        std::env::set_var("AFF_POOL_PRETOUCH_THREADS", "8");
+        assert_eq!(pretouch_thread_count(128, 100), 8);
+        assert_eq!(pretouch_thread_count(128, 3), 3);
+        assert_eq!(pretouch_thread_count(128, 0), 1);
+
+        std::env::set_var("AFF_POOL_PRETOUCH_THREADS", "32");
+        assert_eq!(pretouch_thread_count(128, 100), 32);
+
+        std::env::set_var("AFF_POOL_PRETOUCH_THREADS", "128");
+        assert_eq!(pretouch_thread_count(128, 100), 64);
+
+        let default_cap = if fast_startup_enabled() {
+            let phys = numa0_phys_core_count();
+            if phys > 0 { phys.clamp(4, 16) } else { 16 }
+        } else {
+            16
+        };
+        std::env::set_var("AFF_POOL_PRETOUCH_THREADS", "0");
+        assert_eq!(pretouch_thread_count(128, 100), default_cap);
+        std::env::set_var("AFF_POOL_PRETOUCH_THREADS", "not-a-number");
+        assert_eq!(pretouch_thread_count(128, 100), default_cap);
+
+        match prev {
+            Some(v) => std::env::set_var("AFF_POOL_PRETOUCH_THREADS", v),
+            None => std::env::remove_var("AFF_POOL_PRETOUCH_THREADS"),
+        }
     }
 
     #[test]

@@ -654,6 +654,9 @@ pub struct CompletionRequest {
     pub has_repeat_penalty: bool,
     pub repeat_last_n: u32,
     pub dry_delta: f32,
+    pub has_dry_delta: bool,
+    pub dry_multiplier: f32,
+    pub has_dry_multiplier: bool,
     pub raw_prompt: bool,
     pub ignore_eos: bool,
     pub stream: bool,
@@ -665,6 +668,8 @@ pub struct CompletionRequest {
     pub response_format: String,
     pub reasoning_effort: String,
     pub thinking_mode: String,
+    pub thinking_token_budget: u32,
+    pub has_thinking_token_budget: bool,
     pub suppress_final_think: bool,
     pub has_temperature: bool,
     pub has_top_p: bool,
@@ -689,6 +694,9 @@ impl Default for CompletionRequest {
             has_repeat_penalty: false,
             repeat_last_n: 0,
             dry_delta: 0.0,
+            has_dry_delta: false,
+            dry_multiplier: 0.0,
+            has_dry_multiplier: false,
             raw_prompt: false,
             ignore_eos: false,
             stream: false,
@@ -700,6 +708,8 @@ impl Default for CompletionRequest {
             response_format: String::new(),
             reasoning_effort: String::new(),
             thinking_mode: String::new(),
+            thinking_token_budget: 0,
+            has_thinking_token_budget: false,
             suppress_final_think: false,
             has_temperature: false,
             has_top_p: false,
@@ -769,6 +779,15 @@ pub fn parse_completion_request(body: &[u8], chat: bool) -> Option<CompletionReq
     }
     if let Some(p) = field_slice("dry_delta") {
         out.dry_delta = parse_f32_prefix(p);
+        out.has_dry_delta = true;
+    }
+    if let Some(p) = field_slice("dry_multiplier") {
+        out.dry_multiplier = parse_f32_prefix(p);
+        out.has_dry_multiplier = true;
+    }
+    if let Some(p) = field_slice("thinking_token_budget") {
+        out.thinking_token_budget = parse_u32_prefix(p);
+        out.has_thinking_token_budget = true;
     }
     if let Some(p) = field_slice("seed") {
         out.seed = parse_u64_prefix(p);
@@ -802,6 +821,15 @@ pub fn parse_completion_request(body: &[u8], chat: bool) -> Option<CompletionReq
     }
 
     let ctk = field_obj_str("chat_template_kwargs");
+    if !out.has_thinking_token_budget && !ctk.is_empty() {
+        if let Some(p) = find_top_key(ctk, "thinking_token_budget") {
+            let q = skip_ws(ctk, p);
+            if q < ctk.len() && ctk[q].is_ascii_digit() {
+                out.thinking_token_budget = parse_u32_prefix(&ctk[q..]);
+                out.has_thinking_token_budget = true;
+            }
+        }
+    }
     if out.reasoning_effort.is_empty() && !ctk.is_empty() {
         if let Some(p) = find_top_key(ctk, "reasoning_effort") {
             let mut pos = skip_ws(ctk, p);
@@ -1043,4 +1071,62 @@ pub fn parse_completion_request(body: &[u8], chat: bool) -> Option<CompletionReq
         out.prompt = read_json_string(body, &mut q);
     }
     (!out.prompt.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_thinking_token_budget_and_dry_fields() {
+        let body_top = br#"{
+            "model": "m",
+            "thinking_token_budget": 1024,
+            "dry_multiplier": 0.5,
+            "dry_delta": 30.0,
+            "messages": [{"role": "user", "content": "hi"}]
+        }"#;
+        let req = parse_completion_request(body_top, true).unwrap();
+        assert!(req.has_thinking_token_budget);
+        assert_eq!(req.thinking_token_budget, 1024);
+        assert!(req.has_dry_multiplier);
+        assert!((req.dry_multiplier - 0.5).abs() < 1e-6);
+        assert!(req.has_dry_delta);
+        assert!((req.dry_delta - 30.0).abs() < 1e-6);
+
+        let body_ctk = br#"{
+            "model": "m",
+            "dry_multiplier": 0.0,
+            "chat_template_kwargs": {"thinking_token_budget": 512},
+            "messages": [{"role": "user", "content": "hi"}]
+        }"#;
+        let req_ctk = parse_completion_request(body_ctk, true).unwrap();
+        assert!(req_ctk.has_thinking_token_budget);
+        assert_eq!(req_ctk.thinking_token_budget, 512);
+        assert!(req_ctk.has_dry_multiplier);
+        assert_eq!(req_ctk.dry_multiplier, 0.0);
+        assert!(!req_ctk.has_dry_delta);
+
+        // Top-level thinking_token_budget takes precedence over chat_template_kwargs.
+        let body_both = br#"{
+            "model": "m",
+            "thinking_token_budget": 256,
+            "chat_template_kwargs": {"thinking_token_budget": 999},
+            "messages": [{"role": "user", "content": "hi"}]
+        }"#;
+        let req_both = parse_completion_request(body_both, true).unwrap();
+        assert!(req_both.has_thinking_token_budget);
+        assert_eq!(req_both.thinking_token_budget, 256);
+
+        let body_none = br#"{
+            "model": "m",
+            "messages": [{"role": "user", "content": "hi"}]
+        }"#;
+        let req_none = parse_completion_request(body_none, true).unwrap();
+        assert!(!req_none.has_thinking_token_budget);
+        assert_eq!(req_none.thinking_token_budget, 0);
+        assert!(!req_none.has_dry_multiplier);
+        assert_eq!(req_none.dry_multiplier, 0.0);
+        assert!(!req_none.has_dry_delta);
+    }
 }

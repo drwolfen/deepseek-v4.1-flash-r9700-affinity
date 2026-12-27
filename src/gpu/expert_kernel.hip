@@ -3309,7 +3309,7 @@ __global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_mxfp4_ps_kerne
     uint8_t* __restrict__ out_q8, float* __restrict__ out_scales,
     uint32_t rows, uint32_t cols, float wscale, float limit,
     uint32_t allow_cache_pooled, float* __restrict__ splitk_partial = nullptr,
-    uint32_t splitk_stride_t = 0u) {
+    uint32_t splitk_stride_t = 0u, uint32_t lowm_max_nt = 2u) {
   static_assert(NT == 1u || NT == 2u || NT == 4u, "Fused GU MXFP4 PS supports NT in {1,2,4}");
   static_assert(!LOWM_BCAST || NT == 1u, "Fused GU LOWM_BCAST requires NT == 1");
   static_assert(!SPLITK || NT == 1u, "Fused GU SPLITK requires NT == 1");
@@ -3344,7 +3344,7 @@ __global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_mxfp4_ps_kerne
   const uint32_t tok0 = wmma::frag_c(lane);
 
   constexpr bool kCanLowM = LOWM_BCAST && (NT == 1u);
-  const bool use_lowm = kCanLowM && (nt_sub <= 2u);
+  const bool use_lowm = kCanLowM && (nt_sub <= lowm_max_nt);
 
   if (!use_lowm) {
     for (uint32_t sn = tid; sn < NT * 16u; sn += kGUThreads) {
@@ -3542,7 +3542,7 @@ __global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_mxfp4_ps_kerne
   if (c_beg < c_end) {
     if constexpr (kCanLowM) {
       if (use_lowm) {
-        // GL2-coherent per-lane global loads on active token lanes (tok0 < nt_sub <= 2).
+        // GL2-coherent per-lane global loads on active token lanes (tok0 < nt_sub <= lowm_max_nt).
         const uint32_t lowm_tid =
             live_lowm ? (tok_sub ? as_global(tok_sub)[tok0] : (tok_start + tok0)) : 0u;
         const AFF_GLOBAL uint8_t* const x8_lowm = as_global(x8) + (size_t)lowm_tid * cols;
@@ -3631,7 +3631,7 @@ __global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_q2_kernel(
     uint8_t* __restrict__ out_q8, float* __restrict__ out_scales,
     uint32_t rows, uint32_t cols, float wscale, float limit,
     uint32_t allow_cache_pooled, float* __restrict__ splitk_partial = nullptr,
-    uint32_t splitk_stride_t = 0u) {
+    uint32_t splitk_stride_t = 0u, uint32_t lowm_max_nt = 2u) {
   static_assert(NT == 1u || NT == 2u || NT == 4u, "Fused GU Q2 supports NT in {1,2,4}");
   static_assert(!LOWM_BCAST || NT == 1u, "Fused GU Q2 LOWM_BCAST requires NT == 1");
   static_assert(!SPLITK || NT == 1u, "Fused GU Q2 SPLITK requires NT == 1");
@@ -3674,7 +3674,7 @@ __global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_q2_kernel(
   }
 
   constexpr bool kCanLowM = LOWM_BCAST && (NT == 1u);
-  const bool use_lowm = kCanLowM && (nt_sub <= 2u);
+  const bool use_lowm = kCanLowM && (nt_sub <= lowm_max_nt);
 
   if (!use_lowm) {
     for (uint32_t sn = tid; sn < NT * 16u; sn += kGUThreads) {
@@ -3895,7 +3895,7 @@ __global__ __launch_bounds__(kGUThreads) void expert_gu_swiglu_q8_q2_kernel(
 
     if constexpr (kCanLowM) {
       if (use_lowm) {
-        // GL2-coherent per-lane global loads on active token lanes (tok0 < nt_sub <= 2).
+        // GL2-coherent per-lane global loads on active token lanes (tok0 < nt_sub <= lowm_max_nt).
         const bool live_lowm = (tok0 < nt_sub);
         const uint32_t k0_half = wmma::frag_k0(lane);
         const uint32_t lowm_tid =
@@ -6299,6 +6299,16 @@ bool moe_lowm_splitk_enabled() {
   return AFF_CACHED_ENV_BOOL(moe_lowm_splitk, env_default_off("AFF_MOE_LOWM_SPLITK"));
 }
 
+static inline uint32_t moe_gu_direct_b_mode() {
+  return AFF_CACHED_ENV_U32(moe_gu_direct_b_mode, []() -> uint32_t {
+    const char* s = std::getenv("AFF_MOE_GU_DIRECT_B");
+    if (!s || !*s) return 1u;
+    if (std::strcmp(s, "0") == 0) return 0u;
+    if (std::strcmp(s, "2") == 0) return 2u;
+    return 1u;
+  }());
+}
+
 void expert_swiglu_quant_hip(const uint16_t* g, const uint16_t* u, const float* w, uint8_t* out,
                              float* scales, uint32_t dim, uint32_t total, float limit,
                              void* stream, bool allow_hadamard) {
@@ -7606,6 +7616,8 @@ bool expert_gemm_gu_swiglu_q8_hip(const ExpertTile* tiles_gate, const ExpertTile
   const bool buf_v2 = expert_buf_v2_enabled() && ((uint64_t)rows * cols <= 0xffffff00ull);
   const uint32_t allow_cache_pooled = pooled_mall_multi_enabled() ? 1u : 0u;
   const bool lowm_splitk = moe_lowm_splitk_enabled();
+  const uint32_t gu_direct_b = moe_gu_direct_b_mode();
+  const uint32_t gu_lowm_max_nt = (gu_direct_b == 2u) ? 16u : 2u;
   const uint32_t gx = rows >> 7;  // exact 128-row E4M3 quantization blocks
 
   for (uint32_t t0 = 0u; t0 < n_tiles; t0 += step) {
@@ -7669,33 +7681,34 @@ bool expert_gemm_gu_swiglu_q8_hip(const ExpertTile* tiles_gate, const ExpertTile
     if constexpr ((NTV) == 1u) {                                                                   \
       if constexpr (DIV) {                                                                         \
         if (bf8_fold) {                                                                            \
-          if (lowm_splitk) {                                                                       \
+          if (gu_direct_b > 0u) {                                                                  \
             hipLaunchKernelGGL(                                                                    \
                 (expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, true, false, true>), grid,      \
                 dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, tok_base, slot_w,  \
-                out_q8, out_scales, rows, cols, wscale, limit, allow_cache_pooled);                \
+                out_q8, out_scales, rows, cols, wscale, limit, allow_cache_pooled, nullptr, 0u,    \
+                gu_lowm_max_nt);                                                                   \
           } else {                                                                                 \
             hipLaunchKernelGGL(                                                                    \
                 (expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, false, false, true>), grid,     \
                 dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, tok_base, slot_w,  \
                 out_q8, out_scales, rows, cols, wscale, limit, allow_cache_pooled);                \
           }                                                                                        \
-        } else if (lowm_splitk) {                                                                  \
+        } else if (gu_direct_b > 0u) {                                                             \
           hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, true, false>),     \
                              grid, dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, \
                              tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,      \
-                             allow_cache_pooled);                                                  \
+                             allow_cache_pooled, nullptr, 0u, gu_lowm_max_nt);                     \
         } else {                                                                                   \
           hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, false, false>),    \
                              grid, dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, \
                              tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,      \
                              allow_cache_pooled);                                                  \
         }                                                                                          \
-      } else if (lowm_splitk) {                                                                    \
+      } else if (gu_direct_b > 0u) {                                                               \
         hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, true, false>), grid, \
                            dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs,         \
                            tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,        \
-                           allow_cache_pooled);                                                    \
+                           allow_cache_pooled, nullptr, 0u, gu_lowm_max_nt);                       \
       } else {                                                                                     \
         hipLaunchKernelGGL((expert_gu_swiglu_q8_mxfp4_ps_kernel<1u, V2V, DIV, false, false>),      \
                            grid, dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs,   \
@@ -7775,11 +7788,11 @@ bool expert_gemm_gu_swiglu_q8_hip(const ExpertTile* tiles_gate, const ExpertTile
 #define AFF_GUQ2_2(NTV, V2V, DDV)                                                                  \
   do {                                                                                             \
     if constexpr ((NTV) == 1u) {                                                                   \
-      if (lowm_splitk) {                                                                           \
+      if (gu_direct_b > 0u) {                                                                      \
         hipLaunchKernelGGL((expert_gu_swiglu_q8_q2_kernel<1u, V2V, DDV, true, false>), grid,       \
                            dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, cb,     \
                            tok_base, slot_w, out_q8, out_scales, rows, cols, wscale, limit,        \
-                           allow_cache_pooled);                                                    \
+                           allow_cache_pooled, nullptr, 0u, gu_lowm_max_nt);                       \
       } else {                                                                                     \
         hipLaunchKernelGGL((expert_gu_swiglu_q8_q2_kernel<1u, V2V, DDV, false, false>), grid,      \
                            dim3(kGUThreads), 0, (hipStream_t)stream, cur_g, cur_u, x8, xs, cb,     \

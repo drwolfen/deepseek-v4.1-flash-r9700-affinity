@@ -5,12 +5,15 @@ After=network.target
 [Service]
 Type=simple
 TimeoutStartSec=300
+TimeoutStopSec=120
 ExecStartPre=-/usr/bin/docker stop deepseek-affinity
 ExecStartPre=-/usr/bin/docker rm deepseek-affinity
 ExecStart=/usr/bin/docker run --name deepseek-affinity \
     --security-opt label=disable \
+    --security-opt seccomp=unconfined \
+    --ulimit memlock=-1 \
     --cap-add SYS_NICE \
-    --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host \
+    --device=/dev/kfd --device=/dev/dri --group-add 44 --group-add 992 --ipc=host \
     --cpuset-cpus=0-95 \
     -e AFF_ENGRAM_WARM=1 \
     -e AFF_SPEC_BACKOFF=2 \
@@ -58,7 +61,7 @@ ExecStart=/usr/bin/docker run --name deepseek-affinity \
     --default-effort 75 \
     --dry-delta 40 \
     --max-tokens-floor 0
-ExecStop=/usr/bin/docker stop deepseek-affinity
+ExecStop=/usr/bin/docker stop -t 90 deepseek-affinity
 Restart=always
 RestartSec=5
 

@@ -59,6 +59,7 @@ RUN cd /opt/affinity-src \
       build/test_v640_kernels \
       build/test_v650_kernels \
       build/test_mxfp4_kernels \
+      build/test_v618_kernels \
       build/test_vit_gpu \
       build/test_cpu_dispatch \
  && rm -rf /root/.cargo/registry/cache /root/.cargo/registry/src /root/.rustup/tmp

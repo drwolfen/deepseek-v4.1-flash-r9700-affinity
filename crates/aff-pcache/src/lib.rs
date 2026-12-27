@@ -2654,9 +2654,31 @@ impl PrefixCache {
         }
     }
 
+    fn has_populated_entries(&self) -> bool {
+        self.blk.iter().any(|s| s.used != 0) || self.ck.iter().any(|s| s.used != 0)
+    }
+
     fn save_index_with(&self, imp: &ImplState) -> bool {
+        self.save_index_impl(imp, true)
+    }
+
+    fn save_index_impl(&self, imp: &ImplState, rotate_bak: bool) -> bool {
         let p = Path::new(&self.opt.dir).join("index.bin");
+        let bak = Path::new(&self.opt.dir).join("index.bin.bak");
         let tmp = Path::new(&self.opt.dir).join("index.bin.tmp");
+
+        if !self.has_populated_entries() {
+            if let Ok(meta) = std::fs::metadata(&p) {
+                if meta.len() > size_of::<IndexHeader>() as u64 {
+                    eprintln!(
+                        "prefix cache: skipping empty index.bin save (preserving existing {} byte index)",
+                        meta.len()
+                    );
+                    return true;
+                }
+            }
+        }
+
         let c_p = CString::new(p.as_os_str().as_bytes()).unwrap();
         let c_tmp = CString::new(tmp.as_os_str().as_bytes()).unwrap();
         let fd = unsafe {
@@ -2708,16 +2730,58 @@ impl PrefixCache {
             unsafe { libc::unlink(c_tmp.as_ptr()) };
             return false;
         }
+        if rotate_bak
+            && std::fs::metadata(&p).is_ok_and(|m| m.len() >= size_of::<IndexHeader>() as u64)
+        {
+            let c_bak = CString::new(bak.as_os_str().as_bytes()).unwrap();
+            unsafe { libc::unlink(c_bak.as_ptr()) };
+            let rc = unsafe { libc::link(c_p.as_ptr(), c_bak.as_ptr()) };
+            if rc != 0 {
+                let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                if err == libc::EXDEV || err == libc::EPERM {
+                    if let Err(e) = std::fs::copy(&p, &bak) {
+                        eprintln!("prefix cache: backup copy to index.bin.bak failed: {e}");
+                    }
+                }
+            }
+        }
         if unsafe { libc::rename(c_tmp.as_ptr(), c_p.as_ptr()) } != 0 {
             unsafe { libc::unlink(c_tmp.as_ptr()) };
             return false;
+        }
+        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            if let Ok(c_dir) = CString::new(dir.as_os_str().as_bytes()) {
+                let dfd =
+                    unsafe { libc::open(c_dir.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
+                if dfd >= 0 {
+                    unsafe {
+                        let _ = libc::fsync(dfd);
+                        let _ = libc::close(dfd);
+                    }
+                }
+            }
         }
         true
     }
 
     fn load_index(&mut self) -> bool {
         let p = Path::new(&self.opt.dir).join("index.bin");
-        let c_p = CString::new(p.as_os_str().as_bytes()).unwrap();
+        if self.load_index_from(&p) {
+            return true;
+        }
+        let bak = Path::new(&self.opt.dir).join("index.bin.bak");
+        if self.load_index_from(&bak) {
+            eprintln!("prefix cache: primary index.bin missing/corrupt; recovered from index.bin.bak\n");
+            if let Some(imp) = self.imp.as_ref() {
+                let _ = self.save_index_impl(imp, false);
+            }
+            return true;
+        }
+        false
+    }
+
+    fn load_index_from(&mut self, path: &Path) -> bool {
+        let c_p = CString::new(path.as_os_str().as_bytes()).unwrap();
         let fd = unsafe { libc::open(c_p.as_ptr(), libc::O_RDONLY) };
         if fd < 0 {
             return false;
@@ -2753,41 +2817,49 @@ impl PrefixCache {
             read_hd += r as usize;
         }
 
+        let n_blk = self.blk.len() as u32;
+        let n_ck = self.ck.len() as u32;
+        let valid_ptr = |idx: u32, len: u32| idx == K_NO_SLOT || idx < len;
         if hd.magic != K_INDEX_MAGIC
             || hd.fp != self.fp
             || hd.block_tokens != self.opt.block_tokens
-            || hd.n_blk != self.blk.len() as u32
-            || hd.n_ck != self.ck.len() as u32
+            || hd.n_blk != n_blk
+            || hd.n_ck != n_ck
             || hd.blk_slot != self.blk_slot
             || hd.ck_slot != self.ck_slot
+            || !valid_ptr(hd.blk_head, n_blk)
+            || !valid_ptr(hd.blk_tail, n_blk)
+            || !valid_ptr(hd.ck_head, n_ck)
+            || !valid_ptr(hd.ck_tail, n_ck)
         {
             unsafe { libc::close(fd) };
             return false;
         }
 
+        let mut tmp_blk = vec![Slot::default(); self.blk.len()];
+        let mut tmp_ck = vec![Slot::default(); self.ck.len()];
         let blk_bytes = unsafe {
             std::slice::from_raw_parts_mut(
-                self.blk.as_mut_ptr() as *mut u8,
-                std::mem::size_of_val(self.blk.as_slice()),
+                tmp_blk.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(tmp_blk.as_slice()),
             )
         };
         let ck_bytes = unsafe {
             std::slice::from_raw_parts_mut(
-                self.ck.as_mut_ptr() as *mut u8,
-                std::mem::size_of_val(self.ck.as_slice()),
+                tmp_ck.as_mut_ptr() as *mut u8,
+                std::mem::size_of_val(tmp_ck.as_slice()),
             )
         };
         let ok = readv_exact(fd, [blk_bytes, ck_bytes]);
         unsafe { libc::close(fd) };
-
-        let imp = self.imp.as_mut().unwrap();
         if !ok {
-            self.blk.fill(Slot::default());
-            self.ck.fill(Slot::default());
-            Self::thread_free_lists_into(&mut self.blk, &mut self.ck, imp);
             return false;
         }
 
+        self.blk = tmp_blk;
+        self.ck = tmp_ck;
+
+        let imp = self.imp.as_mut().unwrap();
         imp.blk_head = hd.blk_head;
         imp.blk_tail = hd.blk_tail;
         imp.ck_head = hd.ck_head;
@@ -3825,6 +3897,128 @@ mod tests {
                 "roll snapshot buffer should be unpinned on close"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn index_bak_rotation_recovery_and_empty_save_guard() {
+        let dir = std::env::temp_dir().join(format!("aff_pcache_bak_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let regions = vec![
+            KvRegion {
+                part: 0,
+                layer: 0,
+                row_bytes: 4096,
+                rows: 1,
+                ratio: 0,
+            },
+            KvRegion {
+                part: 1,
+                layer: 0,
+                row_bytes: 1024,
+                rows: 512,
+                ratio: 1,
+            },
+        ];
+        let mut sim = Box::new(SimCtx {
+            ring: vec![0x5Au8; 4096],
+            app: (0..512 * 1024).map(|i| ((i * 19 + 5) & 0xFF) as u8).collect(),
+            ring_row_bytes: 4096,
+            app_row_bytes: 1024,
+        });
+        let io = KvIo {
+            save: Some(sim_save),
+            load: Some(sim_load),
+            ctx: &mut *sim as *mut SimCtx as *mut c_void,
+            ..KvIo::default()
+        };
+        let opt = PrefixCacheOptions {
+            dir: dir.to_string_lossy().into_owned(),
+            budget_bytes: 64 << 20,
+            block_tokens: 64,
+            persistent: true,
+            queue_depth: 4,
+            ckpt_percent: 25,
+            ranks: 1,
+            delta: true,
+        };
+        let fp = 0xba1c_0001_2233_4455u64;
+        let ids: Vec<u32> = (0..256).map(|i| 4000 + i).collect();
+
+        // (a) First save creates index.bin (no .bak yet).
+        let mut c1 = PrefixCache::new();
+        c1.open(opt.clone(), &regions, io, fp).unwrap();
+        c1.publish(&ids[..74]).unwrap();
+        c1.drain();
+        c1.close();
+        let idx1 = std::fs::read(dir.join("index.bin")).unwrap();
+        assert!(!dir.join("index.bin.bak").exists());
+        assert!(!dir.join("index.bin.tmp").exists());
+
+        // Second save rotates previous valid index.bin into index.bin.bak.
+        let mut c2 = PrefixCache::new();
+        c2.open(opt.clone(), &regions, io, fp).unwrap();
+        assert_eq!(c2.lookup(&ids[..74], None), 74);
+        c2.publish(&ids[..140]).unwrap();
+        c2.drain();
+        c2.close();
+        let idx2 = std::fs::read(dir.join("index.bin")).unwrap();
+        let bak2 = std::fs::read(dir.join("index.bin.bak")).unwrap();
+        assert_eq!(bak2, idx1, "second save must rotate first index.bin to index.bin.bak");
+        assert_ne!(idx2, idx1);
+        assert!(!dir.join("index.bin.tmp").exists());
+
+        // (b) Truncating/corrupting index.bin recovers transparently from index.bin.bak
+        //     and re-saves primary index.bin atomically without clobbering index.bin.bak.
+        std::fs::write(dir.join("index.bin"), &idx2[..size_of::<IndexHeader>() + 16]).unwrap();
+        let mut c3 = PrefixCache::new();
+        c3.open(opt.clone(), &regions, io, fp).unwrap();
+        assert_eq!(c3.lookup(&ids[..74], None), 74);
+        assert_eq!(
+            std::fs::read(dir.join("index.bin")).unwrap(),
+            idx1,
+            "recovery must re-save primary index.bin from index.bin.bak"
+        );
+        assert_eq!(
+            std::fs::read(dir.join("index.bin.bak")).unwrap(),
+            idx1,
+            "recovery must not overwrite good index.bin.bak with truncated primary"
+        );
+        sim.ring.fill(0);
+        sim.app.fill(0);
+        c3.restore(&ids[..74], 74).unwrap();
+        assert!(sim.ring.iter().all(|&b| b == 0x5A));
+        for i in 0..74 * 1024 {
+            assert_eq!(sim.app[i], ((i * 19 + 5) & 0xFF) as u8);
+        }
+        c3.close();
+
+        // Also verify full-length corrupt magic header falls back to .bak without clobbering .bak.
+        let mut bad_magic = idx2.clone();
+        bad_magic[0..4].copy_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        std::fs::write(dir.join("index.bin"), &bad_magic).unwrap();
+        let mut c3b = PrefixCache::new();
+        c3b.open(opt.clone(), &regions, io, fp).unwrap();
+        assert_eq!(c3b.lookup(&ids[..74], None), 74);
+        assert_eq!(std::fs::read(dir.join("index.bin")).unwrap(), idx1);
+        assert_eq!(std::fs::read(dir.join("index.bin.bak")).unwrap(), idx1);
+        c3b.close();
+
+        // (c) Opening a fresh empty PrefixCache (e.g., mismatched fp) or saving with 0 populated
+        //     entries does NOT clobber an existing populated index.bin.
+        let mut c4 = PrefixCache::new();
+        c4.open(opt.clone(), &regions, io, fp ^ 1).unwrap();
+        assert!(!c4.has_populated_entries());
+        c4.close();
+        assert_eq!(
+            std::fs::read(dir.join("index.bin")).unwrap(),
+            idx1,
+            "empty save must preserve existing populated index.bin"
+        );
+        assert_eq!(std::fs::read(dir.join("index.bin.bak")).unwrap(), idx1);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

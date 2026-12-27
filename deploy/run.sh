@@ -127,8 +127,10 @@ mkdir -p "$PCACHE_DIR"
 DOCKER_ARGS=(
   --rm --name "$NAME"
   --security-opt label=disable
+  --security-opt seccomp=unconfined
+  --ulimit memlock=-1
   --cap-add SYS_NICE
-  --device=/dev/kfd --device=/dev/dri --group-add video --ipc=host
+  --device=/dev/kfd --device=/dev/dri --group-add 44 --group-add 992 --ipc=host
 )
 if [ -n "$CPUSET_CPUS" ]; then
   DOCKER_ARGS+=(--cpuset-cpus "$CPUSET_CPUS")

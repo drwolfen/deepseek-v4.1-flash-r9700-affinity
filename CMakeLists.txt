@@ -388,6 +388,7 @@ if(AFF_HIP)
     aff_hip_test(test_v650_kernels v650_kernels)
     aff_hip_test(test_mxfp4_kernels mxfp4_kernels)
     aff_hip_test(test_mxfp4_bf8_fold mxfp4_bf8_fold)
+    aff_hip_test(test_v618_kernels v618_kernels)
     aff_hip_test(test_vit_gpu vit_gpu)
   endif()
 

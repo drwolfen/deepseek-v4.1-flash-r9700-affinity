@@ -11100,7 +11100,8 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
       }
       float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
       { AFF_TRACE(33);
-        if (!(router_preload_mt_enabled() && b_live_ >= 2u && b_live_ <= 16u &&
+        if (!(router_preload_mt_enabled() &&
+              b_live_ >= (router_preload_v2_enabled() ? 1u : 2u) && b_live_ <= 16u &&
               ((n_embd & 255u) == 0u) &&
               router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
                                              (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {
@@ -11178,7 +11179,8 @@ bool DenseGpu::batch_router_topk(int32_t h, uint32_t n_expert, uint64_t n_embd, 
   const bool pack_alias = route_wt_alias_enabled() && b_live_ > 0 && (nk <= UINT32_MAX);
   float* const wt_dst = pack_alias ? reinterpret_cast<float*>(D.b_rsel + nk) : D.b_rwt;
   { AFF_TRACE(33);
-    if (!(router_preload_mt_enabled() && b_live_ >= 2u && b_live_ <= 16u &&
+    if (!(router_preload_mt_enabled() &&
+          b_live_ >= (router_preload_v2_enabled() ? 1u : 2u) && b_live_ <= 16u &&
           ((n_embd & 255u) == 0u) &&
           router_bf16_preload_logits_hip(D.router[h], D.b_norm, D.b_y, n_expert,
                                          (uint32_t)n_embd, b_nb_, b_live_, D.stream))) {

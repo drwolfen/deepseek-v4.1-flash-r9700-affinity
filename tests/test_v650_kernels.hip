@@ -3618,11 +3618,14 @@ int check_v610c_c1_core_parity() {
                                                      {"AFF_GFX12_CACHE_HINTS", "0"},
                                                      {"AFF_SMALL_M_DOT2", "0"}});
   assert(!pp_def.empty() && pp_def.size() == pp_on.size() && pp_on.size() == pp_off.size());
-  assert(std::memcmp(pp_def.data(), pp_on.data(), pp_on.size()) == 0);
-  // First segment is FP8 pingpong NT1 (512 * (1+5+16) floats): must be bit-identical.
+  // First segment is FP8 pingpong NT1 (512 * (1+5+16) floats): must be bit-identical across def/on/off.
   const size_t fp8_bytes = (size_t)512u * (1u + 5u + 16u) * sizeof(float);
+  assert(std::memcmp(pp_def.data(), pp_on.data(), fp8_bytes) == 0);
   assert(std::memcmp(pp_on.data(), pp_off.data(), fp8_bytes) == 0);
-  // Second segment is BF16 small-M DOT2 vs scalar FMA: check <= 1e-4 max abs diff.
+  // Second segment is BF16 small-M: AFF_SMALL_M_DOT2 defaults to 0 (v6.18.0), so pp_def matches pp_off;
+  // compare DOT2 (=1) vs scalar FMA (=0) within 1e-4 max abs diff.
+  assert(std::memcmp(pp_def.data() + fp8_bytes, pp_off.data() + fp8_bytes,
+                     pp_off.size() - fp8_bytes) == 0);
   const float* a = reinterpret_cast<const float*>(pp_on.data() + fp8_bytes);
   const float* b = reinterpret_cast<const float*>(pp_off.data() + fp8_bytes);
   const size_t n_bf = (pp_on.size() - fp8_bytes) / sizeof(float);

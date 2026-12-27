@@ -904,46 +904,47 @@ fn pretouch_packed_thp_slab(slab: &PackedThpSlab, numa_node: Option<i32>, stop: 
     if n_chunks == 0 {
         return;
     }
-    let n_workers = engram_warm_thread_count().min(n_chunks).max(1);
+    let n_workers = engram_warm_thread_count().min(16).min(n_chunks).max(1);
+    let start_barrier = std::sync::Barrier::new(n_workers);
     let next_chunk = std::sync::atomic::AtomicUsize::new(0);
     let base_addr = slab.ptr as usize;
     let total_len = slab.len;
 
     std::thread::scope(|scope| {
+        let barrier_ref = &start_barrier;
+        let next_ref = &next_chunk;
         for _ in 0..n_workers {
-            let next_ref = &next_chunk;
-            let _ = std::thread::Builder::new()
-                .name("aff-engram-thp-touch".into())
-                .spawn_scoped(scope, move || {
-                    if numa_node == Some(1) {
-                        let _ = aff_core::pin_thread_numa1();
-                        let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
+            scope.spawn(move || {
+                if numa_node == Some(1) {
+                    let _ = aff_core::pin_thread_numa1();
+                    let _ = aff_core::numa::set_thread_mempolicy_preferred(1);
+                }
+                barrier_ref.wait();
+                loop {
+                    if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
+                        break;
                     }
-                    loop {
-                        if stop.is_some_and(|s| s.load(Ordering::Relaxed)) {
-                            break;
-                        }
-                        let cidx = next_ref.fetch_add(1, Ordering::Relaxed);
-                        if cidx >= n_chunks {
-                            break;
-                        }
-                        let off = cidx * K_TOUCH_CHUNK;
-                        let chunk_len = (total_len - off).min(K_TOUCH_CHUNK);
-                        let ptr = (base_addr + off) as *mut u8;
-                        let rc = unsafe {
-                            libc::madvise(ptr as *mut libc::c_void, chunk_len, MADV_POPULATE_WRITE)
-                        };
-                        if rc != 0 {
-                            let mut pos = 0usize;
-                            while pos < chunk_len {
-                                unsafe {
-                                    std::ptr::write_volatile(ptr.add(pos), 0u8);
-                                }
-                                pos += K_HUGE_2M;
+                    let cidx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if cidx >= n_chunks {
+                        break;
+                    }
+                    let off = cidx * K_TOUCH_CHUNK;
+                    let chunk_len = (total_len - off).min(K_TOUCH_CHUNK);
+                    let ptr = (base_addr + off) as *mut u8;
+                    let rc = unsafe {
+                        libc::madvise(ptr as *mut libc::c_void, chunk_len, MADV_POPULATE_WRITE)
+                    };
+                    if rc != 0 {
+                        let mut pos = 0usize;
+                        while pos < chunk_len {
+                            unsafe {
+                                std::ptr::write_volatile(ptr.add(pos), 0u8);
                             }
+                            pos += K_HUGE_2M;
                         }
                     }
-                });
+                }
+            });
         }
     });
 }

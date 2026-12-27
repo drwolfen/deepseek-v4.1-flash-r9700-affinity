@@ -7,7 +7,7 @@ use aff_draft::{
     SuffixLease, SuffixSessionPool, ThinkingBudget,
 };
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -798,6 +798,62 @@ pub fn spec_decode<H, FEmit, FCheckThink, FThinkCkpt>(
     hist: &mut Vec<u32>,
     max_new: u32,
     ignore_eos: bool,
+    emit: FEmit,
+    sc: Option<&SamplerConfig>,
+    force: Option<&[u32]>,
+    budget: Option<&mut ThinkingBudget>,
+    check_think_closed: Option<FCheckThink>,
+    on_think_ckpt: Option<FThinkCkpt>,
+    dry_floor: Option<&AtomicU64>,
+    pre_sfx_handle: Option<SuffixAcquireHandle>,
+) -> u32
+where
+    H: SpecDecodeHost,
+    FEmit: FnMut(u32) -> bool,
+    FCheckThink: FnMut() -> bool,
+    FThinkCkpt: FnMut(u32),
+{
+    spec_decode_with_tool_flag(
+        model,
+        host,
+        ema_buckets,
+        suffix_pool,
+        dspark_on,
+        no_routed,
+        slot,
+        st,
+        seed_blk,
+        first,
+        hist,
+        max_new,
+        ignore_eos,
+        emit,
+        sc,
+        force,
+        budget,
+        check_think_closed,
+        on_think_ckpt,
+        dry_floor,
+        pre_sfx_handle,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spec_decode_with_tool_flag<H, FEmit, FCheckThink, FThinkCkpt>(
+    model: &Model,
+    host: &H,
+    ema_buckets: &SpecEmaBuckets,
+    suffix_pool: &Arc<SuffixSessionPool>,
+    dspark_on: bool,
+    no_routed: bool,
+    slot: u32,
+    st: &mut SeqState,
+    seed_blk: &BlockOut,
+    first: u32,
+    hist: &mut Vec<u32>,
+    max_new: u32,
+    ignore_eos: bool,
     mut emit: FEmit,
     sc: Option<&SamplerConfig>,
     force: Option<&[u32]>,
@@ -806,6 +862,7 @@ pub fn spec_decode<H, FEmit, FCheckThink, FThinkCkpt>(
     mut on_think_ckpt: Option<FThinkCkpt>,
     dry_floor: Option<&AtomicU64>,
     pre_sfx_handle: Option<SuffixAcquireHandle>,
+    in_tool_call: Option<&AtomicBool>,
 ) -> u32
 where
     H: SpecDecodeHost,
@@ -865,6 +922,10 @@ where
 
     let gen_start_pos = hist.len();
     let dry_gen_only = env_bool_default_on("AFF_DRY_GEN_ONLY");
+    let dry_prompt_protect_think = env_bool_default_on("AFF_DRY_PROMPT_PROTECT_THINK");
+    let dry_skip_think = env_bool_default_off("AFF_DRY_SKIP_THINK");
+    let pen_skip_think = env_bool_default_off("AFF_PEN_SKIP_THINK");
+    let dry_skip_tool_calls = env_bool_default_on("AFF_DRY_SKIP_TOOL_CALLS");
     let draft_suffix_on = env_bool_default_on("AFF_DRAFT_SUFFIX");
     let need_suffix_idx = draft_suffix_on || sc.is_some_and(|s| s.dry_delta > 0.0 && s.dry_ngram > 0);
     let mut sfx_lease: Option<SuffixLease> = if need_suffix_idx {
@@ -1011,12 +1072,26 @@ where
         }
 
         if let Some(s) = sc {
-            if repeat_penalty_dynamic {
-                refresh_penalty_ids(&mut vb, hist);
+            let in_think = budget.as_ref().is_some_and(|b| !b.settled());
+            let in_tool = in_tool_call.is_some_and(|f| f.load(Ordering::Relaxed));
+            if pen_skip_think && in_think {
+                vb.repeat_penalty = 1.0;
+                vb.penalty_ids.clear();
+            } else {
+                vb.repeat_penalty = s.repeat_penalty;
+                if repeat_penalty_dynamic
+                    || (pen_skip_think
+                        && vb.penalty_ids.is_empty()
+                        && s.repeat_penalty != 1.0
+                        && s.repeat_last_n != 0)
+                {
+                    refresh_penalty_ids(&mut vb, hist);
+                }
             }
             // Compute DRY IDs for this block using SAM fast-path + SIMD dry_scan_window.
             vb.dry_ids.clear();
-            if s.dry_delta > 0.0 && s.dry_ngram != 0 {
+            let skip_dry = (dry_skip_think && in_think) || (dry_skip_tool_calls && in_tool);
+            if !skip_dry && s.dry_delta > 0.0 && s.dry_ngram != 0 {
                 let ng = s.dry_ngram as usize;
                 let end = hist.len();
                 if end > ng + 1 {
@@ -1039,7 +1114,6 @@ where
                             // Narrow window passed to SIMD scanner so `lo` boundary is exact.
                             let eff_win = end - ng - lo;
                             let cand_hits = dry_scan_window(sam_ref, hist, ng, eff_win, need);
-                            let in_think = budget.as_ref().is_some_and(|b| !b.settled());
                             for nx in cand_hits {
                                 if host.is_dry_exempt(nx) {
                                     continue;
@@ -1066,7 +1140,10 @@ where
                                     }
                                     found
                                 };
-                                if dry_gen_only && !in_think && in_prompt {
+                                if dry_gen_only
+                                    && (!in_think || dry_prompt_protect_think)
+                                    && in_prompt
+                                {
                                     // Re-check count >= need * 2 for prompt-copied spans.
                                     let mut cnt = 0usize;
                                     let key = &hist[end - ng..end];
