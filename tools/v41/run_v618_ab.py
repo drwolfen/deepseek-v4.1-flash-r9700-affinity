@@ -23,6 +23,7 @@ import statistics
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 BASE_ENV = [
@@ -308,7 +309,7 @@ def parse_slot_lines(lines):
     return out
 
 
-def stream_one(url, model, messages, max_tokens, extra_body=None, timeout=1800):
+def stream_one(url, model, messages, max_tokens, extra_body=None, timeout=1800, thinking_mode="chat"):
     if isinstance(messages, str):
         messages = [{"role": "user", "content": messages}]
     body = {
@@ -318,7 +319,7 @@ def stream_one(url, model, messages, max_tokens, extra_body=None, timeout=1800):
         "stream": True,
         "stream_options": {"include_usage": True},
         "temperature": 0.0,
-        "thinking_mode": "chat",
+        "thinking_mode": thinking_mode,
     }
     if extra_body:
         body.update(extra_body)
@@ -433,7 +434,7 @@ def parse_server_stats(log_txt):
     }
 
 
-def run_decisive_suite(url, cname, thinking_budget=0):
+def run_decisive_suite(url, cname, thinking_budget=0, thinking_mode="thinking"):
     extra_base = {}
     if thinking_budget > 0:
         extra_base["thinking_token_budget"] = thinking_budget
@@ -555,7 +556,7 @@ def run_decisive_suite(url, cname, thinking_budget=0):
         eb = dict(extra_base)
         if t.get("extra_body"):
             eb.update(t["extra_body"])
-        r = stream_one(url, "affinity", t["messages"], t["max_tokens"], extra_body=eb)
+        r = stream_one(url, "affinity", t["messages"], t["max_tokens"], extra_body=eb, thinking_mode=thinking_mode)
         time.sleep(0.2)
         after = get_container_logs(cname).splitlines()[before_n:]
         slots = parse_slot_lines(after)
@@ -630,14 +631,24 @@ def run_headroom_smoke(url, cname):
     r1 = stream_one(url, "affinity", msgs, 32)
     r2 = stream_one(url, "affinity", msgs, 32)
 
-    def post_vram(target_free_mib):
-        req = urllib.request.Request(
-            "http://127.0.0.1:8000/v1/vram",
-            json.dumps({"target_free_mib": target_free_mib}).encode(),
-            {"Content-Type": "application/json"},
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp:
-            return json.loads(resp.read().decode())
+    def post_vram(reserve_mib, retries=20):
+        last_err = None
+        for _ in range(retries):
+            req = urllib.request.Request(
+                "http://127.0.0.1:8000/v1/vram",
+                json.dumps({"reserve_mib": reserve_mib}).encode(),
+                {"Content-Type": "application/json"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    return json.loads(resp.read().decode())
+            except urllib.error.HTTPError as e:
+                if e.code == 409:
+                    last_err = e
+                    time.sleep(0.5)
+                    continue
+                raise
+        raise last_err
 
     v_shrink = post_vram(4096)
     r_shrunk = stream_one(url, "affinity", "What is 17 * 23? Reply with the number only.", 16)
@@ -673,6 +684,7 @@ def main():
     ap.add_argument("--headroom", type=int, default=384)
     ap.add_argument("--default-effort", type=int, default=75)
     ap.add_argument("--thinking-budget", type=int, default=0)
+    ap.add_argument("--decisive-thinking-mode", choices=["chat", "thinking"], default="thinking")
     ap.add_argument("--hyst", default="1.6")
     ap.add_argument("--min-gain", default="3.0")
     ap.add_argument("--env", action="append", default=[])
@@ -941,7 +953,10 @@ def main():
                         flush=True,
                     )
             elif step == "decisive":
-                summary["decisive"] = run_decisive_suite(url, cname, thinking_budget=args.thinking_budget)
+                summary["decisive"] = run_decisive_suite(
+                    url, cname, thinking_budget=args.thinking_budget,
+                    thinking_mode=args.decisive_thinking_mode,
+                )
                 d = summary["decisive"]
                 print(
                     f"decisive_summary: {d['passed']}/{d['total']} pass, refusals={d['refusals']}, "

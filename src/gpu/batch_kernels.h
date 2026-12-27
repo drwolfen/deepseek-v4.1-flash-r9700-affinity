@@ -582,12 +582,21 @@ void router_topk_hip(const float* logits, const float* bias, const uint8_t* resi
 
 // BF16 router GEMM preloading each weight chunk once across live tokens
 // (`AFF_ROUTER_PRELOAD_MT`, default ON; V2 LDS-staged 2-wave/CTA path gated by
-// `AFF_ROUTER_PRELOAD_V2`, default ON, supporting live in [1..16]).
+// `AFF_ROUTER_PRELOAD_V2`, default OFF, supporting live in [1..16]; single-launch
+// arrival-fused GEMM+topk gated by `AFF_ROUTER_FUSED_TOPK`, default ON).
 bool router_preload_mt_enabled();
 bool router_preload_v2_enabled();
+bool router_fused_topk_enabled();
 bool router_bf16_preload_logits_hip(const void* W, const float* X, float* Y,
                                     uint32_t n_expert, uint32_t n_embd, uint32_t nb,
                                     uint32_t live, void* stream);
+bool router_bf16_fused_topk_hip(const void* W, const float* X, float* Y,
+                                const float* bias, const uint8_t* resident,
+                                uint32_t* sel, float* wt, uint32_t* nsel,
+                                uint32_t* arrive, uint32_t n_expert, uint32_t n_embd,
+                                uint32_t nb, uint32_t live, uint32_t k,
+                                int norm_topk_prob, float routed_scaling,
+                                void* stream, float res_bias = 0.0f);
 
 // The WEIGHTING half of the router, for a selection somebody else already made.
 //

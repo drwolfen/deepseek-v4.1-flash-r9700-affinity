@@ -281,9 +281,9 @@ int test_gu_direct_b_mxfp4() {
     CHECK(rel2 < 1e-6 && std::memcmp(q0.data(), q2.data(), q_bytes) == 0 &&
               std::memcmp(s0.data(), s2.data(), s_elems * sizeof(float)) == 0,
           "MXFP4 GU direct_b=2 mismatch nt=%u rel_l2=%.3e", nt, rel2);
-    CHECK(std::memcmp(q1.data(), qdef.data(), q_bytes) == 0 &&
-              std::memcmp(s1.data(), sdef.data(), s_elems * sizeof(float)) == 0,
-          "MXFP4 GU default != mode=1 nt=%u", nt);
+    CHECK(std::memcmp(q0.data(), qdef.data(), q_bytes) == 0 &&
+              std::memcmp(s0.data(), sdef.data(), s_elems * sizeof(float)) == 0,
+          "MXFP4 GU default != mode=0 nt=%u", nt);
   }
 
   CHECK_HIP(hipFree(d_w));
@@ -451,9 +451,9 @@ int test_gu_direct_b_q2() {
     CHECK(rel2 < 1e-6 && std::memcmp(q0.data(), q2.data(), q_bytes) == 0 &&
               std::memcmp(s0.data(), s2.data(), s_elems * sizeof(float)) == 0,
           "Q2 GU direct_b=2 mismatch nt=%u rel_l2=%.3e", nt, rel2);
-    CHECK(std::memcmp(q1.data(), qdef.data(), q_bytes) == 0 &&
-              std::memcmp(s1.data(), sdef.data(), s_elems * sizeof(float)) == 0,
-          "Q2 GU default != mode=1 nt=%u", nt);
+    CHECK(std::memcmp(q0.data(), qdef.data(), q_bytes) == 0 &&
+              std::memcmp(s0.data(), sdef.data(), s_elems * sizeof(float)) == 0,
+          "Q2 GU default != mode=0 nt=%u", nt);
   }
 
   CHECK_HIP(hipFree(d_cb));
@@ -484,7 +484,7 @@ int test_router_preload_v2() {
   ScopedEnv g_v2("AFF_ROUTER_PRELOAD_V2");
 
   ::unsetenv("AFF_ROUTER_PRELOAD_V2");
-  CHECK(aff::router_preload_v2_enabled(), "AFF_ROUTER_PRELOAD_V2 must default ON");
+  CHECK(!aff::router_preload_v2_enabled(), "AFF_ROUTER_PRELOAD_V2 must default OFF");
   ::setenv("AFF_ROUTER_PRELOAD_V2", "0", 1);
   CHECK(!aff::router_preload_v2_enabled(), "AFF_ROUTER_PRELOAD_V2=0 must disable");
   ::setenv("AFF_ROUTER_PRELOAD_V2", "1", 1);
@@ -726,6 +726,184 @@ int test_small_m_bf16x_live() {
   return 0;
 }
 
+int test_router_fused_topk() {
+  ScopedEnvUnfreeze unfreeze;
+  ScopedEnv g_fused("AFF_ROUTER_FUSED_TOPK");
+  ScopedEnv g_v2("AFF_ROUTER_PRELOAD_V2");
+  ScopedEnv g_tk("AFF_ROUTER_TOPK_V2");
+
+  ::unsetenv("AFF_ROUTER_FUSED_TOPK");
+  CHECK(aff::router_fused_topk_enabled(), "AFF_ROUTER_FUSED_TOPK must default ON");
+  ::setenv("AFF_ROUTER_FUSED_TOPK", "0", 1);
+  CHECK(!aff::router_fused_topk_enabled(), "AFF_ROUTER_FUSED_TOPK=0 must disable");
+  ::setenv("AFF_ROUTER_FUSED_TOPK", "1", 1);
+  CHECK(aff::router_fused_topk_enabled(), "AFF_ROUTER_FUSED_TOPK=1 must enable");
+  ::setenv("AFF_ROUTER_TOPK_V2", "1", 1);
+
+  const uint32_t ne_list[] = {128u, 193u, 256u, 384u};
+  const uint32_t live_list[] = {1u, 2u, 6u, 16u};
+  const float res_bias_list[] = {0.0f, 0.008f};
+  constexpr uint32_t n_embd = 512u;
+  constexpr uint32_t nb = 16u;
+  constexpr uint32_t k = 6u;
+  constexpr float routed_scaling = 2.5f;
+
+  uint32_t* d_arrive = nullptr;
+  CHECK_HIP(hipMalloc(&d_arrive, sizeof(uint32_t)));
+  CHECK_HIP(hipMemset(d_arrive, 0, sizeof(uint32_t)));
+
+  for (uint32_t n_expert : ne_list) {
+    std::vector<uint16_t> h_w(static_cast<size_t>(n_expert) * n_embd);
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      for (uint32_t c = 0u; c < n_embd; ++c) {
+        const float v =
+            0.14f * std::sin(static_cast<float>((e * 29u + c * 7u) % 257u) * 0.05f) -
+            0.05f * std::cos(static_cast<float>((e * 13u + c * 3u) % 191u) * 0.03f);
+        h_w[static_cast<size_t>(e) * n_embd + c] = f32_to_bf16_cpu(v);
+      }
+    }
+    std::vector<float> h_x(static_cast<size_t>(n_embd) * nb);
+    for (uint32_t c = 0u; c < n_embd; ++c) {
+      for (uint32_t t = 0u; t < nb; ++t) {
+        h_x[static_cast<size_t>(c) * nb + t] =
+            0.21f * std::cos(static_cast<float>((c * 11u + t * 23u) % 211u) * 0.04f) +
+            0.04f * static_cast<float>((t & 1u) ? -1 : 1);
+      }
+    }
+    std::vector<float> h_bias(n_expert);
+    std::vector<uint8_t> h_res(n_expert);
+    for (uint32_t e = 0u; e < n_expert; ++e) {
+      h_bias[e] = 0.02f * std::sin(static_cast<float>(e) * 0.17f);
+      // Mix non-resident (0), resident (1), and protected resident (3 = bit0 | bit1).
+      h_res[e] = (e % 11u == 0u) ? 3u : ((e % 3u == 0u) ? 1u : 0u);
+    }
+
+    uint16_t* d_w = nullptr;
+    float* d_x = nullptr;
+    float* d_bias = nullptr;
+    uint8_t* d_res = nullptr;
+    float* d_y_ref = nullptr;
+    float* d_y_f = nullptr;
+    uint32_t* d_sel_ref = nullptr;
+    uint32_t* d_sel_f = nullptr;
+    float* d_wt_ref = nullptr;
+    float* d_wt_f = nullptr;
+    uint32_t* d_n_ref = nullptr;
+    uint32_t* d_n_f = nullptr;
+
+    const size_t y_elems = static_cast<size_t>(n_expert) * nb;
+    const size_t nk_max = static_cast<size_t>(nb) * k;
+    CHECK_HIP(hipMalloc(&d_w, h_w.size() * sizeof(uint16_t)));
+    CHECK_HIP(hipMalloc(&d_x, h_x.size() * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_bias, n_expert * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_res, n_expert));
+    CHECK_HIP(hipMalloc(&d_y_ref, y_elems * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_y_f, y_elems * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_sel_ref, nk_max * sizeof(uint32_t)));
+    CHECK_HIP(hipMalloc(&d_sel_f, nk_max * sizeof(uint32_t)));
+    CHECK_HIP(hipMalloc(&d_wt_ref, nk_max * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_wt_f, nk_max * sizeof(float)));
+    CHECK_HIP(hipMalloc(&d_n_ref, nb * sizeof(uint32_t)));
+    CHECK_HIP(hipMalloc(&d_n_f, nb * sizeof(uint32_t)));
+
+    CHECK_HIP(hipMemcpy(d_w, h_w.data(), h_w.size() * sizeof(uint16_t), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_bias, h_bias.data(), n_expert * sizeof(float), hipMemcpyHostToDevice));
+    CHECK_HIP(hipMemcpy(d_res, h_res.data(), n_expert, hipMemcpyHostToDevice));
+
+    std::vector<float> hy_ref(y_elems), hy_f(y_elems);
+    std::vector<uint32_t> hsel_ref(nk_max), hsel_f(nk_max);
+    std::vector<float> hwt_ref(nk_max), hwt_f(nk_max);
+    std::vector<uint32_t> hn_ref(nb), hn_f(nb);
+
+    for (uint32_t live : live_list) {
+      for (float res_bias : res_bias_list) {
+        const size_t nk = static_cast<size_t>(live) * k;
+
+        // Reference: 2-launch (V1 for live>=2, V2 for live==1 since V1 rejects live==1).
+        ::setenv("AFF_ROUTER_PRELOAD_V2", (live == 1u) ? "1" : "0", 1);
+        CHECK_HIP(hipMemset(d_y_ref, 0x00, y_elems * sizeof(float)));
+        CHECK_HIP(hipMemset(d_sel_ref, 0xEE, nk_max * sizeof(uint32_t)));
+        CHECK_HIP(hipMemset(d_wt_ref, 0x00, nk_max * sizeof(float)));
+        CHECK_HIP(hipMemset(d_n_ref, 0x00, nb * sizeof(uint32_t)));
+        CHECK(aff::router_bf16_preload_logits_hip(d_w, d_x, d_y_ref, n_expert, n_embd, nb, live,
+                                                  nullptr),
+              "ref preload failed e=%u live=%u", n_expert, live);
+        aff::router_topk_hip(d_y_ref, d_bias, d_res, d_sel_ref, d_wt_ref, d_n_ref, n_expert, nb,
+                             live, k, 1, routed_scaling, nullptr, res_bias);
+        CHECK_HIP(hipDeviceSynchronize());
+        CHECK_HIP(hipMemcpy(hy_ref.data(), d_y_ref, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hsel_ref.data(), d_sel_ref, nk * sizeof(uint32_t), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hwt_ref.data(), d_wt_ref, nk * sizeof(float), hipMemcpyDeviceToHost));
+        CHECK_HIP(hipMemcpy(hn_ref.data(), d_n_ref, live * sizeof(uint32_t), hipMemcpyDeviceToHost));
+
+        // Fused: 3 back-to-back launches reusing d_arrive without host reset between them.
+        ::setenv("AFF_ROUTER_FUSED_TOPK", "1", 1);
+        for (int rep = 0; rep < 3; ++rep) {
+          CHECK_HIP(hipMemset(d_y_f, 0x00, y_elems * sizeof(float)));
+          CHECK_HIP(hipMemset(d_sel_f, 0xAA, nk_max * sizeof(uint32_t)));
+          CHECK_HIP(hipMemset(d_wt_f, 0x00, nk_max * sizeof(float)));
+          CHECK_HIP(hipMemset(d_n_f, 0x00, nb * sizeof(uint32_t)));
+          CHECK(aff::router_bf16_fused_topk_hip(d_w, d_x, d_y_f, d_bias, d_res, d_sel_f, d_wt_f,
+                                                d_n_f, d_arrive, n_expert, n_embd, nb, live, k, 1,
+                                                routed_scaling, nullptr, res_bias),
+                "fused router returned false e=%u live=%u rb=%.3f rep=%d", n_expert, live,
+                res_bias, rep);
+          CHECK_HIP(hipDeviceSynchronize());
+
+          uint32_t h_arr = 999u;
+          CHECK_HIP(hipMemcpy(&h_arr, d_arrive, sizeof(uint32_t), hipMemcpyDeviceToHost));
+          CHECK(h_arr == 0u, "arrive counter not reset to 0: got %u (e=%u live=%u rep=%d)", h_arr,
+                n_expert, live, rep);
+
+          CHECK_HIP(hipMemcpy(hy_f.data(), d_y_f, y_elems * sizeof(float), hipMemcpyDeviceToHost));
+          CHECK_HIP(hipMemcpy(hsel_f.data(), d_sel_f, nk * sizeof(uint32_t), hipMemcpyDeviceToHost));
+          CHECK_HIP(hipMemcpy(hwt_f.data(), d_wt_f, nk * sizeof(float), hipMemcpyDeviceToHost));
+          CHECK_HIP(hipMemcpy(hn_f.data(), d_n_f, live * sizeof(uint32_t), hipMemcpyDeviceToHost));
+
+          CHECK(std::memcmp(hsel_ref.data(), hsel_f.data(), nk * sizeof(uint32_t)) == 0,
+                "fused sel mismatch e=%u live=%u rb=%.3f rep=%d", n_expert, live, res_bias, rep);
+          CHECK(std::memcmp(hn_ref.data(), hn_f.data(), live * sizeof(uint32_t)) == 0,
+                "fused nsel mismatch e=%u live=%u rb=%.3f rep=%d", n_expert, live, res_bias, rep);
+          if (live >= 2u) {
+            CHECK(std::memcmp(hy_ref.data(), hy_f.data(), y_elems * sizeof(float)) == 0,
+                  "fused Y mismatch e=%u live=%u rb=%.3f rep=%d", n_expert, live, res_bias, rep);
+            CHECK(std::memcmp(hwt_ref.data(), hwt_f.data(), nk * sizeof(float)) == 0,
+                  "fused wt mismatch e=%u live=%u rb=%.3f rep=%d", n_expert, live, res_bias, rep);
+          } else {
+            double err_sq = 0.0, ref_sq = 0.0;
+            for (size_t i = 0u; i < nk; ++i) {
+              const double d = static_cast<double>(hwt_f[i]) - static_cast<double>(hwt_ref[i]);
+              err_sq += d * d;
+              ref_sq += static_cast<double>(hwt_ref[i]) * static_cast<double>(hwt_ref[i]);
+            }
+            const double rel_l2 = (ref_sq > 0.0) ? std::sqrt(err_sq / ref_sq) : std::sqrt(err_sq);
+            CHECK(rel_l2 < 1e-6, "fused live=1 wt rel_l2=%.3e >= 1e-6 e=%u rb=%.3f rep=%d",
+                  rel_l2, n_expert, res_bias, rep);
+          }
+        }
+      }
+    }
+
+    CHECK_HIP(hipFree(d_w));
+    CHECK_HIP(hipFree(d_x));
+    CHECK_HIP(hipFree(d_bias));
+    CHECK_HIP(hipFree(d_res));
+    CHECK_HIP(hipFree(d_y_ref));
+    CHECK_HIP(hipFree(d_y_f));
+    CHECK_HIP(hipFree(d_sel_ref));
+    CHECK_HIP(hipFree(d_sel_f));
+    CHECK_HIP(hipFree(d_wt_ref));
+    CHECK_HIP(hipFree(d_wt_f));
+    CHECK_HIP(hipFree(d_n_ref));
+    CHECK_HIP(hipFree(d_n_f));
+  }
+
+  CHECK_HIP(hipFree(d_arrive));
+  std::printf("PASS: test_router_fused_topk (e=128/193/256/384, live=1,2,6,16, rb=0/0.008, 3x reuse)\n");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -736,6 +914,7 @@ int main() {
   CHECK(test_gu_direct_b_mxfp4() == 0, "test_gu_direct_b_mxfp4 failed");
   CHECK(test_gu_direct_b_q2() == 0, "test_gu_direct_b_q2 failed");
   CHECK(test_router_preload_v2() == 0, "test_router_preload_v2 failed");
+  CHECK(test_router_fused_topk() == 0, "test_router_fused_topk failed");
   CHECK(test_small_m_bf16x_live() == 0, "test_small_m_bf16x_live failed");
   std::printf("PASS: test_v618_kernels\n");
   return 0;

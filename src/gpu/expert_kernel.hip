@@ -6302,7 +6302,7 @@ bool moe_lowm_splitk_enabled() {
 static inline uint32_t moe_gu_direct_b_mode() {
   return AFF_CACHED_ENV_U32(moe_gu_direct_b_mode, []() -> uint32_t {
     const char* s = std::getenv("AFF_MOE_GU_DIRECT_B");
-    if (!s || !*s) return 1u;
+    if (!s || !*s) return 0u;
     if (std::strcmp(s, "0") == 0) return 0u;
     if (std::strcmp(s, "2") == 0) return 2u;
     return 1u;

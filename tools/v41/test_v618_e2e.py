@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 import zlib
 
@@ -289,7 +290,19 @@ def main():
     print(f"[8/11 vision] PASS t1={dt1:.2f}s t2={dt2:.2f}s cached2={cached2}", flush=True)
 
     # 9. Elastic VRAM /v1/vram shrink -> chat -> regrow
-    _, vs = http_json("/v1/vram", {"target_free_mib": 4096}, timeout=60)
+    def post_vram_retry(reserve_mib):
+        for _ in range(20):
+            try:
+                _, res = http_json("/v1/vram", {"reserve_mib": reserve_mib}, timeout=60)
+                return res
+            except urllib.error.HTTPError as e:
+                if e.code == 409:
+                    time.sleep(0.5)
+                    continue
+                raise
+        raise RuntimeError(f"/v1/vram reserve_mib={reserve_mib} stayed 409 busy")
+
+    vs = post_vram_retry(4096)
     _, r_sh = http_json("/v1/chat/completions", {
         "model": "DeepSeek-V4.1-Flash",
         "messages": [{"role": "user", "content": "Reply with the number 42 only."}],
@@ -298,7 +311,7 @@ def main():
         "thinking_mode": "chat",
     })
     assert "42" in (r_sh["choices"][0]["message"].get("content") or ""), f"Shrunk chat failed: {r_sh}"
-    _, vr = http_json("/v1/vram", {"target_free_mib": 0}, timeout=60)
+    vr = post_vram_retry(0)
     _, h_end = http_json("/health", timeout=15)
     assert h_end.get("resident_experts", 0) >= base_res - 8, (
         f"Elastic regrow lost experts: {h_end.get('resident_experts')} vs {base_res}"
