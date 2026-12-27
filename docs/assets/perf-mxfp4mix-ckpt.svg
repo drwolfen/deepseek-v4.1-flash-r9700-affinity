@@ -73,10 +73,12 @@
   <text x="504.0" y="558" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.10.0</text>
   <line x1="588.0" y1="158" x2="588.0" y2="518" stroke="#1c2128" stroke-width="1" />
   <text x="588.0" y="558" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.15.0</text>
-  <line x1="683.0" y1="158" x2="683.0" y2="518" stroke="#1c2128" stroke-width="1" />
-  <text x="683.0" y="558" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.16.0</text>
+  <line x1="651.3" y1="158" x2="651.3" y2="518" stroke="#1c2128" stroke-width="1" />
+  <text x="651.3" y="558" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.16.0</text>
+  <line x1="714.7" y1="158" x2="714.7" y2="518" stroke="#1c2128" stroke-width="1" />
+  <text x="714.7" y="558" text-anchor="middle" fill="#38bdf8" font-size="9.2" font-weight="700">v6.17.0</text>
   <line x1="778.0" y1="158" x2="778.0" y2="518" stroke="#1c2128" stroke-width="1" />
-  <text x="778.0" y="558" text-anchor="middle" fill="#38bdf8" font-size="9.2" font-weight="700">v6.17.0</text>
+  <text x="778.0" y="558" text-anchor="middle" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.18.0</text>
   <polyline fill="none" stroke="#f97316" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="124.0,243.1 219.0,310.0 314.0,298.4 409.0,259.9 504.0,283.2" />
   <polyline fill="none" stroke="#fbbf24" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="219.0,355.6 314.0,252.9 409.0,281.7 504.0,266.0" />
   <circle cx="124.0" cy="243.1" r="4.1" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
@@ -88,18 +90,21 @@
   <rect x="405.5" y="278.2" width="7.0" height="7.0" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
   <circle cx="504.0" cy="283.2" r="4.1" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
   <rect x="500.5" y="262.5" width="7.0" height="7.0" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
-  <polyline fill="none" stroke="#f97316" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="588.0,328.0 683.0,294.2 778.0,296.7" />
-  <polyline fill="none" stroke="#fbbf24" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="588.0,315.3 683.0,255.6 778.0,353.7" />
-  <polyline fill="none" stroke="#34d399" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="588.0,447.3 683.0,350.7 778.0,394.1" />
+  <polyline fill="none" stroke="#f97316" stroke-width="2.7" stroke-linejoin="round" stroke-linecap="round" points="588.0,328.0 651.3,294.2 714.7,296.7 778.0,406.4" />
+  <polyline fill="none" stroke="#fbbf24" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" stroke-dasharray="5,3" points="588.0,315.3 651.3,255.6 714.7,353.7 778.0,259.4" />
+  <polyline fill="none" stroke="#34d399" stroke-width="2.5" stroke-linejoin="round" stroke-linecap="round" points="588.0,447.3 651.3,350.7 714.7,394.1 778.0,318.3" />
   <circle cx="588.0" cy="328.0" r="4.0" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
   <rect x="584.4" y="311.7" width="7.2" height="7.2" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
   <polygon points="588.0,442.7 592.6,447.3 588.0,451.9 583.4,447.3" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
-  <circle cx="683.0" cy="294.2" r="4.0" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
-  <rect x="679.4" y="252.0" width="7.2" height="7.2" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="683.0,346.1 687.6,350.7 683.0,355.3 678.4,350.7" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
-  <circle cx="778.0" cy="296.7" r="4.8" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
-  <rect x="773.8" y="349.5" width="8.4" height="8.4" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
-  <polygon points="778.0,388.8 783.3,394.1 778.0,399.4 772.7,394.1" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
+  <circle cx="651.3" cy="294.2" r="4.0" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
+  <rect x="647.7" y="252.0" width="7.2" height="7.2" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="651.3,346.1 655.9,350.7 651.3,355.3 646.7,350.7" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
+  <circle cx="714.7" cy="296.7" r="4.8" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
+  <rect x="710.5" y="349.5" width="8.4" height="8.4" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="714.7,388.8 720.0,394.1 714.7,399.4 709.4,394.1" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
+  <circle cx="778.0" cy="406.4" r="4.0" fill="#f97316" stroke="#0d1117" stroke-width="1.4" />
+  <rect x="774.4" y="255.8" width="7.2" height="7.2" rx="1.0" fill="#fbbf24" stroke="#0d1117" stroke-width="1.3" />
+  <polygon points="778.0,313.7 782.6,318.3 778.0,322.9 773.4,318.3" fill="#34d399" stroke="#0d1117" stroke-width="1.4" />
   <text x="124.0" y="231.1" text-anchor="middle" fill="#fb923c" font-size="9.0" font-weight="700">44.98</text>
   <text x="219.0" y="299.0" text-anchor="middle" fill="#fb923c" font-size="9.0" font-weight="700">41.82</text>
   <text x="219.0" y="372.6" text-anchor="middle" fill="#fcd34d" font-size="9.0" font-weight="700">39.67</text>
@@ -112,12 +117,12 @@
   <text x="588.0" y="303.3" text-anchor="middle" fill="#fcd34d" font-size="9.0" font-weight="700">41.57</text>
   <text x="588.0" y="346.0" text-anchor="middle" fill="#fb923c" font-size="9.0" font-weight="700">40.97</text>
   <text x="588.0" y="465.3" text-anchor="middle" fill="#6ee7b7" font-size="9.0" font-weight="700">35.34</text>
-  <text x="683.0" y="243.6" text-anchor="middle" fill="#fcd34d" font-size="9.0" font-weight="700">44.39</text>
-  <text x="683.0" y="311.2" text-anchor="middle" fill="#fb923c" font-size="9.0" font-weight="700">42.57</text>
-  <text x="683.0" y="368.7" text-anchor="middle" fill="#6ee7b7" font-size="9.0" font-weight="700">39.90</text>
-  <text x="789.0" y="300.7" fill="#fb923c" font-size="9.2" font-weight="700">42.45 · l64k</text>
-  <text x="789.0" y="357.7" fill="#fcd34d" font-size="9.2" font-weight="700">39.76 · l16k</text>
-  <text x="789.0" y="398.1" fill="#6ee7b7" font-size="9.2" font-weight="700">37.85 · l4k</text>
+  <text x="651.3" y="243.6" text-anchor="middle" fill="#fcd34d" font-size="9.0" font-weight="700">44.39</text>
+  <text x="651.3" y="311.2" text-anchor="middle" fill="#fb923c" font-size="9.0" font-weight="700">42.57</text>
+  <text x="651.3" y="378.7" text-anchor="middle" fill="#6ee7b7" font-size="9.0" font-weight="700">39.90</text>
+  <text x="789.0" y="263.4" fill="#fcd34d" font-size="9.2" font-weight="700">44.21 · l16k</text>
+  <text x="789.0" y="322.3" fill="#6ee7b7" font-size="9.2" font-weight="700">41.43 · l4k</text>
+  <text x="789.0" y="410.4" fill="#fb923c" font-size="9.2" font-weight="700">37.27 · l64k</text>
   <text x="904" y="132" fill="#fbbf24" font-size="9.2" font-weight="700">⚠ Zoomed axis: 1.955 → 1.985 (not zero-based · lower = better ↓)</text>
   <line x1="1018.0" y1="148" x2="1018.0" y2="376" stroke="#21262d" stroke-width="1" />
   <text x="1018.0" y="390" text-anchor="middle" fill="#6e7681" font-size="8.6">1.955</text>
@@ -149,16 +154,16 @@
   <rect x="1018" y="328" width="263.0" height="20" rx="4" fill="#fb7185" />
   <text x="1288.0" y="342" fill="#fb7185" font-size="9.2" font-weight="700">1.9813 (+0.90%)</text>
   <line x1="902" y1="414" x2="1398" y2="414" stroke="#21262d" stroke-width="1" />
-  <text x="904" y="434" fill="#e6edf3" font-size="10.2" font-weight="700">v6.17.0 vs v6.16.0 --kl-eval Parity (l16k.txt, 8,183 pos)</text>
-  <text x="904" y="458" fill="#38bdf8" font-size="9.4" font-weight="700">uc1214_q2</text>
-  <text x="1014" y="458" fill="#6ee7b7" font-size="9.4" font-weight="700">99.95% top-1</text>
-  <text x="1132" y="458" fill="#8b949e" font-size="9.2">mean_top64_kl 4.07e-06 · 0 hipError</text>
-  <text x="904" y="482" fill="#fbbf24" font-size="9.4" font-weight="700">bf1214_q2</text>
+  <text x="904" y="434" fill="#e6edf3" font-size="10.2" font-weight="700">v6.18.0 vs v6.17.0 --kl-eval Parity (l16k.txt, 8,183 pos)</text>
+  <text x="904" y="458" fill="#34d399" font-size="9.4" font-weight="700">uc1214_q2</text>
+  <text x="1014" y="458" fill="#6ee7b7" font-size="9.4" font-weight="700">100.00% top-1</text>
+  <text x="1132" y="458" fill="#8b949e" font-size="9.2">mean_top64_kl 2.23e-11 · 0 hipError</text>
+  <text x="904" y="482" fill="#fb923c" font-size="9.4" font-weight="700">uc1214_mix</text>
   <text x="1014" y="482" fill="#6ee7b7" font-size="9.4" font-weight="700">100.00% top-1</text>
-  <text x="1132" y="482" fill="#8b949e" font-size="9.2">mean_top64_kl 9.66e-09 · 0 hipError</text>
-  <text x="904" y="506" fill="#fb923c" font-size="9.4" font-weight="700">uc1214_mix</text>
-  <text x="1014" y="506" fill="#6ee7b7" font-size="9.4" font-weight="700">100.00% top-1</text>
-  <text x="1132" y="506" fill="#8b949e" font-size="9.2">mean_top64_kl 9.54e-10 · 0 hipError</text>
+  <text x="1132" y="482" fill="#8b949e" font-size="9.2">mean_top64_kl 0.0 · 0 hipError</text>
+  <text x="904" y="506" fill="#64748b" font-size="9.4" font-weight="700">bf1214_q2</text>
+  <text x="1014" y="506" fill="#6ee7b7" font-size="9.4" font-weight="700">skipped (FP8)</text>
+  <text x="1132" y="506" fill="#8b949e" font-size="9.2">DERISKED-FP8 pruned Dec 23 · 0 hipError</text>
   <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: Deleted 1214-v1 proxy-imatrix outlier (30.13–31.83 tok/s, 1.9813 PPL) shown only on PPL panel for clarity. 1017-MoonMath retired after v6.14.0.</text>
   <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>
