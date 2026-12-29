@@ -8,7 +8,7 @@ use aff_chat::{
     K_EOS_STR, K_THINK_END, RENDER_TOKEN_CACHE_CAP,
 };
 use aff_core::SamplerConfig;
-use aff_draft::{reply_reserve_within, BudgetHook, ThinkingBudget};
+use aff_draft::{effective_thinking_budget, reply_reserve_within, BudgetHook, ThinkingBudget};
 use aff_engine::spec_decode::spec_decode_with_tool_flag;
 use aff_engine::{launch_suffix_acquire, BlockOut, PrefillVision, SeqState};
 use aff_gpu::{
@@ -54,6 +54,58 @@ fn env_f32(k: &str, def: f32) -> f32 {
         .ok()
         .and_then(|s| s.trim().parse::<f32>().ok())
         .unwrap_or(def)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ThinkingBudgetLimits {
+    arm: bool,
+    hard_limit_remaining: i32,
+    max_thinking_tokens: i32,
+    soft_close_tokens: i32,
+}
+
+fn resolve_thinking_budget_limits(
+    total_budget: i32,
+    think_reply_reserve: i32,
+    think_max_frac: f32,
+    explicit_think_budget: i32,
+    soft_close_frac_override: Option<f32>,
+) -> ThinkingBudgetLimits {
+    let hard_limit_remaining = if think_reply_reserve > 0 {
+        reply_reserve_within(think_reply_reserve, total_budget)
+    } else {
+        0
+    };
+    let max_after_reserve = total_budget.saturating_sub(hard_limit_remaining);
+    let max_thinking_tokens = if explicit_think_budget > 0 {
+        let bounded =
+            effective_thinking_budget(explicit_think_budget, total_budget, think_max_frac);
+        if hard_limit_remaining > 0 {
+            bounded.min(max_after_reserve)
+        } else {
+            bounded
+        }
+    } else if hard_limit_remaining > 0 || (think_max_frac > 0.0 && total_budget >= 128) {
+        effective_thinking_budget(max_after_reserve, total_budget, think_max_frac)
+    } else {
+        0
+    };
+    let arm = hard_limit_remaining > 0 || max_thinking_tokens > 0;
+    let default_soft_close_frac = if explicit_think_budget > 0 { 0.70 } else { 0.0 };
+    let soft_close_frac = soft_close_frac_override
+        .unwrap_or(default_soft_close_frac)
+        .clamp(0.0, 1.0);
+    let soft_close_tokens = if arm && soft_close_frac > 0.0 && max_thinking_tokens > 0 {
+        ((max_thinking_tokens as f32) * soft_close_frac).round() as i32
+    } else {
+        0
+    };
+    ThinkingBudgetLimits {
+        arm,
+        hard_limit_remaining,
+        max_thinking_tokens,
+        soft_close_tokens,
+    }
 }
 
 fn vit_gpu_enabled() -> bool {
@@ -1521,30 +1573,25 @@ fn handle_request(
     };
     let _ = &mut sc;
 
+    let total_budget_i32 = total_budget.min(i32::MAX as u32) as i32;
     let env_think_budget = env_int("AFF_THINKING_TOKEN_BUDGET", 0).max(0);
-    let eff_think_budget = if req.has_thinking_token_budget {
+    let raw_think_budget = if req.has_thinking_token_budget {
         req.thinking_token_budget.min(i32::MAX as u32) as i32
     } else {
         env_think_budget
     };
-    let default_soft_close_frac = if eff_think_budget > 0 { 0.70 } else { 0.0 };
-    let soft_close_frac = env_f32("AFF_THINK_SOFT_CLOSE_FRAC", default_soft_close_frac).clamp(0.0, 1.0);
-    let eff_soft_close = if soft_close_frac > 0.0 {
-        let base = if eff_think_budget > 0 {
-            eff_think_budget
-        } else {
-            let reserve = if rt.args.think_reply_reserve > 0 {
-                reply_reserve_within(rt.args.think_reply_reserve, total_budget as i32)
-            } else {
-                0
-            };
-            (total_budget as i32).saturating_sub(reserve)
-        };
-        ((base as f32) * soft_close_frac).round() as i32
-    } else {
-        0
-    };
-    let hesitation_max_4gram_repeat = env_int("AFF_THINK_HESITATION_MAX_NGRAM_REPEAT", 0).max(0);
+    let soft_close_frac_override = std::env::var("AFF_THINK_SOFT_CLOSE_FRAC")
+        .ok()
+        .and_then(|s| s.trim().parse::<f32>().ok())
+        .filter(|v| v.is_finite());
+    let budget_limits = resolve_thinking_budget_limits(
+        total_budget_i32,
+        rt.args.think_reply_reserve,
+        rt.args.think_max_frac,
+        raw_think_budget,
+        soft_close_frac_override,
+    );
+    let hesitation_max_4gram_repeat = rt.args.think_hesitation_max_ngram_repeat.max(0);
     let hesitation_min_tokens = env_int("AFF_THINK_HESITATION_MIN_TOK", 384).max(4);
 
     let arm_budget = !raw_mode
@@ -1552,16 +1599,12 @@ fn handle_request(
         && !eo.suppress_final_think
         && !rt.think_close_ids.is_empty()
         && (total_budget as usize) > rt.think_close_ids.len() + 1
-        && (rt.args.think_reply_reserve > 0 || eff_think_budget > 0);
+        && budget_limits.arm;
     let mut budget_opt = if arm_budget {
         let hook = BudgetHook {
             close_token_ids: rt.think_close_ids.clone(),
             marker_token_ids: rt.think_marker_ids.clone(),
-            hard_limit_remaining: if rt.args.think_reply_reserve > 0 {
-                reply_reserve_within(rt.args.think_reply_reserve, total_budget as i32)
-            } else {
-                0
-            },
+            hard_limit_remaining: budget_limits.hard_limit_remaining,
             loop_span: 64,
             loop_repeats: rt.args.think_loop_repeats,
             freeze_enabled: rt.args.think_freeze_breaker,
@@ -1580,13 +1623,13 @@ fn handle_request(
             short_novelty_window: env_int("AFF_THINK_SHORT_NOVELTY_WINDOW", 128).max(0),
             short_novelty_min_tokens: env_int("AFF_THINK_SHORT_NOVELTY_MIN_TOKENS", 160).max(0),
             short_novelty_min_ratio: env_f32("AFF_THINK_SHORT_NOVELTY_MIN", 0.20).clamp(0.0, 1.0),
-            max_thinking_tokens: eff_think_budget,
-            soft_close_tokens: eff_soft_close,
+            max_thinking_tokens: budget_limits.max_thinking_tokens,
+            soft_close_tokens: budget_limits.soft_close_tokens,
             hesitation_max_4gram_repeat,
             hesitation_min_tokens,
             hesitation_window: 256,
         };
-        Some(ThinkingBudget::new(Some(hook), total_budget as i32))
+        Some(ThinkingBudget::new(Some(hook), total_budget_i32))
     } else {
         None
     };
@@ -2559,5 +2602,50 @@ mod tests {
         assert!(extract_trailing_json_block("mismatched {\"a\": [1, 2}").is_none());
         assert!(extract_trailing_json_block("invalid {not: json}").is_none());
         assert!(extract_trailing_json_block("cite [ref]").is_none());
+    }
+
+    #[test]
+    fn resolve_thinking_budget_limits_protects_reply_for_explicit_and_default() {
+        // Default (no explicit thinking_token_budget): max_tokens - reply_reserve obeys think_max_frac.
+        let lim_24k = resolve_thinking_budget_limits(24576, 4096, 0.75, 0, Some(0.70));
+        assert!(lim_24k.arm);
+        assert_eq!(lim_24k.hard_limit_remaining, 4096);
+        assert_eq!(lim_24k.max_thinking_tokens, 18432);
+        assert_eq!(lim_24k.soft_close_tokens, 12902);
+
+        // Short max_tokens (256, 512) with default reserve=4096 never starves visible reply.
+        let lim_256 = resolve_thinking_budget_limits(256, 4096, 0.75, 0, None);
+        assert_eq!(lim_256.hard_limit_remaining, 128);
+        assert_eq!(lim_256.max_thinking_tokens, 128);
+        assert_eq!(lim_256.soft_close_tokens, 0);
+
+        let lim_512 = resolve_thinking_budget_limits(512, 4096, 0.75, 4096, None);
+        assert_eq!(lim_512.hard_limit_remaining, 256);
+        assert_eq!(lim_512.max_thinking_tokens, 256);
+        assert_eq!(lim_512.soft_close_tokens, 179);
+
+        // Short max_tokens with reserve=0 still enforces proportional cap (75% think, 25% reply).
+        let lim_256_nores = resolve_thinking_budget_limits(256, 0, 0.75, 4096, None);
+        assert!(lim_256_nores.arm);
+        assert_eq!(lim_256_nores.hard_limit_remaining, 0);
+        assert_eq!(lim_256_nores.max_thinking_tokens, 192);
+        assert_eq!(lim_256_nores.soft_close_tokens, 134);
+
+        let lim_512_nores_def = resolve_thinking_budget_limits(512, 0, 0.75, 0, None);
+        assert!(lim_512_nores_def.arm);
+        assert_eq!(lim_512_nores_def.max_thinking_tokens, 384);
+
+        // Explicit thinking_token_budget smaller than cap is preserved.
+        let lim_small = resolve_thinking_budget_limits(16384, 4096, 0.75, 4096, None);
+        assert_eq!(lim_small.max_thinking_tokens, 4096);
+        assert_eq!(lim_small.soft_close_tokens, 2867);
+
+        // Disabling both reserve and think_max_frac disables thinking budget arming when no explicit cap.
+        let lim_off = resolve_thinking_budget_limits(4096, 0, 0.0, 0, None);
+        assert!(!lim_off.arm);
+
+        // Disabling think_max_frac leaves reserve-based default (24576 - 4096 = 20480) intact.
+        let lim_nofrac = resolve_thinking_budget_limits(24576, 4096, 0.0, 0, None);
+        assert_eq!(lim_nofrac.max_thinking_tokens, 20480);
     }
 }

@@ -12,6 +12,19 @@ pub fn reply_reserve_within(reserve: i32, output_cap: i32) -> i32 {
     }
 }
 
+/// Caps `thinking_budget` proportionally to `max_tokens * min(max_frac, 0.95)` so visible replies
+/// are not starved. Leaves `thinking_budget <= 0`, `max_tokens < 128`, or `max_frac <= 0.0`
+/// untouched.
+#[inline]
+pub fn effective_thinking_budget(thinking_budget: i32, max_tokens: i32, max_frac: f32) -> i32 {
+    if thinking_budget <= 0 || max_tokens < 128 || !(max_frac > 0.0) {
+        return thinking_budget;
+    }
+    let frac = max_frac.min(0.95);
+    let cap = (((max_tokens as f32) * frac).floor() as i32).max(1);
+    thinking_budget.min(cap)
+}
+
 #[derive(Clone, Debug)]
 pub struct BudgetHook {
     pub close_token_ids: Vec<i32>,
@@ -1166,5 +1179,91 @@ mod tests {
         assert_eq!(b_cap.close_reason(), "thinking_budget");
         // Remaining budget after 20 thought tokens + 1st injected close token = 79.
         assert_eq!(b_cap.remaining(), 79);
+    }
+
+    #[test]
+    fn test_effective_thinking_budget_proportional_safety() {
+        let cases = [
+            // (max_tokens, expected_at_075, expected_at_099_clamped_to_095)
+            (64, 100_000, 100_000),
+            (128, 96, 121),
+            (256, 192, 243),
+            (512, 384, 486),
+            (1024, 768, 972),
+            (4096, 3072, 3891),
+            (16384, 12288, 15564),
+        ];
+
+        for &(max_tokens, exp_075, exp_095) in &cases {
+            // Large requested budget (above proportional cap)
+            assert_eq!(
+                effective_thinking_budget(100_000, max_tokens, 0.75),
+                exp_075,
+                "max_tokens={max_tokens} frac=0.75"
+            );
+            assert_eq!(
+                effective_thinking_budget(100_000, max_tokens, 0.99),
+                exp_095,
+                "max_tokens={max_tokens} frac=0.99"
+            );
+            assert_eq!(
+                effective_thinking_budget(100_000, max_tokens, 0.0),
+                100_000,
+                "max_tokens={max_tokens} frac=0.0"
+            );
+
+            // Exact max_tokens as requested budget (e.g. max_tokens - 0 reserve)
+            assert_eq!(
+                effective_thinking_budget(max_tokens, max_tokens, 0.75),
+                if max_tokens < 128 { max_tokens } else { exp_075 },
+                "exact max_tokens={max_tokens} frac=0.75"
+            );
+            assert_eq!(
+                effective_thinking_budget(max_tokens, max_tokens, 0.99),
+                if max_tokens < 128 { max_tokens } else { exp_095 },
+                "exact max_tokens={max_tokens} frac=0.99"
+            );
+            assert_eq!(
+                effective_thinking_budget(max_tokens, max_tokens, 0.0),
+                max_tokens,
+                "exact max_tokens={max_tokens} frac=0.0"
+            );
+
+            // Small requested budget below proportional cap stays untouched
+            assert_eq!(effective_thinking_budget(32, max_tokens, 0.75), 32);
+            assert_eq!(effective_thinking_budget(32, max_tokens, 0.99), 32);
+            assert_eq!(effective_thinking_budget(32, max_tokens, 0.0), 32);
+
+            // Non-positive thinking_budget or non-positive/NaN max_frac left untouched
+            assert_eq!(effective_thinking_budget(0, max_tokens, 0.75), 0);
+            assert_eq!(effective_thinking_budget(-1, max_tokens, 0.75), -1);
+            assert_eq!(effective_thinking_budget(500, max_tokens, -0.5), 500);
+            assert_eq!(effective_thinking_budget(500, max_tokens, f32::NAN), 500);
+        }
+
+        // Tiny positive max_frac clamps to at least 1 token when max_tokens >= 128
+        assert_eq!(effective_thinking_budget(500, 128, 0.001), 1);
+
+        // End-to-end ThinkingBudget integration on short max_tokens (256 and 512)
+        for &max_tokens in &[256i32, 512] {
+            let eff = effective_thinking_budget(max_tokens, max_tokens, 0.75);
+            let mut h = make_hook(0, 0, false);
+            h.max_thinking_tokens = eff;
+            let mut b = ThinkingBudget::new(Some(h), max_tokens);
+            let mut closed_at = None;
+            for i in 0..max_tokens {
+                let d = b.apply(5000 + i);
+                if d.cut && closed_at.is_none() {
+                    closed_at = Some(b.thought_tokens());
+                    assert_eq!(d.token, 201);
+                    assert_eq!(b.close_reason_enum(), CloseReason::ThinkingBudgetCap);
+                    break;
+                }
+            }
+            assert_eq!(closed_at, Some(eff));
+            // Close sequence (3 tokens total) + remaining reply tokens never starve visible reply
+            assert!(b.remaining() >= max_tokens - eff - 1);
+            assert!(b.remaining() > 3);
+        }
     }
 }

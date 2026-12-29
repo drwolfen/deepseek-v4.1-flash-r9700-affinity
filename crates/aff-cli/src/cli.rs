@@ -527,12 +527,19 @@ Serving
       --thinking-reply-reserve N
                               tokens reserved for the final reply before force-closing
                               </think> (default 4096, env AFF_THINK_REPLY_RESERVE; 0 off)
+      --think-max-frac F      cap thinking budget to floor(max_tokens * F) when
+                              max_tokens >= 128 (default 0.75, clamped <= 0.95, env
+                              AFF_THINK_MAX_FRAC; 0 off)
       --thinking-loop-repeats N
                               force-close </think> after N repeats of a 64-tok span
                               (default 3, env AFF_THINK_LOOP_REPEATS; 0 off)
       --thinking-freeze-breaker 0|1
                               close </think> on low-diversity newline churn after 512
                               thinking tokens (default 1, env AFF_THINK_FREEZE_BREAKER)
+      --think-hesitation-max-ngram-repeat N
+                              force-close </think> after N repeats of a 4-gram in a
+                              256-token window after 384 thinking tokens (default 3, env
+                              AFF_THINK_HESITATION_MAX_NGRAM_REPEAT; 0 off)
 
 One-shot generation
   -p, --prompt TEXT           generate once to stdout instead of serving
@@ -687,6 +694,15 @@ Environment
 Serves /v1/chat/completions, /v1/completions and /v1/models.
 ";
 
+#[inline]
+pub fn normalize_think_max_frac(frac: f32) -> f32 {
+    if !frac.is_finite() || frac <= 0.0 {
+        0.0
+    } else {
+        frac.min(0.95)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct CliArgs {
     pub model_path: String,
@@ -754,8 +770,10 @@ pub struct CliArgs {
     pub vram_segment_mib: usize,
     pub default_effort: i32,
     pub think_reply_reserve: i32,
+    pub think_max_frac: f32,
     pub think_loop_repeats: i32,
     pub think_freeze_breaker: bool,
+    pub think_hesitation_max_ngram_repeat: i32,
 }
 
 impl Default for CliArgs {
@@ -802,6 +820,11 @@ impl Default for CliArgs {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map(|v| v.max(0))
             .unwrap_or(4096);
+        let think_max_frac = std::env::var("AFF_THINK_MAX_FRAC")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .map(normalize_think_max_frac)
+            .unwrap_or(0.75);
         let think_loop_repeats = std::env::var("AFF_THINK_LOOP_REPEATS")
             .ok()
             .and_then(|v| v.trim().parse::<i32>().ok())
@@ -812,6 +835,12 @@ impl Default for CliArgs {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .map(|v| v != 0)
             .unwrap_or(true);
+        let think_hesitation_max_ngram_repeat =
+            std::env::var("AFF_THINK_HESITATION_MAX_NGRAM_REPEAT")
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok())
+                .map(|v| v.max(0))
+                .unwrap_or(3);
 
         Self {
             model_path: String::new(),
@@ -879,8 +908,10 @@ impl Default for CliArgs {
             vram_segment_mib,
             default_effort: 75,
             think_reply_reserve,
+            think_max_frac,
             think_loop_repeats,
             think_freeze_breaker,
+            think_hesitation_max_ngram_repeat,
         }
     }
 }
@@ -918,8 +949,12 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> ParseOutcome {
             "--max-tokens-floor" => cfg.max_tokens_floor = parse_u32(nxt!()),
             "--default-effort" => cfg.default_effort = parse_i32(nxt!()).clamp(1, 100),
             "--thinking-reply-reserve" => cfg.think_reply_reserve = parse_i32(nxt!()).max(0),
+            "--think-max-frac" => cfg.think_max_frac = normalize_think_max_frac(parse_f32(nxt!())),
             "--thinking-loop-repeats" => cfg.think_loop_repeats = parse_i32(nxt!()).max(0),
             "--thinking-freeze-breaker" => cfg.think_freeze_breaker = parse_i32(nxt!()) != 0,
+            "--think-hesitation-max-ngram-repeat" => {
+                cfg.think_hesitation_max_ngram_repeat = parse_i32(nxt!()).max(0);
+            }
             "-p" | "--prompt" => {
                 cfg.prompt = nxt!().to_string();
                 cfg.one_shot = true;
@@ -1135,9 +1170,35 @@ pub fn parse_args<I: IntoIterator<Item = String>>(iter: I) -> ParseOutcome {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
+
+    static ENV_MU: Mutex<()> = Mutex::new(());
+
+    struct EnvGuard(&'static str, Option<String>);
+    impl EnvGuard {
+        fn set(key: &'static str, val: Option<&str>) -> Self {
+            let prev = std::env::var(key).ok();
+            match val {
+                Some(v) => std::env::set_var(key, v),
+                None => std::env::remove_var(key),
+            }
+            Self(key, prev)
+        }
+    }
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(v) => std::env::set_var(self.0, v),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
 
     #[test]
     fn cli_parses_help_and_flags() {
+        let _lk = ENV_MU.lock().unwrap();
+        let _g1 = EnvGuard::set("AFF_THINK_MAX_FRAC", None);
+        let _g2 = EnvGuard::set("AFF_THINK_HESITATION_MAX_NGRAM_REPEAT", None);
         assert!(matches!(
             parse_args(["affinity".into(), "--help".into()]),
             ParseOutcome::Help
@@ -1172,9 +1233,65 @@ mod tests {
                 assert!(c.vram_elastic);
                 assert_eq!(c.vram_segment_mib, 256);
                 assert_eq!(c.pcfg.strategy, AffPlacementStrategy::Static as u8);
+                assert!((c.think_max_frac - 0.75).abs() < 1e-6);
+                assert_eq!(c.think_hesitation_max_ngram_repeat, 3);
             }
             _ => panic!("expected Ok"),
         }
+    }
+
+    #[test]
+    fn cli_think_env_and_flag_overrides() {
+        let _lk = ENV_MU.lock().unwrap();
+        let _g1 = EnvGuard::set("AFF_THINK_MAX_FRAC", Some("0.99"));
+        let _g2 = EnvGuard::set("AFF_THINK_HESITATION_MAX_NGRAM_REPEAT", Some("3"));
+
+        let def_env = match parse_args(["affinity".into(), "-m".into(), "/tmp/m.aff".into()]) {
+            ParseOutcome::Ok(c) => c,
+            _ => panic!("expected Ok"),
+        };
+        assert!((def_env.think_max_frac - 0.95).abs() < 1e-6);
+        assert_eq!(def_env.think_hesitation_max_ngram_repeat, 3);
+
+        // CLI overrides env defaults (including Docker-baked ENV = 3 -> CLI 0).
+        let overridden = match parse_args([
+            "affinity".into(),
+            "-m".into(),
+            "/tmp/m.aff".into(),
+            "--think-max-frac".into(),
+            "0.0".into(),
+            "--think-hesitation-max-ngram-repeat".into(),
+            "0".into(),
+        ]) {
+            ParseOutcome::Ok(c) => c,
+            _ => panic!("expected Ok"),
+        };
+        assert_eq!(overridden.think_max_frac, 0.0);
+        assert_eq!(overridden.think_hesitation_max_ngram_repeat, 0);
+
+        let clamped = match parse_args([
+            "affinity".into(),
+            "-m".into(),
+            "/tmp/m.aff".into(),
+            "--think-max-frac".into(),
+            "0.99".into(),
+        ]) {
+            ParseOutcome::Ok(c) => c,
+            _ => panic!("expected Ok"),
+        };
+        assert!((clamped.think_max_frac - 0.95).abs() < 1e-6);
+
+        let neg = match parse_args([
+            "affinity".into(),
+            "-m".into(),
+            "/tmp/m.aff".into(),
+            "--think-max-frac".into(),
+            "-0.5".into(),
+        ]) {
+            ParseOutcome::Ok(c) => c,
+            _ => panic!("expected Ok"),
+        };
+        assert_eq!(neg.think_max_frac, 0.0);
     }
 
     #[test]

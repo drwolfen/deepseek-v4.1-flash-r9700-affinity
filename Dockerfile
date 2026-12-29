@@ -70,5 +70,7 @@ LABEL org.opencontainers.image.title="affinity" \
       org.opencontainers.image.version="${AFF_VERSION}" \
       org.opencontainers.image.revision="${AFF_GIT_SHA}" \
       org.opencontainers.image.source="https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity"
+ENV AFF_THINK_MAX_FRAC=0.75 \
+    AFF_THINK_HESITATION_MAX_NGRAM_REPEAT=3
 WORKDIR /opt
 ENTRYPOINT ["/opt/affinity-src/build/affinity"]

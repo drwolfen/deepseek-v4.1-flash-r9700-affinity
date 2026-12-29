@@ -17,5 +17,6 @@ pub use sam::{
     DigitVocabTable, NodeStats, SmallEdgeHash, DIGIT_VOCAB_MAX,
 };
 pub use thinking_budget::{
-    reply_reserve_within, BudgetHook, BudgetPhase, CloseReason, ThinkingBudget, ThinkingDecision,
+    effective_thinking_budget, reply_reserve_within, BudgetHook, BudgetPhase, CloseReason,
+    ThinkingBudget, ThinkingDecision,
 };
