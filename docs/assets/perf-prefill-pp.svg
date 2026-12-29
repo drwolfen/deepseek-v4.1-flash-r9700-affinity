@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 620" width="1440" height="620" role="img" aria-labelledby="pp2a-title pp2a-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="pp2a-title">Cold prefill throughput pp1 across v4.2.0 to v6.18.0 and v6.18 vs v6.17 vs Radiance comparison</title>
-  <desc id="pp2a-desc">Left: Cold uncached prompt processing throughput pp1 from v4.2.0 to v6.18.0 for q2 l64k, q2 l16k, and Blackfrost bf-q2 l64k (v6.15 to v6.17). Right: horizontal bars comparing v6.18.0, v6.17.0, and Radiance v2.11.0.</desc>
+  <title id="pp2a-title">Cold prefill throughput pp1 across v4.2.0 to v6.19.0 and v6.18 vs v6.17 vs Radiance comparison</title>
+  <desc id="pp2a-desc">Left: Cold uncached prompt processing throughput pp1 from v4.2.0 to v6.18.0 (with v6.19.0 Track-4 pending note). Right: horizontal bars comparing v6.18.0, v6.17.0, and Radiance v2.11.0 on l64k and intact q2 C1 lengths.</desc>
   <defs>
     <linearGradient id="pp2a-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0d1117" />
@@ -24,13 +24,13 @@
     </linearGradient>
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#pp2a-bg)" stroke="#30363d" stroke-width="1.5" />
-  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cold Prefill Throughput — Uncached pp1 (v4.2.0 → v6.18.0)</text>
-  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (gfx1201, TP=2, c8192) · Pure cold prompt processing only · Cached prefix pp2 split to perf-prefill-cached.svg</text>
+  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cold Prefill Throughput — Uncached pp1 (v4.2.0 → v6.19.0*)</text>
+  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (gfx1201, TP=2, c8192, h=192) · Cached pp2 in perf-prefill-cached.svg · *v6.19.0 Track-4 pending</text>
   <rect x="946" y="14" width="468" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="960" y="32" fill="#fbbf24" font-size="9.6" font-weight="700">v6.18.0 l64k pp1: 2,948.6 mix C1 · 2,946.6 mix C0 · 2,939.3 q2 C1</text>
-  <text x="960" y="49" fill="#34d399" font-size="9.6" font-weight="700">vs v6.16.0: +7.5% to +10.2% across 5/5 arms · 2.41× vs Radiance (1,212.3)</text>
+  <text x="960" y="49" fill="#34d399" font-size="9.6" font-weight="700">2.42–2.43× vs Radiance (1,212.3) · v6.19.0* Track-4 pending (0 hipError)</text>
   <rect x="72" y="76" width="844" height="464" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="88" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">Cold pp1 Progression Across 39 Releases</text>
+  <text x="88" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">Cold pp1 Progression (v4.2.0 → v6.18.0, v6.19* pend.)</text>
   <text x="900" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">tok/s · higher ↑</text>
   <line x1="72" y1="110" x2="916" y2="110" stroke="#21262d" stroke-width="1" />
   <rect x="940" y="76" width="474" height="464" rx="8" fill="#161b22" stroke="#30363d" />
@@ -133,8 +133,13 @@
   <line x1="809.3" y1="154" x2="809.3" y2="526" stroke="#1c2128" stroke-width="1" />
   <line x1="809.3" y1="540" x2="809.3" y2="545" stroke="#484f58" stroke-width="1" />
   <text x="809.3" y="558" text-anchor="middle" fill="#38bdf8" font-size="8.5" font-weight="700">v6.17.0</text>
-  <text x="809.3" y="572" text-anchor="middle" fill="#6e7681" font-size="8.0">Dec 22</text>
-  <line x1="828.0" y1="540" x2="828.0" y2="543" stroke="#30363d" stroke-width="1" />
+  <text x="795.0" y="572" text-anchor="middle" fill="#6e7681" font-size="7.8">Dec 22</text>
+  <line x1="828.0" y1="154" x2="828.0" y2="526" stroke="#1c2128" stroke-width="1" />
+  <line x1="828.0" y1="540" x2="828.0" y2="545" stroke="#34d399" stroke-width="1" />
+  <text x="828.0" y="571" text-anchor="middle" fill="#34d399" font-size="8.5" font-weight="700">v6.18</text>
+  <text x="828.0" y="583" text-anchor="middle" fill="#6e7681" font-size="7.8">Dec 27</text>
+  <line x1="846.7" y1="154" x2="846.7" y2="526" stroke="#fbbf24" stroke-width="1.1" stroke-dasharray="4,4" stroke-opacity="0.7" />
+  <text x="862.0" y="558" text-anchor="middle" fill="#fbbf24" font-size="8.2" font-weight="700">v6.19*</text>
   <line x1="200.9" y1="154" x2="200.9" y2="526" stroke="#484f58" stroke-width="1.1" stroke-dasharray="5,5" stroke-opacity="0.7" />
   <text x="204.9" y="166" fill="#8b949e" font-size="8.8" font-weight="600">std 64K →</text>
   <line x1="463.0" y1="154" x2="463.0" y2="526" stroke="#a78bfa" stroke-width="1.1" stroke-dasharray="5,5" stroke-opacity="0.7" />
@@ -256,36 +261,36 @@
   <rect x="1056" y="242" width="228.3" height="15" rx="3" fill="#fbbf24" />
   <text x="1291.3" y="253" fill="#fbbf24" font-size="9.2" font-weight="700">2,948.6 (+0.5%)</text>
   <line x1="956" y1="274" x2="1398" y2="274" stroke="#21262d" stroke-width="1" />
-  <text x="956" y="292" fill="#e6edf3" font-size="10.4" font-weight="700">bf-q2 Cold pp1 by Length (v6.16 vs v6.17)</text>
+  <text x="956" y="292" fill="#e6edf3" font-size="10.4" font-weight="700">1214-v2 q2 C1 Cold pp1 (v6.17 vs v6.18)</text>
   <rect x="1266" y="282" width="10" height="10" rx="2" fill="#475569" />
-  <text x="1280" y="291" fill="#94a3b8" font-size="9.0">v6.16</text>
+  <text x="1280" y="291" fill="#94a3b8" font-size="9.0">v6.17</text>
   <rect x="1326" y="282" width="10" height="10" rx="2" fill="#34d399" />
-  <text x="1340" y="291" fill="#6ee7b7" font-size="9.0" font-weight="700">v6.17</text>
+  <text x="1340" y="291" fill="#6ee7b7" font-size="9.0" font-weight="700">v6.18</text>
   <text x="1048" y="326" text-anchor="end" fill="#e6edf3" font-size="9.6" font-weight="700">l16k</text>
-  <rect x="1056" y="308" width="192.4" height="12" rx="3" fill="#475569" />
-  <text x="1255.4" y="318" fill="#94a3b8" font-size="9.0">2,485.2</text>
-  <rect x="1056" y="323" width="195.4" height="12" rx="3" fill="#34d399" />
-  <text x="1258.4" y="333" fill="#6ee7b7" font-size="9.0" font-weight="700">2,524.2 (+1.6%)</text>
+  <rect x="1056" y="308" width="192.6" height="12" rx="3" fill="#475569" />
+  <text x="1255.6" y="318" fill="#94a3b8" font-size="9.0">2,487</text>
+  <rect x="1056" y="323" width="195.0" height="12" rx="3" fill="#34d399" />
+  <text x="1258.0" y="333" fill="#6ee7b7" font-size="9.0" font-weight="700">2,518 (+1.2%)</text>
   <text x="1048" y="370" text-anchor="end" fill="#e6edf3" font-size="9.6" font-weight="700">code_edit</text>
-  <rect x="1056" y="352" width="121.9" height="12" rx="3" fill="#475569" />
-  <text x="1184.9" y="362" fill="#94a3b8" font-size="9.0">1,574.0</text>
-  <rect x="1056" y="367" width="124.1" height="12" rx="3" fill="#34d399" />
-  <text x="1187.1" y="377" fill="#6ee7b7" font-size="9.0" font-weight="700">1,603.5 (+1.8%)</text>
+  <rect x="1056" y="352" width="124.0" height="12" rx="3" fill="#475569" />
+  <text x="1187.0" y="362" fill="#94a3b8" font-size="9.0">1,602</text>
+  <rect x="1056" y="367" width="124.9" height="12" rx="3" fill="#34d399" />
+  <text x="1187.9" y="377" fill="#6ee7b7" font-size="9.0" font-weight="700">1,613 (+0.7%)</text>
   <text x="1048" y="414" text-anchor="end" fill="#e6edf3" font-size="9.6" font-weight="700">l4k</text>
-  <rect x="1056" y="396" width="95.5" height="12" rx="3" fill="#475569" />
-  <text x="1158.5" y="406" fill="#94a3b8" font-size="9.0">1,234.0</text>
-  <rect x="1056" y="411" width="96.7" height="12" rx="3" fill="#34d399" />
-  <text x="1159.7" y="421" fill="#6ee7b7" font-size="9.0" font-weight="700">1,248.7 (+1.2%)</text>
+  <rect x="1056" y="396" width="95.0" height="12" rx="3" fill="#475569" />
+  <text x="1158.0" y="406" fill="#94a3b8" font-size="9.0">1,227</text>
+  <rect x="1056" y="411" width="98.3" height="12" rx="3" fill="#34d399" />
+  <text x="1161.3" y="421" fill="#6ee7b7" font-size="9.0" font-weight="700">1,269 (+3.4%)</text>
   <text x="1048" y="458" text-anchor="end" fill="#e6edf3" font-size="9.6" font-weight="700">p4k</text>
-  <rect x="1056" y="440" width="82.5" height="12" rx="3" fill="#475569" />
-  <text x="1145.5" y="450" fill="#94a3b8" font-size="9.0">1,065.0</text>
-  <rect x="1056" y="455" width="85.8" height="12" rx="3" fill="#34d399" />
-  <text x="1148.8" y="465" fill="#6ee7b7" font-size="9.0" font-weight="700">1,108.0 (+4.0%)</text>
+  <rect x="1056" y="440" width="85.0" height="12" rx="3" fill="#475569" />
+  <text x="1148.0" y="450" fill="#94a3b8" font-size="9.0">1,098</text>
+  <rect x="1056" y="455" width="84.3" height="12" rx="3" fill="#34d399" />
+  <text x="1147.3" y="465" fill="#6ee7b7" font-size="9.0" font-weight="700">1,089 (-0.8%)</text>
   <line x1="1056" y1="512" x2="1296" y2="512" stroke="#30363d" stroke-width="1" />
   <text x="1056.0" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">0</text>
   <text x="1133.4" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">1,000</text>
   <text x="1210.8" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">2,000</text>
   <text x="1288.3" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">3,000</text>
-  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: v6.17.0 percentages compare matched arms (q2 C1 vs 2,700.7; mix C0 vs 2,669.9; bf-q2 vs 2,717.3). 96/96 perf gov, pure defaults, 0 hipError.</text>
+  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: v6.18.0: 2.42× q2 C1 / 2.43× mix C1 vs Radiance (1,212.3). *v6.19.0 (833f65d) Track-4 GPU run pending (matches v6.18.0 baseline). 96/96 perf gov, 0 hipError.</text>
   <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

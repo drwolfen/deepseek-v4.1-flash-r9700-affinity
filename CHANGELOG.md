@@ -6,6 +6,21 @@ versions follow [Semantic Versioning](https://semver.org/).
 The engine serves DeepSeek-V4.1-Flash (`Blackfrost-1214-DERISKED`, `1214-UNCENSORED`, and `1017-MoonMath`, `.aff`, 2.875 bpw FP4 / selective 4.25 bpw `AFF_MXFP4` experts, DSpark draft, Engram, DeepSeek ViT)
 on 2× Radeon AI PRO R9700 (`gfx1201`). Numbers below are from that box unless stated.
 
+## [v6.19.0] - 2026-12-29
+
+### Added & Changed (Proportional Thinking Safety Cap, Hesitation Breaker Defaults, Patch Catalog & Visual Refresh)
+- **Proportional Thinking Cap ([`833f65d`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/833f65d) — [`crates/aff-draft/src/thinking_budget.rs`](crates/aff-draft/src/thinking_budget.rs), [`crates/aff-draft/src/lib.rs`](crates/aff-draft/src/lib.rs), [`crates/aff-cli/src/cli.rs`](crates/aff-cli/src/cli.rs), [`crates/aff-cli/src/server_mode.rs`](crates/aff-cli/src/server_mode.rs), [`Dockerfile`](Dockerfile)):**
+  - Adds `effective_thinking_budget(thinking_budget, max_tokens, max_frac)` (exported from `aff-draft`), capping thinking to `floor(max_tokens * min(max_frac, 0.95)).max(1)` whenever `thinking_budget > 0`, `max_tokens >= 128`, and `max_frac > 0.0` so visible replies are never starved on short `max_tokens` requests.
+  - Adds `normalize_think_max_frac(frac)` plus CLI flag `--think-max-frac F` (default `0.75`, clamped `<= 0.95`, `0` off, env `AFF_THINK_MAX_FRAC`) and refactors `server_mode.rs` budget computation into `resolve_thinking_budget_limits(...)` returning `ThinkingBudgetLimits { arm, hard_limit_remaining, max_thinking_tokens, soft_close_tokens }`.
+- **4-Gram Hesitation Breaker Enabled by Default ([`833f65d`](https://github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity/commit/833f65d) — [`crates/aff-cli/src/cli.rs`](crates/aff-cli/src/cli.rs), [`crates/aff-cli/src/server_mode.rs`](crates/aff-cli/src/server_mode.rs), [`Dockerfile`](Dockerfile)):**
+  - Adds CLI flag `--think-hesitation-max-ngram-repeat N` (default `3`, `0` off, env `AFF_THINK_HESITATION_MAX_NGRAM_REPEAT`) wired through `CliArgs::think_hesitation_max_ngram_repeat` (4-gram repeat in a 256-token window after `AFF_THINK_HESITATION_MIN_TOK=384` thinking tokens) and bakes `ENV AFF_THINK_MAX_FRAC=0.75` and `ENV AFF_THINK_HESITATION_MAX_NGRAM_REPEAT=3` into [`Dockerfile`](Dockerfile).
+- **Documentation, Patch Catalog & All-9 SVG Refresh ([`README.md`](README.md), [`docs/assets/*.svg`](docs/assets/)):**
+  - Refreshes all 9 SVGs in `docs/assets/` (including `performance-progression.svg`, previously at `v6.9.0`) through `v6.18.0` exact verified numbers and `v6.19.0*` Track-4 pending markers, updates `README.md` headings/TOC/compat matrix/hardware ledger (`2× Intel Xeon Platinum 8160`, `750 GiB` DDR4, `2× R9700`, `--security-opt seccomp=unconfined`, `GPU_MAX_HW_QUEUES=1`), and extends the `Rework and Patches` catalog with verified `v6.18.0` (`d02b102`, `da20fcc`, `8e5faa4`, `582a0a9`, `a42a480`) and `v6.19.0` (`833f65d`) commits.
+
+### Verification Status
+- **Rust Unit Tests:** **`166/166` passed** (`+3` new tests in `833f65d`: `test_effective_thinking_budget_proportional_safety`, `cli_think_env_and_flag_overrides`, `resolve_thinking_budget_limits_protects_reply_for_explicit_and_default`).
+- **Pending (Track 4):** Container rebuild, GPU+CPU CTests, `--kl-eval`, and canonical dual-R9700 `v6.19.0` benchmark run are pending Track 4; throughput baselines in charts match verified `v6.18.0` (`582a0a9`) measurements.
+
 ## [6.18.0] - 2026-12-27
 
 ### Added, Fixed & Changed (Holistic Ling32 `v3.0–v3.5` & NemoChonk `v1.0–v2.4` Radiance Cross-Port, Two-Pass Tuning)

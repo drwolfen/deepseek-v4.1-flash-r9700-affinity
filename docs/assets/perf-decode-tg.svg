@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 620" width="1440" height="620" role="img" aria-labelledby="dec1a-title dec1a-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
-  <title id="dec1a-title">Affinity modern decode throughput v6.11.0 to v6.18.0 and all-profile snapshot</title>
-  <desc id="dec1a-desc">Left: 1214 CKPT=1 q2 decode progression across l64k, l16k, l4k, and p4k. Right: v6.18.0 grouped bar snapshot comparing 1214-v2 q2 CKPT=1, 1214-v2 q2 CKPT=0, 1214-v2 mix CKPT=1, and 1214-v2 mix CKPT=0.</desc>
+  <title id="dec1a-title">Affinity modern decode throughput v6.11.0 to v6.19.0 and all-profile snapshot</title>
+  <desc id="dec1a-desc">Left: 1214 CKPT=1 q2 decode progression across l64k, l16k, l4k, and p4k through v6.18.0 with v6.19.0 Track-4 pending milestone marker. Right: v6.18.0 measured grouped bar snapshot (v6.19.0 GPU run pending).</desc>
   <defs>
     <linearGradient id="dec1a-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0d1117" />
@@ -24,17 +24,17 @@
     </linearGradient>
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#dec1a-bg)" stroke="#30363d" stroke-width="1.5" />
-  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Warm Decode Throughput — 1214 / Blackfrost Era (v6.11.0 → v6.18.0)</text>
-  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (gfx1201, TP=2, c8192, h=192) · 96/96 perf gov · Legacy 1017 era split to perf-decode-1017-history.svg</text>
+  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Warm Decode Throughput — 1214 / Blackfrost Era (v6.11.0 → v6.19.0*)</text>
+  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (gfx1201, TP=2, c8192, h=192) · 96/96 perf gov · v6.19.0* Track-4 pending (matches v6.18.0 baseline)</text>
   <rect x="942" y="14" width="472" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="956" y="32" fill="#34d399" font-size="9.6" font-weight="700">v6.18.0 1214-v2 q2 C1: l16k 70.02★ · l4k 68.05★ · l64k 65.30 · ce 50.23</text>
-  <text x="956" y="49" fill="#fb923c" font-size="9.6" font-weight="700">v6.18.0 mix C1: l16k 44.21 (+11.2%) · l4k 41.43 (+9.5%) · ce 39.16</text>
+  <text x="956" y="49" fill="#fb923c" font-size="9.6" font-weight="700">v6.18.0 mix C1: l16k 44.21 (+11.2%) · l4k 41.43 (+9.5%) · v6.19.0* pending</text>
   <rect x="68" y="76" width="794" height="464" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="84" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">1214 CKPT=1 q2 Decode Progression (v6.11 → v6.18)</text>
   <text x="846" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">tok/s · higher ↑</text>
   <line x1="68" y1="110" x2="862" y2="110" stroke="#21262d" stroke-width="1" />
   <rect x="886" y="76" width="528" height="464" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="902" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">v6.18.0 All-Profile Decode Snapshot (96/96 perf)</text>
+  <text x="902" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">v6.18.0 Decode Baseline (v6.19.0* Pending)</text>
   <text x="1398" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">tok/s · higher ↑</text>
   <line x1="886" y1="110" x2="1414" y2="110" stroke="#21262d" stroke-width="1" />
   <line x1="86" y1="130" x2="104" y2="130" stroke="#38bdf8" stroke-width="2.4" stroke-linecap="round" />
@@ -86,6 +86,9 @@
   <line x1="744.0" y1="154" x2="744.0" y2="516" stroke="#1c2128" stroke-width="1" />
   <text x="744.0" y="558" text-anchor="middle" fill="#34d399" font-size="9.6" font-weight="700">v6.18.0</text>
   <text x="744.0" y="572" text-anchor="middle" fill="#6e7681" font-size="8.6">Dec 27</text>
+  <line x1="833.0" y1="154" x2="833.0" y2="516" stroke="#fbbf24" stroke-width="1.2" stroke-dasharray="4,4" stroke-opacity="0.7" />
+  <text x="833.0" y="558" text-anchor="middle" fill="#fbbf24" font-size="9.0" font-weight="700">v6.19*</text>
+  <text x="833.0" y="572" text-anchor="middle" fill="#6e7681" font-size="8.2">pending</text>
   <line x1="160.9" y1="154" x2="160.9" y2="516" stroke="#f472b6" stroke-width="1.2" stroke-dasharray="5,5" stroke-opacity="0.7" />
   <text x="166.9" y="166" fill="#f472b6" font-size="9.0" font-weight="700">1214-v2 →</text>
   <line x1="430.0" y1="154" x2="430.0" y2="516" stroke="#f59e0b" stroke-width="1.2" stroke-dasharray="5,5" stroke-opacity="0.7" />
@@ -228,6 +231,6 @@
   <text x="1097.2" y="500" fill="#fb923c" font-size="9.2" font-weight="700">25.08</text>
   <rect x="968" y="505" width="115.0" height="12" rx="3" fill="#f97316" />
   <text x="1090.0" y="515" fill="#f97316" font-size="9.2" font-weight="700">23.60</text>
-  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: v6.18.0: h=192 (+62 q2 / +57 mix experts), 96/96 perf gov, 0 hipError. bf-q2 skipped (DERISKED-FP8 pruned Dec 23). ★ = series peak.</text>
+  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: v6.18.0: h=192 (+62 q2 / +57 mix), 96/96 perf gov, 0 hipError. *v6.19.0 (833f65d): AFF_THINK_MAX_FRAC=0.75 + HESITATION=3; Track 4 GPU run pending. ★ = peak.</text>
   <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>
