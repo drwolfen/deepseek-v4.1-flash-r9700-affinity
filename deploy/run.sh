@@ -1,5 +1,5 @@
 #!/bin/bash
-# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.18.0.
+# Run the affinity server on two R9700s with DeepSeek-V4.1-Flash v6.19.0.
 # Set STORAGE_DIR (root holding both model directories) OR override MODELS_DIR /
 # ENGRAM_TABLES_DIR / PCACHE_DIR / TOKENIZER / MODEL_PROFILE with host paths; this script
 # mounts those host directories into /data/{aff,fp8,pcache} inside Docker.
@@ -72,7 +72,7 @@ DSPARK_FILE=${DSPARK_FILE:-$DEFAULT_DSPARK_FILE}
 ENGRAM_FILE=${ENGRAM_FILE:-$DEFAULT_ENGRAM_FILE}
 PLACEMENT_FILE=${PLACEMENT_FILE:-$DEFAULT_PLACEMENT_FILE}
 HOST_POOL_MIB=${HOST_POOL_MIB:-$DEFAULT_HOST_POOL_MIB}
-IMAGE=${IMAGE:-deepseek-affinity:v6.18.0}
+IMAGE=${IMAGE:-deepseek-affinity:v6.19.0}
 NAME=${NAME:-deepseek-affinity}
 CPUSET_CPUS=${CPUSET_CPUS:-}
 
@@ -161,6 +161,8 @@ exec docker run "${DOCKER_ARGS[@]}" \
   -e AFF_THINK_LOOP_REPEATS=3 \
   -e AFF_THINK_FREEZE_BREAKER=1 \
   -e AFF_THINK_SOFT_CLOSE_FRAC=0.70 \
+  -e AFF_THINK_MAX_FRAC=0.75 \
+  -e AFF_THINK_HESITATION_MAX_NGRAM_REPEAT=3 \
   -e AFF_DRY_SKIP_THINK=1 \
   -e AFF_SPARSE_INDEXER=1 \
   -e AFF_INDEXER_SCORE_BUDGET_MB=36 \
