@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 620" width="1440" height="620" role="img" aria-labelledby="pp2b-title pp2b-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="pp2b-title">Cached prefill throughput for CKPT=0 stride-64 and CKPT=1 instant restore through v6.19.0</title>
-  <desc id="pp2b-desc">v6.18.0 CKPT=1 l64k pp2 records: 562.7k mix (+39.5%) and 448.5k q2 (+19.4%), with v6.19.0 Track-4 pending note (AFF_THINK_MAX_FRAC=0.75, HESITATION=3).</desc>
+  <desc id="pp2b-desc">v6.18.0 CKPT=1 l64k pp2 records: 562.7k mix (+39.5%) and 448.5k q2 (+19.4%), plus v6.19.0 Track-4 warm prefill verified (21,070 cached, 0.702 s TTFT, AFF_THINK_MAX_FRAC=0.75, HESITATION=3).</desc>
   <defs>
     <linearGradient id="pp2b-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0d1117" />
@@ -25,12 +25,12 @@
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#pp2b-bg)" stroke="#30363d" stroke-width="1.5" />
   <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cached Prefill Throughput — Stride-64 (CKPT=0) &amp; Instant Restore (CKPT=1)</text>
-  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2, c8192, h=192) · v6.18.0 CKPT=1 records · *v6.19.0 Track-4 pending (matches v6.18.0 baseline)</text>
+  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2, c8192, h=192) · v6.18.0 CKPT=1 records · v6.19.0 Track-4 warm 21.1K TTFT 0.702 s (0 err)</text>
   <rect x="982" y="14" width="432" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="996" y="32" fill="#34d399" font-size="9.6" font-weight="700">v6.18 CKPT=1 l64k pp2: 562.7k mix (+39.5%) · 448.5k q2 (+19.4%)</text>
   <text x="996" y="49" fill="#38bdf8" font-size="9.6" font-weight="700">v6.18 CKPT=1 l16k pp2: 220.1k q2 (+33.7%) · 179.7k mix (+14.7%)</text>
   <rect x="72" y="76" width="780" height="464" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="88" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">CKPT=0 Stride-64 l64k pp2 (v5.1.2 → v6.18.0, v6.19* pend.)</text>
+  <text x="88" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">CKPT=0 Stride-64 l64k pp2 (v5.1.2 → v6.19.0 Verified)</text>
   <text x="836" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">tok/s · higher ↑</text>
   <line x1="72" y1="110" x2="852" y2="110" stroke="#21262d" stroke-width="1" />
   <rect x="876" y="76" width="538" height="464" rx="8" fill="#161b22" stroke="#30363d" />
@@ -122,7 +122,7 @@
   <line x1="804.0" y1="540" x2="804.0" y2="545" stroke="#34d399" stroke-width="1" />
   <text x="804.0" y="558" text-anchor="middle" fill="#34d399" font-size="8.4" font-weight="700">v6.18</text>
   <line x1="825.4" y1="154" x2="825.4" y2="526" stroke="#fbbf24" stroke-width="1.1" stroke-dasharray="4,4" stroke-opacity="0.7" />
-  <text x="831.0" y="571" text-anchor="middle" fill="#fbbf24" font-size="8.0" font-weight="700">v6.19*</text>
+  <text x="831.0" y="571" text-anchor="middle" fill="#34d399" font-size="8.0" font-weight="700">v6.19</text>
   <path d="M 98.0,526.0 L 98.0,455.3 L 119.4,451.0 L 140.8,449.7 L 162.2,372.9 L 183.6,372.0 L 205.0,367.8 L 226.4,368.2 L 247.8,373.3 L 269.2,372.8 L 290.5,368.9 L 311.9,365.6 L 354.7,369.1 L 376.1,326.5 L 397.5,264.4 L 418.9,264.1 L 440.3,261.6 L 461.7,260.2 L 483.1,228.9 L 504.5,241.4 L 525.9,224.8 L 547.3,225.1 L 568.7,225.6 L 590.1,204.2 L 611.5,205.0 L 632.8,204.9 L 718.4,206.1 L 761.2,198.1 L 761.2,526.0 Z" fill="url(#pp2b-area-teal)" />
   <line x1="311.9" y1="365.6" x2="354.7" y2="369.1" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.7" stroke-linecap="round" />
   <line x1="632.8" y1="204.9" x2="718.4" y2="206.1" stroke="#2dd4bf" stroke-width="2.1" stroke-dasharray="4,4" stroke-opacity="0.7" stroke-linecap="round" />
@@ -233,6 +233,6 @@
   <text x="894" y="504" fill="#c9d1d9" font-size="9.2" font-weight="700">v6.18.0 Extra CKPT=1 pp2 (tok/s):</text>
   <text x="894" y="521" fill="#6ee7b7" font-size="9.2">q2: p4k 34,085 · ce 44,898</text>
   <text x="1128" y="521" fill="#fb923c" font-size="9.2">mix: p4k 23,790 · ce 44,787</text>
-  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: S=256 (v6.17+) lifts cold 64K; pass -e AFF_PCACHE_STRIDE_BLOCKS=64 for CKPT=0 32K hits. *v6.19.0 (833f65d) Track-4 GPU run pending (matches v6.18.0 baseline).</text>
+  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: S=256 (v6.17+) lifts cold 64K; pass -e AFF_PCACHE_STRIDE_BLOCKS=64 for CKPT=0 32K hits. v6.19.0 (833f65d/57d3d7b) Track-4 verified (21.1K warm 0.702 s, needle_ok=true).</text>
   <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

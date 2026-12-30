@@ -8,8 +8,8 @@
     </linearGradient>
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#imp5-bg)" stroke="#30363d" stroke-width="1.5" />
-  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">v6.18.0 → v6.19.0* Impact: Speedup, Startup &amp; Thinking Safety</text>
-  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2, 96/96 perf gov, h=192) · v6.18.0 vs v6.17.0 bars + v6.19.0* milestone (833f65d, Track-4 pending)</text>
+  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">v6.18.0 → v6.19.0 Impact: Speedup, Startup &amp; Thinking Safety</text>
+  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2, 96/96 perf gov, h=192) · v6.18.0 vs v6.17.0 bars + v6.19.0 Track-4 verified milestone (833f65d / 57d3d7b)</text>
   <rect x="954" y="14" width="460" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="968" y="32" fill="#34d399" font-size="9.6" font-weight="700">HostExpertPool populate: 9.2×–9.7× faster (boot -30%..-45%)</text>
   <text x="968" y="49" fill="#38bdf8" font-size="9.6" font-weight="700">q2 C1: l16k tg2 70.02 (+14.1%) · l4k 68.05 (+23.3%) · 0 hipError</text>
@@ -142,8 +142,8 @@
   <rect x="28" y="551" width="1386" height="36" rx="7" fill="#161b22" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.2" />
   <rect x="40" y="560" width="116" height="18" rx="4" fill="#38bdf8" fill-opacity="0.18" stroke="#38bdf8" stroke-opacity="0.6" />
   <text x="98" y="572.5" text-anchor="middle" fill="#7dd3fc" font-size="9.2" font-weight="700">v6.19.0 (833f65d)</text>
-  <text x="170" y="572.5" fill="#e6edf3" font-size="9.5" font-weight="600">AFF_THINK_MAX_FRAC=0.75 (clamped ≤0.95) · AFF_THINK_HESITATION_MAX_NGRAM_REPEAT=3 · resolve_thinking_budget_limits · 166/166 Rust tests</text>
-  <text x="1400" y="572.5" text-anchor="end" fill="#fbbf24" font-size="9.2" font-weight="700">Track 4 GPU run pending (matches v6.18.0 baseline)</text>
-  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: Dual R9700 gfx1201 (96/96 perf gov, 0 hipError). v6.18.0: 100.00% top-1 parity vs v6.17.0 (uc1214_q2, uc1214_mix). *v6.19.0 GPU benchmark pending Track 4.</text>
+  <text x="170" y="572.5" fill="#e6edf3" font-size="9.4" font-weight="600">AFF_THINK_MAX_FRAC=0.75 (256/512) · HESITATION=3 · resolve_thinking_budget_limits · 166/166 Rust tests</text>
+  <text x="1400" y="572.5" text-anchor="end" fill="#34d399" font-size="9.2" font-weight="700">Track-4 PASS: 61.3s boot, 3,767 res, 2,212 pf, 0 err</text>
+  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: Dual R9700 gfx1201 (96/96 perf gov, 0 hipError). v6.18.0: 100.00% top-1 parity vs v6.17.0. v6.19.0 Track-4: c=1 30.38 / c=2 64.82 sum, 21.1K pf 2,211.9 tok/s (needle_ok=true).</text>
   <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

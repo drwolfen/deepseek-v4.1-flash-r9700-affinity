@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 620" width="1440" height="620" role="img" aria-labelledby="pp2a-title pp2a-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="pp2a-title">Cold prefill throughput pp1 across v4.2.0 to v6.19.0 and v6.18 vs v6.17 vs Radiance comparison</title>
-  <desc id="pp2a-desc">Left: Cold uncached prompt processing throughput pp1 from v4.2.0 to v6.18.0 (with v6.19.0 Track-4 pending note). Right: horizontal bars comparing v6.18.0, v6.17.0, and Radiance v2.11.0 on l64k and intact q2 C1 lengths.</desc>
+  <desc id="pp2a-desc">Left: Cold uncached prompt processing throughput pp1 from v4.2.0 to v6.18.0 (with v6.19.0 Track-4 verified 2,211.9 tok/s at 21.1K). Right: horizontal bars comparing v6.18.0, v6.17.0, and Radiance v2.11.0 on l64k and intact q2 C1 lengths.</desc>
   <defs>
     <linearGradient id="pp2a-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0d1117" />
@@ -24,13 +24,13 @@
     </linearGradient>
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#pp2a-bg)" stroke="#30363d" stroke-width="1.5" />
-  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cold Prefill Throughput — Uncached pp1 (v4.2.0 → v6.19.0*)</text>
-  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (gfx1201, TP=2, c8192, h=192) · Cached pp2 in perf-prefill-cached.svg · *v6.19.0 Track-4 pending</text>
+  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Cold Prefill Throughput — Uncached pp1 (v4.2.0 → v6.19.0)</text>
+  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (gfx1201, TP=2, c8192, h=192) · Cached pp2 in perf-prefill-cached.svg · v6.19.0 Track-4: 21.1K 2,211.9 tok/s</text>
   <rect x="946" y="14" width="468" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="960" y="32" fill="#fbbf24" font-size="9.6" font-weight="700">v6.18.0 l64k pp1: 2,948.6 mix C1 · 2,946.6 mix C0 · 2,939.3 q2 C1</text>
-  <text x="960" y="49" fill="#34d399" font-size="9.6" font-weight="700">2.42–2.43× vs Radiance (1,212.3) · v6.19.0* Track-4 pending (0 hipError)</text>
+  <text x="960" y="49" fill="#34d399" font-size="9.6" font-weight="700">2.42–2.43× vs Radiance (1,212.3) · v6.19.0 Track-4 PASS (21.1K 2,212 tok/s)</text>
   <rect x="72" y="76" width="844" height="464" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="88" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">Cold pp1 Progression (v4.2.0 → v6.18.0, v6.19* pend.)</text>
+  <text x="88" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">Cold pp1 Progression (v4.2.0 → v6.19.0 Verified)</text>
   <text x="900" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">tok/s · higher ↑</text>
   <line x1="72" y1="110" x2="916" y2="110" stroke="#21262d" stroke-width="1" />
   <rect x="940" y="76" width="474" height="464" rx="8" fill="#161b22" stroke="#30363d" />
@@ -139,7 +139,7 @@
   <text x="828.0" y="571" text-anchor="middle" fill="#34d399" font-size="8.5" font-weight="700">v6.18</text>
   <text x="828.0" y="583" text-anchor="middle" fill="#6e7681" font-size="7.8">Dec 27</text>
   <line x1="846.7" y1="154" x2="846.7" y2="526" stroke="#fbbf24" stroke-width="1.1" stroke-dasharray="4,4" stroke-opacity="0.7" />
-  <text x="862.0" y="558" text-anchor="middle" fill="#fbbf24" font-size="8.2" font-weight="700">v6.19*</text>
+  <text x="862.0" y="558" text-anchor="middle" fill="#34d399" font-size="8.2" font-weight="700">v6.19</text>
   <line x1="200.9" y1="154" x2="200.9" y2="526" stroke="#484f58" stroke-width="1.1" stroke-dasharray="5,5" stroke-opacity="0.7" />
   <text x="204.9" y="166" fill="#8b949e" font-size="8.8" font-weight="600">std 64K →</text>
   <line x1="463.0" y1="154" x2="463.0" y2="526" stroke="#a78bfa" stroke-width="1.1" stroke-dasharray="5,5" stroke-opacity="0.7" />
@@ -291,6 +291,6 @@
   <text x="1133.4" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">1,000</text>
   <text x="1210.8" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">2,000</text>
   <text x="1288.3" y="527" text-anchor="middle" fill="#6e7681" font-size="9.0">3,000</text>
-  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: v6.18.0: 2.42× q2 C1 / 2.43× mix C1 vs Radiance (1,212.3). *v6.19.0 (833f65d) Track-4 GPU run pending (matches v6.18.0 baseline). 96/96 perf gov, 0 hipError.</text>
+  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: v6.18.0: 2.42× q2 C1 / 2.43× mix C1 vs Radiance (1,212.3). v6.19.0 (833f65d/57d3d7b) Track-4 verified (21,061-tok cold pf 2,211.9 tok/s, needle_ok=true). 96/96 perf gov, 0 hipError.</text>
   <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

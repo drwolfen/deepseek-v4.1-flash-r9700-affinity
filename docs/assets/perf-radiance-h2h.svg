@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 580" width="1440" height="580" role="img" aria-labelledby="rad3b-title rad3b-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="rad3b-title">Head-to-head comparison of Affinity v6.18.0/v6.19.0 and Radiance v2.11.0 on dual R9700</title>
-  <desc id="rad3b-desc">Left: 24-task high-thinking accuracy and wall time from v6.15.0 evaluation (v6.18.0 holds 100.00% top-1 parity vs v6.17.0). Right: Affinity v6.18.0/v6.19.0* throughput and storage vs Radiance Ling-3.2 v2.11.0 bakon3 .rad, noting Ling-3.3 v2.2.0 cross-pollination.</desc>
+  <desc id="rad3b-desc">Left: 24-task high-thinking accuracy and wall time from v6.15.0 evaluation (v6.18.0/v6.19.0 hold 100.00% top-1 parity vs v6.17.0). Right: Affinity v6.18.0/v6.19.0 throughput and storage vs Radiance Ling-3.2 v2.11.0 bakon3 .rad, noting Ling-3.3 v2.2.0 cross-pollination.</desc>
   <defs>
     <linearGradient id="rad3b-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0d1117" />
@@ -24,7 +24,7 @@
     </linearGradient>
   </defs>
   <rect x="0" y="0" width="1440" height="580" rx="12" fill="url(#rad3b-bg)" stroke="#30363d" stroke-width="1.5" />
-  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Head-to-Head: Affinity v6.18.0/v6.19.0* vs Radiance (v2.11.0 .rad)</text>
+  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Head-to-Head: Affinity v6.18.0/v6.19.0 vs Radiance (v2.11.0 .rad)</text>
   <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2) · Ling-3.2 v2.11.0 bakon3 .rad H2H + Ling-3.3 v2.2.0 cross-pollination · v6.18.0 holds 100.00% --kl-eval parity</text>
   <rect x="958" y="14" width="456" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="972" y="32" fill="#34d399" font-size="9.6" font-weight="700">Accuracy: bf-q2 22/24 (91.7%, 0 ref) vs Radiance 20/24 (83.3%, 3 ref)</text>
@@ -34,7 +34,7 @@
   <text x="690" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">Accuracy ↑ · Wall Time ↓</text>
   <line x1="28" y1="110" x2="706" y2="110" stroke="#21262d" stroke-width="1" />
   <rect x="732" y="76" width="682" height="426" rx="8" fill="#161b22" stroke="#30363d" />
-  <text x="748" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">v6.18.0 (v6.19.0* Base) vs Radiance v2.11.0</text>
+  <text x="748" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">v6.18.0 / v6.19.0 vs Radiance v2.11.0</text>
   <text x="1398" y="99" text-anchor="end" fill="#8b949e" font-size="9.4" font-weight="600">dual R9700 · TP=2</text>
   <line x1="732" y1="110" x2="1414" y2="110" stroke="#21262d" stroke-width="1" />
   <text x="46" y="134" fill="#e6edf3" font-size="10.6" font-weight="700">Task Accuracy (%, higher ↑ · 0 vs 3 refusals)</text>
@@ -106,6 +106,6 @@
   <text x="856" y="469" text-anchor="end" fill="#c9d1d9" font-size="9.2" font-weight="600">q2 / bf-q2</text>
   <rect x="864" y="458" width="253.3" height="14" rx="3" fill="#34d399" />
   <text x="1124.3" y="469" fill="#34d399" font-size="9.2" font-weight="700">191.32 GiB (-27.9%)</text>
-  <text x="28" y="566" fill="#6e7681" font-size="9.0">Notes: H2H vs Ling-3.2 v2.11.0 bakon3 265.38 GiB .rad (+ Ling-3.3 v2.2.0 cross-pollination in v6.18/v6.19*). *v6.19.0 Track-4 GPU run pending (matches v6.18.0 baseline).</text>
+  <text x="28" y="566" fill="#6e7681" font-size="9.0">Notes: H2H vs Ling-3.2 v2.11.0 bakon3 265.38 GiB .rad (+ Ling-3.3 v2.2.0 cross-pollination in v6.18/v6.19). v6.19.0 Track-4 verified (61.3 s boot, 3,767 res, 21.1K pf 2,211.9 tok/s, 0 err).</text>
   <text x="1414" y="566" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

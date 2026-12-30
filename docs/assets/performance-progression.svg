@@ -1,17 +1,17 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 900" width="1440" height="900" role="img" aria-labelledby="prog-title prog-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="prog-title">Affinity DeepSeek-V4.1-Flash — Prefill and Decode Progression (v4.2.0 to v6.19.0)</title>
-  <desc id="prog-desc">Combined 40-release progression from v4.2.0 through v6.18.0 with v6.19.0 Track-4 pending milestone marker. Top panel: warm decode tg2 and 4-prompt DSpark aggregate tok/s. Bottom panel: cold pp1 and CKPT=0 stride-64 pp2 tok/s.</desc>
+  <desc id="prog-desc">Combined 40-release progression from v4.2.0 through v6.18.0 with v6.19.0 Track-4 verified milestone marker. Top panel: warm decode tg2 and 4-prompt DSpark aggregate tok/s. Bottom panel: cold pp1 and CKPT=0 stride-64 pp2 tok/s.</desc>
   <defs>
     <linearGradient id="prog-bg" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#0d1117" /><stop offset="100%" stop-color="#0b0f14" /></linearGradient>
     <linearGradient id="prog-area-cyan" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16" /><stop offset="100%" stop-color="#38bdf8" stop-opacity="0.0" /></linearGradient>
     <linearGradient id="prog-area-purple" x1="0" y1="0" x2="0" y2="1"><stop offset="0%" stop-color="#a78bfa" stop-opacity="0.14" /><stop offset="100%" stop-color="#a78bfa" stop-opacity="0.0" /></linearGradient>
   </defs>
   <rect x="0" y="0" width="1440" height="900" rx="12" fill="url(#prog-bg)" stroke="#30363d" stroke-width="1.5" />
-  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Affinity DeepSeek-V4.1-Flash — Overall Progression (v4.2.0 → v6.19.0*)</text>
+  <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">Affinity DeepSeek-V4.1-Flash — Overall Progression (v4.2.0 → v6.19.0)</text>
   <text x="28" y="54" fill="#8b949e" font-size="10.4">2 × AMD Radeon AI PRO R9700 (gfx1201, TP=2, 2.875 FP4 / 4.25 MXFP4 + Engram + DSpark) · 96/96 perf gov · h=192 from v6.18.0</text>
   <rect x="866" y="14" width="548" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="880" y="32" fill="#34d399" font-size="9.6" font-weight="700">v6.18.0 q2 C1: l16k 70.02★ · l4k 68.05★ · l64k 65.30 · pp1 2,939 · pp2 448.5k</text>
-  <text x="880" y="49" fill="#fbbf24" font-size="9.6" font-weight="700">v6.18.0 mix C1: pp2 562.7k · l16k 44.21 · v6.19.0* (833f65d) Track-4 pending</text>
+  <text x="880" y="49" fill="#34d399" font-size="9.6" font-weight="700">v6.18 mix C1: pp2 562.7k · l16k 44.21 · v6.19 Track-4: 61.3s boot, 2.21k pf, 0 err</text>
   <rect x="64" y="76" width="1350" height="368" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="82" y="100" fill="#e6edf3" font-size="12.6" font-weight="700">Token Generation / Decode Speed (tg, tok/s · higher ↑)</text>
   <line x1="64" y1="110" x2="1414" y2="110" stroke="#21262d" stroke-width="1" />
@@ -93,7 +93,7 @@
   <text x="1307.9" y="152" text-anchor="end" fill="#f59e0b" font-size="8.2" font-weight="700">S=256</text>
   <line x1="1380.0" y1="142" x2="1380.0" y2="426" stroke="#fbbf24" stroke-width="1.1" stroke-dasharray="4,4" stroke-opacity="0.65" />
   <line x1="1380.0" y1="510" x2="1380.0" y2="790" stroke="#fbbf24" stroke-width="1.1" stroke-dasharray="4,4" stroke-opacity="0.65" />
-  <text x="1376.0" y="152" text-anchor="end" fill="#fbbf24" font-size="8.2" font-weight="700">v6.19* pend.</text>
+  <text x="1376.0" y="152" text-anchor="end" fill="#34d399" font-size="8.2" font-weight="700">v6.19 Track-4</text>
   <line x1="92.0" y1="146" x2="92.0" y2="426" stroke="#1c2128" stroke-width="1" />
   <line x1="92.0" y1="510" x2="92.0" y2="790" stroke="#1c2128" stroke-width="1" />
   <line x1="92.0" y1="810" x2="92.0" y2="816" stroke="#484f58" stroke-width="1" />
@@ -198,8 +198,8 @@
   <text x="1344.0" y="829" text-anchor="middle" fill="#34d399" font-size="8.4" font-weight="700">v6.18.0</text>
   <text x="1344.0" y="857" text-anchor="middle" fill="#6e7681" font-size="7.8">Dec 27</text>
   <line x1="1380.0" y1="810" x2="1380.0" y2="816" stroke="#fbbf24" stroke-width="1" />
-  <text x="1380.0" y="829" text-anchor="middle" fill="#fbbf24" font-size="8.4" font-weight="700">v6.19*</text>
-  <text x="1380.0" y="857" text-anchor="middle" fill="#6e7681" font-size="7.8">Dec 29</text>
+  <text x="1380.0" y="829" text-anchor="middle" fill="#34d399" font-size="8.4" font-weight="700">v6.19</text>
+  <text x="1380.0" y="857" text-anchor="middle" fill="#6e7681" font-size="7.8">Dec 30</text>
   <path d="M 92.0,426.0 L 92.0,365.1 L 124.1,354.1 L 156.2,357.6 L 188.3,349.9 L 220.4,337.4 L 252.5,337.4 L 284.6,326.2 L 316.7,270.2 L 348.8,270.4 L 380.9,251.5 L 413.0,277.9 L 445.1,260.1 L 477.2,251.3 L 509.3,233.7 L 541.4,238.8 L 573.5,216.0 L 605.6,222.9 L 605.6,426.0 Z" fill="url(#prog-area-cyan)" />
   <path d="M 669.8,426.0 L 669.8,236.5 L 701.9,226.0 L 734.1,226.6 L 766.2,230.6 L 798.3,229.9 L 830.4,233.2 L 862.5,227.4 L 894.6,231.2 L 926.7,221.1 L 958.8,244.4 L 990.9,264.6 L 1023.0,234.8 L 1055.1,232.8 L 1087.2,252.1 L 1087.2,426.0 Z" fill="url(#prog-area-cyan)" />
   <path d="M 1119.3,426.0 L 1119.3,273.5 L 1151.4,261.4 L 1183.5,285.3 L 1215.6,194.9 L 1247.7,187.1 L 1279.8,176.0 L 1311.9,186.9 L 1344.0,182.2 L 1344.0,426.0 Z" fill="url(#prog-area-cyan)" />
@@ -484,6 +484,6 @@
   <rect x="96" y="524" width="320" height="38" rx="6" fill="#0d1117" stroke="#34d399" stroke-opacity="0.55" stroke-width="1" />
   <text x="108" y="539" fill="#6ee7b7" font-size="8.6" font-weight="700">CKPT=1 instant-restore pp2 (v6.18.0, off-scale ↑):</text>
   <text x="108" y="554" fill="#c9d1d9" font-size="8.4">l64k 562.7k mix / 448.5k q2 · l16k 220.1k q2 · 0.11–0.14 s</text>
-  <text x="28" y="882" fill="#6e7681" font-size="9.0">Notes: v4.2–v6.10 1017-MoonMath (CKPT=0); v6.11+ 1214 (q2 CKPT=1 from v6.11; S=256 from v6.17). *v6.19.0 (833f65d): AFF_THINK_MAX_FRAC=0.75 + HESITATION=3, Track-4 GPU run pending. ★ = peak.</text>
+  <text x="28" y="882" fill="#6e7681" font-size="9.0">Notes: v4.2–v6.10 1017-MoonMath (CKPT=0); v6.11+ 1214 (q2 CKPT=1 from v6.11; S=256 from v6.17). v6.19.0 (833f65d/57d3d7b): AFF_THINK_MAX_FRAC=0.75 + HESITATION=3, Track-4 verified (3,767 res, 21.1K pf 2,211.9, 0 err). ★ = peak.</text>
   <text x="1414" y="882" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

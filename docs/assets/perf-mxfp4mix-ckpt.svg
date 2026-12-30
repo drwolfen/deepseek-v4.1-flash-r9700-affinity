@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1440 620" width="1440" height="620" role="img" aria-labelledby="mix4-title mix4-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
   <title id="mix4-title">Era-split mxfp4mix decode progression and kl-eval perplexity quality bars</title>
-  <desc id="mix4-desc">Left: 9-column era-split connected mxfp4mix decode series comparing 1017-MoonMath (v6.6 to v6.10) and 1214-v2 CKPT=1 (v6.15 to v6.18, with v6.19.0 Track-4 pending note). Right: --kl-eval perplexity bars on a zoomed 1.955 to 1.985 scale plus v6.18.0 100.00% top-1 parity summary.</desc>
+  <desc id="mix4-desc">Left: 9-column era-split connected mxfp4mix decode series comparing 1017-MoonMath (v6.6 to v6.10) and 1214-v2 CKPT=1 (v6.15 to v6.18, with v6.19.0 Track-4 verified note). Right: --kl-eval perplexity bars on a zoomed 1.955 to 1.985 scale plus v6.18.0 100.00% top-1 parity summary.</desc>
   <defs>
     <linearGradient id="mix4-bg" x1="0" y1="0" x2="0" y2="1">
       <stop offset="0%" stop-color="#0d1117" />
@@ -25,7 +25,7 @@
   </defs>
   <rect x="0" y="0" width="1440" height="620" rx="12" fill="url(#mix4-bg)" stroke="#30363d" stroke-width="1.5" />
   <text x="28" y="34" fill="#f0f6fc" font-size="18.0" font-weight="700">mxfp4mix Decode Progression (Era-Split) &amp; --kl-eval Quality</text>
-  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2) · 1017-MoonMath (v6.6–v6.10) vs 1214-v2 CKPT=1 (v6.15–v6.18, v6.19* pend.) · l16k.txt (lower PPL ↓)</text>
+  <text x="28" y="54" fill="#8b949e" font-size="10.4">Dual R9700 (TP=2) · 1017-MoonMath (v6.6–v6.10) vs 1214-v2 CKPT=1 (v6.15–v6.19 Verified) · l16k.txt (lower PPL ↓)</text>
   <rect x="982" y="14" width="432" height="46" rx="8" fill="#161b22" stroke="#30363d" />
   <text x="996" y="32" fill="#fb923c" font-size="9.6" font-weight="700">1214-v2 mix C1 (v6.18): l16k 44.21 · l4k 41.43 · l64k 37.27 tok/s</text>
   <text x="996" y="49" fill="#34d399" font-size="9.6" font-weight="700">--kl-eval PPL ↓: q2 1.9636 · mix 1.9666 · bf-q2 1.9678 · 0 hipError</text>
@@ -164,6 +164,6 @@
   <text x="904" y="506" fill="#64748b" font-size="9.4" font-weight="700">bf1214_q2</text>
   <text x="1014" y="506" fill="#6ee7b7" font-size="9.4" font-weight="700">skipped (FP8)</text>
   <text x="1132" y="506" fill="#8b949e" font-size="9.2">DERISKED-FP8 pruned Dec 23 · 0 hipError</text>
-  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: 1214-v1 outlier shown only on PPL panel. 1017-MoonMath retired after v6.14.0. *v6.19.0 (833f65d) Track-4 GPU run pending (matches v6.18.0 baseline).</text>
+  <text x="28" y="606" fill="#6e7681" font-size="9.0">Notes: 1214-v1 outlier shown only on PPL panel. 1017-MoonMath retired after v6.14.0. v6.19.0 (833f65d/57d3d7b) Track-4 verified (61.3 s boot, 3,767 res, THINK_MAX_FRAC 256/512, 0 err).</text>
   <text x="1414" y="606" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>

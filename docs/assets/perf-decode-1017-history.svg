@@ -350,6 +350,6 @@
   <text x="1307.7" y="593.3" text-anchor="middle" fill="#fb923c" font-size="9.0" font-weight="700">15.88</text>
   <text x="1357.0" y="555.6" fill="#d8b4fe" font-size="9.2" font-weight="700">22.88</text>
   <text x="1357.0" y="568.6" fill="#fb923c" font-size="9.2" font-weight="700">20.88</text>
-  <text x="28" y="666" fill="#6e7681" font-size="9.0">Notes: Historical 1017-MoonMath baseline (CKPT=0). v5.10.0 omitted l64k. Selective milestone labels shown for readability; modern v6.11–v6.19* in perf-decode-tg.svg.</text>
+  <text x="28" y="666" fill="#6e7681" font-size="9.0">Notes: Historical 1017-MoonMath baseline (CKPT=0). v5.10.0 omitted l64k. Selective milestone labels shown for readability; modern v6.11–v6.19 in perf-decode-tg.svg.</text>
   <text x="1414" y="666" text-anchor="end" fill="#6e7681" font-size="9.2">github.com/drwolfen/deepseek-v4.1-flash-r9700-affinity</text>
 </svg>
